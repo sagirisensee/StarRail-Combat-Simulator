@@ -5,6 +5,8 @@ import os
 import unittest
 from typing import Optional, Sequence
 
+import pytest
+
 from simulator.db.character_db import CharacterDB
 from simulator.vm.loader import GameDataLoader
 from simulator.vm.reconcile.runner import reconcile_log
@@ -63,6 +65,7 @@ class TestVMStage30126121Alignment(unittest.TestCase):
                 f"(limit={turn_limit:.4%}, GT={td.gt_total:.2f}, SIM={td.sim_total:.2f})",
             )
 
+    @pytest.mark.slow
     def test_vm_20261122_023506(self) -> None:
         self._run_vm_case(
             "023506",

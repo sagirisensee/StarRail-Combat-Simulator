@@ -6,6 +6,8 @@ from __future__ import annotations
 import os
 import unittest
 
+import pytest
+
 from simulator.db.character_db import CharacterDB
 from simulator.vm.loader import GameDataLoader
 from simulator.vm.reconcile.runner import reconcile_log
@@ -60,6 +62,7 @@ class TestVMStage30511021Alignment(unittest.TestCase):
                 f"av={td.av} 偏差超限: gt={td.gt_total} sim={td.sim_total} err={td.err}",
             )
 
+    @pytest.mark.slow
     def test_30511021_nihilux_sparxie_sw999_pearl(self) -> None:
         self._run_alignment(
             "battle_20261128_031017.jsonl",

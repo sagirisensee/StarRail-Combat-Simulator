@@ -40,6 +40,7 @@ class TestIRCompiler(unittest.TestCase):
             "ChangeActionDelayBit",
         )
 
+    @pytest.mark.slow
     def test_compile_ability_ir_core(self) -> None:
         loader = GameDataLoader()
         loader.ensure_ability_index()

@@ -68,6 +68,7 @@ class TestVMStage30126123Alignment(unittest.TestCase):
                 f"(limit={turn_limit:.4%}, GT={td.gt_total:.2f}, SIM={td.sim_total:.2f})",
             )
 
+    @pytest.mark.slow
     def test_vm_20261122_023749(self) -> None:
         self._run_vm_case(
             "023749",
