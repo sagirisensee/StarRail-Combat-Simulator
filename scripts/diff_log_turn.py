@@ -107,10 +107,20 @@ def _print_summary(
                     )
 
 
-def _print_gt_timeline(log_path: str, target_av: float, window: float, *, show_energy: bool = False) -> None:
-    print(f"\n--- GT TIMELINE ({log_path}, av={target_av:.2f} +- {window:.2f}) ---")
+def _print_gt_timeline(
+    log_path: str,
+    target_av: float,
+    window: float,
+    *,
+    show_energy: bool = False,
+    emit: bool = True,
+    gt_hits_out: Optional[List[Tuple[int, float, str, str, float, str]]] = None,
+) -> None:
+    if emit:
+        print(f"\n--- GT TIMELINE ({log_path}, av={target_av:.2f} +- {window:.2f}) ---")
     uid_names: Dict[int, str] = {}
     cur_av = 0.0
+    cur_skill = ""
     tot_dmg = 0.0
     lines = pathlib.Path(log_path).read_text(encoding="utf-8").splitlines()
     for idx, line in enumerate(lines, 1):
@@ -131,17 +141,20 @@ def _print_gt_timeline(log_path: str, target_av: float, window: float, *, show_e
         if ev == "OnTurnBegin":
             owner = d.get("turn_owner") or {}
             uid = int(owner.get("uid", 0) or 0)
-            print(f"  L{idx:4d} [TURN ] av={cur_av:6.2f} team={owner.get('team')} uid={uid} ({uid_names.get(uid, '')})")
+            if emit:
+                print(f"  L{idx:4d} [TURN ] av={cur_av:6.2f} team={owner.get('team')} uid={uid} ({uid_names.get(uid, '')})")
         elif ev == "OnInitializeEnemy":
             en = d.get("enemy", {})
             uid = int(en.get("uid", 0) or 0)
             hp = ((en.get("base_stats") or {}).get("properties") or {}).get("MaxHP", 0.0)
-            print(f"  L{idx:4d} [SPAWN] av={cur_av:6.2f} uid={uid} {en.get('name')} max_hp={hp:.2f}")
+            if emit:
+                print(f"  L{idx:4d} [SPAWN] av={cur_av:6.2f} uid={uid} {en.get('name')} max_hp={hp:.2f}")
         elif ev == "OnCast":
             caster = d.get("caster", {})
             sk = d.get("skill", {})
             uid = int(caster.get("uid", 0) or 0)
-            print(f"  L{idx:4d} [CAST ] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')}) skill={sk.get('name') or sk.get('id')}")
+            if emit:
+                print(f"  L{idx:4d} [CAST ] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')}) skill={sk.get('name') or sk.get('id')}")
         elif ev == "OnUseSkill":
             avt = d.get("avatar", {})
             sk = d.get("skill", {})
@@ -149,7 +162,9 @@ def _print_gt_timeline(log_path: str, target_av: float, window: float, *, show_e
             sname = sk.get("name") or sk.get("skill_config_id")
             sid = sk.get("skill_config_id", "")
             stype = sk.get("type", "")
-            print(f"  L{idx:4d} [SKILL] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')}) skill={sname} ({sid}) [{stype}]")
+            cur_skill = f"{sname}({sid})"
+            if emit:
+                print(f"  L{idx:4d} [SKILL] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')}) skill={sname} ({sid}) [{stype}]")
         elif ev == "OnDamage":
             att = d.get("attacker", {})
             uid = int(att.get("uid", 0) or 0)
@@ -158,7 +173,11 @@ def _print_gt_timeline(log_path: str, target_av: float, window: float, *, show_e
             tp = str(d.get("type", ""))
             if att.get("team") == "Player" and tp != "DoT":
                 tot_dmg += dmg
-            print(f"  L{idx:4d} [DMG  ] av={cur_av:6.2f} {uid_names.get(uid, uid)}:{tp:<10s} dmg={dmg:12.2f} overkill={ov:10.2f}")
+                if gt_hits_out is not None:
+                    tgt_uid = int((d.get("target") or {}).get("uid", 0) or 0)
+                    gt_hits_out.append((idx, cur_av, uid_names.get(uid, str(uid)), tp, dmg, f"{cur_skill} -> {uid_names.get(tgt_uid, str(tgt_uid))}"))
+            if emit:
+                print(f"  L{idx:4d} [DMG  ] av={cur_av:6.2f} {uid_names.get(uid, uid)}:{tp:<10s} dmg={dmg:12.2f} overkill={ov:10.2f}")
         elif ev == "OnStatChange":
             prop = d.get("property", {})
             ptype = prop.get("type")
@@ -166,12 +185,16 @@ def _print_gt_timeline(log_path: str, target_av: float, window: float, *, show_e
             ent = d.get("entity", {})
             uid = int(ent.get("uid", 0) or 0)
             if ent.get("team") == "Enemy" and ptype == "CurrentHP" and pval == 0.0:
-                print(f"  L{idx:4d} [DEAD ] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')})")
+                if emit:
+                    print(f"  L{idx:4d} [DEAD ] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')})")
             elif ent.get("team") == "Enemy" and ptype == "ActionDelay" and abs(pval) < 1e-6:
-                print(f"  L{idx:4d} [AA=0 ] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')})")
+                if emit:
+                    print(f"  L{idx:4d} [AA=0 ] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')})")
             elif show_energy and ent.get("team") == "Player" and ptype == "CurrentSP":
-                print(f"  L{idx:4d} [EN   ] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')}) sp={pval:.4f}")
-    print(f"  => GT window player non-DoT total = {tot_dmg:,.2f}")
+                if emit:
+                    print(f"  L{idx:4d} [EN   ] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')}) sp={pval:.4f}")
+    if emit:
+        print(f"  => GT window player non-DoT total = {tot_dmg:,.2f}")
 
 
 def _attach_sim_timeline_recorder(
@@ -183,10 +206,12 @@ def _attach_sim_timeline_recorder(
     *,
     dump_mods: bool = False,
     show_energy: bool = False,
+    sim_hits_out: Optional[List[Tuple[int, float, str, str, float, str, str]]] = None,
 ) -> None:
     sim._timeline_diag_energy = bool(show_energy)
     seen_enemies = {e.name for e in sim.entities if getattr(e, "is_enemy", False)}
     dumped_mods = [False]
+    cur_subact = [""]
 
     def _dump_active_mods(av_val: float) -> None:
         if dumped_mods[0]:
@@ -278,18 +303,77 @@ def _attach_sim_timeline_recorder(
                     cur_st = float(getattr(tgt_ent, "current_toughness", 0.0) or 0.0)
                     brk_s = " BRK" if getattr(tgt_ent, "is_broken", False) else ""
                     st_str = f" st={cur_st:.2f}/{max_st:.0f}{brk_s}"
-            lines_out.append(
+            line_txt = (
                 f"  [DMG  ] av={av_val:6.2f} {ev.attacker_name} -> {ev.target_name} "
                 f"{dtype:<10s} dmg={ev.damage:12.2f} hp={float(getattr(ev, 'target_hp_left', 0.0)):.1f} crit={ev.is_crit}{bd_str}{st_str}"
             )
+            lines_out.append(line_txt)
+            if (
+                sim_hits_out is not None
+                and atk_ent is not None
+                and not getattr(atk_ent, "is_enemy", False)
+                and dtype != "DoT"
+            ):
+                sim_hits_out.append(
+                    (len(sim_hits_out), av_val, ev.attacker_name, dtype, float(ev.damage), f"{cur_subact[0]} -> {ev.target_name}", bd_str + st_str)
+                )
 
     def _on_diag(tag: str, msg: str) -> None:
         av_val = float(getattr(sim, "current_av", 0.0) or 0.0)
         if abs(av_val - target_av) <= window:
+            if tag == "SUBACT":
+                cur_subact[0] = msg
             lines_out.append(f"  [{tag:<6s}] av={av_val:6.2f} {msg}")
 
     sim.timeline_diag_cb = _on_diag
     sim.event_bus.subscribe(BattleEvent, _on_ev)
+
+
+def _print_hit_diff(
+    target_av: float,
+    window: float,
+    gt_hits: Sequence[Tuple[int, float, str, str, float, str]],
+    sim_hits: Sequence[Tuple[int, float, str, str, float, str, str]],
+    *,
+    limit: int = 80,
+) -> None:
+    import difflib
+    from collections import Counter
+
+    print(f"\n--- HIT DIFF (av={target_av:.2f} +- {window:.2f}: GT hits={len(gt_hits)}, SIM hits={len(sim_hits)}) ---")
+    gt_bag = Counter((tp, round(dmg, 1)) for _, _, _, tp, dmg, _ in gt_hits)
+    sim_bag = Counter((tp, round(dmg, 1)) for _, _, _, tp, dmg, _, _ in sim_hits)
+    for k in sorted(set(gt_bag) | set(sim_bag)):
+        if gt_bag[k] != sim_bag[k]:
+            print(f"  [BAG] {k[0]:<8s} dmg~{k[1]:12.1f} : GT={gt_bag[k]:3d} SIM={sim_bag[k]:3d} delta={sim_bag[k]-gt_bag[k]:+d}")
+
+    gt_keys = [(tp, int(round(dmg * 10))) for _, _, _, tp, dmg, _ in gt_hits]
+    sim_keys = [(tp, int(round(dmg * 10))) for _, _, _, tp, dmg, _, _ in sim_hits]
+    sm = difflib.SequenceMatcher(None, gt_keys, sim_keys, autojunk=False)
+    shown = 0
+    mismatched_ops = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        mismatched_ops += 1
+        if shown >= limit:
+            continue
+        gt_sum = sum(gt_hits[i][4] for i in range(i1, i2))
+        sim_sum = sum(sim_hits[j][4] for j in range(j1, j2))
+        print(f"  @@ {tag.upper()} GT[{i1}:{i2}](sum={gt_sum:.2f}) vs SIM[{j1}:{j2}](sum={sim_sum:.2f}, diff={sim_sum-gt_sum:+.2f}) @@")
+        for i in range(i1, i2):
+            if shown >= limit:
+                break
+            gl, _, _, gtp, gdmg, glbl = gt_hits[i]
+            print(f"    - GT[{i:3d}] (L{gl}) {gtp:<8s} {gdmg:12.2f} [{glbl}]")
+            shown += 1
+        for j in range(j1, j2):
+            if shown >= limit:
+                break
+            _, _, satk, stp, sdmg, slbl, sdet = sim_hits[j]
+            print(f"    + SIM[{j:3d}]         {stp:<8s} {sdmg:12.2f} [{slbl}]{sdet}")
+            shown += 1
+    print(f"  => Diff blocks = {mismatched_ops} (delta count SIM-GT = {len(sim_hits) - len(gt_hits):+d})")
 
 
 def _print_sim_timeline_block(log_path: str, target_av: float, window: float, lines: Sequence[str], tot_dmg: float) -> None:
@@ -375,6 +459,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--av-budget", type=float, default=None, help="截断模拟最大 AV")
     parser.add_argument("--full", action="store_true", help="即使传了 --av 也跑完整场而不早停")
     parser.add_argument("--timeline", action="store_true", help="输出 GT 与 SIM 并排事件时间线（需配合 --av）")
+    parser.add_argument("--diff-hits", action="store_true", help="逐 Hit 比对 GT 与 SIM 的玩家非 DoT 伤害（需配合 --av）")
     parser.add_argument("--energy", action="store_true", help="在 --timeline 中输出我方能量变动 [EN   ]")
     parser.add_argument("--dump-mods", action="store_true", help="在 --av 窗口首次动作时输出所有实体的激活 Modifier 与属性增量")
     parser.add_argument("--summary", action="store_true", help="同时打印 reconcile_log 摘要")
@@ -397,32 +482,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for lp in args.logs:
         meta = extract_log_metadata(lp, db=char_db, team_override=team_override)
         show_timeline = bool(args.timeline and args.av is not None)
+        show_hit_diff = bool(args.diff_hits and args.av is not None)
         sim_lines: List[str] = []
         tot_dmg = [0.0]
+        gt_hits: List[Tuple[int, float, str, str, float, str]] = []
+        sim_hits: List[Tuple[int, float, str, str, float, str, str]] = []
         on_sim_ready = None
-        if show_timeline:
-            _print_gt_timeline(lp, args.av, args.av_window, show_energy=bool(args.energy))
-            for rec in meta.enemy_hits:
-                if abs(rec.av - args.av) <= args.av_window:
-                    subs = (
-                        f" subs={[list(sr.hit_allies) for sr in rec.sub_records]}"
-                        if rec.sub_records
-                        else ""
-                    )
-                    print(
-                        f"  [EHIT ] av={rec.av:6.2f} euid={rec.enemy_uid}({meta.enemy_uid_map.get(rec.enemy_uid, '?')}) "
-                        f"hits={list(rec.hit_allies)} sp={dict(rec.sp_gain_counts)} memo={rec.first_memo_owner}{subs}"
-                    )
-            rt_groups: Dict[Tuple[float, int], List[int]] = {}
-            for p_av, c_uid, v_uid in meta.enemy_retarget_picks:
-                if abs(p_av - args.av) <= args.av_window:
-                    rt_groups.setdefault((p_av, c_uid), []).append(v_uid)
-            for (p_av, c_uid), vuids in rt_groups.items():
-                vnames = [meta.enemy_uid_map.get(v, str(v)) for v in vuids]
-                print(f"  [META_RT] av={p_av:6.2f} uid={c_uid} count={len(vuids)} picks={vnames}")
+        if show_timeline or show_hit_diff:
+            _print_gt_timeline(
+                lp,
+                args.av,
+                args.av_window,
+                show_energy=bool(args.energy),
+                emit=show_timeline,
+                gt_hits_out=gt_hits if show_hit_diff else None,
+            )
+            if show_timeline:
+                for rec in meta.enemy_hits:
+                    if abs(rec.av - args.av) <= args.av_window:
+                        subs = (
+                            f" subs={[list(sr.hit_allies) for sr in rec.sub_records]}"
+                            if rec.sub_records
+                            else ""
+                        )
+                        print(
+                            f"  [EHIT ] av={rec.av:6.2f} euid={rec.enemy_uid}({meta.enemy_uid_map.get(rec.enemy_uid, '?')}) "
+                            f"hits={list(rec.hit_allies)} sp={dict(rec.sp_gain_counts)} memo={rec.first_memo_owner}{subs}"
+                        )
+                rt_groups: Dict[Tuple[float, int], List[int]] = {}
+                for p_av, c_uid, v_uid in meta.enemy_retarget_picks:
+                    if abs(p_av - args.av) <= args.av_window:
+                        rt_groups.setdefault((p_av, c_uid), []).append(v_uid)
+                for (p_av, c_uid), vuids in rt_groups.items():
+                    vnames = [meta.enemy_uid_map.get(v, str(v)) for v in vuids]
+                    print(f"  [META_RT] av={p_av:6.2f} uid={c_uid} count={len(vuids)} picks={vnames}")
+                for d_av, d_sid, d_stype, d_msg in meta.elation_rt_diags:
+                    if abs(d_av - args.av) <= args.av_window:
+                        print(f"  [META_ATK_RT] av={d_av:6.2f} sid={d_sid} ({d_stype}) {d_msg}")
 
             def _on_sim_ready(sim: Any) -> None:
                 sim_lines.clear()
+                sim_hits.clear()
                 tot_dmg[0] = 0.0
                 _attach_sim_timeline_recorder(
                     sim,
@@ -432,6 +532,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     tot_dmg,
                     dump_mods=bool(args.dump_mods),
                     show_energy=bool(args.energy),
+                    sim_hits_out=sim_hits if show_hit_diff else None,
                 )
 
             on_sim_ready = _on_sim_ready
@@ -455,7 +556,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if show_timeline:
             _print_sim_timeline_block(lp, args.av, args.av_window, sim_lines, tot_dmg[0])
-        if not show_timeline or args.summary or args.dot_summary:
+        if show_hit_diff:
+            _print_hit_diff(args.av, args.av_window, gt_hits, sim_hits)
+        if (not show_timeline and not show_hit_diff) or args.summary or args.dot_summary:
             _print_summary(lp, meta, extra_buffs, r, threshold=args.threshold, show_dots=bool(args.dot_summary))
     return 0
 

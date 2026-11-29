@@ -23,16 +23,16 @@
       ],
       "stats_summary": {
         "生命值 (HP)": 3639,
-        "攻击力 (ATK)": 1820,
-        "防御力 (DEF)": 1077,
-        "速度 (SPD)": 160,
-        "速度面板显示": "160 (白字 94 + 绿字 +66)",
-        "速度实战精算": 160.752,
-        "暴击率 (CR)": "61.3%",
-        "暴击伤害 (CD)": "143.0%",
+        "攻击力 (ATK)": 1779,
+        "防御力 (DEF)": 1022,
+        "速度 (SPD)": 162,
+        "速度面板显示": "162 (白字 94 + 绿字 +68)",
+        "速度实战精算": 162.912,
+        "暴击率 (CR)": "67.5%",
+        "暴击伤害 (CD)": "137.1%",
         "击破特攻 (BE)": "36.2%",
         "能量恢复效率 (ERR)": "100.0%",
-        "效果命中 (EHR)": "0.0%",
+        "效果命中 (EHR)": "4.3%",
         "效果抵抗 (RES)": "3.4%",
         "属性伤害加成 (DMG%)": "38.8%",
         "欢愉度 (Elation)": "20.0%"
@@ -46,21 +46,33 @@
         },
         "atk": {
           "base_white": 1155.0,
-          "flat_bonus": 664.0,
-          "percent_bonus": "57.49%",
-          "final_value": 1820.337546
+          "flat_bonus": 624.0,
+          "percent_bonus": "54.03%",
+          "final_value": 1780.3945
         },
         "def": {
           "base_white": 906.0,
-          "flat_bonus": 171.0,
-          "percent_bonus": "18.87%",
-          "final_value": 1077.35
+          "flat_bonus": 116.0,
+          "percent_bonus": "12.80%",
+          "final_value": 1022.311
         },
         "spd": {
           "base_white": 94.0,
-          "flat_bonus": 66.752,
+          "flat_bonus": 68.912,
           "percent_bonus": "0.00%",
-          "final_value": 160.752
+          "final_value": 162.912
+        },
+        "crit_rate": {
+          "final_value": 0.675
+        },
+        "crit_dmg": {
+          "final_value": 1.37196
+        },
+        "ehr": {
+          "final_value": 0.0432
+        },
+        "res": {
+          "final_value": 0.03456
         }
       },
       "substat_roll_stats": {
@@ -318,44 +330,44 @@
           "main_affix": "生命值 +43.2%",
           "sub_affixes": [
             {
-              "name": "防御力",
-              "key": "flat_def",
-              "value": 55.039,
-              "count": 3,
-              "low_rolls": 1,
-              "mid_rolls": 2,
-              "high_rolls": 0,
-              "is_pct": false
-            },
-            {
               "name": "攻击力",
               "key": "atk_pct",
-              "value": 0.121,
-              "count": 3,
+              "value": 0.0864,
+              "count": 2,
               "low_rolls": 0,
-              "mid_rolls": 2,
+              "mid_rolls": 0,
+              "high_rolls": 2,
+              "is_pct": true
+            },
+            {
+              "name": "暴击率",
+              "key": "crit_rate",
+              "value": 0.06156,
+              "count": 2,
+              "low_rolls": 0,
+              "mid_rolls": 1,
+              "high_rolls": 1,
+              "is_pct": true
+            },
+            {
+              "name": "效果命中",
+              "key": "ehr",
+              "value": 0.0432,
+              "count": 1,
+              "low_rolls": 0,
+              "mid_rolls": 0,
               "high_rolls": 1,
               "is_pct": true
             },
             {
               "name": "速度",
               "key": "spd",
-              "value": 4.032,
-              "count": 2,
+              "value": 6.192,
+              "count": 3,
               "low_rolls": 2,
-              "mid_rolls": 0,
-              "high_rolls": 0,
-              "is_pct": false
-            },
-            {
-              "name": "暴击伤害",
-              "key": "crit_dmg",
-              "value": 0.0583,
-              "count": 1,
-              "low_rolls": 0,
               "mid_rolls": 1,
               "high_rolls": 0,
-              "is_pct": true
+              "is_pct": false
             }
           ]
         }
@@ -1897,7 +1909,7 @@
         "防御力 (DEF)": 1961,
         "速度 (SPD)": 195,
         "速度面板显示": "195 (白字 110 + 绿字 +85)",
-        "速度实战精算": 195.36,
+        "速度实战精算": 195.232,
         "暴击率 (CR)": "62.2%",
         "暴击伤害 (CD)": "198.8%",
         "击破特攻 (BE)": "6.4%",
@@ -1928,9 +1940,9 @@
         },
         "spd": {
           "base_white": 110.0,
-          "flat_bonus": 85.36,
+          "flat_bonus": 85.232,
           "percent_bonus": "0.00%",
-          "final_value": 195.36
+          "final_value": 195.232
         }
       },
       "substat_roll_stats": {
@@ -2255,7 +2267,7 @@
         "防御力 (DEF)": 2609,
         "速度 (SPD)": 165,
         "速度面板显示": "165 (白字 99 + 绿字 +66)",
-        "速度实战精算": 165.24,
+        "速度实战精算": 165.732,
         "暴击率 (CR)": "10.8%",
         "暴击伤害 (CD)": "66.8%",
         "击破特攻 (BE)": "23.3%",
@@ -2286,9 +2298,9 @@
         },
         "spd": {
           "base_white": 99.0,
-          "flat_bonus": 66.24,
+          "flat_bonus": 66.732,
           "percent_bonus": "0.00%",
-          "final_value": 165.24
+          "final_value": 165.732
         }
       },
       "substat_roll_stats": {
@@ -2943,6 +2955,184 @@
               "high_rolls": 0,
               "is_pct": false
             }
+          ]
+        }
+      ]
+    },
+    {
+      "avatar_id": 1501,
+      "name": "火花_魔术师翁瓦克",
+      "element": "Fire",
+      "path": 9,
+      "level": 80,
+      "eidolon": "E2",
+      "light_cone": {
+        "item_id": 23053,
+        "name": "花花世界迷人眼",
+        "superimposition": "S1",
+        "level": 80
+      },
+      "relic_count": 6,
+      "relic_sets": [
+        "应天举画的魔术师 (ID 130)",
+        "生命的翁瓦克 (ID 308)"
+      ],
+      "stats_summary": {
+        "生命值 (HP)": 3233,
+        "攻击力 (ATK)": 2177,
+        "防御力 (DEF)": 1053,
+        "速度 (SPD)": 164,
+        "速度面板显示": "164 (白字 107 + 绿字 +57)",
+        "速度实战精算": 164.352,
+        "暴击率 (CR)": "73.3%",
+        "暴击伤害 (CD)": "221.4%",
+        "击破特攻 (BE)": "5.1%",
+        "能量恢复效率 (ERR)": "124.4%",
+        "效果命中 (EHR)": "0.0%",
+        "效果抵抗 (RES)": "3.4%",
+        "属性伤害加成 (DMG%)": "0.0%",
+        "欢愉度 (Elation)": "28.0%"
+      },
+      "breakdowns": {
+        "hp": {
+          "base_white": 2106.216,
+          "flat_bonus": 790.2751,
+          "percent_bonus": "15.9840%",
+          "final_value": 3233.148685
+        },
+        "atk": {
+          "base_white": 1222.452,
+          "flat_bonus": 373.968773,
+          "percent_bonus": "47.5200%",
+          "final_value": 2177.329963
+        },
+        "def": {
+          "base_white": 923.895,
+          "flat_bonus": 0.0,
+          "percent_bonus": "14.0400%",
+          "final_value": 1053.609858
+        },
+        "spd": {
+          "base_white": 107.0,
+          "flat_bonus": 50.932,
+          "percent_bonus": "6.00%",
+          "final_value": 164.352
+        },
+        "crit_rate": {
+          "base_white": 0.05,
+          "flat_bonus": 0.0,
+          "percent_bonus": "68.3760%",
+          "final_value": 0.73376
+        },
+        "crit_dmg": {
+          "base_white": 0.5,
+          "flat_bonus": 0.0,
+          "percent_bonus": "171.4600%",
+          "final_value": 2.2146
+        },
+        "break_effect": {
+          "base_white": 0.0,
+          "flat_bonus": 0.0,
+          "percent_bonus": "5.1840%",
+          "final_value": 0.05184
+        },
+        "err": {
+          "base_white": 1.0,
+          "flat_bonus": 0.0,
+          "percent_bonus": "24.4394%",
+          "final_value": 1.244394015
+        },
+        "res": {
+          "base_white": 0.0,
+          "flat_bonus": 0.0,
+          "percent_bonus": "3.4560%",
+          "final_value": 0.034560002
+        },
+        "elation": {
+          "base_white": 0.0,
+          "flat_bonus": 0.0,
+          "percent_bonus": "28.0000%",
+          "final_value": 0.28
+        }
+      },
+      "substat_roll_stats": {
+        "total_rolls": 51,
+        "low_rolls": 9,
+        "mid_rolls": 28,
+        "high_rolls": 14,
+        "overall_quality_pct": 54.9
+      },
+      "relic_details": [
+        {
+          "slot": 1,
+          "slot_name": "部件 1",
+          "set_name": "应天举画的魔术师",
+          "main_affix": "生命值 +705",
+          "sub_affixes": [
+            { "name": "速度", "key": "spd", "value": 4.6, "count": 2, "low_rolls": 0, "mid_rolls": 2, "high_rolls": 0, "is_pct": false },
+            { "name": "暴击率", "key": "crit_rate", "value": 0.05832, "count": 2, "low_rolls": 0, "mid_rolls": 2, "high_rolls": 0, "is_pct": true },
+            { "name": "暴击伤害", "key": "crit_dmg", "value": 0.2268, "count": 4, "low_rolls": 1, "mid_rolls": 3, "high_rolls": 0, "is_pct": true },
+            { "name": "效果抵抗", "key": "res", "value": 0.034560002, "count": 1, "low_rolls": 1, "mid_rolls": 0, "high_rolls": 0, "is_pct": true }
+          ]
+        },
+        {
+          "slot": 2,
+          "slot_name": "部件 2",
+          "set_name": "应天举画的魔术师",
+          "main_affix": "攻击力 +352",
+          "sub_affixes": [
+            { "name": "生命值", "key": "flat_hp", "value": 84.6751, "count": 2, "low_rolls": 0, "mid_rolls": 0, "high_rolls": 2, "is_pct": false },
+            { "name": "攻击力", "key": "atk_pct", "value": 0.0432000026, "count": 1, "low_rolls": 0, "mid_rolls": 0, "high_rolls": 1, "is_pct": true },
+            { "name": "暴击率", "key": "crit_rate", "value": 0.09072, "count": 3, "low_rolls": 0, "mid_rolls": 2, "high_rolls": 1, "is_pct": true },
+            { "name": "暴击伤害", "key": "crit_dmg", "value": 0.16848, "count": 3, "low_rolls": 1, "mid_rolls": 2, "high_rolls": 0, "is_pct": true }
+          ]
+        },
+        {
+          "slot": 3,
+          "slot_name": "部件 3",
+          "set_name": "应天举画的魔术师",
+          "main_affix": "暴击率 +32.4%",
+          "sub_affixes": [
+            { "name": "防御力", "key": "def_pct", "value": 0.0918, "count": 2, "low_rolls": 1, "mid_rolls": 1, "high_rolls": 0, "is_pct": true },
+            { "name": "速度", "key": "spd", "value": 9.5, "count": 4, "low_rolls": 0, "mid_rolls": 3, "high_rolls": 1, "is_pct": false },
+            { "name": "暴击伤害", "key": "crit_dmg", "value": 0.12312, "count": 2, "low_rolls": 0, "mid_rolls": 1, "high_rolls": 1, "is_pct": true },
+            { "name": "击破特攻", "key": "break_effect", "value": 0.05184, "count": 1, "low_rolls": 1, "mid_rolls": 0, "high_rolls": 0, "is_pct": true }
+          ]
+        },
+        {
+          "slot": 4,
+          "slot_name": "部件 4",
+          "set_name": "应天举画的魔术师",
+          "main_affix": "速度 +25",
+          "sub_affixes": [
+            { "name": "防御力", "key": "def_pct", "value": 0.0486, "count": 1, "low_rolls": 0, "mid_rolls": 1, "high_rolls": 0, "is_pct": true },
+            { "name": "暴击率", "key": "crit_rate", "value": 0.02592, "count": 1, "low_rolls": 1, "mid_rolls": 0, "high_rolls": 0, "is_pct": true },
+            { "name": "暴击伤害", "key": "crit_dmg", "value": 0.21384, "count": 4, "low_rolls": 3, "mid_rolls": 1, "high_rolls": 0, "is_pct": true },
+            { "name": "生命值", "key": "hp_pct", "value": 0.0777600046, "count": 2, "low_rolls": 0, "mid_rolls": 2, "high_rolls": 0, "is_pct": true }
+          ]
+        },
+        {
+          "slot": 5,
+          "slot_name": "部件 5",
+          "set_name": "生命的翁瓦克",
+          "main_affix": "攻击力 +43.2%",
+          "sub_affixes": [
+            { "name": "速度", "key": "spd", "value": 7.2, "count": 3, "low_rolls": 0, "mid_rolls": 2, "high_rolls": 1, "is_pct": false },
+            { "name": "暴击率", "key": "crit_rate", "value": 0.0324, "count": 1, "low_rolls": 0, "mid_rolls": 0, "high_rolls": 1, "is_pct": true },
+            { "name": "暴击伤害", "key": "crit_dmg", "value": 0.1296, "count": 2, "low_rolls": 0, "mid_rolls": 0, "high_rolls": 2, "is_pct": true },
+            { "name": "生命值", "key": "hp_pct", "value": 0.0820800049, "count": 2, "low_rolls": 0, "mid_rolls": 1, "high_rolls": 1, "is_pct": true }
+          ]
+        },
+        {
+          "slot": 6,
+          "slot_name": "部件 6",
+          "set_name": "生命的翁瓦克",
+          "main_affix": "能量恢复效率 +19.4%",
+          "sub_affixes": [
+            { "name": "攻击力", "key": "flat_atk", "value": 21.168773, "count": 1, "low_rolls": 0, "mid_rolls": 0, "high_rolls": 1, "is_pct": false },
+            { "name": "暴击率", "key": "crit_rate", "value": 0.0324, "count": 1, "low_rolls": 0, "mid_rolls": 0, "high_rolls": 1, "is_pct": true },
+            { "name": "暴击伤害", "key": "crit_dmg", "value": 0.23976, "count": 4, "low_rolls": 0, "mid_rolls": 3, "high_rolls": 1, "is_pct": true },
+            { "name": "速度", "key": "spd", "value": 4.6, "count": 2, "low_rolls": 0, "mid_rolls": 2, "high_rolls": 0, "is_pct": false }
           ]
         }
       ]
