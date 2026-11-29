@@ -186,6 +186,7 @@ def extract_log_metadata(
                         player_tracker.on_enemy_hp_neutral(val, prev, sctx.cur_av, _parse_log_time_ms(obj.get("time")))
                         if aha_tracker.is_active(sctx.cur_turn_owner_team) and prev is not None:
                             aha_tracker.on_enemy_hp_change(uid, val, prev)
+                            player_tracker.try_record_enemy_hp_hit(uid, val, prev)
                         elif player_tracker.try_record_enemy_hp_hit(uid, val, prev):
                             pass
                         elif (
@@ -291,7 +292,9 @@ def extract_log_metadata(
         init_enemy_first_dmg=roster_tracker.init_enemy_first_dmg,
         enhanced_avatars=enhanced_avatars,
         pre_skill_stance_obs=roster_tracker.pre_skill_stance_obs,
+        pre_skill_stance_step=roster_tracker.pre_skill_stance_step,
         pre_skill_dmg_attacker_uid=roster_tracker.pre_skill_dmg_attacker_uid,
+        pre_skill_dmg_type=roster_tracker.pre_skill_dmg_type,
     )
     team_leader_name = (
         _resolve_uid_name(entry_actor_uid, char_db)

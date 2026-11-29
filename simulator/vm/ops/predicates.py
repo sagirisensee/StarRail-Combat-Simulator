@@ -98,7 +98,14 @@ class PredicateOpsMixin:
             prop = str(pred.get("Property", ""))
             lhs = me.get_entity_property(targets[0], prop) if targets else 0.0
             rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
-            return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
+            res = _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
+            diag_cb = getattr(self.rt.sim, "timeline_diag_cb", None)
+            if callable(diag_cb) and prop == "BreakDamageAddedRatio":
+                diag_cb(
+                    "CMP_PROP",
+                    f"tgt={targets[0] if targets else ''} prop={prop} lhs={lhs:.6f} {pred.get('CompareType')} rhs={rhs:.6f} -> {res} mod={ctx.modifier_instance.name if ctx.modifier_instance else ''}",
+                )
+            return res
 
         if t == "RPG.GameCore.ByCompareModifierValue":
             mname = _str_val(pred.get("ModifierName"))
@@ -173,7 +180,11 @@ class PredicateOpsMixin:
                 if spec is None:
                     continue
                 for r in spec.unlocked_ranks:
-                    if dotnet_hash(f"Rank0{r}") == th:
+                    if (
+                        th in rt.loader.get_rank_trigger_hashes(r)
+                        or dotnet_hash(f"Rank0{r}") == th
+                        or dotnet_hash(f"Rank{r}") == th
+                    ):
                         return True
             return False
 
@@ -667,9 +678,37 @@ class PredicateOpsMixin:
             rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
             return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
 
+        if t == "RPG.GameCore.ByContainsRedStance":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                if ent is not None and (
+                    int(getattr(ent, "red_stance_count", 0) or 0) > 0
+                    or bool(getattr(ent, "red_stance_active", False))
+                    or me.has_behavior_flag(tid, "RedStance")
+                ):
+                    return True
+            return False
+
+        if t == "RPG.GameCore.ByCompareDamageTag":
+            dd_tags = (ctx.damage_data or {}).get("DamageTag") or ()
+            if not dd_tags:
+                return False
+            want_tags = pred.get("DamageTagList") or pred.get("DamageTag") or ()
+            if not want_tags:
+                return False
+
+            def _norm_tag(tag: Any) -> Any:
+                if isinstance(tag, Mapping):
+                    return (int(tag.get("EnumIndex", 0) or 0), int(tag.get("Value", 0) or 0))
+                return str(tag)
+
+            have_set = {_norm_tag(x) for x in dd_tags}
+            want_set = {_norm_tag(x) for x in want_tags}
+            return bool(have_set & want_set)
+
         if t in (
             "RPG.GameCore.ByCharacterSomatoWidthType",
-            "RPG.GameCore.ByCompareDamageTag",
             "RPG.GameCore.ByDistance",
         ):
             return False
@@ -733,13 +772,36 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByHasStanceWeak":
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
             wt = pred.get("WeakType", {})
-            raw_elem = wt.get("DamageType", "") if isinstance(wt, Mapping) else str(wt)
+            raw_elem = ""
+            if isinstance(wt, Mapping):
+                if wt.get("SourceType") == "ReadTargetType" and wt.get("ReadTargetType"):
+                    src_ids = self._resolve_targets(wt.get("ReadTargetType"), ctx)
+                    if src_ids:
+                        src_ent = sim.get_entity(src_ids[0])
+                        if src_ent is not None:
+                            raw_elem = str(getattr(src_ent, "element", "") or "")
+                else:
+                    raw_elem = str(wt.get("DamageType", "") or "")
+            else:
+                raw_elem = str(wt)
             elem = normalize_element(raw_elem)
             for tid in targets:
                 ent = sim.get_entity(tid)
                 if ent is None:
                     continue
                 if elem in getattr(ent, "weaknesses", ()) and elem not in getattr(ent, "_protected_weaknesses", ()):
+                    return True
+            return False
+
+        if t == "RPG.GameCore.ByCompareStance":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+            cmp_type = str(pred.get("CompareType", "Equal"))
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                if ent is not None and _compare_values(
+                    float(getattr(ent, "current_toughness", 0.0) or 0.0), rhs, cmp_type
+                ):
                     return True
             return False
 

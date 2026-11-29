@@ -425,7 +425,11 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
         ]
     elif base == "CurrentTurnActionEntity":
         t = getattr(sim, "current_turn_entity", None)
-        cur = [t.name] if t is not None else []
+        if t is not None:
+            cur = [t.name]
+        else:
+            ov_id = getattr(rt, "_override_turn_action_entity_id", None)
+            cur = [ov_id] if ov_id else []
     elif base == "DamageAttackerEntity":
         cur = [ctx.caster_id] if ctx.caster_id else []
     elif base == "DamageDefenderEntity":
@@ -513,11 +517,21 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
         cur = _alive_enemies(include_unselectable=False, include_countdown=False, spatial_order=True)
     elif base == "RightToLeftDarkTeamTarget":
         cur = list(reversed(_alive_enemies(include_unselectable=False, include_countdown=False, spatial_order=True)))
+    elif base == "AllTeammateWithUnselectable":
+        if _caster_is_enemy():
+            team_list = _alive_enemies(include_unselectable=True, include_countdown=False)
+        else:
+            team_list = _alive_allies(include_unselectable=True, include_countdown=False)
+        self_id = (
+            ctx.caster_id
+            if (ctx.caster_id and ctx.caster_id != "__LEVEL__")
+            else ctx.modifier_owner_id
+        )
+        cur = [eid for eid in team_list if eid != self_id]
     elif base in (
         "AllLightTeamWithAllLightTeamUnselectable",
         "AllLightTeamWithAllUnselectableLightTeam",
         "AllTeamMemberWithUnselectable",
-        "AllTeammateWithUnselectable",
         "TeamFormation",
     ):
         cur = _alive_allies(include_unselectable=True, include_countdown=False)
@@ -695,6 +709,11 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                 chp = float(getattr(ent, "current_hp", 0.0) or 0.0)
                 return (chp / mhp) if mhp > 0.0 else 0.0
             cur = sorted(cur, key=_hp_ratio)
+        elif mod == "SortByBreakDamageAddedRatio":
+            cur = sorted(
+                cur,
+                key=lambda eid: float(rt.modifier_engine.get_entity_property(eid, "BreakDamageAddedRatio")),
+            )
         elif mod == "Reverse":
             cur = list(reversed(cur))
         elif mod == "SortByFormation":

@@ -54,6 +54,7 @@ class _DamageSpec:
     prop_source_id: str = ""
     equal_split: bool = False
     is_nonlethal: bool = False
+    damage_tags: Tuple[Any, ...] = ()
 
 
 @dataclass
@@ -553,9 +554,10 @@ class CombatOpsMixin:
             "TrueDamage": DamageType.TRUE,
             "DOT": DamageType.DOT,
             "ElationDamage": DamageType.ELATION,
+            "Maze": DamageType.TECHNIQUE,
         }
         if is_break_dmg_formula:
-            damage_type = DamageType.DOT if atk_type == "DOT" else DamageType.ADDITIONAL
+            damage_type = DamageType.DOT if atk_type == "DOT" else DamageType.BREAK
         elif is_elation_dmg:
             damage_type = DamageType.ELATION
         else:
@@ -595,6 +597,7 @@ class CombatOpsMixin:
             prop_source_id=prop_source_id,
             equal_split=bool(task.get("EqualSplitInTargets", False)),
             is_nonlethal=bool(atk_prop.get("IsNonlethal", False)),
+            damage_tags=tuple(atk_prop.get("DamageTag") or ()),
         )
 
     def _prepare_attack_hooks(self, spec: _DamageSpec, ctx: ExecutionContext) -> _PreparedAttackData:
@@ -640,6 +643,7 @@ class CombatOpsMixin:
         dmg_data: Dict[str, Any] = {
             "Element": spec.element,
             "CustomName": spec.custom_name,
+            "DamageTag": spec.damage_tags,
             "AttackData_RawDamagePercentage": spec.pct,
             "AttackData_RawDamageValue": spec.flat,
             "IsConvertDamage": bool(spec.is_true_dmg),
@@ -732,6 +736,15 @@ class CombatOpsMixin:
 
         from ...effects import ApplyDamageEffect
 
+        me = rt.modifier_engine
+        diag_cb = getattr(sim, "timeline_diag_cb", None)
+        if callable(diag_cb):
+            mod_nm = mod_inst.name if mod_inst is not None else ""
+            diag_cb(
+                "BRK_DMG",
+                f"atk={atk_ent.name} pct={spec.pct:.4f} be={be:.6f} ab={ctx.ability_name} mod={mod_nm} atk_type={spec.atk_type}",
+            )
+        hook_atk_type = "Dot" if spec.atk_type == "DOT" else spec.atk_type
         for tid in spec.real_targets:
             tgt_ent = sim.get_entity(tid)
             if tgt_ent is None or float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0:
@@ -745,31 +758,124 @@ class CombatOpsMixin:
                 base_val = min(float(tgt_ent.max_hp) * hp_ratio, 2.0 * base_break * tough_mult) * (1.0 + be)
             else:
                 base_val = base_break * spec.pct * (1.0 + be)
+            hit_dmg_data: Dict[str, Any] = {
+                "Element": spec.element,
+                "CustomName": spec.custom_name,
+                "DamageTag": spec.damage_tags,
+                "AttackData_RawDamagePercentage": spec.pct,
+                "AttackData_RawDamageValue": spec.flat,
+            }
+            if atk_ent.name in rt.entity_specs:
+                me.dispatch_event(
+                    "OnBeforeHitAll",
+                    owner_id=atk_ent.name,
+                    param_entity_id=tid,
+                    attack_target_ids=tuple(spec.targets),
+                    damage_data=hit_dmg_data,
+                    current_attack_type=hook_atk_type,
+                )
+                me.dispatch_event(
+                    "OnListenBeforeHitAll",
+                    param_entity_id=atk_ent.name,
+                    param_entity2_id=tid,
+                    attack_target_ids=tuple(spec.targets),
+                    damage_data=hit_dmg_data,
+                    current_attack_type=hook_atk_type,
+                )
+            prev_dmg_red = float(getattr(tgt_ent, "damage_reduction", 0.0) or 0.0)
+            prev_vm_red_active = bool(getattr(tgt_ent, "_vm_damage_reduction_active", False))
+            prev_vm_base_red = float(getattr(tgt_ent, "_vm_base_damage_reduction", 0.0) or 0.0)
+            base_dmg_red = prev_vm_base_red if prev_vm_red_active else prev_dmg_red
+            applied_def_red = False
+            tgt_hit_data: Dict[str, Any] = {"Element": spec.element, "CustomName": spec.custom_name}
+            tgt_res_mod = 0.0
+            red_mult = 1.0 - base_dmg_red
+            if getattr(tgt_ent, "is_enemy", False):
+                me.dispatch_event(
+                    "OnBeforeBeingHitAll",
+                    owner_id=tid,
+                    param_entity_id=atk_ent.name,
+                    damage_data=tgt_hit_data,
+                    current_attack_type=hook_atk_type,
+                )
+                def_red = float(tgt_hit_data.get("Defender_AllDamageReduce", 0.0)) + float(
+                    hit_dmg_data.get("Defender_AllDamageReduce", 0.0)
+                )
+                if def_red > 0.0:
+                    red_mult *= max(0.0, 1.0 - def_red)
+                tgt_res_mod = float(tgt_hit_data.get("Defender_AllDamageTypeResistance", 0.0)) + float(
+                    hit_dmg_data.get("Defender_AllDamageTypeResistance", 0.0)
+                )
+            for m_def in me.get_modifiers(tid):
+                m_red = float(m_def.properties.get("AllDamageReduce", 0.0))
+                if m_red > 0.0:
+                    red_mult *= max(0.0, 1.0 - m_red)
+                tgt_res_mod += float(m_def.properties.get("AllDamageTypeResistance", 0.0))
+            if (
+                float(hit_dmg_data.get("AttackData_ConstFinalDamage", 1.0)) <= 0.0
+                or float(tgt_hit_data.get("AttackData_ConstFinalDamage", 1.0)) <= 0.0
+            ):
+                red_mult = 0.0
+            combined_red = max(0.0, 1.0 - red_mult)
+            if abs(combined_red - prev_dmg_red) > 1e-9:
+                tgt_ent.damage_reduction = combined_red
+                applied_def_red = True
+            setattr(tgt_ent, "_vm_damage_reduction_active", True)
+            setattr(tgt_ent, "_vm_base_damage_reduction", base_dmg_red)
+            extra_break_boost = float(hit_dmg_data.get("Attacker_BreakDamageExtraAddedRatio", 0.0)) + sum(
+                float(m.properties.get("BreakDamageExtraAddedRatio", 0.0))
+                for m in me.get_modifiers(atk_ent.name)
+                if not m._destroyed
+            )
+            base_mult_ratio = float(hit_dmg_data.get("Attacker_BaseDamageMultiRatio", 1.0) or 1.0)
+            eff_flat = base_val * (1.0 + max(-0.99, extra_break_boost)) * base_mult_ratio
+            extra_def_ignore = -float(hit_dmg_data.get("Defender_DefenceAddedRatio", 0.0)) - float(
+                tgt_hit_data.get("Defender_DefenceAddedRatio", 0.0)
+            )
+            extra_res_pen = (
+                float(hit_dmg_data.get("Attacker_AllDamageTypePenetrate", 0.0))
+                + float(tgt_hit_data.get("Attacker_AllDamageTypePenetrate", 0.0))
+                - tgt_res_mod
+            )
+            extra_vuln = float(hit_dmg_data.get("Defender_AllDamageTypeTakenRatio", 0.0)) + float(
+                tgt_hit_data.get("Defender_AllDamageTypeTakenRatio", 0.0)
+            )
             tgt_res = (
                 float(tgt_ent.damage_res.get(spec.element, 0.0))
                 if isinstance(getattr(tgt_ent, "damage_res", None), dict)
                 else 0.0
             )
-            req = DamageRequest(
-                attacker=atk_ent,
-                target=tgt_ent,
-                skill_multiplier=0.0,
-                flat_damage=base_val,
-                target_base_res=tgt_res,
-                target_is_broken=True,
-                force_crit=False,
-                ignore_dmg_boost=True,
-                damage_type=spec.damage_type,
-            )
-            sim.resolver.enqueue(
-                ApplyDamageEffect(
-                    request=req,
-                    element=spec.element,
-                    damage_tag=spec.damage_type.value,
+            try:
+                req = DamageRequest(
+                    attacker=atk_ent,
+                    target=tgt_ent,
+                    skill_multiplier=0.0,
+                    flat_damage=eff_flat,
+                    target_base_res=tgt_res,
+                    target_is_broken=bool(getattr(tgt_ent, "is_broken", False)),
+                    force_crit=False,
+                    ignore_dmg_boost=True,
                     damage_type=spec.damage_type,
+                    extra_def_ignore=extra_def_ignore,
+                    extra_res_pen=extra_res_pen,
+                    extra_vuln=extra_vuln,
+                    vm_hit_hooks_applied=True,
+                    element=spec.element,
                 )
-            )
-        sim.resolver.resolve_all()
+                sim.resolver.enqueue(
+                    ApplyDamageEffect(
+                        request=req,
+                        element=spec.element,
+                        damage_tag=spec.damage_type.value,
+                        damage_type=spec.damage_type,
+                    )
+                )
+                sim.resolver.resolve_all()
+            finally:
+                if applied_def_red:
+                    tgt_ent.damage_reduction = prev_dmg_red
+                setattr(tgt_ent, "_vm_damage_reduction_active", prev_vm_red_active)
+                setattr(tgt_ent, "_vm_base_damage_reduction", prev_vm_base_red)
         return True
 
     def _try_execute_base_damage_fastpath(
@@ -1129,33 +1235,40 @@ class CombatOpsMixin:
                         applied_def_red = True
                     setattr(tgt_ent, "_vm_damage_reduction_active", True)
                     setattr(tgt_ent, "_vm_base_damage_reduction", prev_dmg_red)
-                if not spec.is_nested_sub:
-                    me.dispatch_event(
-                        "OnBeforeHit",
-                        owner_id=spec.eff_attacker_id,
-                        param_entity_id=tid,
-                        attack_target_ids=tuple(spec.targets),
-                        damage_data=hit_dmg_data,
-                        current_attack_type=spec.atk_type,
-                    )
-                if not spec.is_nested_sub and not spec.is_additional_dmg:
-                    me.dispatch_event(
-                        "OnBeforeBeingHit",
-                        owner_id=tid,
-                        param_entity_id=spec.eff_attacker_id,
-                        attack_target_ids=tuple(spec.targets),
-                        damage_data=hit_dmg_data,
-                        current_attack_type=spec.atk_type,
-                    )
-                    me.dispatch_event(
-                        "OnListenBeforeBeingHit",
-                        param_entity_id=tid,
-                        param_entity2_id=spec.eff_attacker_id,
-                        attack_target_ids=tuple(spec.targets),
-                        damage_data=hit_dmg_data,
-                        current_attack_type=spec.atk_type,
-                    )
-                    me.notify_entangle_being_attacked(tid, spec.eff_attacker_id, attack_type=spec.atk_type)
+                me._apc_defer_depth += 1
+                _apc_deferred = True
+                try:
+                    if not spec.is_nested_sub:
+                        me.dispatch_event(
+                            "OnBeforeHit",
+                            owner_id=spec.eff_attacker_id,
+                            param_entity_id=tid,
+                            attack_target_ids=tuple(spec.targets),
+                            damage_data=hit_dmg_data,
+                            current_attack_type=spec.atk_type,
+                        )
+                    if not spec.is_nested_sub and not spec.is_additional_dmg:
+                        me.dispatch_event(
+                            "OnBeforeBeingHit",
+                            owner_id=tid,
+                            param_entity_id=spec.eff_attacker_id,
+                            attack_target_ids=tuple(spec.targets),
+                            damage_data=hit_dmg_data,
+                            current_attack_type=spec.atk_type,
+                        )
+                        me.dispatch_event(
+                            "OnListenBeforeBeingHit",
+                            param_entity_id=tid,
+                            param_entity2_id=spec.eff_attacker_id,
+                            attack_target_ids=tuple(spec.targets),
+                            damage_data=hit_dmg_data,
+                            current_attack_type=spec.atk_type,
+                        )
+                        me.notify_entangle_being_attacked(tid, spec.eff_attacker_id, attack_type=spec.atk_type)
+                except Exception:
+                    me._apc_defer_depth -= 1
+                    _apc_deferred = False
+                    raise
                 if not spec.is_true_dmg:
                     (
                         hit_extra_dmg_boost,
@@ -1289,6 +1402,10 @@ class CombatOpsMixin:
                             tgt_ent.damage_reduction = prev_dmg_red
                         setattr(tgt_ent, "_vm_damage_reduction_active", False)
                         setattr(tgt_ent, "_vm_base_damage_reduction", 0.0)
+                    if _apc_deferred:
+                        me._apc_defer_depth -= 1
+                        if me._apc_defer_depth == 0:
+                            me._flush_dirty_apc()
                 if not spec.is_true_dmg and not spec.is_nested_sub:
                     me.dispatch_event(
                         "OnAfterHit",

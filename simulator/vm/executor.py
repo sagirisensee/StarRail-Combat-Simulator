@@ -128,15 +128,24 @@ class TaskExecutor(
         if self._damage_capture_stack:
             self._damage_capture_stack[-1][0] += float(evt.break_damage)
         t_ent = self.rt.sim.get_entity(evt.target_name)
-        if t_ent is not None and getattr(t_ent, "is_broken", False):
-            self.rt.modifier_engine.dispatch_event(
-                "OnBeingBreak",
-                owner_id=evt.target_name,
-                param_entity_id=evt.breaker_name,
-            )
+        is_red_stance = bool(getattr(evt, "is_red_stance", False))
+        if t_ent is not None and (getattr(t_ent, "is_broken", False) or is_red_stance):
+            if is_red_stance:
+                self.rt.modifier_engine.dispatch_event(
+                    "OnRedStanceBeingBreak",
+                    owner_id=evt.target_name,
+                    param_entity_id=evt.breaker_name,
+                )
+            else:
+                self.rt.modifier_engine.dispatch_event(
+                    "OnBeingBreak",
+                    owner_id=evt.target_name,
+                    param_entity_id=evt.breaker_name,
+                )
             self.rt.modifier_engine.dispatch_event(
                 "OnListenBreak",
                 param_entity_id=evt.target_name,
+                param_entity2_id=evt.breaker_name,
             )
             if evt.action_delay_pct > 0.0 and evt.element:
                 elem_map = {
@@ -480,10 +489,22 @@ class TaskExecutor(
         for _ in range(cnt):
             self.execute_tasks(task.get("TaskList", []), ctx)
 
-    def _build_template_sub_ctx(self, task: Mapping[str, Any], ctx: ExecutionContext) -> ExecutionContext:
+    def _build_template_sub_ctx(
+        self,
+        task: Mapping[str, Any],
+        ctx: ExecutionContext,
+        tpl_name: str = "",
+    ) -> ExecutionContext:
         sub_dyn = dict(ctx.local_dynamics)
         for k, v in (task.get("DynamicValues") or {}).items():
             sub_dyn[dotnet_hash(k)] = self._eval_num(v, ctx, 0.0)
+        if tpl_name in (
+            "DealSuperBreakDamage",
+            "BeingDealSuperBreakDamage",
+            "DealSuperBreakDamage_DamagePerformance",
+            "BeingDealSuperBreakDamage_DamagePerformance",
+        ):
+            sub_dyn.setdefault(-949434255, -1.0)
         tpl_dyn = dict(sub_dyn)
         sub_strs = dict(ctx.custom_strings)
         for k, v in (task.get("DynamicStrings") or {}).items():
@@ -524,14 +545,15 @@ class TaskExecutor(
             if self.strict:
                 raise KeyError(f"找不到 TaskListTemplate: {tpl_name}")
             return
-        self.execute_tasks(tpl_tasks, self._build_template_sub_ctx(task, ctx))
+        self.execute_tasks(tpl_tasks, self._build_template_sub_ctx(task, ctx, tpl_name=tpl_name))
 
     def _op_trigger_parallel_task_list_template(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt
         tpl_entries = list(task.get("Templates") or [])
         if not tpl_entries and (task.get("Name") or task.get("TemplateName")):
             tpl_entries = [{"Name": task.get("Name") or task.get("TemplateName")}]
-        sub_ctx = self._build_template_sub_ctx(task, ctx)
+        first_tpl = _str_val(tpl_entries[0].get("Name") if tpl_entries and isinstance(tpl_entries[0], Mapping) else (tpl_entries[0] if tpl_entries else ""))
+        sub_ctx = self._build_template_sub_ctx(task, ctx, tpl_name=first_tpl)
         for entry in tpl_entries:
             tname = _str_val(entry.get("Name") if isinstance(entry, Mapping) else entry)
             if not tname:
@@ -760,7 +782,7 @@ class TaskExecutor(
                     tpl_name = _str_val(t_item.get("Name") or t_item.get("TemplateName"))
                     tpl_tasks = rt.find_template(tpl_name, f_ctx.ability_name) if tpl_name else None
                     if isinstance(tpl_tasks, list) and self._task_has_wait_timestamp(tpl_tasks):
-                        br.frames.append([tpl_tasks, 0, self._build_template_sub_ctx(t_item, f_ctx)])
+                        br.frames.append([tpl_tasks, 0, self._build_template_sub_ctx(t_item, f_ctx, tpl_name=tpl_name)])
                         continue
                 self.execute_task(t_item, f_ctx)
 
@@ -971,6 +993,10 @@ class TaskExecutor(
     def _op_fire_projectile(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         self.execute_tasks(task.get("OnProjectileHit", []), ctx)
         self.execute_tasks(task.get("OnHit", []), ctx)
+        for item in task.get("ProjectileOnHitList") or ():
+            if isinstance(item, Mapping):
+                self.execute_tasks(item.get("OnProjectileHit", []), ctx)
+                self.execute_tasks(item.get("OnHit", []), ctx)
 
     def _op_random_config(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         tlist = task.get("TaskList") or []
@@ -1077,6 +1103,7 @@ class TaskExecutor(
         "RPG.GameCore.RetargetList": _op_retarget_list,
         "RPG.GameCore.FireProjectile": _op_fire_projectile,
         "RPG.GameCore.NewFireProjectile": _op_fire_projectile,
+        "RPG.GameCore.FireMultiProjectiles": _op_fire_projectile,
         "RPG.GameCore.RandomConfig": _op_random_config,
         "RPG.GameCore.Remodifier": _op_remodifier,
         # 2. DynamicValues 与实体参数（DynamicOpsMixin）
@@ -1222,6 +1249,8 @@ class TaskExecutor(
         "LAJIKDENEOO": DynamicOpsMixin._op_modify_dynamic_value_clamped,
         "RPG.GameCore.ModifyEntityBoostPoint": ModifierOpsMixin._op_modify_entity_boost_point,
         "RPG.GameCore.TriggerSkipDeadHandler": _op_noop,
+        "RPG.GameCore.StackRedStance": StageOpsMixin._op_stack_red_stance,
+        "RPG.GameCore.SetCurrentTurnActionEntity": TurnOpsMixin._op_set_current_turn_action_entity,
     }
 
     def execute_tasks(self, tasks: Sequence[Mapping[str, Any]], ctx: ExecutionContext) -> None:

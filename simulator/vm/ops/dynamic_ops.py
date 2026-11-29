@@ -35,7 +35,11 @@ class DynamicOpsMixin:
     ) -> None:
         mod_target = None
         scope = task.get("ContextScope", "")
-        if scope == "ContextTaskTemplate":
+        if scope == "ContextTaskTemplate" or (
+            not scope
+            and ctx.template_dynamics is not None
+            and key_h in ctx.template_dynamics
+        ):
             store = ctx.template_dynamics if ctx.template_dynamics is not None else ctx.local_dynamics
             store[key_h] = float(value)
             return
@@ -66,17 +70,28 @@ class DynamicOpsMixin:
             val = self._eval_num(val_spec, ctx, 0.0)
             self._write_dyn(task, ctx, key_h, val)
         else:
-            target_id = self._dyn_scope_entity(task, ctx)
-            t_ent = sim.get_entity(target_id)
-            if target_id == "__LEVEL__" or (t_ent is not None and getattr(t_ent, "is_enemy", False)):
-                key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
-                scope = task.get("ContextScope", "")
-                if scope == "TargetEntity" or key_h not in rt.entity_dynamics.get(target_id, {}):
-                    self._write_dyn(task, ctx, key_h, 0.0)
+            key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
+            scope = task.get("ContextScope", "")
+            if scope == "ContextTaskTemplate":
+                self._write_dyn(task, ctx, key_h, 0.0)
+            else:
+                target_id = self._dyn_scope_entity(task, ctx)
+                t_ent = sim.get_entity(target_id)
+                if target_id == "__LEVEL__" or (t_ent is not None and getattr(t_ent, "is_enemy", False)):
+                    if scope == "TargetEntity" or key_h not in rt.entity_dynamics.get(target_id, {}):
+                        self._write_dyn(task, ctx, key_h, 0.0)
 
     def _op_set_dynamic_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
         val = self._eval_num(task.get("Value"), ctx, 0.0)
+        if val < 0.0:
+            target_id = self._dyn_scope_entity(task, ctx)
+            spec = self.rt.entity_specs.get(target_id)
+            if spec is not None:
+                c_floats = (spec.config.get("DynamicValues") or {}).get("Floats") or {}
+                f_def = c_floats.get(str(key_h))
+                if isinstance(f_def, Mapping) and (f_def.get("ReadInfo") or {}).get("Type") == "None":
+                    val = 0.0
         self._write_dyn(task, ctx, key_h, val)
 
     def _op_set_dynamic_value_in_range(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
@@ -158,9 +173,17 @@ class DynamicOpsMixin:
                     val = mods[0].dynamic_values[fk]
             if val is None:
                 val = rt.get_dynamic_value(from_t[0], fk, ability_name=ctx.ability_name, local_ctx=ctx)
+            scope = task.get("TargetContextScope") or task.get("ContextScope", "")
+            if scope == "ContextTaskTemplate" or (
+                not scope
+                and ctx.template_dynamics is not None
+                and tk in ctx.template_dynamics
+            ):
+                store = ctx.template_dynamics if ctx.template_dynamics is not None else ctx.local_dynamics
+                store[tk] = float(val)
+                return
             mod_target = None
             if ctx.modifier_instance is not None:
-                scope = task.get("TargetContextScope") or task.get("ContextScope", "")
                 if scope in ("Modifier", "ContextModifier"):
                     mod_target = ctx.modifier_instance
                 elif (

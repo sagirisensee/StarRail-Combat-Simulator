@@ -169,8 +169,7 @@ class ModifierOpsMixin:
                             if chance_val * (1.0 + atk_ehr) * max(0.0, 1.0 - eff_res) < 0.5:
                                 hit_ok = False
                     elif (
-                        (success_tasks or fail_tasks)
-                        and caster_ent is not None
+                        caster_ent is not None
                         and tgt_ent is not None
                         and not getattr(caster_ent, "is_enemy", False)
                         and getattr(tgt_ent, "is_enemy", False)
@@ -192,7 +191,30 @@ class ModifierOpsMixin:
                         elif eff_prob < 1.0 - 1e-9:
                             t_prov = getattr(sim, "random_chance_target_provider", None)
                             t_res = t_prov(eff_caster, tid, ctx.ability_name, eff_prob) if callable(t_prov) else None
-                            hit_ok = bool(t_res) if t_res is not None else bool(eff_prob >= 0.5)
+                            if t_res is not None:
+                                hit_ok = bool(t_res)
+                            elif success_tasks or fail_tasks:
+                                hit_ok = bool(eff_prob >= 0.5)
+                            else:
+                                hit_ok = True
+                            rec = getattr(sim, "rng_trace_recorder", None)
+                            if callable(rec):
+                                rec(
+                                    "CHANCE",
+                                    float(getattr(sim, "current_av", 0.0) or 0.0),
+                                    eff_caster,
+                                    tid,
+                                    ctx.ability_name,
+                                    (1.0 - eff_prob, eff_prob),
+                                    2,
+                                    1 if hit_ok else 0,
+                                )
+                            diag_cb = getattr(sim, "timeline_diag_cb", None)
+                            if callable(diag_cb):
+                                diag_cb(
+                                    "CHANCE",
+                                    f"caster={eff_caster} -> {tid} mod={mname} prob={eff_prob:.4f} ok={hit_ok} ov={t_res}",
+                                )
             succeeded = False
             if hit_ok:
                 mod_res = me.add_modifier(
@@ -1036,7 +1058,13 @@ class ModifierOpsMixin:
             if "TargetType" in task
             else [ctx.modifier_owner_id or ctx.caster_id]
         )
-        sk_name = _str_val(task.get("SkillName"))
+        sk_keys_raw = task.get("SkillTriggerKeyList")
+        if isinstance(sk_keys_raw, (list, tuple)) and sk_keys_raw:
+            sk_names = [str(k) for k in sk_keys_raw if k]
+            is_persistent = True
+        else:
+            sk_names = [_str_val(task.get("SkillName"))]
+            is_persistent = False
         props = task.get("Properties") or ()
         for tid in targets:
             if not tid or tid == "__LEVEL__":
@@ -1048,23 +1076,27 @@ class ModifierOpsMixin:
                 prop_type = str(p.get("PropertyType") or "")
                 op = str(p.get("OperatorType") or "Set")
                 if op == "Unset":
+                    sk_set = {sn for sn in sk_names if sn}
                     ov_list[:] = [
                         ov
                         for ov in ov_list
                         if not (
                             ov.get("PropertyType") == prop_type
-                            and (not sk_name or ov.get("SkillName") == sk_name)
+                            and (not sk_set or ov.get("SkillName") in sk_set)
                         )
                     ]
                     continue
-                ov_list.append(
-                    {
-                        "SkillName": sk_name,
-                        "PropertyType": prop_type,
-                        "OperatorType": op,
-                        "Value": self._eval_num(p.get("Value"), ctx, 0.0) if "Value" in p else 0.0,
-                    }
-                )
+                val = self._eval_num(p.get("Value"), ctx, 0.0) if "Value" in p else 0.0
+                for sk_name in sk_names:
+                    ov_list.append(
+                        {
+                            "SkillName": sk_name,
+                            "PropertyType": prop_type,
+                            "OperatorType": op,
+                            "Value": val,
+                            "Persistent": is_persistent,
+                        }
+                    )
             if not ov_list:
                 self.rt.skill_property_overrides.pop(tid, None)
 

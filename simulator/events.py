@@ -191,6 +191,7 @@ class WeaknessBreakEvent(BattleEvent):
     break_damage: float
     action_delay_pct: float
     entangle_applied: bool = True
+    is_red_stance: bool = False
 
 
 @dataclass(frozen=True)

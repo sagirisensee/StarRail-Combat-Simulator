@@ -663,9 +663,11 @@ def reconcile_log(
         rec_crits: bool = True,
         track_hp: bool = False,
         ready_cb: Optional[Callable[[Any], None]] = on_sim_ready,
+        record_rng: bool = True,
     ) -> Tuple[ReconcileReport, List[AmbiguousMemospriteSlot], List[Tuple[float, int, int, str, float, float, float]]]:
-        rng_trace.clear()
-        sim_dot_hits.clear()
+        if record_rng:
+            rng_trace.clear()
+            sim_dot_hits.clear()
         return _run_single_pass(
             log_path,
             meta,
@@ -688,8 +690,8 @@ def reconcile_log(
             technique_users=technique_users,
             randcfg_overrides=randcfg_overrides if rc_ov is None else rc_ov,
             chance_overrides=chance_overrides if ch_ov is None else ch_ov,
-            rng_trace_out=rng_trace if plugin_fn is None else None,
-            sim_dot_hits_out=sim_dot_hits if plugin_fn is None else None,
+            rng_trace_out=rng_trace if (plugin_fn is None and record_rng) else None,
+            sim_dot_hits_out=sim_dot_hits if (plugin_fn is None and record_rng) else None,
             stage_factory=stage_factory,
         )
 
@@ -772,7 +774,14 @@ def reconcile_log(
             focus_av: float,
         ) -> Optional[float]:
             """评估候选 trial 是否优于当前 best，不劣化更早回合且优先解决后续分叉。"""
-            if any(td.av < focus_av - 0.05 and td.err >= threshold for td in trial_rep.turn_diffs):
+            orig_earlier = {
+                round(td.av, 2): td.err for td in best_rep.turn_diffs if td.av < focus_av - 0.05
+            }
+            if any(
+                td.av < focus_av - 0.05
+                and td.err >= max(threshold, orig_earlier.get(round(td.av, 2), 0.0) + 1e-6)
+                for td in trial_rep.turn_diffs
+            ):
                 return None
             trial_td = next((td for td in trial_rep.turn_diffs if abs(td.av - focus_av) < 0.05), None)
             trial_err = trial_td.err if trial_td is not None else 1.0
@@ -788,16 +797,26 @@ def reconcile_log(
 
         resolved_keys: Set[Tuple[float, int, str]] = set()
         for _round in range(8):
-            bad_turns = [td for td in report.turn_diffs if td.err >= threshold]
+            bad_turns = [
+                td
+                for td in report.turn_diffs
+                if td.err >= threshold and (av_budget is None or td.av <= float(av_budget) + 1e-6)
+            ]
             if not bad_turns:
                 break
-            first_bad = bad_turns[0]
-            preceding = [
-                slot
-                for slot in ambiguous_slots
-                if slot.av <= first_bad.av + 0.05 and slot.key not in resolved_keys
-            ]
-            if not preceding:
+            first_bad = None
+            preceding = []
+            for cand_td in bad_turns:
+                cand_prec = [
+                    slot
+                    for slot in ambiguous_slots
+                    if slot.av <= cand_td.av + 0.05 and slot.key not in resolved_keys
+                ]
+                if cand_prec:
+                    first_bad = cand_td
+                    preceding = cand_prec
+                    break
+            if first_bad is None or not preceding:
                 break
             improved_any = False
             for slot in reversed(preceding[-5:]):
@@ -835,6 +854,80 @@ def reconcile_log(
                     break
                 non_crits = set(non_crits) | newly_detected
                 report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
+
+    # Layer-4 非 DoT 概率负面状态（CHANCE）抵抗自动求解：仅针对可抵抗的玩家->敌方 AddModifier
+    if plugin_fn is None and rng_trace:
+        resolved_ch_keys: Set[RngSlotKey] = set()
+        tried_bad_avs: Set[float] = set()
+        ch_any_changed = False
+        for _ch_round in range(12):
+            bad_turns = [
+                td
+                for td in report.turn_diffs
+                if td.err >= threshold
+                and (av_budget is None or td.av <= float(av_budget) + 1e-6)
+                and round(td.av, 2) not in tried_bad_avs
+            ]
+            if not bad_turns:
+                break
+            first_bad = bad_turns[0]
+            cand_entries = [
+                e
+                for e in rng_trace
+                if e.kind == "CHANCE"
+                and e.av <= first_bad.av + 0.05
+                and e.key not in resolved_ch_keys
+            ]
+            if not cand_entries:
+                tried_bad_avs.add(round(first_bad.av, 2))
+                continue
+            probe_b = min(float(av_budget), first_bad.av + 0.25) if av_budget is not None else (first_bad.av + 0.25)
+            orig_earlier_errs = {
+                round(td.av, 2): td.err for td in report.turn_diffs if td.av < first_bad.av - 0.05
+            }
+            # 优先尝试同 (av, caster, ability) 组同时翻转，再尝试单目标翻转
+            trial_groups: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]] = []
+            seen_g: Set[Tuple[float, str, str]] = set()
+            for e in reversed(cand_entries[-64:]):
+                gk = (e.av, e.caster_id, e.ability_name)
+                if gk not in seen_g:
+                    seen_g.add(gk)
+                    grp = [x for x in cand_entries if (x.av, x.caster_id, x.ability_name) == gk]
+                    if len(grp) > 1:
+                        trial_groups.append(
+                            (tuple(x.key for x in grp), {x.key: not bool(x.chosen_idx) for x in grp})
+                        )
+                trial_groups.append(((e.key,), {e.key: not bool(e.chosen_idx)}))
+            best_patch: Optional[Dict[RngSlotKey, bool]] = None
+            best_err = first_bad.err
+            for keys_t, patch in trial_groups:
+                trial_ch = dict(chance_overrides)
+                trial_ch.update(patch)
+                t_rep, _, _ = _exec_pass(ch_ov=trial_ch, budget=probe_b, rec_crits=False, ready_cb=None, record_rng=False)
+                if any(
+                    td.av < first_bad.av - 0.05
+                    and td.err >= max(threshold, orig_earlier_errs.get(round(td.av, 2), 0.0) + 1e-6)
+                    for td in t_rep.turn_diffs
+                ):
+                    continue
+                t_td = next((td for td in t_rep.turn_diffs if abs(td.av - first_bad.av) < 0.05), None)
+                t_err = t_td.err if t_td is not None else 1.0
+                if t_err + 1e-5 < best_err:
+                    best_err = t_err
+                    best_patch = patch
+                    if t_err < threshold:
+                        break
+            if best_patch is not None:
+                chance_overrides.update(best_patch)
+                resolved_ch_keys.update(best_patch.keys())
+                tried_bad_avs.clear()
+                ch_any_changed = True
+                report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
+                _converge_non_crits(50 + _ch_round * 4, 4, track_hp=False)
+            else:
+                tried_bad_avs.add(round(first_bad.av, 2))
+        if ch_any_changed:
+            report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
 
     # Layer-4 通用 DoT RNG 求解与 non_crits 联合收敛（最多 3 轮）
     def _has_budget_dot_err(rep: ReconcileReport) -> bool:

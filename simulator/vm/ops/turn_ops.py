@@ -19,6 +19,11 @@ from .predicates import _str_val
 class TurnOpsMixin:
     """TurnInsertAbility / CreateServant / CreateBattleEvent / AttachAvatarChange 算子实现。"""
 
+    def _op_set_current_turn_action_entity(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        targets = self._resolve_targets(task.get("TargetType"), ctx)
+        if targets:
+            self.rt._override_turn_action_entity_id = targets[0]
+
     def _resolve_dynamic_strings(self, raw_strs: Any, ctx: ExecutionContext) -> Dict[str, str]:
         out: Dict[str, str] = {}
         if not isinstance(raw_strs, Mapping):
@@ -581,6 +586,9 @@ class TurnOpsMixin:
                     if raw_action_prio == "Character_ChainSkill"
                     else ActionScheduleCategory.RESERVED_EXTRA_TURN
                 )
+                diag_cb = getattr(sim, "timeline_diag_cb", None)
+                if callable(diag_cb):
+                    diag_cb("INSERT", f"enqueue actor={tid} name={ins_name} cat={ins_cat.name}")
                 sim.scheduler.enqueue(
                     tid,
                     _run_avatar_tag_insert_action,

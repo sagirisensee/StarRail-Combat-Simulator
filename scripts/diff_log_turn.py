@@ -53,7 +53,10 @@ def _print_summary(
     threshold: float,
     show_dots: bool = False,
 ) -> None:
-    print(f"=== {log_path} | stage={meta.stage_id} | team={meta.team_names} | extra_buffs={extra_buffs} ===")
+    print(
+        f"=== {log_path} | stage={meta.stage_id} | team={meta.team_names} | "
+        f"extra_buffs={extra_buffs} | entry={meta.entry_element}:{meta.entry_toughness} leader={meta.team_leader_name} ==="
+    )
     print(
         f"  turn={r.turn_matched}/{r.turn_total}  ult={r.ult_matched}/{r.ult_total}  "
         f"sp={r.sp_granted}  ult_e={r.ult_energy_granted:.2f}  "
@@ -516,6 +519,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for (p_av, c_uid), vuids in rt_groups.items():
                     vnames = [meta.enemy_uid_map.get(v, str(v)) for v in vuids]
                     print(f"  [META_RT] av={p_av:6.2f} uid={c_uid} count={len(vuids)} picks={vnames}")
+                for (p_av, p_nm), enames in meta.player_enemy_targets.items():
+                    if abs(p_av - args.av) <= args.av_window:
+                        print(f"  [META_TGT] av={p_av:6.2f} actor={p_nm} targets={enames}")
                 for d_av, d_sid, d_stype, d_msg in meta.elation_rt_diags:
                     if abs(d_av - args.av) <= args.av_window:
                         print(f"  [META_ATK_RT] av={d_av:6.2f} sid={d_sid} ({d_stype}) {d_msg}")

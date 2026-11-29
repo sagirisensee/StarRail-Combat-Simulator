@@ -11,6 +11,7 @@ from simulator.vm.reconcile.metadata_post import PlayerAttackRecord
 from simulator.vm.reconcile.models import (
     AhaTurnRecord,
     EnemyHitRecord,
+    _get_avatar_bounce_insert_uids,
     _get_avatar_damage_types,
     _get_avatar_skill_effects,
     _get_avatar_skill_target_info,
@@ -65,7 +66,9 @@ class RosterAndSpawnTracker:
         self.init_enemy_first_dmg: Dict[int, float] = {}
         self._pending_first_hp_euid: Optional[int] = None
         self.pre_skill_stance_obs: Dict[int, float] = {}
+        self.pre_skill_stance_step: Dict[int, float] = {}
         self.pre_skill_dmg_attacker_uid: Optional[int] = None
+        self.pre_skill_dmg_type: str = ""
         self.player_obs_speeds: Dict[int, List[float]] = {}
         self.observed_skill_ids: Dict[int, Set[int]] = {}
         self._seen_first_turn: bool = False
@@ -159,9 +162,11 @@ class RosterAndSpawnTracker:
             and not self.spawn_events_raw
             and self.first_skill_info is None
             and val > 0.0
-            and uid not in self.pre_skill_stance_obs
         ):
-            self.pre_skill_stance_obs[uid] = val
+            if uid not in self.pre_skill_stance_obs:
+                self.pre_skill_stance_obs[uid] = val
+            elif uid not in self.pre_skill_stance_step and self.pre_skill_stance_obs[uid] > val + 1e-4:
+                self.pre_skill_stance_step[uid] = self.pre_skill_stance_obs[uid] - val
         if (
             ptype == "CurrentStance"
             and not self.spawn_events_raw
@@ -195,6 +200,7 @@ class RosterAndSpawnTracker:
             uid_i = int(atk.get("uid") or 0)
             if uid_i:
                 self.pre_skill_dmg_attacker_uid = uid_i
+                self.pre_skill_dmg_type = str(data.get("type") or "")
         if self._pending_first_hp_euid is None:
             return
         if atk.get("team") != "Player":
@@ -661,6 +667,7 @@ class PlayerTargetTracker:
         self.pending_hit_direct_euid: Optional[int] = None
         self.pending_hit_sp_euid: Optional[int] = None
         self.last_player_hit_euid: Optional[int] = None
+        self._pre_turn_hit_euid: Optional[int] = None
         self.pending_player_primary_dmg_hits: int = 0
         self.pending_player_is_servant: bool = False
         self.pending_player_skill_id: int = 0
@@ -1218,7 +1225,7 @@ class PlayerTargetTracker:
                     and confirmed_euid not in self.pending_player_primary_euids
                 ):
                     self.pending_player_primary_euids.append(confirmed_euid)
-                if dtype == "Elation" and atk_ent.get("team") == "Player":
+                if dtype in ("Elation", "Follow-Up") and atk_ent.get("team") == "Player":
                     alive_set: FrozenSet[int] = frozenset(
                         {u for u, hp in (last_enemy_hp or {}).items() if hp > 0.0 and u not in ghosts} | {confirmed_euid}
                     )
@@ -1235,6 +1242,12 @@ class PlayerTargetTracker:
             if confirmed_euid is not None and dtype not in ("Break", "Additional", "True"):
                 self.pending_player_dmg_confirmed_euids.append(confirmed_euid)
                 if (
+                    dtype == "Follow-Up"
+                    and atk_ent.get("team") == "Player"
+                    and int(atk_ent.get("uid") or 0) in _get_avatar_bounce_insert_uids()
+                ):
+                    self.enemy_retarget_picks.append((round(cur_av, 2), int(atk_ent.get("uid") or 0), confirmed_euid))
+                if (
                     self.pending_hit_sp_euid is not None
                     and dtype != "Follow-Up"
                     and self.pending_hit_sp_euid not in self.pending_player_sp_euids
@@ -1248,6 +1261,14 @@ class PlayerTargetTracker:
                 self.pending_hit_direct_euid = None
                 self.pending_hit_sp_euid = None
                 self.last_player_hit_euid = None
+        elif (
+            dtype == "Follow-Up"
+            and atk_ent.get("team") == "Player"
+            and self._pre_turn_hit_euid is not None
+            and int(atk_ent.get("uid") or 0) in _get_avatar_bounce_insert_uids()
+        ):
+            self.enemy_retarget_picks.append((round(cur_av, 2), int(atk_ent.get("uid") or 0), self._pre_turn_hit_euid))
+            self._pre_turn_hit_euid = None
         if dtype in ("Additional", "True"):
             self.flush_pending_q_break()
         elif dtype == "Break" and atk_ent.get("team") == "Player":
@@ -1327,6 +1348,8 @@ class PlayerTargetTracker:
                 if hp_drop and len(self.pending_hit_hp_euids) == 1 and uid not in self.pending_player_hit_dmgs:
                     self.pending_player_hit_dmgs[uid] = prev - val
             return True
+        if self.pending_player_atk is None and (prev is None or hp_drop or hp_locked_hit):
+            self._pre_turn_hit_euid = uid
         return False
 
     def record_enemy_retarget_pick(self, cur_av: float, cur_enemy_uid: int, dead_uid: int) -> None:

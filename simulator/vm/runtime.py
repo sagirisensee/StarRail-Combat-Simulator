@@ -494,12 +494,19 @@ class VMRuntime:
         target_ids: Tuple[str, ...],
         *,
         attack_type: str = "ElementDamage",
+        element: str = "",
     ) -> Dict[str, Any]:
         """收集非 TaskExecutor._execute_damage 发起的命中（如弱点击破 / 量子纠缠）在 VM 中的 OnBeforeHitAll 修饰。"""
-        dmg_data: Dict[str, Any] = {}
+        dmg_data: Dict[str, Any] = {
+            "Element": element,
+            "CustomName": "",
+            "DamageTag": ("BreakDamage",) if attack_type == "Break" else (),
+        }
+        tid0 = target_ids[0] if target_ids else None
         self.modifier_engine.dispatch_event(
             "OnBeforeHitAll",
             owner_id=attacker_id,
+            param_entity_id=tid0,
             attack_target_ids=target_ids,
             damage_data=dmg_data,
             current_attack_type=attack_type,
@@ -507,6 +514,7 @@ class VMRuntime:
         self.modifier_engine.dispatch_event(
             "OnListenBeforeHitAll",
             param_entity_id=attacker_id,
+            param_entity2_id=tid0,
             attack_target_ids=target_ids,
             damage_data=dmg_data,
             current_attack_type=attack_type,
@@ -522,7 +530,11 @@ class VMRuntime:
         element: str = "",
     ) -> Dict[str, Any]:
         """收集非 TaskExecutor._execute_damage 发起的命中（如弱点击破）在目标侧的 OnBeforeBeingHitAll 修饰。"""
-        tgt_hit_data: Dict[str, Any] = {"Element": element, "CustomName": ""}
+        tgt_hit_data: Dict[str, Any] = {
+            "Element": element,
+            "CustomName": "",
+            "DamageTag": ("BreakDamage",) if attack_type == "Break" else (),
+        }
         self.modifier_engine.dispatch_event(
             "OnBeforeBeingHitAll",
             owner_id=target_id,
@@ -705,11 +717,6 @@ class VMRuntime:
                     director.sync_spawned_entities()
         self.modifier_engine.tick_life_step("ModifierPhase1End", evt.actor_name)
         self.modifier_engine.dispatch_event("OnActionPhaseBegin", owner_id=evt.actor_name)
-        self.modifier_engine.dispatch_event(
-            "OnBeforeAction",
-            owner_id=evt.actor_name,
-            param_entity_id=evt.actor_name,
-        )
         if actor_ent is not None and not getattr(actor_ent, "is_enemy", False):
             sched = getattr(self.sim, "scheduler", None)
             if sched is not None and sched.has_pending():
@@ -1359,7 +1366,7 @@ class ConfigAbilityKitAdapter(KitHandler):
             rt.skill_property_overrides[self.owner_id] = [
                 ov
                 for ov in rt.skill_property_overrides[self.owner_id]
-                if ov.get("SkillName") and ov.get("SkillName") != sk_key
+                if ov.get("Persistent") or (ov.get("SkillName") and ov.get("SkillName") != sk_key)
             ]
             if not rt.skill_property_overrides[self.owner_id]:
                 rt.skill_property_overrides.pop(self.owner_id, None)

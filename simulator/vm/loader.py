@@ -30,7 +30,7 @@ DEFAULT_TBGD_ROOT = (
     else "/tmp/tbgd"
 )
 
-_ABILITY_INDEX_CACHE_VERSION = 3
+_ABILITY_INDEX_CACHE_VERSION = 5
 _ABILITY_INDEX_MEM_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
 # 上游 TurnBasedGameData JSON 导出器未包含 DynamicValues.Floats 中 ClientOnly 常量初始值；
@@ -98,8 +98,10 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "RPG.GameCore.FindClosestAttachPoint",
     "RPG.GameCore.SetEntityVisible",
     "RPG.GameCore.RadialBlurEffect",
+    "RPG.GameCore.RadialBlurCurveEffect",
     "RPG.GameCore.ShowUIPage",
     "RPG.GameCore.ShowUI",
+    "RPG.GameCore.SetActionBarItemAnimatorTrigger",
     "RPG.GameCore.GlobalTimeSlow",
     "RPG.GameCore.SetComfortZoneWidthOverride",
     "RPG.GameCore.SetEntityArtRotation",
@@ -107,6 +109,7 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "RPG.GameCore.TriggerSound",
     "RPG.GameCore.TriggerSoundInAnim",
     "RPG.GameCore.LevelAudioSwitch",
+    "RPG.GameCore.BattleAudioSwitch",
     "RPG.GameCore.CharacterPlayVO",
     "RPG.GameCore.SetCharacterEffect",
     "RPG.GameCore.LookAt",
@@ -137,6 +140,8 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "RPG.GameCore.MoveTeam",
     "RPG.GameCore.MoveToTargetPosition",
     "RPG.GameCore.SetEntityPosition",
+    "RPG.GameCore.SetStanceHintEffect",
+    "RPG.GameCore.SetHpBreakHint",
     "RPG.GameCore.HideLevelStage",
     "RPG.GameCore.ScaleCharacterModel",
     "RPG.GameCore.SetAttachmentScale",
@@ -672,6 +677,26 @@ class GameDataLoader:
     def _ensure_ranks(self) -> None:
         if self._ranks is None:
             self._ranks = {int(r["RankID"]): r for r in self._read_excel("AvatarRankConfig.json")}
+            try:
+                for r in self._read_excel("AvatarRankConfigLD.json"):
+                    self._ranks.setdefault(int(r["RankID"]), r)
+            except Exception:
+                pass
+
+    def get_rank_trigger_hashes(self, rank: int) -> FrozenSet[int]:
+        """返回官方 AvatarRankConfig 中指定星魂阶数对应的所有 Trigger.Hash。"""
+        cache = getattr(self, "_rank_trigger_hash_cache", None)
+        if cache is None:
+            self._ensure_ranks()
+            by_rank: Dict[int, Set[int]] = {}
+            for row in (self._ranks or {}).values():
+                r_num = int(row.get("Rank", 0) or 0)
+                trig = row.get("Trigger")
+                if r_num > 0 and isinstance(trig, Mapping) and "Hash" in trig:
+                    by_rank.setdefault(r_num, set()).add(int(trig["Hash"]))
+            cache = {k: frozenset(v) for k, v in by_rank.items()}
+            self._rank_trigger_hash_cache = cache
+        return cache.get(int(rank), frozenset())
 
     def _ensure_servants(self) -> None:
         if self._servants is None:

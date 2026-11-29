@@ -56,6 +56,11 @@ class Entity:
     current_toughness: float = 0.0
     weaknesses: List[str] = field(default_factory=list)
     is_broken: bool = False
+    max_red_stance: float = 0.0
+    current_red_stance: float = 0.0
+    red_stance_count: int = 0
+    base_red_stance_count: int = 0
+    red_stance_active: bool = False
     # 距离终点的剩余路程（初始为 10,000）
     distance_remaining: float = 10000.0
     # 策略循环：例如 "EAA", "E", "A"

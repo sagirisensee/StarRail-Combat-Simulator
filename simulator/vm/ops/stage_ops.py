@@ -258,6 +258,32 @@ class StageOpsMixin:
                     me.dispatch_event("OnEndBreak", owner_id=tid, param_entity_id=tid)
                     me.dispatch_event("OnListenEndBreak", param_entity_id=tid)
 
+    def _op_stack_red_stance(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        targets = targets or [ctx.modifier_owner_id or ctx.caster_id]
+        ratio = self._eval_num(task.get("RedStanceRatio"), ctx, 0.0)
+        val = self._eval_num(task.get("RedStanceValue"), ctx, 0.0)
+        for tid in targets:
+            ent = sim.get_entity(tid)
+            if ent is None or float(getattr(ent, "max_toughness", 0.0) or 0.0) <= 0.0:
+                continue
+            add_rs = max(0.0, float(ent.max_toughness) * ratio + val)
+            if add_rs <= 0.0:
+                continue
+            ent.max_red_stance = float(getattr(ent, "max_red_stance", 0.0) or 0.0) + add_rs
+            ent.base_red_stance_count = int(getattr(ent, "base_red_stance_count", 0) or 0) + 1
+            ent.red_stance_count = int(getattr(ent, "red_stance_count", 0) or 0) + 1
+            if getattr(ent, "red_stance_active", False):
+                ent.current_red_stance = float(getattr(ent, "current_red_stance", 0.0) or 0.0) + add_rs
+            if ctx.modifier_instance is not None:
+                prev_rs = getattr(ctx.modifier_instance, "_stacked_red_stance", (0.0, 0))
+                ctx.modifier_instance._stacked_red_stance = (prev_rs[0] + add_rs, prev_rs[1] + 1)
+
     def _op_stack_weakness(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         from ..stage_factory import normalize_element
 
@@ -421,7 +447,14 @@ class StageOpsMixin:
         sim = rt.sim
         me = rt.modifier_engine
         tgt_spec = task.get("DefenderTargetType") or task.get("TargetType")
-        targets = self._resolve_targets(tgt_spec, ctx) or [ctx.modifier_owner_id or ctx.caster_id]
+        if tgt_spec is not None:
+            targets = self._resolve_targets(tgt_spec, ctx) or [
+                ctx.param_entity_id or ctx.modifier_owner_id or ctx.caster_id
+            ]
+        elif ctx.param_entity_id:
+            targets = [ctx.param_entity_id]
+        else:
+            targets = [ctx.modifier_owner_id or ctx.caster_id]
         atk_targets = (
             self._resolve_targets(task.get("AttackerTargetType"), ctx)
             if task.get("AttackerTargetType") is not None
@@ -500,9 +533,97 @@ class StageOpsMixin:
 
         sval = self._eval_num(task.get("StanceValue"), ctx, 0.0)
         if sval > 0.0:
+            diag_cb = getattr(sim, "timeline_diag_cb", None)
             for tid in targets:
                 ent = sim.get_entity(tid)
                 rem_s = float(sval)
+                if callable(diag_cb) and ent is not None:
+                    diag_cb(
+                        "STANCE",
+                        f"atk={atk_id} -> {ent.name} val={rem_s:.2f} cur={getattr(ent, 'current_toughness', 0.0):.2f} "
+                        f"red={getattr(ent, 'current_red_stance', 0.0):.2f} brk={getattr(ent, 'is_broken', False)} ab={ctx.ability_name}",
+                    )
+                is_red_active_pre = bool(
+                    ent is not None
+                    and getattr(ent, "is_broken", False)
+                    and getattr(ent, "red_stance_active", False)
+                    and float(getattr(ent, "current_red_stance", 0.0) or 0.0) > 0.0
+                )
+                if (
+                    ent is not None
+                    and atk_ent is not None
+                    and (force_stance or not getattr(ent, "toughness_locked", False))
+                    and int(getattr(ent, "current_stance_count", 1) or 1) <= 1
+                ):
+                    from ...effects import ReduceToughnessEffect
+
+                    st_el = explicit_elem or (str(getattr(atk_ent, "element", "Fire")) if atk_ent is not None else "Fire")
+                    prev_locked = bool(getattr(ent, "toughness_locked", False))
+                    if force_stance and prev_locked:
+                        ent.toughness_locked = False
+                    try:
+                        sim.resolver.enqueue(
+                            ReduceToughnessEffect(
+                                attacker=atk_ent,
+                                target=ent,
+                                amount=rem_s,
+                                element=st_el,
+                                ignore_weakness=True,
+                            )
+                        )
+                        sim.resolver.resolve_all()
+                    finally:
+                        if force_stance and prev_locked:
+                            ent.toughness_locked = prev_locked
+                    continue
+                if (
+                    ent is not None
+                    and (force_stance or not getattr(ent, "toughness_locked", False))
+                    and (
+                        is_red_active_pre
+                        or (not getattr(ent, "is_broken", False) and float(getattr(ent, "current_toughness", 0.0)) > 0.0)
+                    )
+                ):
+                    planned_bar = float(ent.current_red_stance) if is_red_active_pre else float(ent.current_toughness)
+                    me.dispatch_event(
+                        "OnBeforeBeingStanceDamage",
+                        owner_id=ent.name,
+                        param_entity_id=atk_id,
+                        change_value=min(planned_bar, rem_s),
+                        change_value2=rem_s,
+                    )
+                if (
+                    ent is not None
+                    and is_red_active_pre
+                    and (force_stance or not getattr(ent, "toughness_locked", False))
+                ):
+                    cur_rs = float(ent.current_red_stance)
+                    if rem_s < cur_rs:
+                        ent.current_red_stance = cur_rs - rem_s
+                        rem_s = 0.0
+                    else:
+                        ent.current_red_stance = 0.0
+                        rem_s = max(0.0, rem_s - cur_rs)
+                        ent.red_stance_count = max(0, int(getattr(ent, "red_stance_count", 0) or 0) - 1)
+                        ent.red_stance_active = False
+                        st_el = explicit_elem or (str(getattr(atk_ent, "element", "Fire")) if atk_ent is not None else "Fire")
+                        brk_dmg = _calc_stance_break_dmg(ent, ent.name, st_el)
+                        ent.current_hp = max(0.0, float(ent.current_hp) - brk_dmg)
+                        emit_sim_event(
+                            sim,
+                            WeaknessBreakEvent(
+                                av=round(float(getattr(sim, "current_av", 0.0)), 2),
+                                cycle=int(getattr(sim, "current_cycle", 0)),
+                                breaker_name=atk_id or ent.name,
+                                target_name=ent.name,
+                                element=st_el,
+                                break_damage=brk_dmg,
+                                action_delay_pct=0.25,
+                                entangle_applied=False,
+                                is_red_stance=True,
+                            ),
+                        )
+                        me.dispatch_event("OnTriggerBreak", owner_id=atk_id, param_entity_id=ent.name)
                 while (
                     rem_s > 0.0
                     and ent is not None

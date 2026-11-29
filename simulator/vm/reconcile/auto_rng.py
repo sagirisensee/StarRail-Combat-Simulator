@@ -331,7 +331,7 @@ def attach_auto_rng_plugin(
                 return None
             for (p_av, p_name), enames in meta.player_enemy_targets.items():
                 if p_name == att_name and abs(p_av - key_av) <= 0.05 and enames:
-                    if len(enames) > 1 and att_name.startswith("BattleEvent_"):
+                    if len(enames) > 1 and (att_name.startswith("BattleEvent_") or hit_idx == 0):
                         cur_idx = player_enemy_cursor.get((p_av, p_name), 0)
                         player_enemy_cursor[(p_av, p_name)] = cur_idx + 1
                         target_ename = enames[min(cur_idx, len(enames) - 1)]

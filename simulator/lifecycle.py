@@ -901,6 +901,12 @@ class ExecutionLifecycle:
                         skill_target_ids=insert_start_tgts,
                         param_skill_targets=insert_start_tgts,
                     )
+                if spec.emit_before_skill or spec.emit_action_end_hooks or spec.emit_insert_start:
+                    me.dispatch_event(
+                        "OnBeforeAction",
+                        owner_id=spec.caster_id,
+                        param_entity_id=spec.caster_id,
+                    )
                 if spec.emit_before_skill:
                     if spec.before_skill_targets_as_attack:
                         me.dispatch_event(

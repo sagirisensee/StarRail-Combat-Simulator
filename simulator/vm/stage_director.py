@@ -501,8 +501,11 @@ class DataDrivenStageDirector:
         triggered: set[str] = set()
         abilities_cfg = tuple(getattr(mrs.blueprint, "ability_list", ()) or ())
         # Pass 1: 执行 AbilityList 中所有挂载体即触发的 OnAdd（如 Boss SkillEX* / TeamFormation）
+        has_stance_break_action = False
         for ab_name in abilities_cfg:
             s_ab = str(ab_name)
+            if "StanceBreak_Action" in s_ab:
+                has_stance_break_action = True
             if (
                 not s_ab
                 or s_ab.endswith("_Camera")
@@ -551,6 +554,8 @@ class DataDrivenStageDirector:
                 ):
                     continue
                 entry_ab = str(sk_item.get("EntryAbility") or "")
+                if "StanceBreak_Action" in entry_ab:
+                    has_stance_break_action = True
                 if (
                     entry_ab
                     and entry_ab not in triggered
@@ -560,6 +565,13 @@ class DataDrivenStageDirector:
                 ):
                     triggered.add(entry_ab)
                     rt.trigger_ability(caster_id=ent.name, ability_name=entry_ab, target_ids=(ent.name,))
+        if has_stance_break_action and rt.loader.get_ability("Monster_Common_PassiveSkill_StanceBreak_Action") is not None:
+            rt.modifier_engine.add_modifier(
+                owner_id=ent.name,
+                caster_id=ent.name,
+                mod_name="Local_ListenRedStance",
+                ability_name="Monster_Common_PassiveSkill_StanceBreak_Action",
+            )
 
     def _flush_ready_battle_events(self) -> None:
         """结算入场即就绪（distance_remaining == 0）的非傀儡 BattleEvent（如 20041 进场召唤胚芽）。"""
@@ -1182,13 +1194,24 @@ def build_data_driven_stage(
     wave0_enemies = runner.start_stage()
 
     entry_elem: Optional[str] = None
+    enter_battle_ab_name: str = ""
+    use_vm_enter_battle_stance: bool = False
     if team:
         raw_elem = entry_element if entry_element else getattr(team[0], "element", None)
         entry_elem = str(raw_elem).capitalize() if raw_elem else None
         if entry_elem and entry_toughness > 0.0:
-            for e in wave0_enemies:
-                if entry_elem in getattr(e, "weaknesses", ()):
-                    e.current_toughness = max(0.0, e.current_toughness - float(entry_toughness))
+            elem_key = "Thunder" if entry_elem == "Lightning" else entry_elem
+            cand_ab = f"StageAbility_MazeCommon_EnterBattle_{elem_key}"
+            has_vm_team = any(hasattr(getattr(e, "kit", None), "_ensure_registered") for e in team)
+            if has_vm_team and runner.factory.game_loader is not None:
+                runner.factory.game_loader.ensure_ability_index()
+                if runner.factory.game_loader.get_ability(cand_ab) is not None:
+                    enter_battle_ab_name = cand_ab
+                    use_vm_enter_battle_stance = True
+            if not use_vm_enter_battle_stance:
+                for e in wave0_enemies:
+                    if entry_elem in getattr(e, "weaknesses", ()):
+                        e.current_toughness = max(0.0, e.current_toughness - float(entry_toughness))
 
     norm_tech_users = (
         [u[:-2] if isinstance(u, str) and u.endswith("_旧") else u for u in technique_users]
@@ -1196,6 +1219,7 @@ def build_data_driven_stage(
         else None
     )
     pre_setup_level_uids: set[int] = set()
+    pre_dispatched_enemy_names: set[str] = set()
 
     def _apply_pre_tech_stage_setup(sim_inst: TurnSimulator) -> None:
         from simulator.vm.runtime import ensure_vm_runtime
@@ -1241,6 +1265,19 @@ def build_data_driven_stage(
                 mod_name="StageAbility_MazeCommon_EnterBattle_MarkTeamLeader",
                 ability_name="StageAbility_MazeCommon_EnterBattle_CheckTeamLeader",
             )
+            if use_vm_enter_battle_stance and enter_battle_ab_name and entry_toughness > 0.0:
+                rt.trigger_ability(
+                    caster_id=leader_ent.name,
+                    ability_name=enter_battle_ab_name,
+                    target_ids=(leader_ent.name,),
+                )
+                eb_mod_name = f"{enter_battle_ab_name}_Modifier"
+                for m_eb in rt.modifier_engine.get_modifiers(leader_ent.name):
+                    if m_eb.name == eb_mod_name:
+                        m_eb.dynamic_values[-1699110901] = 0.0
+                        m_eb.dynamic_values[1486738352] = float(entry_toughness)
+                        m_eb.dynamic_values[-1763421411] = float(entry_toughness)
+                        break
         has_elation_ally = any(
             str(getattr(e, "path", "") or "").upper() in ("ELATION", "欢愉")
             for e in allies_pre
@@ -1251,6 +1288,12 @@ def build_data_driven_stage(
             and rt.loader.get_ability("StageAbility_Elation") is not None
         ):
             rt.trigger_ability(caster_id="__LEVEL__", ability_name="StageAbility_Elation", target_ids=("__LEVEL__",))
+        if rt.loader.get_ability("StageAbility_BattleCommonRule") is not None:
+            rt.trigger_ability(
+                caster_id="__LEVEL__",
+                ability_name="StageAbility_BattleCommonRule",
+                target_ids=("__LEVEL__",),
+            )
 
         affixes: List[Tuple[str, Tuple[float, ...]]] = list(stage_affixes)
         affixes.extend(_collect_avatar_global_buff_abilities(rt, allies_pre))
@@ -1259,9 +1302,11 @@ def build_data_driven_stage(
         _mount_level_affix_abilities(rt, affixes)
         pre_setup_level_uids.update(m.uid for m in rt.modifier_engine.get_modifiers("__LEVEL__"))
         for ent in list(sim_inst.entities):
-            if getattr(ent, "is_countdown", False) or getattr(ent, "is_enemy", False):
+            if getattr(ent, "is_countdown", False):
                 continue
             rt.modifier_engine.dispatch_event("OnListenCharacterCreate", param_entity_id=ent.name)
+            if getattr(ent, "is_enemy", False):
+                pre_dispatched_enemy_names.add(ent.name)
             new_mhp = float(ent.max_hp)
             if new_mhp > ent.current_hp:
                 ent.current_hp = new_mhp
@@ -1299,6 +1344,8 @@ def build_data_driven_stage(
             ]
             if pre_level_mods:
                 for e in wave0_enemies:
+                    if e.name in pre_dispatched_enemy_names:
+                        continue
                     prev_max = float(sim.port.max_hp(e.name)) if hasattr(sim, "port") else float(e.max_hp)
                     was_full = abs(float(e.current_hp) - prev_max) <= 1.0
                     rt_post.modifier_engine.dispatch_event_to_modifiers(

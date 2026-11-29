@@ -46,7 +46,9 @@ PROPERTY_TO_STAT: Dict[str, Tuple[StatType, ModifierOp, bool]] = {
     "AttackDelta": (StatType.ATK_BASE, ModifierOp.ADD, False),
     "DefenceAddedRatio": (StatType.DEF_PERCENT, ModifierOp.PERCENT, False),
     "DefenceDelta": (StatType.DEF, ModifierOp.ADD, False),
+    "BreakDamageAddedRatio": (StatType.BREAK_EFFECT, ModifierOp.ADD, False),
     "BreakDamageAddedRatioBase": (StatType.BREAK_EFFECT, ModifierOp.ADD, False),
+    "BreakDamageAddedRatioConvert": (StatType.BREAK_EFFECT, ModifierOp.ADD, True),
     "StanceBreakAddedRatio": (StatType.BREAK_EFFICIENCY, ModifierOp.ADD, False),
     "SPRatioBase": (StatType.ERR, ModifierOp.ADD, False),
     "AggroAddedRatio": (StatType.AGGRO, ModifierOp.PERCENT, False),
@@ -63,6 +65,7 @@ CONVERT_PROPERTY_PAIR: Dict[str, str] = {
     "CriticalDamageConvert": "CriticalDamageBase",
     "HPConvert": "MaxHP",
     "HealRatioConvert": "HealRatioBase",
+    "BreakDamageAddedRatioConvert": "BreakDamageAddedRatioBase",
     "ElationDamageAddedRatioConvert": "ElationDamageAddedRatioBase",
     "AttackConvert": "Attack",
     "StatusProbabilityConvert": "StatusProbabilityBase",
@@ -807,6 +810,11 @@ class ModifierEngine:
                 ability_name=mod.ability_name,
                 modifier_owner_id=owner_id,
                 modifier_instance=mod,
+                skill_target_ids=ctx.skill_target_ids if ctx is not None else (),
+                param_skill_targets=ctx.param_skill_targets if ctx is not None else (),
+                attack_target_ids=ctx.attack_target_ids if ctx is not None else (),
+                current_skill_type=ctx.current_skill_type if ctx is not None else "",
+                current_attack_type=ctx.current_attack_type if ctx is not None else "",
                 custom_strings=dict(mod.custom_strings),
             )
             if is_new:
@@ -881,6 +889,18 @@ class ModifierEngine:
                     callback_modifier_instance=mod,
                     exclude_modifier_uid=mod.uid,
                 )
+                if caster_id:
+                    self.dispatch_event(
+                        "OnAddModifierSuc",
+                        owner_id=caster_id,
+                        param_entity_id=owner_id,
+                        param_entity2_id=caster_id,
+                        callback_modifier_name=mod_name,
+                        callback_behavior_flags=tuple(mod.behavior_flags),
+                        callback_status_type=mod_status_type,
+                        callback_modifier_instance=mod,
+                        exclude_modifier_uid=mod.uid,
+                    )
                 self._dirty_apc_entities.add(owner_id)
             finally:
                 self._apc_defer_depth -= 1
@@ -1072,6 +1092,16 @@ class ModifierEngine:
                     runner.get_enemy_state(mod.owner_id).lock_hp_ratio = None
                 except KeyError:
                     pass
+        if owner_ent is not None and hasattr(mod, "_stacked_red_stance"):
+            rs_val, rs_cnt = getattr(mod, "_stacked_red_stance", (0.0, 0))
+            if rs_val > 0.0:
+                owner_ent.max_red_stance = max(0.0, float(getattr(owner_ent, "max_red_stance", 0.0) or 0.0) - rs_val)
+            if rs_cnt > 0:
+                owner_ent.base_red_stance_count = max(0, int(getattr(owner_ent, "base_red_stance_count", 0) or 0) - rs_cnt)
+                owner_ent.red_stance_count = max(0, int(getattr(owner_ent, "red_stance_count", 0) or 0) - rs_cnt)
+            if owner_ent.max_red_stance <= 0.0 or owner_ent.base_red_stance_count <= 0:
+                owner_ent.red_stance_active = False
+                owner_ent.current_red_stance = 0.0
         if owner_ent is not None and getattr(mod, "_attached_unselectable", False):
             has_other_unsel = any(
                 not m._destroyed
@@ -1345,22 +1375,35 @@ class ModifierEngine:
             return {}
         port = self.rt.sim.port
         be_val = float(port.stat(entity_id, StatType.BREAK_EFFECT))
+        be_base_val = float(
+            port.stat(entity_id, StatType.BREAK_EFFECT, exclude_tags=(StatusTag.EXCLUDE_FROM_STAT_TRANSFERS,))
+        )
         if getattr(ent, "is_memosprite", False) and getattr(ent, "master_name", None):
             be_val = max(be_val, float(port.stat(ent.master_name, StatType.BREAK_EFFECT)))
+            be_base_val = max(
+                be_base_val,
+                float(
+                    port.stat(
+                        ent.master_name,
+                        StatType.BREAK_EFFECT,
+                        exclude_tags=(StatusTag.EXCLUDE_FROM_STAT_TRANSFERS,),
+                    )
+                ),
+            )
         return {
             "Attack": float(ent.atk),
-            "BaseAttack": float(ent.base_atk),
+            "BaseAttack": float(getattr(ent, "base_white_atk", 0.0) or ent.base_atk),
             "MaxHP": float(port.max_hp(entity_id)),
-            "BaseHP": float(ent.base_max_hp),
+            "BaseHP": float(getattr(ent, "base_white_hp", 0.0) or ent.base_max_hp),
             "CurrentHP": float(ent.current_hp),
             "Defence": float(ent.defense),
-            "BaseDefence": float(ent.base_def),
+            "BaseDefence": float(getattr(ent, "base_white_def", 0.0) or ent.base_def),
             "Speed": float(ent.speed),
-            "BaseSpeed": float(ent.base_speed),
+            "BaseSpeed": float(getattr(ent, "base_white_speed", 0.0) or ent.base_speed),
             "CriticalChanceBase": float(ent.crit_rate),
             "CriticalDamageBase": float(ent.crit_dmg),
             "BreakDamageAddedRatio": be_val,
-            "BreakDamageAddedRatioBase": be_val,
+            "BreakDamageAddedRatioBase": be_base_val,
             "AllDamageTypeAddedRatio": float(port.stat(entity_id, StatType.DMG_BOOST)),
             "ElationDamageAddedRatio": float(port.stat(entity_id, StatType.ELATION)),
             "ElationDamageAddedRatioBase": float(
@@ -1390,11 +1433,11 @@ class ModifierEngine:
         if prop_name == "Attack":
             return float(ent.atk)
         if prop_name == "BaseAttack":
-            return float(ent.base_atk)
+            return float(getattr(ent, "base_white_atk", 0.0) or ent.base_atk)
         if prop_name == "Defence":
             return float(ent.defense)
         if prop_name == "BaseDefence":
-            return float(ent.base_def)
+            return float(getattr(ent, "base_white_def", 0.0) or ent.base_def)
         if prop_name == "Speed":
             return float(ent.speed)
         if prop_name == "SpeedConvert":
@@ -1402,7 +1445,7 @@ class ModifierEngine:
         if prop_name == "MaxHP":
             return float(ent.max_hp) if used_override else float(port.max_hp(entity_id))
         if prop_name == "BaseHP":
-            return float(ent.base_max_hp)
+            return float(getattr(ent, "base_white_hp", 0.0) or ent.base_max_hp)
         if prop_name == "DirtyHPRatio":
             return sum(
                 float(m.properties.get("DirtyHPRatio", 0.0))
@@ -1488,7 +1531,28 @@ class ModifierEngine:
             return float(getattr(ent, "remaining_av", 0.0)) / 10.0
         if prop_name == "AllDamageTypeAddedRatio":
             return float(port.stat(entity_id, StatType.DMG_BOOST))
-        if prop_name in ("BreakDamageAddedRatio", "BreakDamageAddedRatioBase"):
+        if prop_name == "BreakDamageAddedRatioConvert":
+            return sum(
+                m.convert_properties.get("BreakDamageAddedRatioBase", 0.0)
+                for m in self.get_modifiers(entity_id)
+            )
+        if prop_name == "BreakDamageAddedRatioBase":
+            be_val = float(
+                port.stat(entity_id, StatType.BREAK_EFFECT, exclude_tags=(StatusTag.EXCLUDE_FROM_STAT_TRANSFERS,))
+            )
+            if getattr(ent, "is_memosprite", False) and getattr(ent, "master_name", None):
+                be_val = max(
+                    be_val,
+                    float(
+                        port.stat(
+                            ent.master_name,
+                            StatType.BREAK_EFFECT,
+                            exclude_tags=(StatusTag.EXCLUDE_FROM_STAT_TRANSFERS,),
+                        )
+                    ),
+                )
+            return be_val
+        if prop_name == "BreakDamageAddedRatio":
             be_val = float(port.stat(entity_id, StatType.BREAK_EFFECT))
             if getattr(ent, "is_memosprite", False) and getattr(ent, "master_name", None):
                 be_val = max(be_val, float(port.stat(ent.master_name, StatType.BREAK_EFFECT)))
@@ -1795,6 +1859,8 @@ class ModifierEngine:
             for mod in list(bucket.values()):
                 if mod._destroyed or mod.uid == exclude_modifier_uid:
                     continue
+                if event_name == "OnTriggerBreak" and mod.name == "TriggerStanceCountDown_Test":
+                    continue
                 if is_owner_scoped and mod.owner_id != owner_id:
                     continue
                 if owner_set is not None and mod.owner_id not in owner_set:
@@ -1803,7 +1869,17 @@ class ModifierEngine:
                     if already_done is not None and (mod.uid, cb_idx) in already_done:
                         continue
                     collected.append((prio, mod._spawn_order, cb_idx, mod, cb_cfg))
-            collected.sort(key=lambda item: (item[0], item[1], item[2]))
+            if event_name == "OnAfterAttack":
+                collected.sort(
+                    key=lambda item: (
+                        1 if str(item[3].ability_name or "").startswith("Ability2") else 0,
+                        item[0],
+                        item[1],
+                        item[2],
+                    )
+                )
+            else:
+                collected.sort(key=lambda item: (item[0], item[1], item[2]))
             return collected
 
         entries = _collect_entries()
@@ -1814,6 +1890,7 @@ class ModifierEngine:
             "OnModifierAdd",
             "OnModifierOnStack",
             "OnModifierRemove",
+            "OnAddModifierSuc",
         )
         propagate_newly_added = event_name in (
             "OnBeforeHitAll",
@@ -1894,6 +1971,14 @@ class ModifierEngine:
         finally:
             if event_name == "OnLimboWaitHeal":
                 self.rt._include_phase_limbo = prev_phase_limbo
+            elif event_name == "OnEndBreak" and owner_id:
+                sim_eb = getattr(self.rt, "sim", None)
+                eb_ent = sim_eb.get_entity(owner_id) if sim_eb is not None else None
+                if eb_ent is not None and not getattr(eb_ent, "is_broken", False):
+                    eb_ent.red_stance_active = False
+                    eb_ent.current_red_stance = 0.0
+                    base_cnt = max(0, int(getattr(eb_ent, "base_red_stance_count", 0) or 0))
+                    eb_ent.red_stance_count = base_cnt if float(getattr(eb_ent, "max_red_stance", 0.0) or 0.0) > 0.0 else 0
 
     def intercept_team_block_damage(self, target_id: str, raw_dmg: float) -> float:
         """拦截 TeamBlock 类型 Modifier 对我方受击伤害的抵消（消耗 MDF_TeamBlockValue 并触发回调）。"""

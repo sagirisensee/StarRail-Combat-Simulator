@@ -366,41 +366,139 @@ class EffectResolver:
             if (
                 hasattr(target, "max_toughness")
                 and target.max_toughness > 0
-                and not getattr(target, "is_broken", False)
                 and not getattr(target, "toughness_locked", False)
             ):
                 weaknesses = getattr(target, "weaknesses", [])
-                if effect.ignore_weakness or (effect.element in weaknesses):
-                    cut = min(target.current_toughness, effect.amount)
-                    overflow = max(0.0, float(effect.amount) - float(cut))
-                    target.current_toughness -= cut
-                    emit_sim_event(self.simulator, ToughnessReduceEvent(
-                        av=round(av, 2),
-                        cycle=cycle,
-                        attacker_name=effect.attacker.name,
-                        target_name=target.name,
-                        amount=cut,
-                        toughness_left=target.current_toughness,
-                        max_toughness=target.max_toughness
-                    ))
-
-                    # 检查是否触发弱点击破 (Weakness Break) 或多层韧性扣减 (StanceCountDown)
-                    if target.current_toughness <= 0.0:
-                        cur_sc = int(getattr(target, "current_stance_count", 1) or 1)
-                        is_sub_stance = cur_sc > 1
-                        if is_sub_stance:
-                            target.current_stance_count = cur_sc - 1
-                            target.current_toughness = max(0.0, float(target.max_toughness) - overflow)
-                        else:
-                            target.current_stance_count = 0
-                            target.is_broken = True
-                            self.enqueue(DelayActionEffect(
-                                source_name="弱点击破",
-                                target=target,
-                                percent=0.25
+                vm_rt_pre = getattr(self.simulator, "vm_runtime", None)
+                elem_match = bool(effect.ignore_weakness or (effect.element in weaknesses))
+                eff_amount = float(effect.amount)
+                can_reduce = elem_match
+                if not can_reduce and vm_rt_pre is not None and getattr(effect, "attacker", None) is not None:
+                    me_pre = vm_rt_pre.modifier_engine
+                    if me_pre.has_behavior_flag(effect.attacker.name, "ForceStanceDamage"):
+                        force_ratios = [
+                            float(m.properties.get("ForceStanceBreakRatio", 0.0))
+                            for m in me_pre.get_modifiers(effect.attacker.name)
+                            if not m._destroyed and float(m.properties.get("ForceStanceBreakRatio", 0.0)) > 0.0
+                        ]
+                        force_ratio = max(force_ratios) if force_ratios else 1.0
+                        eff_amount *= force_ratio
+                        can_reduce = eff_amount > 0.0
+                if can_reduce and eff_amount > 0.0:
+                    is_red_active_pre = bool(
+                        getattr(target, "is_broken", False)
+                        and getattr(target, "red_stance_active", False)
+                        and float(getattr(target, "current_red_stance", 0.0) or 0.0) > 0.0
+                    )
+                    if vm_rt_pre is not None and getattr(effect, "attacker", None) is not None:
+                        planned_bar = (
+                            float(getattr(target, "current_red_stance", 0.0) or 0.0)
+                            if is_red_active_pre
+                            else (0.0 if getattr(target, "is_broken", False) else float(target.current_toughness))
+                        )
+                        vm_rt_pre.modifier_engine.dispatch_event(
+                            "OnBeforeBeingStanceDamage",
+                            owner_id=target.name,
+                            param_entity_id=effect.attacker.name,
+                            change_value=min(planned_bar, eff_amount),
+                            change_value2=eff_amount,
+                        )
+                    rem_amount = eff_amount
+                    for _brk_iter in range(8):
+                        if rem_amount <= 1e-9 or float(getattr(target, "current_hp", 0.0)) <= 0.0:
+                            break
+                        in_red = bool(getattr(target, "is_broken", False))
+                        if in_red:
+                            if not (
+                                getattr(target, "red_stance_active", False)
+                                and float(getattr(target, "current_red_stance", 0.0) or 0.0) > 0.0
+                            ):
+                                break
+                            cur_bar = float(target.current_red_stance)
+                            cut = min(cur_bar, rem_amount)
+                            overflow = max(0.0, rem_amount - cut)
+                            target.current_red_stance = max(0.0, cur_bar - cut)
+                            rem_amount = 0.0
+                            emit_sim_event(self.simulator, ToughnessReduceEvent(
+                                av=round(av, 2),
+                                cycle=cycle,
+                                attacker_name=effect.attacker.name,
+                                target_name=target.name,
+                                amount=cut,
+                                toughness_left=target.current_red_stance,
+                                max_toughness=float(getattr(target, "max_red_stance", target.max_toughness) or target.max_toughness),
                             ))
+                            if target.current_red_stance > 0.0:
+                                break
+                            target.red_stance_count = max(0, int(getattr(target, "red_stance_count", 0) or 0) - 1)
+                            if target.red_stance_count > 0 and float(getattr(target, "max_red_stance", 0.0) or 0.0) > 0.0:
+                                target.current_red_stance = max(0.0, float(target.max_red_stance) - overflow)
+                                target.red_stance_active = True
+                                rem_amount = 0.0 if target.current_red_stance > 0.0 else (overflow - float(target.max_red_stance))
+                            else:
+                                target.red_stance_active = False
+                                target.current_red_stance = 0.0
+                            is_red_stance_break = True
+                            is_sub_stance = False
+                            was_already_broken = True
+                        else:
+                            cut = min(target.current_toughness, rem_amount)
+                            overflow = max(0.0, rem_amount - cut)
+                            target.current_toughness -= cut
+                            rem_amount = 0.0
+                            emit_sim_event(self.simulator, ToughnessReduceEvent(
+                                av=round(av, 2),
+                                cycle=cycle,
+                                attacker_name=effect.attacker.name,
+                                target_name=target.name,
+                                amount=cut,
+                                toughness_left=target.current_toughness,
+                                max_toughness=target.max_toughness,
+                            ))
+                            if target.current_toughness > 0.0:
+                                break
+                            cur_sc = int(getattr(target, "current_stance_count", 1) or 1)
+                            is_sub_stance = cur_sc > 1
+                            is_red_stance_break = False
+                            was_already_broken = False
+                            if is_sub_stance:
+                                target.current_stance_count = cur_sc - 1
+                                target.current_toughness = max(0.0, float(target.max_toughness) - overflow)
+                            else:
+                                target.current_stance_count = 0
+                                target.is_broken = True
+                                self.enqueue(DelayActionEffect(
+                                    source_name="弱点击破",
+                                    target=target,
+                                    percent=0.25,
+                                ))
+                                rem_amount = overflow
 
-                        base_break = 3767.5533
+                        vm_rt = getattr(self.simulator, "vm_runtime", None)
+                        if vm_rt is not None and not is_sub_stance and getattr(effect, "attacker", None) is not None:
+                            vm_rt.modifier_engine.dispatch_event(
+                                "OnBeforeBeingBreak",
+                                owner_id=target.name,
+                                param_entity_id=effect.attacker.name,
+                            )
+
+                        base_break = 3767.5535
+                        if vm_rt is not None and getattr(vm_rt, "loader", None) is not None:
+                            brk_cache = getattr(vm_rt, "_break_base_cache", None)
+                            if brk_cache is None:
+                                brk_cache = {}
+                                try:
+                                    for r_b in vm_rt.loader._read_excel("AvatarBreakDamage.json"):
+                                        lv_b = int(r_b.get("Level", 0) or 0)
+                                        bv_b = r_b.get("BreakBaseDamage", {})
+                                        if lv_b > 0:
+                                            brk_cache[lv_b] = float(
+                                                bv_b.get("Value", 3767.5535) if isinstance(bv_b, dict) else bv_b
+                                            )
+                                except Exception:
+                                    pass
+                                setattr(vm_rt, "_break_base_cache", brk_cache)
+                            base_break = float(brk_cache.get(int(getattr(effect.attacker, "level", 80) or 80), 3767.5535))
                         elem_mult = 1.0  # 雷/冰为 1.0, 物理/火为 2.0
                         if effect.element in ["Physical", "Fire"]:
                             elem_mult = 2.0
@@ -438,28 +536,41 @@ class EffectResolver:
                         )
                         dr = max(0.0, min(1.0, base_dr))
                         red_mult = 1.0 - dr
-                        vm_rt = getattr(self.simulator, "vm_runtime", None)
                         vm_base_multi = 1.0
+                        extra_break_boost = 0.0
                         if vm_rt is not None:
                             if effect.attacker.name in vm_rt.entity_specs:
-                                dmg_data = vm_rt.collect_hit_modifiers(effect.attacker.name, (target.name,), attack_type="Break")
+                                dmg_data = vm_rt.collect_hit_modifiers(
+                                    effect.attacker.name,
+                                    (target.name,),
+                                    attack_type="ElementDamage",
+                                    element=effect.element,
+                                )
                                 def_ignore += -float(dmg_data.get("Defender_DefenceAddedRatio", 0.0))
                                 res_pen += float(dmg_data.get("Attacker_AllDamageTypePenetrate", 0.0))
                                 res_pen -= float(dmg_data.get("Defender_AllDamageTypeResistance", 0.0))
                                 vuln += float(dmg_data.get("Defender_AllDamageTypeTakenRatio", 0.0))
+                                vuln += float(dmg_data.get("Defender_BreakDamageTakenRatio", 0.0))
                                 vm_base_multi = float(dmg_data.get("Attacker_BaseDamageMultiRatio", 1.0))
+                                extra_break_boost += float(dmg_data.get("Attacker_BreakDamageExtraAddedRatio", 0.0))
                                 atk_def_red = float(dmg_data.get("Defender_AllDamageReduce", 0.0))
                                 if atk_def_red > 0.0:
                                     red_mult *= max(0.0, 1.0 - atk_def_red)
+                            extra_break_boost += sum(
+                                float(m.properties.get("BreakDamageExtraAddedRatio", 0.0))
+                                for m in vm_rt.modifier_engine.get_modifiers(effect.attacker.name)
+                                if not m._destroyed
+                            )
                             if getattr(target, "is_enemy", False):
                                 me = vm_rt.modifier_engine
                                 tgt_hit_data = vm_rt.collect_target_being_hit_modifiers(
                                     effect.attacker.name,
                                     target.name,
-                                    attack_type="Break",
+                                    attack_type="ElementDamage",
                                     element=effect.element,
                                 )
                                 vuln += float(tgt_hit_data.get("Defender_AllDamageTypeTakenRatio", 0.0))
+                                vuln += float(tgt_hit_data.get("Defender_BreakDamageTakenRatio", 0.0))
                                 def_ignore += -float(tgt_hit_data.get("Defender_DefenceAddedRatio", 0.0))
                                 tgt_res_mod = float(tgt_hit_data.get("Defender_AllDamageTypeResistance", 0.0))
                                 def_red = float(tgt_hit_data.get("Defender_AllDamageReduce", 0.0))
@@ -470,6 +581,7 @@ class EffectResolver:
                                     if m_red > 0.0:
                                         red_mult *= max(0.0, 1.0 - m_red)
                                     tgt_res_mod += float(m_def.properties.get("AllDamageTypeResistance", 0.0))
+                                    vuln += float(m_def.properties.get("BreakDamageTakenRatio", 0.0))
                                 if (
                                     "AttackData_ConstFinalDamage" in tgt_hit_data
                                     and float(tgt_hit_data["AttackData_ConstFinalDamage"]) <= 0.0
@@ -480,8 +592,22 @@ class EffectResolver:
                         def_mult = (atk_lvl + 20.0) / ((tgt_lvl + 20.0) * max(0.0, 1.0 - def_shred - def_ignore) + (atk_lvl + 20.0))
                         res_mult = 1.0 - (base_res - res_pen)
                         vuln_mult = 1.0 + vuln
+                        base_tdr = float(getattr(target, "toughness_dmg_reduction", 0.10))
+                        tough_red_mult = 1.0 if was_already_broken else max(0.0, 1.0 - base_tdr)
 
-                        break_dmg = base_break * elem_mult * tough_mult * (1.0 + be) * def_mult * res_mult * vuln_mult * 0.9 * (1.0 - dr) * vm_base_multi
+                        break_dmg = (
+                            base_break
+                            * elem_mult
+                            * tough_mult
+                            * (1.0 + be)
+                            * (1.0 + max(-0.99, extra_break_boost))
+                            * def_mult
+                            * res_mult
+                            * vuln_mult
+                            * tough_red_mult
+                            * (1.0 - dr)
+                            * vm_base_multi
+                        )
                         break_killed = False
                         if hasattr(target, "current_hp"):
                             was_strictly_alive = float(getattr(target, "current_hp", 0.0)) > 0.0
@@ -539,12 +665,41 @@ class EffectResolver:
                             break_damage=break_dmg,
                             action_delay_pct=0.0 if is_sub_stance else 0.25,
                             entangle_applied=entangle_applied,
+                            is_red_stance=is_red_stance_break,
                         ))
+                        if vm_rt is not None and getattr(effect, "attacker", None) is not None:
+                            vm_rt.modifier_engine.dispatch_event(
+                                "OnTriggerBreak",
+                                owner_id=effect.attacker.name,
+                                param_entity_id=target.name,
+                            )
                         if break_killed:
                             self._handle_enemy_defeated(effect.attacker, target, av, cycle)
+                            break
                         scheduler = getattr(self.simulator, "scheduler", None)
                         if scheduler is not None:
                             scheduler.commit_reserved_wave()
+                        if (
+                            not is_sub_stance
+                            and not is_red_stance_break
+                            and float(getattr(target, "current_hp", 0.0)) > 0.0
+                            and float(getattr(target, "max_red_stance", 0.0) or 0.0) > 0.0
+                            and int(getattr(target, "red_stance_count", 0) or 0) > 0
+                        ):
+                            target.red_stance_active = True
+                            target.current_red_stance = float(target.max_red_stance)
+                            if vm_rt is not None and getattr(effect, "attacker", None) is not None:
+                                vm_rt.modifier_engine.dispatch_event(
+                                    "OnEnterRedStance",
+                                    owner_id=target.name,
+                                    param_entity_id=effect.attacker.name,
+                                )
+                            if overflow > 1e-9:
+                                rem_amount = overflow
+                                continue
+                            if rem_amount > 1e-9:
+                                continue
+                        break
 
         elif isinstance(effect, ApplyDamageEffect):
             scheduler = getattr(self.simulator, "scheduler", None)

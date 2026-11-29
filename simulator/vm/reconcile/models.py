@@ -23,6 +23,86 @@ _AVATAR_SKILL_STANCE_PAIR_CACHE: Optional[Dict[int, Tuple[float, float]]] = None
 _AVATAR_DAMAGE_TYPE_CACHE: Optional[Dict[int, str]] = None
 _AVATAR_SKILL_JSON_PATH_CACHE: Optional[Dict[int, str]] = None
 _CHAR_SKILL_TARGET_INFO_CACHE: Dict[str, Dict[str, Tuple[str, str]]] = {}
+_AVATAR_BOUNCE_INSERT_UIDS_CACHE: Optional[Set[int]] = None
+
+
+def _get_avatar_bounce_insert_uids() -> Set[int]:
+    """从官方 AvatarConfig / ConfigAbility 检测追加攻击含随机单体 Retarget (弹射) 的角色 UID 集合。"""
+    global _AVATAR_BOUNCE_INSERT_UIDS_CACHE
+    if _AVATAR_BOUNCE_INSERT_UIDS_CACHE is not None:
+        return _AVATAR_BOUNCE_INSERT_UIDS_CACHE
+    out: Set[int] = set()
+    try:
+        from simulator.vm.loader import GameDataLoader
+
+        ldr = GameDataLoader()
+        ldr.ensure_ability_index()
+
+        def _has_random_single_retarget(node: Any, seen_tpls: Set[str]) -> bool:
+            if isinstance(node, dict):
+                nt = node.get("$type")
+                if nt == "RPG.GameCore.TargetShuffle":
+                    return True
+                if nt == "RPG.GameCore.IncludeTaskListTemplate":
+                    tpl_name = str(node.get("Name") or "")
+                    if tpl_name and tpl_name not in seen_tpls:
+                        seen_tpls.add(tpl_name)
+                        tpl = ldr.get_global_template(tpl_name)
+                        if tpl and _has_random_single_retarget(tpl, seen_tpls):
+                            return True
+                if nt in ("RPG.GameCore.Retarget", "GLOABNLLLEL") and bool(node.get("ByRandom")):
+                    mn = node.get("MaxNumber")
+                    if isinstance(mn, dict):
+                        if not mn.get("IsDynamic"):
+                            fv = mn.get("FixedValue")
+                            val = float(fv.get("Value", 0.0)) if isinstance(fv, dict) else float(fv or 0.0)
+                            if val == 1.0:
+                                return True
+                    elif mn == 1:
+                        return True
+                for v in node.values():
+                    if _has_random_single_retarget(v, seen_tpls):
+                        return True
+            elif isinstance(node, list):
+                for v in node:
+                    if _has_random_single_retarget(v, seen_tpls):
+                        return True
+            return False
+
+        excel_dir = os.path.join(ROOT_DIR, "data", "TurnBasedGameData", "ExcelOutput")
+        for fname in ("AvatarConfig.json", "AvatarConfigEnhanced.json", "AvatarConfigLD.json"):
+            path = os.path.join(excel_dir, fname)
+            if not os.path.exists(path):
+                continue
+            with open(path, "r", encoding="utf-8") as f:
+                rows = json.load(f)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                aid = int(row.get("AvatarID") or 0)
+                jp = str(row.get("JsonPath") or "")
+                if not aid or not jp or aid in out:
+                    continue
+                cfg = ldr._read_json(jp)
+                if not isinstance(cfg, dict):
+                    continue
+                cand_abs: List[str] = [str(a) for a in (cfg.get("AbilityList") or ()) if a]
+                for item in cfg.get("SkillAbilityList") or ():
+                    if isinstance(item, dict):
+                        cand_abs.extend(str(a) for a in (item.get("AbilityList") or ()) if a)
+                for ab_s in cand_abs:
+                    if "Insert" not in ab_s:
+                        continue
+                    ab = ldr.get_ability(ab_s)
+                    if ab and _has_random_single_retarget(ab, set()):
+                        out.add(aid)
+                        break
+    except Exception:
+        pass
+    _AVATAR_BOUNCE_INSERT_UIDS_CACHE = out
+    return out
 
 
 def _get_servant_skill_effects() -> Dict[int, str]:

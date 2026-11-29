@@ -268,7 +268,7 @@ def resolve_player_and_servant_targets(
             av_eff = avatar_skill_effects.get(rec.skill_id, "")
             if rec.skill_type not in ("Ultra", "ElationDamage"):
                 if av_eff in ("SingleAttack", "") and (
-                    rec.primary_dmg_hits == 1
+                    (rec.primary_dmg_hits >= 1 and (av_eff == "SingleAttack" or rec.primary_dmg_hits == 1))
                     or (
                         (p_atk[1].startswith("UID_") or p_atk[1].startswith("BattleEvent_"))
                         and rec.primary_dmg_hits == 0
@@ -359,7 +359,7 @@ def _has_prebattle_non_stance_damage_maze(ldr: Any, uid: int, *, enhanced: bool 
     cfg = ldr._read_json(av["JsonPath"])
     maze_abs: List[str] = []
     for item in cfg.get("SkillAbilityList") or ():
-        if isinstance(item, Mapping) and item.get("Skill") == "SkillMaze":
+        if isinstance(item, Mapping) and item.get("Skill") in ("SkillMaze", "SkillMazeInLevel"):
             maze_abs.extend(str(a) for a in (item.get("AbilityList") or ()) if a)
     if not maze_abs:
         return False
@@ -371,15 +371,22 @@ def _has_prebattle_non_stance_damage_maze(ldr: Any, uid: int, *, enhanced: bool 
         nonlocal has_wave_pred, has_non_stance_dmg
         if isinstance(node, Mapping):
             nt = node.get("$type")
-            if nt == "RPG.GameCore.ByIsMazeSkillAffectCurrentWave":
+            if nt in ("RPG.GameCore.ByIsMazeSkillAffectCurrentWave", "RPG.GameCore.ByCompareWaveCount"):
                 has_wave_pred = True
             elif nt == "RPG.GameCore.DamageByAttackProperty":
                 ap = node.get("AttackProperty") or {}
                 sv = ap.get("StanceValue") if isinstance(ap, Mapping) else None
-                if sv is None or (
-                    isinstance(sv, Mapping)
-                    and not sv.get("IsDynamic")
-                    and float((sv.get("FixedValue") or {}).get("Value", 0.0) or 0.0) == 0.0
+                if (
+                    isinstance(ap, Mapping)
+                    and str(ap.get("AttackType") or "") == "Maze"
+                    and (
+                        sv is None
+                        or (
+                            isinstance(sv, Mapping)
+                            and not sv.get("IsDynamic")
+                            and float((sv.get("FixedValue") or {}).get("Value", 0.0) or 0.0) == 0.0
+                        )
+                    )
                 ):
                     has_non_stance_dmg = True
             for v in node.values():
@@ -484,6 +491,71 @@ def _infer_maze_insert_stance(
     return base_stance
 
 
+def _infer_team_weakness_implant_stance(
+    ldr: Any,
+    team_uids: Sequence[int],
+    enhanced_avatars: Optional[Set[int]] = None,
+) -> float:
+    """检查队伍被动中是否含 OnAddModifierSuc(STAT_AttachWeakness) -> DamageStance，返回额外削韧值。"""
+    ldr.ensure_ability_index()
+    ldr._ensure_avatar_trees()
+    trees = getattr(ldr, "_avatar_trees", None) or {}
+    total = 0.0
+    for uid in team_uids:
+        uid_i = int(uid)
+        enh = bool(enhanced_avatars and uid_i in enhanced_avatars)
+        av = ldr.get_avatar_config(uid_i, enhanced=enh)
+        ab_names: List[str] = []
+        if isinstance(av, Mapping) and av.get("JsonPath"):
+            cfg = ldr._read_json(av["JsonPath"])
+            if isinstance(cfg, Mapping):
+                for a in cfg.get("AbilityList") or ():
+                    if a and "SkillTree" in str(a) and str(a) not in ab_names:
+                        ab_names.append(str(a))
+                for item in cfg.get("SkillAbilityList") or ():
+                    if isinstance(item, Mapping):
+                        for a in item.get("AbilityList") or ():
+                            if a and "SkillTree" in str(a) and str(a) not in ab_names:
+                                ab_names.append(str(a))
+        for rows in ldr._get_avatar_tree_map(uid_i, enhanced=enh).values():
+            for row in rows:
+                an = str(row.get("AbilityName") or "")
+                if an and an not in ab_names:
+                    ab_names.append(an)
+        for ab_name in ab_names:
+            ab = ldr.get_ability(ab_name)
+            if not isinstance(ab, Mapping):
+                continue
+            has_add_suc = False
+            found_val = 0.0
+
+            def _scan_cbs(node: Any) -> None:
+                nonlocal has_add_suc, found_val
+                if isinstance(node, Mapping):
+                    if node.get("Event") == "OnAddModifierSuc":
+                        has_add_suc = True
+                    if node.get("$type") == "RPG.GameCore.DamageStance" and found_val <= 0.0:
+                        sv = node.get("StanceValue")
+                        if isinstance(sv, Mapping) and not sv.get("IsDynamic"):
+                            fv = sv.get("FixedValue")
+                            val = float(fv.get("Value", 0.0)) if isinstance(fv, Mapping) else float(fv or 0.0)
+                            if val > 0.0:
+                                found_val = val
+                        elif sv is not None:
+                            found_val = 60.0
+                    for v in node.values():
+                        _scan_cbs(v)
+                elif isinstance(node, list):
+                    for v in node:
+                        _scan_cbs(v)
+
+            _scan_cbs(ab)
+            if has_add_suc and found_val > 0.0:
+                total += found_val
+                break
+    return total
+
+
 def infer_entry_technique_stance(
     stage_spec: Optional[Any],
     enemy_uid_map: Mapping[int, str],
@@ -498,7 +570,9 @@ def infer_entry_technique_stance(
     init_enemy_first_dmg: Mapping[int, float] = (),
     enhanced_avatars: Optional[Set[int]] = None,
     pre_skill_stance_obs: Mapping[int, float] = (),
+    pre_skill_stance_step: Mapping[int, float] = (),
     pre_skill_dmg_attacker_uid: Optional[int] = None,
+    pre_skill_dmg_type: str = "",
 ) -> Tuple[Optional[str], float, Optional[int]]:
     """根据开局首轮削韧差值自动反推入战秘技属性、削韧量与入战角色 UID。"""
     entry_element: Optional[str] = None
@@ -523,18 +597,33 @@ def infer_entry_technique_stance(
 
     av_elems = _get_avatar_damage_types()
     if pre_skill_stance_obs and pre_skill_dmg_attacker_uid:
-        elem = av_elems.get(int(pre_skill_dmg_attacker_uid))
-        if elem:
-            from simulator.vm.loader import GameDataLoader
+        from simulator.vm.loader import GameDataLoader
 
-            ldr = GameDataLoader()
+        ldr = GameDataLoader()
+        eff_actor_uid = int(pre_skill_dmg_attacker_uid)
+        if pre_skill_dmg_type in ("Follow-Up", "Additional", "Break") and team_uids:
+            for cand_u in team_uids:
+                if _has_prebattle_non_stance_damage_maze(
+                    ldr,
+                    int(cand_u),
+                    enhanced=bool(enhanced_avatars and int(cand_u) in enhanced_avatars),
+                ):
+                    eff_actor_uid = int(cand_u)
+                    break
+        elem = av_elems.get(eff_actor_uid)
+        if elem:
             n_init = max(1, sum(1 for m in stage_spec.waves[0].monsters if m.monster_id != 8003060))
             maze_st = _infer_maze_insert_stance(
                 ldr,
-                int(pre_skill_dmg_attacker_uid),
+                eff_actor_uid,
                 n_init,
-                enhanced=bool(enhanced_avatars and int(pre_skill_dmg_attacker_uid) in enhanced_avatars),
+                enhanced=bool(enhanced_avatars and eff_actor_uid in enhanced_avatars),
             )
+            extra_pre_st = 0.0
+            if pre_skill_dmg_type == "Follow-Up" and pre_skill_stance_step:
+                extra_pre_st += float(next(iter(pre_skill_stance_step.values())))
+            if eff_actor_uid != int(pre_skill_dmg_attacker_uid) and team_uids:
+                extra_pre_st += _infer_team_weakness_implant_stance(ldr, team_uids, enhanced_avatars)
             for euid, obs_st in pre_skill_stance_obs.items():
                 base_nm = base_enemy_name(euid, enemy_uid_map)
                 for m_spec in w0_by_name.get(base_nm, ()):
@@ -543,16 +632,16 @@ def infer_entry_technique_stance(
                     norm_weak = {"Lightning" if w == "Thunder" else w for w in getattr(m_spec, "weaknesses", ())}
                     if elem not in norm_weak:
                         continue
-                    missing = float(m_spec.toughness) - float(maze_st) - float(obs_st)
+                    missing = float(m_spec.toughness) - float(maze_st) - float(extra_pre_st) - float(obs_st)
                     if missing >= 5.0:
                         entry_toughness = round(missing, 1)
                         entry_element = elem
-                        entry_actor_uid = int(pre_skill_dmg_attacker_uid)
+                        entry_actor_uid = eff_actor_uid
                         break
                 if entry_element is not None:
                     break
         if entry_actor_uid is None:
-            entry_actor_uid = int(pre_skill_dmg_attacker_uid)
+            entry_actor_uid = eff_actor_uid
 
     if entry_element is None and first_skill_info is not None and first_skill_stance_obs:
         sk_id, sk_caster_uid = first_skill_info
