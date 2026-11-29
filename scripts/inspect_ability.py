@@ -319,6 +319,29 @@ def _cmd_monster(loader: GameDataLoader, monster_id: int, *, max_chars: int, ful
     return 0
 
 
+def _cmd_stage(loader: GameDataLoader, stage_id: int, *, max_chars: int, full: bool) -> int:
+    from simulator.vm.stage_data_loader import StageDataLoader
+
+    sdl = StageDataLoader(loader.data_root)
+    spec = sdl.load_stage(int(stage_id))
+    affixes = sdl._load_stage_affix_abilities(int(stage_id))
+    invasion = sdl.resolve_stage_invasion(int(stage_id))
+    print(f"=== Stage {stage_id}: type={spec.stage_type} mode={spec.challenge_mode} waves={len(spec.waves)} ===")
+    for idx, w in enumerate(spec.waves):
+        monsters_str = ", ".join(
+            f"{m.monster_id}(lv={m.level},eg={m.elite_group},hlg={m.hard_level_group},phases={[round(p.max_hp, 2) for p in m.phases]})"
+            for m in getattr(w, "monsters", ())
+        )
+        print(f"  Wave {idx}: ability={getattr(w, 'wave_ability', '')} params={getattr(w, 'wave_ability_params', ())} max_count={getattr(w, 'max_monster_count', None)} monsters=[{monsters_str}]")
+    print(f"=== StageAffixes ({len(affixes)}) ===")
+    for ab, params in affixes:
+        print(f"  {ab} params={params}")
+    if invasion is not None:
+        print("=== StageInvasion ===")
+        print(_dump_json(invasion, max_chars=max_chars, full=full))
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="官方 HSR ConfigAbility / Hash / Excel 配置秒查工具")
     parser.add_argument("query", nargs="?", default=None, help="Ability / Modifier / Template 名称或子串")
@@ -327,6 +350,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--buff", type=int, default=None, help="查询 MazeBuff ID 与绑定 Ability / Modifier")
     parser.add_argument("--battle-event", type=int, default=None, help="查询 BattleEvent ID / SkillID 配置")
     parser.add_argument("--monster", type=int, default=None, help="查询 MonsterID 与 JsonConfig")
+    parser.add_argument("--stage", type=int, default=None, help="查询 StageID 波次、环境词条与 StageInvasion")
     parser.add_argument("--list", action="store_true", help="仅列出匹配符号名和源路径")
     parser.add_argument("--limit", type=int, default=20, help="多条结果最大展示数量（默认 20，0 为不限）")
     parser.add_argument("--max-chars", type=int, default=4000, help="每段 JSON 输出字符上限（默认 4000）")
@@ -344,6 +368,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_battle_event(loader, args.battle_event, max_chars=args.max_chars, full=args.full)
     if args.monster is not None:
         return _cmd_monster(loader, args.monster, max_chars=args.max_chars, full=args.full)
+    if args.stage is not None:
+        return _cmd_stage(loader, args.stage, max_chars=args.max_chars, full=args.full)
     if args.query:
         return _cmd_query(
             loader,

@@ -185,8 +185,15 @@ class DataDrivenEnemyKit(EnemyKit):
             self.ai_executor.set_phase(phase, reset_ai_flag=1)
 
     def intercept_incoming_damage(self, target_id: str, raw_damage: float, *, allow_overflow: bool = True) -> float:
+        """在常规护盾吸收之前，拦截转阶段免疫与 VM SingleBlock 护壁。"""
         if target_id != self.owner_id or raw_damage <= 0.0:
             return raw_damage
+        try:
+            mrs_chk = self.runner.get_enemy_state(self.owner_id)
+            if getattr(mrs_chk.entity, "_vm_phase_change_pending", False):
+                return 0.0
+        except KeyError:
+            pass
         sim = getattr(self.enemy_port, "sim", None)
         rt = getattr(sim, "vm_runtime", None) if sim is not None else None
         if rt is not None:
@@ -225,12 +232,19 @@ class DataDrivenEnemyKit(EnemyKit):
                         rt.modifier_engine.destroy_modifier(mod)
                         return 0.0
                     return overflow
+        return raw_damage
 
+    def intercept_hp_loss(self, target_id: str, raw_damage: float) -> float:
+        """在常规护盾/TeamBlock 吸收之后，执行锁血阈值、转阶段临终锁血与致死前置事件。"""
+        if target_id != self.owner_id or raw_damage <= 0.0:
+            return raw_damage
         try:
             mrs = self.runner.get_enemy_state(self.owner_id)
         except KeyError:
             return raw_damage
 
+        sim = getattr(self.enemy_port, "sim", None)
+        rt = getattr(sim, "vm_runtime", None) if sim is not None else None
         shared_map = getattr(rt, "hp_shared_groups", None) if rt is not None else None
         if shared_map and self.owner_id in shared_map and sim is not None:
             main_ent_sh = sim.get_entity(shared_map[self.owner_id])
@@ -240,13 +254,28 @@ class DataDrivenEnemyKit(EnemyKit):
         if getattr(mrs.entity, "_vm_phase_change_pending", False):
             return 0.0
 
-        cur_hp = float(mrs.entity.current_hp)
-        max_hp = float(mrs.entity.max_hp)
-        if mrs.lock_hp_ratio is not None and mrs.lock_hp_ratio > 0.0:
-            floor_hp = max_hp * float(mrs.lock_hp_ratio)
-            if cur_hp >= floor_hp - 1e-6 and cur_hp - raw_damage < floor_hp:
-                raw_damage = max(0.0, cur_hp - floor_hp)
+        def _clamp_locks(dmg_val: float, *, fire_threshold_event: bool) -> float:
+            cur_hp_val = float(mrs.entity.current_hp)
+            max_hp_val = float(mrs.entity.max_hp)
+            if mrs.lock_hp_ratio is not None and mrs.lock_hp_ratio > 0.0:
+                floor_hp = max_hp_val * float(mrs.lock_hp_ratio)
+                if cur_hp_val >= floor_hp - 1e-6 and cur_hp_val - dmg_val < floor_hp:
+                    dmg_val = max(0.0, cur_hp_val - floor_hp)
+            locks = getattr(mrs.entity, "_locked_hp_thresholds", None)
+            if isinstance(locks, dict) and locks:
+                floor_hp = max(float(v) for v in locks.values())
+                if cur_hp_val >= floor_hp - 1e-6 and cur_hp_val - dmg_val < floor_hp:
+                    dmg_val = max(0.0, cur_hp_val - floor_hp)
+                    if fire_threshold_event and rt is not None:
+                        rt.modifier_engine.dispatch_event(
+                            "OnLockHPThresholdReached",
+                            owner_id=self.owner_id,
+                            param_entity_id=self.owner_id,
+                        )
+            return dmg_val
 
+        raw_damage = _clamp_locks(raw_damage, fire_threshold_event=True)
+        cur_hp = float(mrs.entity.current_hp)
         if mrs.phase < mrs.max_phase and cur_hp - raw_damage <= 0.0:
             setattr(mrs, "_limbo_pending", True)
             setattr(mrs.entity, "_vm_limbo_pending", True)
@@ -259,19 +288,7 @@ class DataDrivenEnemyKit(EnemyKit):
                 change_value=float(raw_damage),
                 param_flags=("IsHPChangeByDamage",),
             )
-
-        locks = getattr(mrs.entity, "_locked_hp_thresholds", None)
-        if isinstance(locks, dict) and locks:
-            floor_hp = max(float(v) for v in locks.values())
-            if cur_hp >= floor_hp - 1e-6 and cur_hp - raw_damage < floor_hp:
-                raw_damage = max(0.0, cur_hp - floor_hp)
-                if rt is not None:
-                    rt.modifier_engine.dispatch_event(
-                        "OnLockHPThresholdReached",
-                        owner_id=self.owner_id,
-                        param_entity_id=self.owner_id,
-                    )
-
+            raw_damage = _clamp_locks(raw_damage, fire_threshold_event=False)
         return raw_damage
 
     def _select_targets(self, sim: TurnSimulator, selector: str) -> List[Entity]:
@@ -1109,7 +1126,11 @@ class DataDrivenEnemyKit(EnemyKit):
     def execute_turn(self, ctx: EnemyActionContext) -> EnemyActionResult:
         session = self.begin_turn_session(ctx)
         if session is None:
-            return EnemyActionResult(reset_distance=STANDARD_ACTION_DISTANCE)
+            sim_ref = getattr(getattr(self, "port", None), "sim", None)
+            pending_val = getattr(sim_ref, "_pending_turn_reset_distance", None) if sim_ref is not None else None
+            return EnemyActionResult(
+                reset_distance=float(pending_val) if pending_val is not None else STANDARD_ACTION_DISTANCE
+            )
         boundary = getattr(session.sim, "_on_turn_sub_action_boundary", None)
         for sub_idx in range(1, 33):
             outcome = self.execute_next_sub_action(session, sub_idx)

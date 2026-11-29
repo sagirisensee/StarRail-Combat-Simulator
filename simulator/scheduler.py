@@ -598,6 +598,11 @@ class ActionScheduler:
                 finally:
                     self.active_intent = prev_intent
 
+                hook = getattr(self.sim, "intervention_hook", None)
+                on_drain_boundary = getattr(hook, "on_drain_boundary", None) if hook is not None else None
+                if callable(on_drain_boundary):
+                    on_drain_boundary()
+
                 # 当前派生动作完整结算完毕后，将其诱发的新一波暂存动作立即排序入队，
                 # 以便下一轮循环从最高优先级队列重新检查（实现跨级抢占与队列内 FIFO）
                 self.commit_staging_wave()

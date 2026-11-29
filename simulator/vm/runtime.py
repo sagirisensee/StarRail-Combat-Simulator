@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..actions import AbilityDefinition, ActionContext, ActionKind, ResourceCost, TargetMode
@@ -90,6 +91,7 @@ class VMRuntime:
         self.auto_use_entity_ultra_skills: Dict[str, Any] = {}
         self.global_action_delay: float = 0.0
         self._skill_targets_by_action_id: Dict[int, Tuple[str, ...]] = {}
+        self._skill_names_by_action_id: Dict[int, str] = {}
         if getattr(sim, "vm_runtime", None) is None:
             sim.vm_runtime = self
 
@@ -316,6 +318,16 @@ class VMRuntime:
                     return bound
                 if hash_val in local_ctx.modifier_instance.dynamic_values:
                     return local_ctx.modifier_instance.dynamic_values[hash_val]
+        if hash_val == -1411713971 and local_ctx is not None:
+            return float(getattr(local_ctx, "change_value", 0.0) or 0.0)
+        if hash_val in (-1309888788, -1000084691):
+            owner_id = (local_ctx.modifier_owner_id if local_ctx is not None else "") or caster_id
+            owner_ent = self.sim.get_entity(owner_id) if owner_id else None
+            if owner_ent is not None:
+                if hash_val == -1309888788:
+                    return float(self.sim.port.max_hp(owner_id))
+                return float(getattr(owner_ent, "current_hp", 0.0) or 0.0)
+            return 0.0
         if ability_name and hash_val in _BUILTIN_SKILL_STANCE_HASH_INDEX:
             st_idx = _BUILTIN_SKILL_STANCE_HASH_INDEX[hash_val]
             spec = self.entity_specs.get(caster_id)
@@ -391,10 +403,12 @@ class VMRuntime:
 
     def modify_elation_points(self, value: float, *, mode: str = "add", source: str = "") -> None:
         old_val = float(self.elation_points)
+        raw_val = float(value)
+        trunc_val = float(math.floor(raw_val + 1e-9)) if raw_val >= 0.0 else float(math.ceil(raw_val - 1e-9))
         if mode == "set":
-            new_val = max(0.0, float(value))
+            new_val = max(0.0, trunc_val)
         else:
-            new_val = max(0.0, old_val + float(value))
+            new_val = max(0.0, old_val + trunc_val)
         actual_delta = new_val - old_val
         self.elation_points = new_val
         diag_cb = getattr(self.sim, "timeline_diag_cb", None)
@@ -523,6 +537,13 @@ class VMRuntime:
         if self._battle_entered:
             return
         self._battle_entered = True
+        # 0. 先执行编队准备能力（如 LineupPrepareAbilityList 中的 SkillAha 等级加成），再进行属性/进场回调
+        for eid, spec in list(self.entity_specs.items()):
+            if spec.is_servant:
+                continue
+            for prep_ab in spec.config.get("LineupPrepareAbilityList") or ():
+                if prep_ab:
+                    self.trigger_ability(caster_id=eid, ability_name=str(prep_ab), target_ids=(eid,))
         # 1. 进场前先刷新一次常驻属性区间监听（如风堇行迹 PointB3 速度转治疗加成），确保秘技/进场技能生效时享受足额面板
         for e in list(self.sim.entities):
             self.modifier_engine.check_property_changes(e.name)
@@ -767,40 +788,59 @@ class VMRuntime:
         if act_id > 0 and self.lifecycle.consume_action_end_handled(act_id):
             return
         sk_type = self._normalize_skill_type(evt)
-        sk_tgts = self._skill_targets_by_action_id.pop(int(getattr(evt, "action_id", 0) or 0), ())
+        sk_tgts = self._skill_targets_by_action_id.pop(act_id, ())
+        sk_name = self._skill_names_by_action_id.pop(act_id, "")
         if not sk_tgts:
             sk_tgts = tuple(getattr(evt, "target_ids", ()) or ())
         in_hold = bool(getattr(getattr(self.sim, "scheduler", None), "continuous_action_hold", False))
-        if evt.actor_name in self.entity_specs:
+        prev_sk_name = getattr(self, "_current_skill_name", "")
+        if sk_name:
+            self._current_skill_name = sk_name
+        try:
+            if evt.actor_name in self.entity_specs:
+                self.modifier_engine.dispatch_event(
+                    "OnAfterSkillUse",
+                    owner_id=evt.actor_name,
+                    current_skill_type=sk_type,
+                    skill_target_ids=sk_tgts,
+                    param_skill_targets=sk_tgts,
+                )
+                if not in_hold:
+                    self.modifier_engine.dispatch_event("OnActionEnd", owner_id=evt.actor_name)
             self.modifier_engine.dispatch_event(
-                "OnAfterSkillUse",
-                owner_id=evt.actor_name,
+                "OnListenAfterSkillUse",
+                param_entity_id=evt.actor_name,
                 current_skill_type=sk_type,
                 skill_target_ids=sk_tgts,
                 param_skill_targets=sk_tgts,
             )
             if not in_hold:
-                self.modifier_engine.dispatch_event("OnActionEnd", owner_id=evt.actor_name)
-        self.modifier_engine.dispatch_event(
-            "OnListenAfterSkillUse",
-            param_entity_id=evt.actor_name,
-            current_skill_type=sk_type,
-            skill_target_ids=sk_tgts,
-            param_skill_targets=sk_tgts,
-        )
-        if not in_hold:
-            self.modifier_engine.dispatch_event("OnListenActionEnd", param_entity_id=evt.actor_name)
-            self.modifier_engine.dispatch_event(
-                "CheckParamFlagCallBack",
-                param_entity_id=evt.actor_name,
-                param_flags=("CallBack_SettleSkillOrInsertAbility",),
-            )
-            if evt.actor_name in self.entity_specs:
-                self.modifier_engine.dispatch_event("OnAfterAction", owner_id=evt.actor_name)
-            self.modifier_engine.dispatch_event("OnListenAfterAction", param_entity_id=evt.actor_name)
+                self.modifier_engine.dispatch_event("OnListenActionEnd", param_entity_id=evt.actor_name)
+                self.modifier_engine.dispatch_event(
+                    "CheckParamFlagCallBack",
+                    param_entity_id=evt.actor_name,
+                    param_flags=("CallBack_SettleSkillOrInsertAbility",),
+                )
+                if evt.actor_name in self.entity_specs:
+                    self.modifier_engine.dispatch_event("OnAfterAction", owner_id=evt.actor_name)
+                self.modifier_engine.dispatch_event("OnListenAfterAction", param_entity_id=evt.actor_name)
+        finally:
+            if sk_name:
+                self._current_skill_name = prev_sk_name
 
     def on_hp_lost(self, evt: HPLostEvent) -> None:
-        self.modifier_engine.dispatch_event("OnHPChange", owner_id=evt.entity_name, change_value=-evt.amount)
+        is_atk = getattr(evt, "cause", "") == "attack_damage"
+        atk_id = getattr(self, "_active_damage_attacker_id", None) if is_atk else None
+        atk_type = str(getattr(self, "_active_damage_attack_type", "") or "") if is_atk else ""
+        pflags = ("IsHPChangeByDamage",) if is_atk else ()
+        self.modifier_engine.dispatch_event(
+            "OnHPChange",
+            owner_id=evt.entity_name,
+            param_entity_id=atk_id,
+            change_value=-evt.amount,
+            current_attack_type=atk_type,
+            param_flags=pflags,
+        )
         self.modifier_engine.dispatch_event("OnListenHPChange", param_entity_id=evt.entity_name, change_value=-evt.amount)
 
     def on_heal_applied(self, evt: HealAppliedEvent) -> None:
@@ -985,6 +1025,43 @@ class VMRuntime:
             finally:
                 setattr(ent, "_in_auto_ultra", False)
 
+    def find_common_skill(self, actor_id: str, skill_id: int) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """按实体名与 SkillID 查找已注册的 ConfigCommonSkillPool 技能。"""
+        target_sid = int(skill_id or 0)
+        if not actor_id or target_sid <= 0:
+            return None
+        for (tid, sk_name), info in self.common_skills.items():
+            if tid == actor_id and int(info.get("skill_id") or 0) == target_sid:
+                return sk_name, info
+        return None
+
+    def can_cast_common_skill(self, actor_id: str, skill_id: int) -> bool:
+        """检查绑定共通技能当前是否存活且满足全部 UsableConditions。"""
+        ent = self.sim.get_entity(actor_id)
+        if ent is None or (
+            float(getattr(ent, "current_hp", 0.0)) <= 0.0
+            and not getattr(ent, "is_infinite_hp", False)
+        ):
+            return False
+        found = self.find_common_skill(actor_id, skill_id)
+        if found is None:
+            return False
+        sk_name, info = found
+        return self.executor._is_common_skill_usable(actor_id, sk_name, info)
+
+    def cast_common_skill(self, actor_id: str, skill_id: int) -> bool:
+        """手动/回放施放已注册的绑定共通技能，并在安全边界排空派生调度。"""
+        found = self.find_common_skill(actor_id, skill_id)
+        if found is None:
+            return False
+        sk_name, info = found
+        if not self.executor._execute_common_skill(actor_id, sk_name, info, require_auto_bound=False):
+            return False
+        sched = getattr(self.sim, "scheduler", None)
+        if sched is not None and sched.can_auto_drain():
+            sched.drain()
+        return True
+
 
 def ensure_vm_runtime(sim: Any, *, loader: Optional[GameDataLoader] = None, strict: bool = True) -> VMRuntime:
     rt = getattr(sim, "vm_runtime", None)
@@ -1082,6 +1159,14 @@ class ConfigAbilityKitAdapter(KitHandler):
                         if ab_name and ab_name not in seen_init:
                             seen_init.add(ab_name)
                             rt.trigger_ability(caster_id=self.owner_id, ability_name=ab_name, target_ids=(self.owner_id,))
+            for sk_cfg in self.spec.config.get("SkillList", ()):
+                if not isinstance(sk_cfg, Mapping):
+                    continue
+                if sk_cfg.get("SkillType") == "Passive" or sk_cfg.get("UseType") == "Passive":
+                    ab_name = str(sk_cfg.get("EntryAbility") or "")
+                    if ab_name and ab_name not in seen_init:
+                        seen_init.add(ab_name)
+                        rt.trigger_ability(caster_id=self.owner_id, ability_name=ab_name, target_ids=(self.owner_id,))
             for ab_name in getattr(self.spec, "extra_passive_abilities", ()):
                 if ab_name and ab_name not in seen_init:
                     seen_init.add(ab_name)

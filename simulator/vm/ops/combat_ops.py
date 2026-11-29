@@ -53,6 +53,7 @@ class _DamageSpec:
     is_indirect: bool = False
     prop_source_id: str = ""
     equal_split: bool = False
+    is_nonlethal: bool = False
 
 
 @dataclass
@@ -489,7 +490,7 @@ class CombatOpsMixin:
                 prop_source_id = prop_targets[0]
 
         dt_obj = atk_prop.get("DamageType", {})
-        if isinstance(dt_obj, Mapping) and dt_obj.get("SourceType") == "ReadTargetType":
+        if isinstance(dt_obj, Mapping) and dt_obj.get("SourceType") in ("ReadTargetType", "ReadTargetTypeNew"):
             rt_list = self._resolve_targets(dt_obj.get("ReadTargetType"), ctx)
             src_ent = sim.get_entity(rt_list[0]) if rt_list else sim.get_entity(eff_attacker_id)
             element = getattr(src_ent, "element", "Physical") or "Physical"
@@ -534,7 +535,12 @@ class CombatOpsMixin:
         )
         is_additional_pursued = (
             atk_type == "Pursued"
-            and (getattr(rt, "_in_after_attack", False) or is_self_break_pursued)
+            and (
+                getattr(rt, "_in_after_attack", False)
+                or is_self_break_pursued
+                or getattr(rt, "_in_maze_buff_on_add", False)
+                or (eff_attacker_id != ctx.caster_id)
+            )
         )
         dtype_map = {
             "Normal": DamageType.BASIC,
@@ -588,6 +594,7 @@ class CombatOpsMixin:
             is_indirect=bool(atk_prop.get("IsIndirect", False)),
             prop_source_id=prop_source_id,
             equal_split=bool(task.get("EqualSplitInTargets", False)),
+            is_nonlethal=bool(atk_prop.get("IsNonlethal", False)),
         )
 
     def _prepare_attack_hooks(self, spec: _DamageSpec, ctx: ExecutionContext) -> _PreparedAttackData:
@@ -784,7 +791,11 @@ class CombatOpsMixin:
             and caster_ent_bd is not None
             and bool(getattr(caster_ent_bd, "is_enemy", False))
             and bool(real_targets)
-            and all(tid == spec.eff_attacker_id for tid in real_targets)
+            and all(
+                (t_ent := sim.get_entity(tid)) is not None
+                and bool(getattr(t_ent, "is_enemy", False))
+                for tid in real_targets
+            )
         )
         is_enemy_to_player_base_dmg = (
             spec.final_formula == "ByBaseDamage"
@@ -908,22 +919,30 @@ class CombatOpsMixin:
             )
             hp_change_param = "__LEVEL__" if is_level_base_dmg else spec.eff_attacker_id
             hp_change_atk_type = "TrueDamage" if is_level_base_dmg else (spec.atk_type or "TrueDamage")
+            src_max_hp = (
+                float(sim.port.max_hp(spec.prop_source_id or spec.eff_attacker_id))
+                if (not is_level_base_dmg and caster_ent_bd is not None)
+                else None
+            )
             for tid in real_targets:
                 tgt_ent = sim.get_entity(tid)
                 if tgt_ent is None or tgt_ent.current_hp <= 0.0:
                     continue
-                max_hp = float(sim.port.max_hp(tid))
+                tgt_max_hp = float(sim.port.max_hp(tid))
                 if spec.formula_type == "ByMaxHP":
-                    raw_dmg = max_hp * float(prep.eff_pct) + float(prep.eff_flat)
+                    base_hp = src_max_hp if src_max_hp is not None else tgt_max_hp
+                    raw_dmg = base_hp * float(prep.eff_pct) + float(prep.eff_flat)
                 else:
                     raw_dmg = float(prep.eff_flat)
+                if spec.is_nonlethal:
+                    raw_dmg = min(max(0.0, raw_dmg), max(0.0, float(tgt_ent.current_hp) - 1.0))
                 mrs_direct = None
                 if getattr(tgt_ent, "is_enemy", False):
                     raw_dmg, mrs_direct = self._clamp_enemy_direct_hp_loss(
                         tid,
                         tgt_ent,
                         raw_dmg,
-                        max_hp=max_hp,
+                        max_hp=tgt_max_hp,
                         caster_id=hp_change_param,
                         param_flags=("IsHPChangeByDamage",),
                     )
@@ -1191,7 +1210,9 @@ class CombatOpsMixin:
                     if abs(brk_eff) > 1e-12:
                         hit_eff_stance *= max(0.0, 1.0 + brk_eff)
                 prev_active_atk = getattr(rt, "_active_damage_attacker_id", None)
+                prev_active_dmg_type = getattr(rt, "_active_damage_attack_type", "")
                 rt._active_damage_attacker_id = spec.eff_attacker_id
+                rt._active_damage_attack_type = spec.atk_type
                 try:
                     elation_level_base = 0.0
                     elation_point_num = 0.0
@@ -1262,6 +1283,7 @@ class CombatOpsMixin:
                     sim.resolver.resolve_all()
                 finally:
                     rt._active_damage_attacker_id = prev_active_atk
+                    rt._active_damage_attack_type = prev_active_dmg_type
                     if tgt_ent is not None:
                         if applied_def_red:
                             tgt_ent.damage_reduction = prev_dmg_red
@@ -1456,6 +1478,8 @@ class CombatOpsMixin:
                 kit = getattr(ent, "kit", None)
                 if consume_shield and kit is not None and hasattr(kit, "intercept_incoming_damage"):
                     raw_loss = kit.intercept_incoming_damage(tid, raw_loss, allow_overflow=False)
+                if consume_shield and raw_loss > 0.0 and kit is not None and hasattr(kit, "intercept_hp_loss"):
+                    raw_loss = kit.intercept_hp_loss(tid, raw_loss)
                 elif not consume_shield:
                     raw_loss, _ = self._clamp_enemy_direct_hp_loss(
                         tid,

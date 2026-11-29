@@ -93,7 +93,13 @@ class DynamicOpsMixin:
 
     def _op_set_dynamic_value_by_change_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
-        val = float(getattr(ctx, "change_value", 0.0) or 0.0)
+        val_type = str(task.get("ValueType") or "")
+        if val_type == "ClampedAdd":
+            val = float(getattr(ctx, "change_clamped_add", 0.0) or 0.0)
+        elif val_type == "RawDelta":
+            val = float(getattr(ctx, "change_raw_delta", getattr(ctx, "change_value", 0.0)) or 0.0)
+        else:
+            val = float(getattr(ctx, "change_value", 0.0) or 0.0)
         self._write_dyn(task, ctx, key_h, val)
 
     def _op_set_dynamic_value_by_add_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
@@ -154,10 +160,13 @@ class DynamicOpsMixin:
                 val = rt.get_dynamic_value(from_t[0], fk, ability_name=ctx.ability_name, local_ctx=ctx)
             mod_target = None
             if ctx.modifier_instance is not None:
-                scope = task.get("ContextScope", "")
+                scope = task.get("TargetContextScope") or task.get("ContextScope", "")
                 if scope in ("Modifier", "ContextModifier"):
                     mod_target = ctx.modifier_instance
-                elif "ToTargetType" not in task and scope not in ("ContextCaster", "SummonerEntity", "TargetEntity"):
+                elif (
+                    ("ToTargetType" not in task or to_t[0] == ctx.modifier_instance.owner_id)
+                    and scope not in ("ContextCaster", "SummonerEntity", "TargetEntity")
+                ):
                     mod_floats = ctx.modifier_instance.config.get("DynamicValues", {}).get("Floats", {})
                     if str(tk) in mod_floats or tk in ctx.modifier_instance.dynamic_values:
                         mod_target = ctx.modifier_instance
@@ -603,3 +612,38 @@ class DynamicOpsMixin:
         key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
         cnt = float(len(getattr(self.rt, "elation_time_units", ())))
         self._write_dyn(task, ctx, key_h, cnt)
+
+    def _op_read_plurality_hp_max_layer(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        """读取目标多条生命上限层数（无 PluralityHP 机制时默认 1.0）。"""
+        targets = self._resolve_targets(task.get("OLPAJJAEEHH"), ctx)
+        ent = self.rt.sim.get_entity(targets[0]) if targets else None
+        val = float(getattr(ent, "plurality_hp_max_layer", 1) or 1)
+        key_h = dotnet_hash(_str_val(task.get("FHLJGDGMMHK")))
+        if task.get("AMEKHLANFKP") == "ContextTaskTemplate":
+            store = ctx.template_dynamics if ctx.template_dynamics is not None else ctx.local_dynamics
+            store[key_h] = val
+            return
+        write_spec: Dict[str, Any] = {"ContextScope": task.get("AMEKHLANFKP", "")}
+        if "OLPAJJAEEHH" in task:
+            write_spec["TargetType"] = task.get("OLPAJJAEEHH")
+        self._write_dyn(write_spec, ctx, key_h, val)
+
+    def _op_read_lineup_avatar_property(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        """按 AvatarID 读取编队内我方角色属性并写入动态变量。"""
+        aid = int(round(self._eval_num(task.get("ACCJKGEKHKP"), ctx, 0.0)))
+        prop = str(task.get("FODBMMCKAEN") or "")
+        key_h = dotnet_hash(_str_val(task.get("FHLJGDGMMHK")))
+        val = 0.0
+        for ent in self.rt.sim.entities:
+            if (
+                not getattr(ent, "is_enemy", False)
+                and not getattr(ent, "is_memosprite", False)
+                and not getattr(ent, "is_countdown", False)
+                and int(getattr(ent, "avatar_id", 0) or 0) == aid
+            ):
+                if prop == "BaseSpeed":
+                    val = float(getattr(ent, "base_white_speed", 0.0) or getattr(ent, "base_speed", 0.0))
+                else:
+                    val = float(self.rt.modifier_engine.get_entity_property(ent.name, prop))
+                break
+        self._write_dyn(task, ctx, key_h, val)

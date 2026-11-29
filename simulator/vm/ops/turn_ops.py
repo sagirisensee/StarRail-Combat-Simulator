@@ -281,7 +281,7 @@ class TurnOpsMixin:
                             else (
                                 5 if prio == "MonsterSummon"
                                 else (
-                                    6 if prio in ("MonsterChangePhase", "MonsterChangeState")
+                                    6 if prio in ("MonsterChangePhase", "MonsterChangeState", "MonsterBuffSelf")
                                     else (7 if prio == "MonsterBattleCry" else 10)
                                 )
                             )
@@ -301,6 +301,7 @@ class TurnOpsMixin:
                             "MonsterBattleCry",
                             "MonsterChangeState",
                             "MonsterChangePhase",
+                            "MonsterBuffSelf",
                             "MonsterForceKill",
                             "MonsterBuffOthers_Elation",
                         )
@@ -334,7 +335,7 @@ class TurnOpsMixin:
                 insert_strs = self._resolve_dynamic_strings(task.get("DynamicStrings"), ctx)
                 active_pred = task.get("ActivePredicate")
                 pred_ctx = ctx.clone(param_entity_id=tid)
-                imm_prio = 1 if prio in ("StartElationTime", "RestartElationTime") else 2
+                imm_prio = 1 if prio in ("StartElationTime", "RestartElationTime") else 10
 
                 def _run_insert_skill_index(
                     a_id: str = tid,
@@ -385,7 +386,7 @@ class TurnOpsMixin:
                     action_kind=ActionKind.TALENT,
                     skill_id=0,
                     publish_execute_event=False,
-                    preempt_follow_up=True,
+                    preempt_follow_up=(prio in ("StartElationTime", "RestartElationTime")),
                     immediate_priority=imm_prio,
                     allow_limbo=allow_limbo,
                 )
@@ -561,6 +562,7 @@ class TurnOpsMixin:
                             if nxt_dec is None or nxt_dec[0] is None:
                                 sim.scheduler.continuous_action_hold = False
                                 break
+                            sim.scheduler.continuous_action_hold = False
                             sim._execute_action(
                                 a_ent,
                                 action_override=nxt_dec[0],
@@ -574,11 +576,16 @@ class TurnOpsMixin:
                     me.dispatch_event("OnListenInsertActionFinish", param_entity_id=a_id, param_strings=_tags)
 
                 raw_action_prio = str(task.get("InsertActionPriority") or "")
+                ins_cat = (
+                    ActionScheduleCategory.IMMEDIATE_EXTRA_TURN
+                    if raw_action_prio == "Character_ChainSkill"
+                    else ActionScheduleCategory.RESERVED_EXTRA_TURN
+                )
                 sim.scheduler.enqueue(
                     tid,
                     _run_avatar_tag_insert_action,
                     name=ins_name,
-                    category=ActionScheduleCategory.IMMEDIATE_EXTRA_TURN,
+                    category=ins_cat,
                     action_kind=ActionKind.BASIC,
                     skill_id=ins_skill_id,
                     immediate_priority=(9 if raw_action_prio == "Character_ChainSkill" else 10),
@@ -612,6 +619,107 @@ class TurnOpsMixin:
             if not has_pending:
                 lc.finish_merged_attack_scope(keep_atk_seq_until_settle=True)
 
+    def _is_common_skill_usable(self, tid: str, sk_name: str, info: Mapping[str, Any]) -> bool:
+        """检查 ConfigCommonSkillPool 技能的 UsableConditions 是否全部满足。"""
+        conds = info.get("usable_conditions") or ()
+        if not conds:
+            return True
+        u_ctx = ExecutionContext(
+            runtime=self.rt,
+            caster_id=tid,
+            ability_name=str(info.get("entry_ability") or ""),
+            modifier_owner_id=tid,
+        )
+        for c in conds:
+            pred = c.get("UsableCondition") if isinstance(c, Mapping) else c
+            if pred and not self.eval_predicate(pred, u_ctx):
+                return False
+        return True
+
+    def _execute_common_skill(
+        self,
+        tid: str,
+        sk_name: str,
+        info: Mapping[str, Any],
+        *,
+        require_auto_bound: bool = False,
+    ) -> bool:
+        """执行已注册的 ConfigCommonSkillPool 技能（用于自动触发与手动/回放施放）。"""
+        rt = self.rt
+        sim = rt.sim
+        a_ent = sim.get_entity(tid)
+        if a_ent is None or (
+            float(getattr(a_ent, "current_hp", 0.0)) <= 0.0
+            and not getattr(a_ent, "is_infinite_hp", False)
+        ):
+            return False
+        if require_auto_bound and sk_name not in rt.auto_use_bound_ultra_skills.get(tid, ()):
+            return False
+        entry_ab = str(info.get("entry_ability") or "")
+        if not entry_ab:
+            return False
+        if not self._is_common_skill_usable(tid, sk_name, info):
+            return False
+        sk_id = int(info.get("skill_id") or 0)
+        t_info = info.get("target_info") or {}
+        t_type = str(t_info.get("TargetType") or "AllTeamMember")
+        if t_type == "AllTeamMember":
+            eff_tgts = tuple(
+                e.name for e in sim.entities
+                if not getattr(e, "is_enemy", False)
+                and not getattr(e, "is_countdown", False)
+                and not getattr(e, "is_battle_event", False)
+                and not getattr(e, "is_unselectable", False)
+                and float(getattr(e, "current_hp", 0.0)) > 0.0
+            )
+        elif t_type == "AllEnemy":
+            eff_tgts = tuple(
+                e.name for e in sim.entities
+                if getattr(e, "is_enemy", False)
+                and not getattr(e, "is_countdown", False)
+                and not getattr(e, "is_unselectable", False)
+                and float(getattr(e, "current_hp", 0.0)) > 0.0
+            )
+        else:
+            eff_tgts = (tid,)
+        sim._action_seq += 1
+        sim._av_batch_seq += 1
+        desc_prefix = "自动施放绑定超必杀" if require_auto_bound else "施放绑定超必杀"
+        emit_sim_event(
+            sim,
+            ActionExecuteEvent(
+                av=round(sim.current_av, 2),
+                cycle=sim.current_cycle,
+                actor_id=tid,
+                actor_name=tid,
+                action_type=sk_name,
+                description=f"{desc_prefix}【{sk_name}】",
+                action_kind=ActionKind.TALENT,
+                skill_config_id=sk_id,
+                action_id=sim._action_seq,
+            ),
+        )
+        rt.lifecycle.run_ability_frame(
+            AbilityFrameSpec(
+                caster_id=tid,
+                ability_name=entry_ab,
+                target_ids=eff_tgts,
+                skill_target_ids=eff_tgts,
+                skill_type="Unknown",
+                attack_type="Unknown",
+                skill_name=sk_name,
+                sp_base=0.0,
+                energy_cause="",
+                emit_before_skill=True,
+                emit_listen_before_skill=True,
+                pass_skill_targets_to_before_hooks=True,
+                emit_after_skill=True,
+                emit_action_end_hooks=True,
+                emit_settle_callback=True,
+            )
+        )
+        return True
+
     def _execute_auto_use_ultra_skill(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         """执行 RPG.GameCore.AutoUseUltraSkill：支持绑定共通终结技或无绑定名实体的自动终结技触发。"""
         rt = self.rt
@@ -619,19 +727,22 @@ class TurnOpsMixin:
         bind_names = [str(n) for n in (task.get("BindUltraSkillNames") or ()) if n]
         tgt_spec = task.get("Target") or task.get("TargetType")
         enable = bool(task.get("Enable", True))
+
+        def _is_player_avatar(tid: str) -> bool:
+            ent = sim.get_entity(tid)
+            return (
+                ent is not None
+                and not getattr(ent, "is_enemy", False)
+                and not getattr(ent, "is_battle_event", False)
+                and not getattr(ent, "is_countdown", False)
+                and not getattr(ent, "is_dummy", False)
+                and not getattr(ent, "is_memosprite", False)
+            )
+
         if not bind_names:
             owner_id = ctx.modifier_owner_id or ctx.caster_id
             if owner_id and owner_id != "__LEVEL__":
-                owner_ent = sim.get_entity(owner_id)
-                is_player_avatar = (
-                    owner_ent is not None
-                    and not getattr(owner_ent, "is_enemy", False)
-                    and not getattr(owner_ent, "is_battle_event", False)
-                    and not getattr(owner_ent, "is_countdown", False)
-                    and not getattr(owner_ent, "is_dummy", False)
-                    and not getattr(owner_ent, "is_memosprite", False)
-                )
-                if is_player_avatar:
+                if _is_player_avatar(owner_id):
                     return
                 if enable:
                     rt.auto_use_entity_ultra_skills[owner_id] = tgt_spec
@@ -639,22 +750,6 @@ class TurnOpsMixin:
                     rt.auto_use_entity_ultra_skills.pop(owner_id, None)
             return
         targets = self._resolve_targets(tgt_spec, ctx) if tgt_spec is not None else [ctx.modifier_owner_id or ctx.caster_id]
-
-        def _is_bound_skill_usable(tid: str, sk_name: str, info: Mapping[str, Any]) -> bool:
-            conds = info.get("usable_conditions") or ()
-            if not conds:
-                return True
-            u_ctx = ExecutionContext(
-                runtime=rt,
-                caster_id=tid,
-                ability_name=str(info.get("entry_ability") or ""),
-                modifier_owner_id=tid,
-            )
-            for c in conds:
-                pred = c.get("UsableCondition") if isinstance(c, Mapping) else c
-                if pred and not self.eval_predicate(pred, u_ctx):
-                    return False
-            return True
 
         def _schedule_bound_skill(tid: str, sk_name: str) -> None:
             info = rt.common_skills.get((tid, sk_name))
@@ -666,73 +761,18 @@ class TurnOpsMixin:
             sk_id = int(info.get("skill_id") or 0)
 
             def _run_bound_ultra() -> None:
+                cur_info = rt.common_skills.get((tid, sk_name))
+                if not cur_info:
+                    return
+                if not self._execute_common_skill(tid, sk_name, cur_info, require_auto_bound=True):
+                    return
                 a_ent = sim.get_entity(tid)
-                if a_ent is None or (float(getattr(a_ent, "current_hp", 0.0)) <= 0.0 and not getattr(a_ent, "is_infinite_hp", False)):
-                    return
-                if sk_name not in rt.auto_use_bound_ultra_skills.get(tid, ()):
-                    return
-                if not _is_bound_skill_usable(tid, sk_name, info):
-                    return
-                t_info = info.get("target_info") or {}
-                t_type = str(t_info.get("TargetType") or "AllTeamMember")
-                if t_type == "AllTeamMember":
-                    eff_tgts = tuple(
-                        e.name for e in sim.entities
-                        if not getattr(e, "is_enemy", False)
-                        and not getattr(e, "is_countdown", False)
-                        and not getattr(e, "is_battle_event", False)
-                        and not getattr(e, "is_unselectable", False)
-                        and float(getattr(e, "current_hp", 0.0)) > 0.0
-                    )
-                elif t_type == "AllEnemy":
-                    eff_tgts = tuple(
-                        e.name for e in sim.entities
-                        if getattr(e, "is_enemy", False)
-                        and not getattr(e, "is_countdown", False)
-                        and not getattr(e, "is_unselectable", False)
-                        and float(getattr(e, "current_hp", 0.0)) > 0.0
-                    )
-                else:
-                    eff_tgts = (tid,)
-                sim._action_seq += 1
-                sim._av_batch_seq += 1
-                emit_sim_event(
-                    sim,
-                    ActionExecuteEvent(
-                        av=round(sim.current_av, 2),
-                        cycle=sim.current_cycle,
-                        actor_id=tid,
-                        actor_name=tid,
-                        action_type=sk_name,
-                        description=f"自动施放绑定超必杀【{sk_name}】",
-                        action_kind=ActionKind.TALENT,
-                        skill_config_id=sk_id,
-                        action_id=sim._action_seq,
-                    ),
-                )
-                rt.lifecycle.run_ability_frame(
-                    AbilityFrameSpec(
-                        caster_id=tid,
-                        ability_name=entry_ab,
-                        target_ids=eff_tgts,
-                        skill_target_ids=eff_tgts,
-                        skill_type="Unknown",
-                        attack_type="Unknown",
-                        skill_name=sk_name,
-                        sp_base=0.0,
-                        energy_cause="",
-                        emit_before_skill=True,
-                        emit_listen_before_skill=True,
-                        pass_skill_targets_to_before_hooks=True,
-                        emit_after_skill=True,
-                        emit_action_end_hooks=True,
-                        emit_settle_callback=True,
-                    )
-                )
                 if (
-                    sk_name in rt.auto_use_bound_ultra_skills.get(tid, ())
+                    a_ent is not None
+                    and ((not _is_player_avatar(tid)) or bool(getattr(sim, "auto_ult", True)))
+                    and sk_name in rt.auto_use_bound_ultra_skills.get(tid, ())
                     and float(getattr(a_ent, "current_hp", 0.0)) > 0.0
-                    and _is_bound_skill_usable(tid, sk_name, info)
+                    and self._is_common_skill_usable(tid, sk_name, cur_info)
                 ):
                     _schedule_bound_skill(tid, sk_name)
 
@@ -759,10 +799,11 @@ class TurnOpsMixin:
                         rt.auto_use_bound_ultra_skills.pop(tid, None)
             else:
                 cur_set = rt.auto_use_bound_ultra_skills.setdefault(tid, set())
+                allow_auto = (not _is_player_avatar(tid)) or bool(getattr(sim, "auto_ult", True))
                 for n in bind_names:
                     was_new = n not in cur_set
                     cur_set.add(n)
-                    if was_new:
+                    if was_new and allow_auto:
                         _schedule_bound_skill(tid, n)
 
     def _execute_start_elation_time(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
@@ -818,7 +859,7 @@ class TurnOpsMixin:
             if not entry_ab:
                 continue
             sk_id, sp_base = self._resolve_insert_skill_meta(tid, entry_ab)
-            prio_val = rt.loader.get_elation_skill_priority(sk_id) if sk_id > 0 else 500
+            prio_val = rt.loader.get_elation_skill_priority(sk_id) if sk_id > 0 else 9999
             t_info = (chosen_sk.get("TargetInfo") or {}).get("TargetType", "")
             candidates.append(
                 {
@@ -1243,6 +1284,7 @@ class TurnOpsMixin:
         on_create = task.get("OnBattleEventCreate")
         if isinstance(on_create, list) and on_create:
             self.execute_tasks(on_create, ctx.clone(param_entity_id=be_name))
+        rt.modifier_engine.dispatch_event("OnListenBattleEventCreate", param_entity_id=be_name)
 
     def _create_dummy_character_battle_event(
         self,
@@ -1345,6 +1387,7 @@ class TurnOpsMixin:
         eff_level = 0 if prop_from == ["__LEVEL__"] else stage_level
 
         be_ent = sim.get_entity(be_name)
+        init_ov_spd = eff_spd if ("BaseSpeed" in overrides) else 0.0
         if be_ent is None:
             be_ent = Entity(
                 name=be_name,
@@ -1362,6 +1405,7 @@ class TurnOpsMixin:
                 master_name=ctx.caster_id,
                 avatar_id=event_id,
             )
+            be_ent._initial_override_base_speed = init_ov_spd  # type: ignore[attr-defined]
             be_ent.is_battle_event = True  # type: ignore[attr-defined]
             be_ent._battle_event_sub_type = event_sub_type  # type: ignore[attr-defined]
             be_ent.is_dummy = (event_sub_type == "DummyCharacter")  # type: ignore[attr-defined]
@@ -1370,6 +1414,7 @@ class TurnOpsMixin:
             be_ent.level = eff_level
             be_ent.is_enemy = is_enemy_team
             be_ent.base_speed = max(1.0, eff_spd)
+            be_ent._initial_override_base_speed = init_ov_spd  # type: ignore[attr-defined]
             be_ent.base_atk = eff_atk
             be_ent.max_hp = eff_hp
             be_ent.current_hp = eff_hp
@@ -1574,6 +1619,7 @@ class TurnOpsMixin:
         on_create = task.get("OnBattleEventCreate")
         if isinstance(on_create, list) and on_create:
             self.execute_tasks(on_create, ctx.clone(param_entity_id=be_name))
+        rt.modifier_engine.dispatch_event("OnListenBattleEventCreate", param_entity_id=be_name)
 
     def _execute_attach_avatar_change(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt

@@ -277,6 +277,8 @@ class TaskExecutor(
                             cur = [
                                 tid for tid in cur
                                 if (e_al := sim.get_entity(tid)) is not None
+                                and not getattr(e_al, "_vm_limbo_pending", False)
+                                and not getattr(e_al, "_in_deathrattle_limbo", False)
                                 and (getattr(e_al, "current_hp", 0.0) > 0.0 or getattr(e_al, "is_infinite_hp", False))
                             ]
                         cur = sorted(cur, key=lambda tid: me.get_entity_property(tid, prop), reverse=highest)
@@ -349,9 +351,37 @@ class TaskExecutor(
     # 控制流算子
     # ------------------------------------------------------------------
     def _op_predicate_task_list(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
-        cond = self.eval_predicate(task.get("Predicate"), ctx)
-        taken = task.get("SuccessTaskList", []) if cond else task.get("FailedTaskList", [])
-        skipped = task.get("FailedTaskList", []) if cond else task.get("SuccessTaskList", [])
+        pred = task.get("Predicate")
+        succ_l = task.get("SuccessTaskList") or ()
+        fail_l = task.get("FailedTaskList") or ()
+        cond: Optional[bool] = None
+        ad_prov = getattr(self.rt.sim, "action_delay_chance_provider", None)
+        if (
+            callable(ad_prov)
+            and isinstance(pred, Mapping)
+            and pred.get("$type") == "RPG.GameCore.ByRandomChance"
+            and len(succ_l) == 1
+            and len(fail_l) == 1
+            and isinstance(succ_l[0], Mapping)
+            and isinstance(fail_l[0], Mapping)
+            and succ_l[0].get("$type") == "RPG.GameCore.ModifyActionDelay"
+            and fail_l[0].get("$type") == "RPG.GameCore.ModifyActionDelay"
+            and succ_l[0].get("AddNormalizedValue") is not None
+            and fail_l[0].get("AddNormalizedValue") is not None
+        ):
+            v_s = self._eval_num(succ_l[0].get("AddNormalizedValue"), ctx, 0.0)
+            v_f = self._eval_num(fail_l[0].get("AddNormalizedValue"), ctx, 0.0)
+            if abs(v_s - v_f) > 1e-6:
+                tgt_spec = succ_l[0].get("TargetType")
+                resolved_tgts = self._resolve_targets(tgt_spec, ctx) if tgt_spec is not None else []
+                tgt_id = resolved_tgts[0] if resolved_tgts else (ctx.param_entity_id or ctx.modifier_owner_id or "")
+                picked_ad = ad_prov(ctx.caster_id, tgt_id, v_s, v_f)
+                if picked_ad is not None:
+                    cond = bool(picked_ad)
+        if cond is None:
+            cond = self.eval_predicate(pred, ctx)
+        taken = succ_l if cond else fail_l
+        skipped = fail_l if cond else succ_l
         skip_cb = getattr(self.rt.sim, "random_config_pity_skip_cb", None)
         if callable(skip_cb) and taken and skipped:
             taken_list = list(taken)
@@ -383,6 +413,36 @@ class TaskExecutor(
                 self.execute_tasks(tasks or (), ctx)
                 return
         self.execute_tasks(task.get("DefaultTaskList", []), ctx)
+
+    def _op_switch_case_by_teammate_count(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        want_dark = str(task.get("TeamType", "TeamLight")) in ("TeamDark", "Dark")
+        cnt = float(
+            sum(
+                1
+                for e in sim.entities
+                if bool(getattr(e, "is_enemy", False)) == want_dark
+                and not getattr(e, "is_memosprite", False)
+                and not getattr(e, "is_countdown", False)
+                and not getattr(e, "is_battle_event", False)
+                and not getattr(e, "is_unselectable", False)
+                and (
+                    float(getattr(e, "current_hp", 0.0)) > 0.0
+                    or getattr(e, "is_infinite_hp", False)
+                    or getattr(e, "_in_deathrattle_limbo", False)
+                )
+            )
+        )
+        cases = task.get("CaseTaskList") if "CaseTaskList" in task else task.get("CaseList", ())
+        for c in cases:
+            if not isinstance(c, Mapping):
+                continue
+            c_spec = c.get("Case") if "Case" in c else c.get("Value")
+            c_val = self._eval_num(c_spec, ctx, 0.0)
+            if _compare_values(cnt, c_val, "Equal"):
+                self.execute_tasks(c.get("TaskList", ()), ctx)
+                return
+        self.execute_tasks(task.get("DefaultTaskList", ()), ctx)
 
     def _op_switch_case_by_dynamic_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         if "Switch" in task:
@@ -435,13 +495,16 @@ class TaskExecutor(
         param_seqs = task.get("TemplateParamSequences")
         if isinstance(param_seqs, Mapping):
             sub_seqs.update(param_seqs)
-        param_tgts = self._resolve_targets(task.get("ParamTarget"), ctx) if "ParamTarget" in task else []
+        has_param_target = "ParamTarget" in task
+        param_tgts = self._resolve_targets(task.get("ParamTarget"), ctx) if has_param_target else []
         return ctx.clone(
             local_dynamics=sub_dyn,
             template_dynamics=tpl_dyn,
             custom_strings=sub_strs,
             param_entity_id=param_tgts[0] if param_tgts else ctx.param_entity_id,
             template_param_targets=tuple(param_tgts) if param_tgts else ctx.template_param_targets,
+            template_param_target_spec=task.get("ParamTarget") if has_param_target else ctx.template_param_target_spec,
+            template_param_parent_ctx=ctx if has_param_target else ctx.template_param_parent_ctx,
             template_param_sequences=sub_seqs,
         )
 
@@ -715,8 +778,8 @@ class TaskExecutor(
                 return True
             return "DyingCharacter" in str(tspec.get("Alias") or "")
 
-        def _match_retarget() -> List[str]:
-            candidates = self._resolve_targets(task.get("TargetType"), ctx)
+        def _match_retarget(eval_ctx: ExecutionContext) -> List[str]:
+            candidates = self._resolve_targets(task.get("TargetType"), eval_ctx)
             if not getattr(rt, "_include_limbo", False) and not _targets_dying_state(task.get("TargetType")):
                 candidates = [
                     cid for cid in candidates
@@ -730,11 +793,11 @@ class TaskExecutor(
             pred = task.get("Predicate")
             out: List[str] = []
             for cid in candidates:
-                p_ctx = ctx.clone(param_entity_id=cid)
+                p_ctx = eval_ctx.clone(param_entity_id=cid)
                 if self.eval_predicate(pred, p_ctx):
                     out.append(cid)
             if "MaxNumber" in task:
-                cap = max(0, int(round(self._eval_num(task.get("MaxNumber"), ctx, len(out)))))
+                cap = max(0, int(round(self._eval_num(task.get("MaxNumber"), eval_ctx, len(out)))))
                 if task.get("ByRandom") and out and cap > 0:
                     caster_ent = sim.get_entity(ctx.caster_id)
                     if caster_ent is not None and getattr(caster_ent, "is_enemy", False):
@@ -807,15 +870,26 @@ class TaskExecutor(
                 out = out[:cap]
             return out
 
-        matched = _match_retarget()
+        use_ctx = ctx
+        matched = _match_retarget(use_ctx)
         if not matched and task.get("IncludeLimbo") and not getattr(rt, "_include_limbo", False):
+            prev_phase_limbo = getattr(rt, "_include_phase_limbo", False)
             rt._include_limbo = True
+            rt._include_phase_limbo = True
             try:
-                matched = _match_retarget()
+                if use_ctx.template_param_target_spec is not None and not use_ctx.template_param_targets:
+                    refetched = self._resolve_targets(
+                        use_ctx.template_param_target_spec,
+                        use_ctx.template_param_parent_ctx or use_ctx,
+                    )
+                    if refetched:
+                        use_ctx = use_ctx.clone(template_param_targets=tuple(refetched))
+                matched = _match_retarget(use_ctx)
             finally:
                 rt._include_limbo = False
+                rt._include_phase_limbo = prev_phase_limbo
         if not matched:
-            self.execute_tasks(task.get("FailedTaskList", []), ctx)
+            self.execute_tasks(task.get("FailedTaskList", []), use_ctx)
             return
         if len(matched) > 1 and sim is not None and hasattr(sim, "notify_entity_ready") and not getattr(sim, "_in_retarget_ready_batch", False):
             orig_notify = sim.notify_entity_ready
@@ -827,19 +901,19 @@ class TaskExecutor(
                 elif entity_name not in deferred_ready:
                     deferred_ready.append(entity_name)
 
-            batch_ids = getattr(ctx, "_set_delay_zero_batch", None)
+            batch_ids = getattr(use_ctx, "_set_delay_zero_batch", None)
             if batch_ids is None:
                 batch_ids = []
-                setattr(ctx, "_set_delay_zero_batch", batch_ids)
-            batch_prev_av = getattr(ctx, "_set_delay_zero_prev_av", None)
+                setattr(use_ctx, "_set_delay_zero_batch", batch_ids)
+            batch_prev_av = getattr(use_ctx, "_set_delay_zero_prev_av", None)
             if batch_prev_av is None:
                 batch_prev_av = {}
-                setattr(ctx, "_set_delay_zero_prev_av", batch_prev_av)
+                setattr(use_ctx, "_set_delay_zero_prev_av", batch_prev_av)
             sim._in_retarget_ready_batch = True
             sim.notify_entity_ready = _batch_notify
             try:
                 for tid in matched:
-                    t_ctx = ctx.clone(param_entity_id=tid, ability_target_ids=(tid,))
+                    t_ctx = use_ctx.clone(param_entity_id=tid, ability_target_ids=(tid,))
                     setattr(t_ctx, "_set_delay_zero_batch", batch_ids)
                     setattr(t_ctx, "_set_delay_zero_prev_av", batch_prev_av)
                     self.execute_tasks(task.get("TaskList", []), t_ctx)
@@ -853,17 +927,17 @@ class TaskExecutor(
                     ready_q.remove(ename)
                 orig_notify(ename, allow_jump_natural=False)
         else:
-            batch_ids = getattr(ctx, "_set_delay_zero_batch", None)
-            batch_prev_av = getattr(ctx, "_set_delay_zero_prev_av", None)
+            batch_ids = getattr(use_ctx, "_set_delay_zero_batch", None)
+            batch_prev_av = getattr(use_ctx, "_set_delay_zero_prev_av", None)
             if len(matched) > 1:
                 if batch_ids is None:
                     batch_ids = []
-                    setattr(ctx, "_set_delay_zero_batch", batch_ids)
+                    setattr(use_ctx, "_set_delay_zero_batch", batch_ids)
                 if batch_prev_av is None:
                     batch_prev_av = {}
-                    setattr(ctx, "_set_delay_zero_prev_av", batch_prev_av)
+                    setattr(use_ctx, "_set_delay_zero_prev_av", batch_prev_av)
             for tid in matched:
-                t_ctx = ctx.clone(param_entity_id=tid, ability_target_ids=(tid,))
+                t_ctx = use_ctx.clone(param_entity_id=tid, ability_target_ids=(tid,))
                 if batch_ids is not None:
                     setattr(t_ctx, "_set_delay_zero_batch", batch_ids)
                 if batch_prev_av is not None:
@@ -1032,6 +1106,12 @@ class TaskExecutor(
         "NMBCOGABNMC": DynamicOpsMixin._op_calc_elation_echo_add_value,
         "IDNEFFCGFFL": DynamicOpsMixin._op_read_modifier_config_value,
         "DIHCJLDIMNA": DynamicOpsMixin._op_set_dynamic_value_by_elation_point,
+        "LMJFLOFPDLL": DynamicOpsMixin._op_read_plurality_hp_max_layer,
+        "NIEELAKBEKI": DynamicOpsMixin._op_read_lineup_avatar_property,
+        "GBCBJOBGHNO": _op_noop,
+        "NAELLPLNFKM": _op_noop,
+        "RPG.GameCore.AddBattleExtraPropertyAddition": ModifierOpsMixin._op_add_battle_extra_property_addition,
+        "RPG.GameCore.SwitchCaseByTeammateCount": _op_switch_case_by_teammate_count,
         # 3. Modifier、护盾、驱散与属性修正（ModifierOpsMixin）
         "RPG.GameCore.SetModifierDynamicValue": ModifierOpsMixin._op_set_modifier_dynamic_value,
         "RPG.GameCore.SetModifierValue": ModifierOpsMixin._op_set_modifier_value,

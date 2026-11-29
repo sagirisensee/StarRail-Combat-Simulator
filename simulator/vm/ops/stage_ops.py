@@ -529,6 +529,8 @@ class StageOpsMixin:
                                 if kit is not None and hasattr(kit, "intercept_incoming_damage")
                                 else cd_dmg
                             )
+                            if actual_loss > 0.0 and kit is not None and hasattr(kit, "intercept_hp_loss"):
+                                actual_loss = kit.intercept_hp_loss(tid, actual_loss)
                             ent.current_hp = max(0.0, float(ent.current_hp) - actual_loss)
                         ent.current_toughness = float(ent.max_toughness)
                     else:
@@ -547,6 +549,8 @@ class StageOpsMixin:
                                 if m_kit is not None and hasattr(m_kit, "intercept_incoming_damage")
                                 else brk_dmg
                             )
+                            if actual_loss > 0.0 and m_kit is not None and hasattr(m_kit, "intercept_hp_loss"):
+                                actual_loss = m_kit.intercept_hp_loss(main_id, actual_loss)
                             main_ent.current_hp = max(0.0, float(main_ent.current_hp) - actual_loss)
                             sync_hp_shared_subtargets(sim, main_ent)
                         else:
@@ -556,6 +560,8 @@ class StageOpsMixin:
                                 if kit is not None and hasattr(kit, "intercept_incoming_damage")
                                 else brk_dmg
                             )
+                            if actual_loss > 0.0 and kit is not None and hasattr(kit, "intercept_hp_loss"):
+                                actual_loss = kit.intercept_hp_loss(tid, actual_loss)
                             ent.current_hp = max(0.0, float(ent.current_hp) - actual_loss)
                             sync_hp_shared_subtargets(sim, ent)
                         ent.delay_action(0.25)
@@ -911,7 +917,12 @@ class StageOpsMixin:
                             modifier_owner_id=tid,
                             local_dynamics=dict(init_dyn),
                         )
-                        self.execute_tasks(on_add, a_ctx)
+                        prev_mb_add = getattr(rt, "_in_maze_buff_on_add", False)
+                        rt._in_maze_buff_on_add = True
+                        try:
+                            self.execute_tasks(on_add, a_ctx)
+                        finally:
+                            rt._in_maze_buff_on_add = prev_mb_add
                     for mod in rt.modifier_engine.get_modifiers(tid):
                         if mod.ability_name == ab_name and mod.uid not in before_uids:
                             for pidx, val in enumerate(params):
@@ -919,7 +930,9 @@ class StageOpsMixin:
                                     mod.dynamic_values[maze_buff_param_hashes[pidx]] = float(val)
 
         _apply_selection(chosen_group.get("LightSelection"))
-        _apply_selection(chosen_group.get("DarkSelection"))
+        for idx, grp in enumerate(groups):
+            if idx != chosen_idx and isinstance(grp, Mapping):
+                _apply_selection(grp.get("DarkSelection"))
         on_select = chosen_group.get("OnSelect") or ()
         if on_select:
             self.execute_tasks(on_select, ctx)

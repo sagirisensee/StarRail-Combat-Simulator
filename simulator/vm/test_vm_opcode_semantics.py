@@ -9,7 +9,8 @@ import unittest
 
 from simulator.core import TurnSimulator
 from simulator.entity import Entity
-from simulator.events import HealAppliedEvent
+from simulator.events import ActionEndEvent, HealAppliedEvent
+from simulator.lifecycle import AbilityFrameSpec
 from simulator.vm.executor import (
     ExecutionContext,
     IGNORED_MECHANICAL_TASK_STUBS,
@@ -590,6 +591,159 @@ class TestVMOpcodeSemantics(unittest.TestCase):
             )
         )
         self.assertEqual(len(trace_calls), 2)
+
+    def test_trigger_clamped_change_and_set_dynamic_by_change_value_modes(self) -> None:
+        """验证 TriggerClampedChange=True 在满能量限幅零增量时仍触发 OnChange，并正确写入 ClampedAdd 与 RawDelta。"""
+        _, rt, ally, _ = _make_sim_with_vm()
+        ally.max_energy = 8.0
+        ally.energy = 8.0
+        rt.loader._global_mod_by_name["MSynth_ClampedOverflow"] = {
+            "OnAbilityPropertyChange": [
+                {
+                    "Property": "CurrentSpecialSP",
+                    "Ranges": [
+                        {
+                            "Min": {"IsDynamic": False, "FixedValue": {"Value": 0}},
+                            "TriggerClampedChange": True,
+                            "OnChange": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByChangeValue",
+                                    "DynamicKey": "_SynthClampedAdd",
+                                    "ContextScope": "ContextModifier",
+                                    "ValueType": "ClampedAdd",
+                                },
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByChangeValue",
+                                    "DynamicKey": "_SynthRawDelta",
+                                    "ContextScope": "ContextModifier",
+                                    "ValueType": "RawDelta",
+                                },
+                                {
+                                    "$type": "RPG.GameCore.ModifyProperty",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                    "Property": "CurExtraSpecialSP",
+                                    "ModifyValue": {
+                                        "IsDynamic": True,
+                                        "PostfixExpr": {
+                                            "OpCodes": "AQAR",
+                                            "FixedValues": [],
+                                            "DynamicHashes": [dotnet_hash("_SynthClampedAdd")],
+                                        },
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        try:
+            ctx = ExecutionContext(runtime=rt, caster_id=ally.name, ability_name="TestClamped")
+            mod = rt.modifier_engine.add_modifier(
+                owner_id=ally.name,
+                caster_id=ally.name,
+                mod_name="MSynth_ClampedOverflow",
+                ability_name="TestClamped",
+            )
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.ModifySpecialSP",
+                        "TargetType": {"Alias": "Caster"},
+                        "FixedAddValue": {"IsDynamic": False, "FixedValue": {"Value": 3}},
+                    }
+                ],
+                ctx,
+            )
+            assert mod is not None
+            self.assertEqual(ally.energy, 8.0)
+            self.assertAlmostEqual(ally.extra_special_sp, 3.0)
+            self.assertAlmostEqual(mod.dynamic_values[dotnet_hash("_SynthClampedAdd")], 3.0)
+            self.assertAlmostEqual(mod.dynamic_values[dotnet_hash("_SynthRawDelta")], 3.0)
+        finally:
+            rt.loader._global_mod_by_name.pop("MSynth_ClampedOverflow", None)
+
+    def test_deferred_action_end_preserves_skill_name_for_by_current_skill_name(self) -> None:
+        """验证延迟到 ActionEndEvent 派发 OnAfterSkillUse 时仍保留 skill_name 供 ByCurrentSkillName 匹配。"""
+        sim, rt, ally, enemy = _make_sim_with_vm()
+        rt.loader._global_mod_by_name["MSynth_OnAfterUltra"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnAfterSkillUse",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {
+                                "$type": "RPG.GameCore.ByCurrentSkillName",
+                                "SkillName": "Skill03",
+                            },
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                    "DynamicKey": "_synth_ultra_after_fired",
+                                    "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        try:
+            rt.register_character(
+                ally.name,
+                CompiledCharacterSpec(
+                    unit_id=99998,
+                    is_servant=False,
+                    config={"SkillList": []},
+                    abilities={},
+                    global_modifiers={"MSynth_OnAfterUltra": rt.loader._global_mod_by_name["MSynth_OnAfterUltra"]},
+                    global_templates={},
+                    dynamic_floats={},
+                    skill_levels={},
+                ),
+            )
+            rt.modifier_engine.add_modifier(
+                owner_id=ally.name,
+                caster_id=ally.name,
+                mod_name="MSynth_OnAfterUltra",
+                ability_name="MSynth_OnAfterUltra",
+            )
+            sim._action_seq = 77
+            rt.lifecycle.run_ability_frame(
+                AbilityFrameSpec(
+                    caster_id=ally.name,
+                    ability_name="",
+                    target_ids=(enemy.name,),
+                    skill_target_ids=(enemy.name,),
+                    skill_type="Ultra",
+                    attack_type="Ultra",
+                    skill_name="Skill03",
+                    emit_before_skill=True,
+                    emit_listen_before_skill=True,
+                    pass_skill_targets_to_before_hooks=True,
+                )
+            )
+            self.assertEqual(getattr(rt, "_current_skill_name", ""), "")
+            self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_synth_ultra_after_fired")), 0.0)
+
+            rt.on_action_end(
+                ActionEndEvent(
+                    av=0.0,
+                    cycle=0,
+                    actor_id=ally.name,
+                    actor_name=ally.name,
+                    action_type="Ultra",
+                    action_kind=None,
+                    skill_config_id=0,
+                    action_id=77,
+                )
+            )
+            self.assertEqual(getattr(rt, "_current_skill_name", ""), "")
+            self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_synth_ultra_after_fired")), 1.0)
+        finally:
+            rt.loader._global_mod_by_name.pop("MSynth_OnAfterUltra", None)
 
 
 if __name__ == "__main__":

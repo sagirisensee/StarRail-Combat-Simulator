@@ -65,6 +65,7 @@ def build_stage_for_id(
     extra_maze_buff_ids: Sequence[int] = (),
     entry_element: Optional[str] = None,
     entry_toughness: float = 10.0,
+    team_leader: Optional[str] = None,
     initial_energies: Optional[Mapping[Union[int, str], float]] = None,
     stage_factory: Optional[StageFactory] = None,
 ) -> Tuple[Any, Any, str]:
@@ -76,6 +77,7 @@ def build_stage_for_id(
         extra_maze_buff_ids=extra_maze_buff_ids,
         entry_element=entry_element,
         entry_toughness=entry_toughness,
+        team_leader=team_leader,
         defer_opening_drain=True,
         initial_energies=initial_energies,
         stage_factory=stage_factory,
@@ -313,6 +315,7 @@ def _run_single_pass(
         extra_maze_buff_ids=extra_maze_buff_ids,
         entry_element=meta.entry_element,
         entry_toughness=meta.entry_toughness,
+        team_leader=meta.team_leader_name,
         initial_energies=initial_energies,
         stage_factory=stage_factory,
     )

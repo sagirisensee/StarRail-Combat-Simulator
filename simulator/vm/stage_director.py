@@ -22,6 +22,124 @@ from simulator.vm.stage_runner import StageRunner
 from simulator.vm.target_alias import ExecutionContext
 
 
+def _resolve_stage_invasion_affixes(
+    stage_loader: Any,
+    stage_id: int,
+) -> Tuple[Optional[Any], List[Tuple[str, Tuple[float, ...]]]]:
+    """解析关卡关联的 Invasion（外援/强袭）MazeBuff 信息与能力条目。"""
+    if stage_loader is None or not stage_id or not hasattr(stage_loader, "resolve_stage_invasion"):
+        return None, []
+    info = stage_loader.resolve_stage_invasion(stage_id)
+    extra: List[Tuple[str, Tuple[float, ...]]] = []
+    if isinstance(info, Mapping):
+        inv_mb_id = int(info.get("maze_buff_id") or 0)
+        if inv_mb_id and hasattr(stage_loader, "resolve_maze_buff_abilities"):
+            extra.extend(stage_loader.resolve_maze_buff_abilities((inv_mb_id,)))
+    return info, extra
+
+
+def _mount_level_affix_abilities(
+    rt: Any,
+    affixes: Sequence[Tuple[str, Tuple[float, ...]]],
+) -> List[Any]:
+    """在 __LEVEL__ 挂载尚未挂载的关卡/MazeBuff 能力，并返回新增的 __LEVEL__ Modifier 列表。"""
+    if not affixes or rt is None:
+        return []
+    maze_buff_param_hashes = (462955996, 59671469, 1625755410, 866240523, -1862642832)
+    rt.loader.ensure_ability_index()
+    before_uids = {m.uid for m in rt.modifier_engine.get_modifiers("__LEVEL__")}
+    mounted_level_abs = {m.ability_name for m in rt.modifier_engine.get_modifiers("__LEVEL__")}
+    from simulator.vm.target_alias import ExecutionContext
+
+    for ab_name, params in affixes:
+        if ab_name in mounted_level_abs:
+            continue
+        ab = rt.loader.get_ability(ab_name)
+        if not ab:
+            continue
+        mounted_level_abs.add(ab_name)
+        init_dyn: Dict[int, float] = {}
+        for idx, val in enumerate(params):
+            if idx < len(maze_buff_param_hashes):
+                h = maze_buff_param_hashes[idx]
+                init_dyn[h] = float(val)
+                rt.set_dynamic_value("__LEVEL__", h, float(val), ability_name=ab_name)
+        on_add = ab.get("OnAdd") or []
+        if on_add:
+            ctx = ExecutionContext(
+                runtime=rt,
+                caster_id="__LEVEL__",
+                ability_name=ab_name,
+                ability_target_ids=("__LEVEL__",),
+                modifier_owner_id="__LEVEL__",
+                local_dynamics=dict(init_dyn),
+            )
+            rt.executor.execute_tasks(on_add, ctx)
+        # 将每个 MazeBuff 专属的 ParamList 写入对应 Modifier 实例，避免共用 __LEVEL__ 参数互覆
+        for mod in rt.modifier_engine.get_modifiers("__LEVEL__"):
+            if mod.ability_name == ab_name:
+                for idx, val in enumerate(params):
+                    if idx < len(maze_buff_param_hashes):
+                        mod.dynamic_values[maze_buff_param_hashes[idx]] = float(val)
+    return [m for m in rt.modifier_engine.get_modifiers("__LEVEL__") if m.uid not in before_uids]
+
+
+def _collect_avatar_global_buff_abilities(
+    rt: Any,
+    entities: Sequence[Any],
+) -> List[Tuple[str, Tuple[float, ...]]]:
+    """从官方 AvatarGlobalBuffConfig / AvatarMazeBuff 收集 AppendAvatarToBattle=True 的编队全局技能。"""
+    loader = getattr(rt, "loader", None)
+    if loader is None:
+        return []
+    avatar_ids = {
+        int(getattr(e, "avatar_id", 0) or 0)
+        for e in entities
+        if not getattr(e, "is_enemy", False)
+        and not getattr(e, "is_countdown", False)
+        and not getattr(e, "is_memosprite", False)
+        and float(getattr(e, "current_hp", 0.0)) > 0.0
+        and int(getattr(e, "avatar_id", 0) or 0) > 0
+    }
+    if not avatar_ids:
+        return []
+    try:
+        global_rows = loader._read_excel("AvatarGlobalBuffConfig.json")
+    except Exception:
+        return []
+    wanted_mb_ids: List[int] = []
+    for row in global_rows or ():
+        if not isinstance(row, Mapping):
+            continue
+        if not bool(row.get("AppendAvatarToBattle", False)):
+            continue
+        if int(row.get("AvatarID") or 0) in avatar_ids:
+            mb_id = int(row.get("MazeBuffID") or 0)
+            if mb_id > 0 and mb_id not in wanted_mb_ids:
+                wanted_mb_ids.append(mb_id)
+    if not wanted_mb_ids:
+        return []
+    try:
+        amb_rows = loader._read_excel("AvatarMazeBuff.json")
+    except Exception:
+        return []
+    amb_by_id = {int(r.get("ID") or 0): r for r in (amb_rows or ()) if isinstance(r, Mapping)}
+    out: List[Tuple[str, Tuple[float, ...]]] = []
+    for mb_id in wanted_mb_ids:
+        mb = amb_by_id.get(mb_id)
+        if not mb:
+            continue
+        ab_key = str(mb.get("InBattleBindingKey") or "")
+        if not ab_key:
+            continue
+        params = tuple(
+            float(p.get("Value", 0.0)) if isinstance(p, Mapping) else float(p)
+            for p in (mb.get("ParamList") or ())
+        )
+        out.append((ab_key, params))
+    return out
+
+
 class DataDrivenStageDirector:
     """Pure data-driven ``StageDirector`` bridging ``StageRunner`` & ``StageAILoader`` to ``TurnSimulator``."""
 
@@ -83,66 +201,24 @@ class DataDrivenStageDirector:
         """挂载官方 ChallengePeakConfig -> MazeBuff 及可选额外 MazeBuff（如贪饕临时增益）。"""
         affixes = list(getattr(self.runner.built_stage.source_spec, "stage_affix_abilities", ()))
         stage_loader = getattr(self.runner.factory, "stage_loader", None)
-        if stage_loader is not None and hasattr(stage_loader, "resolve_stage_invasion"):
-            stage_id = int(getattr(self.runner.built_stage.source_spec, "stage_id", 0) or 0)
-            if stage_id:
-                self._stage_invasion_info = stage_loader.resolve_stage_invasion(stage_id)
-                if isinstance(self._stage_invasion_info, Mapping):
-                    inv_mb_id = int(self._stage_invasion_info.get("maze_buff_id") or 0)
-                    if inv_mb_id and hasattr(stage_loader, "resolve_maze_buff_abilities"):
-                        seen_abs = {ab for ab, _ in affixes}
-                        for inv_ab, inv_params in stage_loader.resolve_maze_buff_abilities((inv_mb_id,)):
-                            if inv_ab not in seen_abs:
-                                affixes.append((inv_ab, inv_params))
-                                seen_abs.add(inv_ab)
-        if extra_maze_buff_ids:
-            if stage_loader is not None and hasattr(stage_loader, "resolve_maze_buff_abilities"):
-                affixes.extend(stage_loader.resolve_maze_buff_abilities(extra_maze_buff_ids))
-        if not affixes:
-            return
+        stage_id = int(getattr(self.runner.built_stage.source_spec, "stage_id", 0) or 0)
+        self._stage_invasion_info, inv_affixes = _resolve_stage_invasion_affixes(stage_loader, stage_id)
+        seen_abs = {ab for ab, _ in affixes}
+        for inv_ab, inv_params in inv_affixes:
+            if inv_ab not in seen_abs:
+                affixes.append((inv_ab, inv_params))
+                seen_abs.add(inv_ab)
+        if extra_maze_buff_ids and stage_loader is not None and hasattr(stage_loader, "resolve_maze_buff_abilities"):
+            affixes.extend(stage_loader.resolve_maze_buff_abilities(extra_maze_buff_ids))
         rt = getattr(self.sim, "vm_runtime", None)
         if rt is None:
             return
-        maze_buff_param_hashes = (462955996, 59671469, 1625755410, 866240523, -1862642832)
-        rt.loader.ensure_ability_index()
-        before_uids = {m.uid for m in rt.modifier_engine.get_modifiers("__LEVEL__")}
-        mounted_level_abs = {
-            m.ability_name for m in rt.modifier_engine.get_modifiers("__LEVEL__")
-        }
-        for ab_name, params in affixes:
-            if ab_name in mounted_level_abs:
-                continue
-            ab = rt.loader.get_ability(ab_name)
-            if not ab:
-                continue
-            mounted_level_abs.add(ab_name)
-            init_dyn = {}
-            for idx, val in enumerate(params):
-                if idx < len(maze_buff_param_hashes):
-                    h = maze_buff_param_hashes[idx]
-                    init_dyn[h] = float(val)
-                    rt.set_dynamic_value("__LEVEL__", h, float(val), ability_name=ab_name)
-            on_add = ab.get("OnAdd") or []
-            if on_add:
-                from simulator.vm.target_alias import ExecutionContext
-
-                ctx = ExecutionContext(
-                    runtime=rt,
-                    caster_id="__LEVEL__",
-                    ability_name=ab_name,
-                    ability_target_ids=("__LEVEL__",),
-                    modifier_owner_id="__LEVEL__",
-                    local_dynamics=dict(init_dyn),
-                )
-                rt.executor.execute_tasks(on_add, ctx)
-            # 将每个 MazeBuff 专属的 ParamList 写入其对应的 Modifier 实例 dynamic_values，避免多个关卡词条共用 __LEVEL__[462955996] 互相覆盖
-            for mod in rt.modifier_engine.get_modifiers("__LEVEL__"):
-                if mod.ability_name == ab_name:
-                    for idx, val in enumerate(params):
-                        if idx < len(maze_buff_param_hashes):
-                            mod.dynamic_values[maze_buff_param_hashes[idx]] = float(val)
-        new_level_mods = [m for m in rt.modifier_engine.get_modifiers("__LEVEL__") if m.uid not in before_uids]
-        # 对已入场实体补发一次 OnListenCharacterCreate，使所有环境词条挂到全部现有角色与敌方
+        affixes.extend(_collect_avatar_global_buff_abilities(rt, list(self.sim.entities)))
+        if not affixes:
+            return
+        before_all_uids = set(rt.modifier_engine.by_uid.keys())
+        new_level_mods = _mount_level_affix_abilities(rt, affixes)
+        # 对已入场实体补发一次 OnListenCharacterCreate，使所有新挂载环境词条挂到全部现有角色与敌方
         for ent in list(self.sim.entities):
             if getattr(ent, "is_countdown", False):
                 continue
@@ -159,8 +235,10 @@ class DataDrivenStageDirector:
                 if new_max > ent.current_hp:
                     ent.current_hp = new_max
                     ent.max_hp = new_max
-        if new_level_mods and getattr(rt, "_battle_entered", False):
-            rt.modifier_engine.dispatch_event_to_modifiers(new_level_mods, "OnEnterBattle")
+        if getattr(rt, "_battle_entered", False):
+            new_mods = [m for m in rt.modifier_engine.by_uid.values() if m.uid not in before_all_uids]
+            if new_mods:
+                rt.modifier_engine.dispatch_event_to_modifiers(new_mods, "OnEnterBattle")
 
     def _init_stage_battle_events(self) -> None:
         """挂载关卡级 BattleEvent（如虚构叙事 31001 无限波次补怪与击杀回能修正）。"""
@@ -721,6 +799,8 @@ class DataDrivenStageDirector:
         raw_aha_dmg = effective_dmg / gluttony_div
         if kit is not None and hasattr(kit, "intercept_incoming_damage"):
             raw_aha_dmg = kit.intercept_incoming_damage(ent.name, raw_aha_dmg)
+        if raw_aha_dmg > 0.0 and kit is not None and hasattr(kit, "intercept_hp_loss"):
+            raw_aha_dmg = kit.intercept_hp_loss(ent.name, raw_aha_dmg)
         actual = min(ent.current_hp, raw_aha_dmg)
         ent.current_hp = max(0.0, ent.current_hp - raw_aha_dmg)
         self.aha_special_damage += dmg
@@ -824,23 +904,51 @@ class DataDrivenStageDirector:
     ) -> int:
         old_phase: Optional[int] = None
         old_hp: Optional[float] = None
+        max_phase: Optional[int] = None
         was_broken_before = False
         was_limbo_before = False
         try:
             mrs_before = self.runner.get_enemy_state(monster_name)
             old_phase = mrs_before.phase
+            max_phase = mrs_before.max_phase
             old_hp = float(mrs_before.entity.current_hp)
             was_broken_before = bool(mrs_before.entity.is_broken)
             was_limbo_before = bool(getattr(mrs_before.entity, "_vm_limbo_pending", False))
         except KeyError:
             pass
+        rt = getattr(self.sim, "vm_runtime", None)
+        will_change = True
+        if old_phase is not None and max_phase is not None:
+            raw_next = (old_phase + 1) if mode == "Inc" else int(value if value is not None else 1)
+            clamped_next = max(1, min(max_phase, raw_next))
+            will_change = clamped_next != old_phase
+        if rt is not None and will_change:
+            from simulator.vm.target_alias import ExecutionContext
+
+            rt.executor.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.TriggerModifierCustomEvent",
+                        "TargetType": {
+                            "$type": "RPG.GameCore.TargetAlias",
+                            "Alias": "BattleAllEntity.GetAliveOrLimbo",
+                        },
+                        "IncludeLimbo": True,
+                        "EventType": {"EnumIndex": 4, "Value": 13},
+                    }
+                ],
+                ExecutionContext(
+                    runtime=rt,
+                    caster_id=monster_name,
+                    modifier_owner_id=monster_name,
+                ),
+            )
         new_phase = self.runner.set_monster_phase(monster_name, mode=mode, value=value)
         if old_phase is not None and new_phase == old_phase:
             return new_phase
         ent = self.sim.get_entity(monster_name)
         if ent is not None and isinstance(getattr(ent, "kit", None), DataDrivenEnemyKit):
             ent.kit.sync_phase(new_phase)
-        rt = getattr(self.sim, "vm_runtime", None)
         if rt is not None:
             if was_broken_before and ent is not None and not getattr(ent, "is_broken", False):
                 # Official Monster_ChangePhase triggers ExitBreakState while the entity is still
@@ -903,24 +1011,25 @@ class DataDrivenStageDirector:
                     modifier_instance=mod,
                     param_entity_id=monster_name,
                     custom_strings=dict(mod.custom_strings),
+                    custom_event_type=(4, 8),
                 )
                 rt.modifier_engine.dispatch_modifier_callbacks(mod, "OnCustomEvent", cb_ctx)
+            if ent is not None:
+                rt.modifier_engine._recompute_dirty_hp_ratio(monster_name)
+            diag_cb = getattr(rt.sim, "timeline_diag_cb", None)
+            if callable(diag_cb):
+                enemy_ids = [
+                    e.name for e in getattr(rt.sim, "entities", ()) if getattr(e, "is_enemy", False)
+                ]
+                if monster_name not in enemy_ids:
+                    enemy_ids.insert(0, monster_name)
+                diag_cb(
+                    "PHASE_D",
+                    f"monster={monster_name} phase={new_phase} {rt.modifier_engine.format_dirty_hp_diag(enemy_ids)}",
+                )
         return new_phase
 
     def after_step(self) -> None:
-        # -1. 将回合内通过 SetActionDelay(0)/100% 拉条触发自身立即再动的实体提至 _ready_queue 最前（优先于自然到点实体）
-        ready_q = getattr(self.sim, "_ready_queue", None)
-        if isinstance(ready_q, list) and len(ready_q) > 1:
-            jumped: List[str] = []
-            for nm in list(ready_q):
-                ent = self.sim.get_entity(nm)
-                if ent is not None and getattr(ent, "_vm_immediate_jump", False):
-                    setattr(ent, "_vm_immediate_jump", False)
-                    jumped.append(nm)
-            if jumped:
-                rest = [nm for nm in ready_q if nm not in jumped]
-                ready_q[:] = jumped + rest
-
         # 0. Aha cycle check & special damage check
         self._check_cycle_aha_extra_turn()
         self._check_aha_special_damage_events()
@@ -1022,12 +1131,12 @@ class DataDrivenStageDirector:
                     rt.modifier_engine.dispatch_event("OnListenTurnBegin", param_entity_id="__LEVEL__")
 
     def drain_opening_actions(self) -> None:
-        """排空开战进场（OnEnterBattle）入队的插队/自动技，并同步新召唤实体。"""
+        """排空开战进场（OnEnterBattle）入队的插队/自动技，同步新召唤实体，并结算入场即就绪的 BattleEvent（如 20041/20045）。"""
         sched = getattr(self.sim, "scheduler", None)
-        if sched is None or not sched.has_pending():
-            return
-        sched.drain_at_boundary(auto_ult=False)
-        self.sync_spawned_entities()
+        if sched is not None and sched.has_pending():
+            sched.drain_at_boundary(auto_ult=False)
+            self.sync_spawned_entities()
+        self._flush_ready_battle_events()
 
 
 def build_data_driven_stage(
@@ -1039,6 +1148,7 @@ def build_data_driven_stage(
     extra_maze_buff_ids: Sequence[int] = (),
     entry_element: Optional[str] = None,
     entry_toughness: float = 10.0,
+    team_leader: Optional[str] = None,
     defer_opening_drain: bool = False,
     initial_energies: Optional[Mapping[Union[int, str], float]] = None,
     stage_factory: Optional[StageFactory] = None,
@@ -1058,7 +1168,10 @@ def build_data_driven_stage(
                 explicit_ep = float(initial_energies[member.name])
         if explicit_ep is not None:
             member.energy = max(0.0, min(float(member.max_energy), explicit_ep))
-        elif getattr(member, "energy", 0.0) == 0.0:
+        elif not (
+            getattr(member, "uses_special_sp", False)
+            or getattr(getattr(getattr(member, "kit", None), "spec", None), "uses_special_sp", False)
+        ) and getattr(member, "energy", 0.0) == 0.0:
             member.energy = member.max_energy * 0.5
 
     runner = StageRunner(stage_id, factory=stage_factory)
@@ -1082,27 +1195,48 @@ def build_data_driven_stage(
         if technique_users is not None
         else None
     )
+    pre_setup_level_uids: set[int] = set()
+
     def _apply_pre_tech_stage_setup(sim_inst: TurnSimulator) -> None:
         from simulator.vm.runtime import ensure_vm_runtime
-        from simulator.vm.target_alias import ExecutionContext
 
         sim_inst._entry_element = entry_elem
+        setattr(sim_inst, "current_wave", 1)
         allies_pre = [
             e for e in sim_inst.entities
             if not getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
         ]
+        stage_loader = getattr(runner.factory, "stage_loader", None)
+        stage_affixes = list(getattr(runner.built_stage.source_spec, "stage_affix_abilities", ()))
+        _, inv_affixes = _resolve_stage_invasion_affixes(stage_loader, int(stage_id))
+        seen_abs = {ab for ab, _ in stage_affixes}
+        for inv_ab, inv_params in inv_affixes:
+            if inv_ab not in seen_abs:
+                stage_affixes.append((inv_ab, inv_params))
+                seen_abs.add(inv_ab)
         has_vm_ally = any(hasattr(getattr(e, "kit", None), "_ensure_registered") for e in allies_pre)
         if not has_vm_ally and not extra_maze_buff_ids:
             return
         rt = ensure_vm_runtime(sim_inst, loader=runner.factory.game_loader)
         rt.loader.ensure_ability_index()
+        for e in allies_pre:
+            kit = getattr(e, "kit", None)
+            if kit is not None and hasattr(kit, "_ensure_registered"):
+                kit._ensure_registered(trigger_passives=False)
         if (
             has_vm_ally
             and allies_pre
             and rt.loader.get_global_modifier("StageAbility_MazeCommon_EnterBattle_MarkTeamLeader") is not None
         ):
+            leader_ent = allies_pre[0]
+            if team_leader:
+                leader_base = team_leader.split("_", 1)[0]
+                for ent_cand in allies_pre:
+                    if ent_cand.name == team_leader or ent_cand.name == leader_base:
+                        leader_ent = ent_cand
+                        break
             rt.modifier_engine.add_modifier(
-                owner_id=allies_pre[0].name,
+                owner_id=leader_ent.name,
                 caster_id="__LEVEL__",
                 mod_name="StageAbility_MazeCommon_EnterBattle_MarkTeamLeader",
                 ability_name="StageAbility_MazeCommon_EnterBattle_CheckTeamLeader",
@@ -1118,42 +1252,12 @@ def build_data_driven_stage(
         ):
             rt.trigger_ability(caster_id="__LEVEL__", ability_name="StageAbility_Elation", target_ids=("__LEVEL__",))
 
-        if not extra_maze_buff_ids:
-            return
-        stage_loader = getattr(runner.factory, "stage_loader", None)
-        if stage_loader is None or not hasattr(stage_loader, "resolve_maze_buff_abilities"):
-            return
-        affixes = stage_loader.resolve_maze_buff_abilities(extra_maze_buff_ids)
-        if not affixes:
-            return
-        maze_buff_param_hashes = (462955996, 59671469, 1625755410, 866240523, -1862642832)
-
-        for ab_name, params in affixes:
-            ab = rt.loader.get_ability(ab_name)
-            if not ab:
-                continue
-            init_dyn = {}
-            for idx, val in enumerate(params):
-                if idx < len(maze_buff_param_hashes):
-                    h = maze_buff_param_hashes[idx]
-                    init_dyn[h] = float(val)
-                    rt.set_dynamic_value("__LEVEL__", h, float(val), ability_name=ab_name)
-            on_add = ab.get("OnAdd") or []
-            if on_add:
-                ctx = ExecutionContext(
-                    runtime=rt,
-                    caster_id="__LEVEL__",
-                    ability_name=ab_name,
-                    ability_target_ids=("__LEVEL__",),
-                    modifier_owner_id="__LEVEL__",
-                    local_dynamics=dict(init_dyn),
-                )
-                rt.executor.execute_tasks(on_add, ctx)
-            for mod in rt.modifier_engine.get_modifiers("__LEVEL__"):
-                if mod.ability_name == ab_name:
-                    for idx, val in enumerate(params):
-                        if idx < len(maze_buff_param_hashes):
-                            mod.dynamic_values[maze_buff_param_hashes[idx]] = float(val)
+        affixes: List[Tuple[str, Tuple[float, ...]]] = list(stage_affixes)
+        affixes.extend(_collect_avatar_global_buff_abilities(rt, allies_pre))
+        if extra_maze_buff_ids and stage_loader is not None and hasattr(stage_loader, "resolve_maze_buff_abilities"):
+            affixes.extend(stage_loader.resolve_maze_buff_abilities(extra_maze_buff_ids))
+        _mount_level_affix_abilities(rt, affixes)
+        pre_setup_level_uids.update(m.uid for m in rt.modifier_engine.get_modifiers("__LEVEL__"))
         for ent in list(sim_inst.entities):
             if getattr(ent, "is_countdown", False) or getattr(ent, "is_enemy", False):
                 continue
@@ -1182,11 +1286,31 @@ def build_data_driven_stage(
     sim.auto_ult = False
     try:
         director.attach_kits_to_entities(wave0_enemies, wave_index=0)
-        director._init_wave_monster_battle_events(wave0_enemies, wave_index=0)
+        director._init_wave_monster_battle_events(
+            wave0_enemies,
+            wave_index=0,
+            flush_ready_events=False,
+        )
         rt_post = getattr(sim, "vm_runtime", None)
-        if extra_maze_buff_ids and rt_post is not None:
-            for e in wave0_enemies:
-                rt_post.modifier_engine.dispatch_event("OnListenCharacterCreate", param_entity_id=e.name)
+        if pre_setup_level_uids and rt_post is not None:
+            pre_level_mods = [
+                m for m in rt_post.modifier_engine.get_modifiers("__LEVEL__")
+                if m.uid in pre_setup_level_uids
+            ]
+            if pre_level_mods:
+                for e in wave0_enemies:
+                    prev_max = float(sim.port.max_hp(e.name)) if hasattr(sim, "port") else float(e.max_hp)
+                    was_full = abs(float(e.current_hp) - prev_max) <= 1.0
+                    rt_post.modifier_engine.dispatch_event_to_modifiers(
+                        pre_level_mods,
+                        "OnListenCharacterCreate",
+                        param_entity_id=e.name,
+                    )
+                    if was_full and hasattr(sim, "port"):
+                        new_max = float(sim.port.max_hp(e.name))
+                        if new_max > e.current_hp:
+                            e.current_hp = new_max
+                            e.max_hp = new_max
         if rt_post is not None and getattr(rt_post, "_battle_entered", False):
             w0_all_enemies = [
                 e.name
@@ -1195,8 +1319,8 @@ def build_data_driven_stage(
             ]
             if w0_all_enemies:
                 rt_post.modifier_engine.dispatch_event("OnEnterBattle", owner_ids=w0_all_enemies)
-                if not defer_opening_drain:
-                    director.drain_opening_actions()
+        if not defer_opening_drain:
+            director.drain_opening_actions()
     finally:
         sim.auto_ult = prev_auto_ult
     return sim, director

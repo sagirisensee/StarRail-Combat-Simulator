@@ -121,6 +121,9 @@ class InterventionHook:
     ) -> Optional[Tuple[Optional[Any], Optional[Tuple[str, ...]]]]:
         return None
 
+    def on_drain_boundary(self) -> None:
+        pass
+
 
 class CallbackInterventionHook(InterventionHook):
     """基于可选回调函数的轻量 InterventionHook 实现。"""
@@ -135,12 +138,14 @@ class CallbackInterventionHook(InterventionHook):
         decide_insert_action: Optional[
             Callable[[str], Optional[Tuple[Optional[Any], Optional[Tuple[str, ...]]]]]
         ] = None,
+        on_drain_boundary: Optional[Callable[[], None]] = None,
     ) -> None:
         self._on_sub_action_end = on_sub_action_end
         self._on_pre_turn_end = on_pre_turn_end
         self._on_turn_action_completed = on_turn_action_completed
         self._on_auto_chained_skill = on_auto_chained_skill
         self._decide_insert_action = decide_insert_action
+        self._on_drain_boundary = on_drain_boundary
 
     @property
     def has_pre_turn_end(self) -> bool:
@@ -183,6 +188,10 @@ class CallbackInterventionHook(InterventionHook):
         if self._decide_insert_action is not None:
             return self._decide_insert_action(actor_name)
         return None
+
+    def on_drain_boundary(self) -> None:
+        if self._on_drain_boundary is not None:
+            self._on_drain_boundary()
 
 
 def is_entity_alive_or_limbo(ent: Any) -> bool:
@@ -871,132 +880,137 @@ class ExecutionLifecycle:
         if spec.sp_base is not None:
             rt._active_skill_sp_base = float(spec.sp_base)
             rt._skill_sp_ratio_granted = False
-        if not spec.emit_after_skill and not spec.emit_action_end_hooks and (spec.skill_target_ids or spec.target_ids):
+        if not spec.emit_after_skill and not spec.emit_action_end_hooks:
             act_id = int(getattr(sim, "_action_seq", 0) or 0)
-            if act_id > 0 and hasattr(rt, "_skill_targets_by_action_id"):
-                rt._skill_targets_by_action_id[act_id] = tuple(spec.skill_target_ids or spec.target_ids)
+            if act_id > 0:
+                if (spec.skill_target_ids or spec.target_ids) and hasattr(rt, "_skill_targets_by_action_id"):
+                    rt._skill_targets_by_action_id[act_id] = tuple(spec.skill_target_ids or spec.target_ids)
+                if spec.skill_name and hasattr(rt, "_skill_names_by_action_id"):
+                    rt._skill_names_by_action_id[act_id] = str(spec.skill_name)
 
         sp_granted = False
         try:
-            if spec.emit_ultra_prepare:
-                me.dispatch_event("OnListenUltraSkillPrepare", param_entity_id=spec.caster_id)
-            if spec.emit_insert_start:
-                insert_start_tgts = spec.skill_target_ids or spec.target_ids
-                me.dispatch_event(
-                    "OnListenInsertAbilityStart",
-                    param_entity_id=spec.caster_id,
-                    skill_target_ids=insert_start_tgts,
-                    param_skill_targets=insert_start_tgts,
-                )
-            if spec.emit_before_skill:
-                if spec.before_skill_targets_as_attack:
+            try:
+                if spec.emit_ultra_prepare:
+                    me.dispatch_event("OnListenUltraSkillPrepare", param_entity_id=spec.caster_id)
+                if spec.emit_insert_start:
+                    insert_start_tgts = spec.skill_target_ids or spec.target_ids
                     me.dispatch_event(
-                        "OnBeforeSkillUse",
-                        owner_id=spec.caster_id,
+                        "OnListenInsertAbilityStart",
                         param_entity_id=spec.caster_id,
-                        attack_target_ids=spec.target_ids,
+                        skill_target_ids=insert_start_tgts,
+                        param_skill_targets=insert_start_tgts,
                     )
-                else:
-                    before_kwargs: Dict[str, Any] = {
-                        "owner_id": spec.caster_id,
+                if spec.emit_before_skill:
+                    if spec.before_skill_targets_as_attack:
+                        me.dispatch_event(
+                            "OnBeforeSkillUse",
+                            owner_id=spec.caster_id,
+                            param_entity_id=spec.caster_id,
+                            attack_target_ids=spec.target_ids,
+                        )
+                    else:
+                        before_kwargs: Dict[str, Any] = {
+                            "owner_id": spec.caster_id,
+                            "current_skill_type": spec.skill_type,
+                        }
+                        if spec.pass_skill_targets_to_before_hooks:
+                            before_kwargs["skill_target_ids"] = spec.skill_target_ids
+                            before_kwargs["param_skill_targets"] = spec.skill_target_ids
+                        me.dispatch_event("OnBeforeSkillUse", **before_kwargs)
+                if spec.emit_listen_before_skill:
+                    listen_before_kwargs: Dict[str, Any] = {
+                        "param_entity_id": spec.caster_id,
                         "current_skill_type": spec.skill_type,
                     }
                     if spec.pass_skill_targets_to_before_hooks:
-                        before_kwargs["skill_target_ids"] = spec.skill_target_ids
-                        before_kwargs["param_skill_targets"] = spec.skill_target_ids
-                    me.dispatch_event("OnBeforeSkillUse", **before_kwargs)
-            if spec.emit_listen_before_skill:
-                listen_before_kwargs: Dict[str, Any] = {
+                        listen_before_kwargs["skill_target_ids"] = spec.skill_target_ids
+                        listen_before_kwargs["param_skill_targets"] = spec.skill_target_ids
+                    me.dispatch_event("OnListenBeforeSkillUse", **listen_before_kwargs)
+
+                try:
+                    with self.attack_scope():
+                        if spec.ability_name:
+                            rt.trigger_ability(
+                                caster_id=spec.caster_id,
+                                ability_name=spec.ability_name,
+                                target_ids=spec.target_ids,
+                                skill_target_ids=spec.skill_target_ids or spec.target_ids,
+                                current_skill_type=spec.skill_type,
+                                current_attack_type=spec.attack_type or spec.skill_type,
+                                local_dynamics=spec.local_dynamics,
+                                custom_strings=spec.custom_strings,
+                            )
+                finally:
+                    if spec.end_being_attacked_on_exit:
+                        self.end_being_attacked()
+            finally:
+                if spec.sp_base is not None:
+                    sp_granted = bool(getattr(rt, "_skill_sp_ratio_granted", False))
+                    rt._active_skill_sp_base = prev_sp_base
+                    rt._skill_sp_ratio_granted = prev_sp_granted
+
+            if (
+                spec.sp_base is not None
+                and spec.sp_base > 0.0
+                and not sp_granted
+                and getattr(sim, "port", None) is not None
+                and spec.caster_id
+                and spec.caster_id != "__LEVEL__"
+            ):
+                ep_recipient: Optional[str] = spec.caster_id
+                ent = sim.get_entity(spec.caster_id)
+                if ent is not None and getattr(ent, "is_memosprite", False):
+                    ep_recipient = getattr(ent, "master_name", None)
+                if ep_recipient:
+                    rec_ent = sim.get_entity(ep_recipient)
+                    if rec_ent is None or not getattr(rec_ent, "uses_special_sp", False):
+                        err = sim.port.stat(ep_recipient, StatType.ERR) or 1.0
+                        sim.port.gain_energy(
+                            ep_recipient,
+                            float(spec.sp_base) * err,
+                            cause=spec.energy_cause or f"技能回能 {spec.skill_name or spec.ability_name}",
+                        )
+
+            if spec.emit_after_skill and spec.before_skill_targets_as_attack:
+                me.dispatch_event(
+                    "OnAfterSkillUse",
+                    owner_id=spec.caster_id,
+                    param_entity_id=spec.caster_id,
+                    attack_target_ids=spec.target_ids,
+                )
+                me.dispatch_event(
+                    "OnListenAfterSkillUse",
+                    param_entity_id=spec.caster_id,
+                    attack_target_ids=spec.target_ids,
+                )
+            elif spec.emit_after_skill or spec.emit_action_end_hooks:
+                after_kwargs: Dict[str, Any] = {
+                    "owner_id": spec.caster_id,
+                    "current_skill_type": spec.skill_type,
+                }
+                listen_after_kwargs: Dict[str, Any] = {
                     "param_entity_id": spec.caster_id,
                     "current_skill_type": spec.skill_type,
                 }
                 if spec.pass_skill_targets_to_before_hooks:
-                    listen_before_kwargs["skill_target_ids"] = spec.skill_target_ids
-                    listen_before_kwargs["param_skill_targets"] = spec.skill_target_ids
-                me.dispatch_event("OnListenBeforeSkillUse", **listen_before_kwargs)
-
-            try:
-                with self.attack_scope():
-                    if spec.ability_name:
-                        rt.trigger_ability(
-                            caster_id=spec.caster_id,
-                            ability_name=spec.ability_name,
-                            target_ids=spec.target_ids,
-                            skill_target_ids=spec.skill_target_ids or spec.target_ids,
-                            current_skill_type=spec.skill_type,
-                            current_attack_type=spec.attack_type or spec.skill_type,
-                            local_dynamics=spec.local_dynamics,
-                            custom_strings=spec.custom_strings,
-                        )
-            finally:
-                if spec.end_being_attacked_on_exit:
-                    self.end_being_attacked()
+                    after_kwargs["skill_target_ids"] = spec.skill_target_ids
+                    after_kwargs["param_skill_targets"] = spec.skill_target_ids
+                    listen_after_kwargs["skill_target_ids"] = spec.skill_target_ids
+                    listen_after_kwargs["param_skill_targets"] = spec.skill_target_ids
+                if spec.emit_after_skill:
+                    me.dispatch_event("OnAfterSkillUse", **after_kwargs)
+                if spec.emit_action_end_hooks:
+                    me.dispatch_event("OnActionEnd", owner_id=spec.caster_id)
+                if spec.emit_after_skill:
+                    me.dispatch_event("OnListenAfterSkillUse", **listen_after_kwargs)
+                if spec.emit_action_end_hooks:
+                    me.dispatch_event("OnListenActionEnd", param_entity_id=spec.caster_id)
+                    me.dispatch_event("OnAfterAction", owner_id=spec.caster_id)
+                    me.dispatch_event("OnListenAfterAction", param_entity_id=spec.caster_id)
         finally:
-            if spec.sp_base is not None:
-                sp_granted = bool(getattr(rt, "_skill_sp_ratio_granted", False))
-                rt._active_skill_sp_base = prev_sp_base
-                rt._skill_sp_ratio_granted = prev_sp_granted
             if spec.skill_name is not None:
                 rt._current_skill_name = prev_sk_name
-
-        if (
-            spec.sp_base is not None
-            and spec.sp_base > 0.0
-            and not sp_granted
-            and getattr(sim, "port", None) is not None
-            and spec.caster_id
-            and spec.caster_id != "__LEVEL__"
-        ):
-            ep_recipient: Optional[str] = spec.caster_id
-            ent = sim.get_entity(spec.caster_id)
-            if ent is not None and getattr(ent, "is_memosprite", False):
-                ep_recipient = getattr(ent, "master_name", None)
-            if ep_recipient:
-                rec_ent = sim.get_entity(ep_recipient)
-                if rec_ent is None or not getattr(rec_ent, "uses_special_sp", False):
-                    err = sim.port.stat(ep_recipient, StatType.ERR) or 1.0
-                    sim.port.gain_energy(
-                        ep_recipient,
-                        float(spec.sp_base) * err,
-                        cause=spec.energy_cause or f"技能回能 {spec.skill_name or spec.ability_name}",
-                    )
-
-        if spec.emit_after_skill and spec.before_skill_targets_as_attack:
-            me.dispatch_event(
-                "OnAfterSkillUse",
-                owner_id=spec.caster_id,
-                param_entity_id=spec.caster_id,
-                attack_target_ids=spec.target_ids,
-            )
-            me.dispatch_event(
-                "OnListenAfterSkillUse",
-                param_entity_id=spec.caster_id,
-                attack_target_ids=spec.target_ids,
-            )
-        elif spec.emit_after_skill or spec.emit_action_end_hooks:
-            after_kwargs: Dict[str, Any] = {
-                "owner_id": spec.caster_id,
-                "current_skill_type": spec.skill_type,
-            }
-            listen_after_kwargs: Dict[str, Any] = {
-                "param_entity_id": spec.caster_id,
-                "current_skill_type": spec.skill_type,
-            }
-            if spec.pass_skill_targets_to_before_hooks:
-                after_kwargs["skill_target_ids"] = spec.skill_target_ids
-                after_kwargs["param_skill_targets"] = spec.skill_target_ids
-                listen_after_kwargs["skill_target_ids"] = spec.skill_target_ids
-                listen_after_kwargs["param_skill_targets"] = spec.skill_target_ids
-            if spec.emit_after_skill:
-                me.dispatch_event("OnAfterSkillUse", **after_kwargs)
-            if spec.emit_action_end_hooks:
-                me.dispatch_event("OnActionEnd", owner_id=spec.caster_id)
-            if spec.emit_after_skill:
-                me.dispatch_event("OnListenAfterSkillUse", **listen_after_kwargs)
-            if spec.emit_action_end_hooks:
-                me.dispatch_event("OnListenActionEnd", param_entity_id=spec.caster_id)
-                me.dispatch_event("OnAfterAction", owner_id=spec.caster_id)
-                me.dispatch_event("OnListenAfterAction", param_entity_id=spec.caster_id)
 
         if spec.emit_insert_finish:
             me.dispatch_event("OnListenInsertAbilityFinish", param_entity_id=spec.caster_id)

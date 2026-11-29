@@ -332,10 +332,13 @@ class LogMetadata:
     gluttony_enemy_names: Set[str] = field(default_factory=set)
     entry_element: Optional[str] = None
     entry_toughness: float = 10.0
+    team_leader_name: Optional[str] = None
     player_obs_speeds: Dict[int, List[float]] = field(default_factory=dict)
     random_chance_triggers: List[Tuple[float, int]] = field(default_factory=list)
     enhanced_avatars: Set[int] = field(default_factory=set)
     enemy_debuff_hits: Tuple[Tuple[float, int, str], ...] = ()
+    enemy_action_delay_deltas: List[Tuple[float, int, float]] = field(default_factory=list)
+    elation_rt_diags: List[Tuple[float, int, str, str]] = field(default_factory=list)
 
 
 @dataclass

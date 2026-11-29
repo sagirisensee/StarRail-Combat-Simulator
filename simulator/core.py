@@ -762,11 +762,12 @@ class TurnSimulator:
                     if active_entity.current_hp <= 0.0 and not getattr(active_entity, "is_infinite_hp", False):
                         break
                 res = active_entity.kit.finish_turn_session(session)
-            else:
-                res = EnemyActionResult(reset_distance=STANDARD_ACTION_DISTANCE)
+                self._pending_turn_reset_distance = res.reset_distance
+            elif getattr(self, "_pending_turn_reset_distance", None) is None:
+                self._pending_turn_reset_distance = STANDARD_ACTION_DISTANCE
         else:
             res = active_entity.kit.execute_turn(ctx)
-        self._pending_turn_reset_distance = res.reset_distance
+            self._pending_turn_reset_distance = res.reset_distance
 
     def _run_char_one_more_chain(
         self,
@@ -1062,12 +1063,15 @@ class TurnSimulator:
             actor_name=active_entity.name,
             turn_id=self._turn_id
         ))
+        _jump_natural = bool(getattr(active_entity, "_vm_immediate_jump", False))
+        if _jump_natural:
+            active_entity._vm_immediate_jump = False
         _vm_rt_end = getattr(self, "vm_runtime", None)
         if getattr(active_entity, "_vm_skip_reset_dist_on_turn_end", False):
             active_entity._vm_skip_reset_dist_on_turn_end = False
             self._pending_turn_reset_distance = None
             if active_entity.distance_remaining <= 0.0:
-                self.notify_entity_ready(active_entity.name)
+                self.notify_entity_ready(active_entity.name, allow_jump_natural=_jump_natural)
         elif not (
             _vm_rt_end is not None
             and _vm_rt_end.modifier_engine.has_behavior_flag(active_entity.name, "MuteResetActionDelay")
@@ -1077,7 +1081,7 @@ class TurnSimulator:
             self._pending_turn_reset_distance = None
             active_entity.reset_distance(reset_dist)
             if active_entity.distance_remaining <= 0.0:
-                self.notify_entity_ready(active_entity.name)
+                self.notify_entity_ready(active_entity.name, allow_jump_natural=_jump_natural)
         else:
             self._pending_turn_reset_distance = None
         self._current_turn_entity = None

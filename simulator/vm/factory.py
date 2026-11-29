@@ -96,6 +96,8 @@ def build_vm_entity(
         aid, eid, lc_id, lc_s, relics = _infer_loadout_from_profile(rp)
 
     ent.kit = ConfigAbilityKitAdapter(name, aid, eidolon=eid, loader=vm_loader, enhanced=enhanced)
+    if getattr(getattr(ent.kit, "spec", None), "uses_special_sp", False):
+        ent.uses_special_sp = True
     if lc_id is not None:
         ent.light_cone = ConfigAbilityLightConeAdapter(name, lc_id, superimposition=lc_s)
     ent.relic_handlers = [ConfigAbilityRelicAdapter(name, sid, pieces=pc) for sid, pc in relics]

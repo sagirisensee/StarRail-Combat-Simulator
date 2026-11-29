@@ -17,16 +17,38 @@ class ModifierOpsMixin:
 
     def _op_set_modifier_dynamic_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         me = self.rt.modifier_engine
-        targets = self._resolve_targets(task.get("TargetType"), ctx)
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if "TargetType" in task
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
         mname = _str_val(task.get("ModifierName"))
         key_h = dotnet_hash(_str_val(task.get("DynamicKey")))
         val_spec = task.get("NewValue") if "NewValue" in task else task.get("Value")
         val = self._eval_num(val_spec, ctx, 0.0)
+        mfunc = str(task.get("ModifyFunction") or "Set")
         for tid in targets:
+            if not tid:
+                continue
             for m in me.get_modifiers(tid, mname):
-                old_val = m.dynamic_values.get(key_h, 0.0)
-                m.dynamic_values[key_h] = val
-                me.check_dynamic_value_changes(m.owner_id, key_h, old_val, val)
+                old_val = float(m.dynamic_values.get(key_h, 0.0))
+                if mfunc == "Set":
+                    new_val = float(val)
+                elif mfunc == "Add":
+                    new_val = old_val + float(val)
+                elif mfunc in ("Sub", "Minus"):
+                    new_val = old_val - float(val)
+                elif mfunc in ("Multiply", "Mul"):
+                    new_val = old_val * float(val)
+                elif mfunc == "MaxSet":
+                    new_val = max(old_val, float(val))
+                elif mfunc == "MinSet":
+                    new_val = min(old_val, float(val))
+                else:
+                    raise NotImplementedError(f"Unsupported SetModifierDynamicValue ModifyFunction: {mfunc!r}")
+                m.dynamic_values[key_h] = new_val
+                if abs(new_val - old_val) > 1e-12:
+                    me.check_dynamic_value_changes(m.owner_id, key_h, old_val, new_val, modifier=m)
 
     def _op_set_modifier_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         me = self.rt.modifier_engine
@@ -277,6 +299,14 @@ class ModifierOpsMixin:
         is_conv = bool(task.get("IsConvert", False))
         is_refresh = bool(task.get("IsRefresh", False))
         if ctx.modifier_instance is not None:
+            if prop_name == "ElationEchoPoint":
+                diag_cb = getattr(self.rt.sim, "timeline_diag_cb", None)
+                if callable(diag_cb):
+                    m = ctx.modifier_instance
+                    diag_cb(
+                        "ECHO_A",
+                        f"target={m.owner_id} mod={m.name} uid={m.uid} val={val:g} refresh={is_refresh} cur_m={m.properties.get('ElationEchoPoint', 0.0):g}",
+                    )
             self.rt.modifier_engine.stack_property(ctx.modifier_instance, prop_name, val, is_convert=is_conv, is_refresh=is_refresh)
 
     def _op_dispel_status(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
@@ -328,6 +358,10 @@ class ModifierOpsMixin:
                 if ent is not None:
                     ent.shield = max(float(getattr(ent, "shield", 0.0)), val)
             if val > 0.0:
+                diag_cb = getattr(sim, "timeline_diag_cb", None)
+                if callable(diag_cb):
+                    mod_name = ctx.modifier_instance.name if ctx.modifier_instance is not None else ""
+                    diag_cb("SHIELD", f"init target={tid} val={val:.2f} mod={mod_name} ab={ctx.ability_name}")
                 me.dispatch_event(
                     "OnListenInitShield",
                     param_entity_id=ctx.caster_id or tid,
@@ -335,11 +369,18 @@ class ModifierOpsMixin:
                 )
 
     def _op_remove_shield(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
         me = self.rt.modifier_engine
         targets = self._resolve_targets(task.get("TargetType"), ctx) or [ctx.modifier_owner_id or ctx.caster_id]
+        old_val = ctx.modifier_instance.shield_value if ctx.modifier_instance is not None else 0.0
         if ctx.modifier_instance is not None:
             ctx.modifier_instance.shield_value = 0.0
             ctx.modifier_instance.shield_max = 0.0
+        if old_val > 0.0:
+            diag_cb = getattr(sim, "timeline_diag_cb", None)
+            if callable(diag_cb):
+                mod_name = ctx.modifier_instance.name if ctx.modifier_instance is not None else ""
+                diag_cb("SHIELD", f"remove targets={targets} old={old_val:.2f} mod={mod_name} ab={ctx.ability_name}")
         for tid in targets:
             me.sync_entity_shield(tid)
 
@@ -377,6 +418,10 @@ class ModifierOpsMixin:
             if t == "RPG.GameCore.ModifyShield":
                 me.sync_entity_shield(tid)
                 if abs(changed_delta) > 1e-12:
+                    diag_cb = getattr(self.rt.sim, "timeline_diag_cb", None)
+                    if callable(diag_cb):
+                        cur_sum = sum(m.shield_value for m in matched_mods)
+                        diag_cb("SHIELD", f"mod target={tid} delta={changed_delta:+.2f} val={cur_sum:.2f} ab={ctx.ability_name}")
                     me.dispatch_event(
                         "OnListenShieldChange",
                         param_entity_id=tid,
@@ -386,17 +431,41 @@ class ModifierOpsMixin:
     def _op_define_hp_shared_group(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         mains = self._resolve_targets(task.get("MainTarget"), ctx)
         subs = self._resolve_targets(task.get("SubTargets"), ctx)
+        me = self.rt.modifier_engine
         if mains:
             main_id = mains[0]
-            for sid in subs:
-                if sid and sid != main_id:
-                    self.rt.hp_shared_groups[sid] = main_id
+            valid_subs = [sid for sid in subs if sid and sid != main_id]
+            for sid in valid_subs:
+                self.rt.hp_shared_groups[sid] = main_id
+            diag_cb = getattr(self.rt.sim, "timeline_diag_cb", None)
+            if callable(diag_cb):
+                diag_cb(
+                    "HPSHARE",
+                    f"before main={main_id} subs={valid_subs} "
+                    f"{me.format_dirty_hp_diag([main_id, *valid_subs])}",
+                )
+            for sid in valid_subs:
+                me.dispatch_event("OnRelationGroupMemberChange", owner_id=sid, param_entity_id=main_id)
+            for sid in valid_subs:
+                me.dispatch_event("OnRelationGroupMemberChange", owner_id=main_id, param_entity_id=sid)
+            main_ent = self.rt.sim.get_entity(main_id)
+            if main_ent is not None:
+                from simulator.effects import sync_hp_shared_subtargets
+
+                sync_hp_shared_subtargets(self.rt.sim, main_ent)
+            if callable(diag_cb):
+                diag_cb(
+                    "HPSHARE",
+                    f"after main={main_id} subs={valid_subs} "
+                    f"{me.format_dirty_hp_diag([main_id, *valid_subs])}",
+                )
 
     def _op_set_hp(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         from ...effects import sync_hp_shared_subtargets
 
         sim = self.rt.sim
         me = self.rt.modifier_engine
+        change_reason = str(task.get("ChangeReason") or "")
         targets = self._resolve_targets(task.get("TargetType"), ctx)
         if "ModifyRatio" in task:
             ratio = self._eval_num(task.get("ModifyRatio"), ctx, -1.0)
@@ -417,7 +486,13 @@ class ModifierOpsMixin:
                         delta = float(ent.current_hp) - old_hp
                         if abs(delta) > 1e-6:
                             sync_hp_shared_subtargets(sim, ent)
-                            me.dispatch_event("OnHPChange", owner_id=tid, param_entity_id=ctx.caster_id, change_value=delta)
+                            me.dispatch_event(
+                                "OnHPChange",
+                                owner_id=tid,
+                                param_entity_id=ctx.caster_id,
+                                change_value=delta,
+                                change_reason=change_reason,
+                            )
                             me.dispatch_event("OnListenHPChange", param_entity_id=tid, change_value=delta)
             return
         val = self._eval_num(task.get("ModifyValue") or task.get("Value"), ctx, -1.0)
@@ -431,7 +506,13 @@ class ModifierOpsMixin:
                     delta = float(ent.current_hp) - old_hp
                     if abs(delta) > 1e-6:
                         sync_hp_shared_subtargets(sim, ent)
-                        me.dispatch_event("OnHPChange", owner_id=tid, param_entity_id=ctx.caster_id, change_value=delta)
+                        me.dispatch_event(
+                            "OnHPChange",
+                            owner_id=tid,
+                            param_entity_id=ctx.caster_id,
+                            change_value=delta,
+                            change_reason=change_reason,
+                        )
                         me.dispatch_event("OnListenHPChange", param_entity_id=tid, change_value=delta)
 
     def _op_modify_heal_data(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
@@ -488,14 +569,24 @@ class ModifierOpsMixin:
             max_ep = float(sim.port.max_energy(ep_tid) or getattr(ent, "max_energy", 0.0) or 0.0)
             old_ep = float(ent.energy)
             if "SetValue" in task:
-                val = self._eval_num(task.get("SetValue"), ctx, float(ent.energy))
-                ent.energy = max(0.0, min(max_ep, val)) if max_ep > 0.0 else max(0.0, val)
+                raw_target = self._eval_num(task.get("SetValue"), ctx, float(ent.energy))
             else:
                 delta = self._eval_num(task.get("FixedAddValue") or task.get("AddValue"), ctx, 0.0)
                 if "AddMaxSPRatio" in task:
                     delta += max_ep * self._eval_num(task.get("AddMaxSPRatio"), ctx, 0.0)
-                new_ep = float(ent.energy) + delta
-                ent.energy = max(0.0, min(max_ep, new_ep)) if max_ep > 0.0 else max(0.0, new_ep)
+                raw_target = old_ep + delta
+            new_ep = max(0.0, min(max_ep, raw_target)) if max_ep > 0.0 else max(0.0, raw_target)
+            ent.energy = float(new_ep)
+            raw_delta = raw_target - old_ep
+            clamped_add = max(0.0, raw_target - new_ep)
+            was_clamped = abs(raw_target - new_ep) > 1e-6
+            me.record_property_delta(
+                ep_tid,
+                "CurrentSpecialSP",
+                raw_delta=raw_delta,
+                clamped_add=clamped_add,
+                was_clamped=was_clamped,
+            )
             diag_cb = getattr(sim, "timeline_diag_cb", None)
             if callable(diag_cb):
                 diag_cb("SSP", f"{ep_tid} {old_ep:g}->{float(ent.energy):g} (ab={ctx.ability_name})")
@@ -517,6 +608,40 @@ class ModifierOpsMixin:
                 continue
             unlocked.append(tid)
         return unlocked
+
+    def _emit_delay_diag(
+        self,
+        tid: str,
+        old_dist: float,
+        old_av: float,
+        op_tag: str,
+        ctx: ExecutionContext,
+    ) -> None:
+        sim = self.rt.sim
+        diag_cb = getattr(sim, "timeline_diag_cb", None)
+        if not callable(diag_cb):
+            return
+        ent = sim.get_entity(tid)
+        if ent is None or getattr(ent, "is_enemy", False):
+            return
+        new_dist = float(getattr(ent, "distance_remaining", 0.0) or 0.0)
+        if abs(new_dist - old_dist) <= 1e-3:
+            return
+        spd = float(getattr(ent, "speed", 0.0) or 0.0)
+        new_av = (new_dist / spd) if spd > 0.0 else float("inf")
+        diag_cb(
+            "DELAY",
+            f"{tid} {old_dist:.1f}->{new_dist:.1f} (av {old_av:.2f}->{new_av:.2f}) op={op_tag} ab={ctx.ability_name}",
+        )
+
+    def _snapshot_delay_state(self, tid: str) -> Tuple[float, float]:
+        ent = self.rt.sim.get_entity(tid)
+        if ent is None:
+            return 0.0, 0.0
+        old_dist = float(getattr(ent, "distance_remaining", 0.0) or 0.0)
+        spd = float(getattr(ent, "speed", 0.0) or 0.0)
+        old_av = (old_dist / spd) if spd > 0.0 else float("inf")
+        return old_dist, old_av
 
     def _op_modify_action_delay(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
@@ -542,9 +667,10 @@ class ModifierOpsMixin:
         if task.get("AddNormalizedValue") is not None:
             val = self._eval_num(task.get("AddNormalizedValue"), ctx, 0.0)
             for tid in targets:
+                old_dist, old_av = self._snapshot_delay_state(tid)
                 if val <= -1.0 + 1e-6 and not getattr(sim, "_in_retarget_ready_batch", False):
                     if cur_turn is not None and cur_turn.name == tid:
-                        setattr(cur_turn, "_vm_immediate_jump", True)
+                        sim._pending_turn_reset_distance = 0.0
                     sim.port.set_distance(tid, 0.0)
                 elif abs(val) <= 1e-9:
                     _requeue_ready_if_zero(tid)
@@ -552,6 +678,7 @@ class ModifierOpsMixin:
                     sim.port.advance(ctx.caster_id, tid, abs(val))
                 elif val > 0:
                     sim.port.delay(ctx.caster_id, tid, val)
+                self._emit_delay_diag(tid, old_dist, old_av, f"mod_norm({val:+.4g})", ctx)
         elif task.get("AddValue") is not None:
             raw_val = self._eval_num(task.get("AddValue"), ctx, 0.0)
             for tid in targets:
@@ -561,23 +688,20 @@ class ModifierOpsMixin:
                 spd = float(getattr(ent, "speed", 0.0) or 0.0)
                 if spd <= 0.0:
                     continue
-                new_dist = float(getattr(ent, "distance_remaining", 0.0)) + raw_val * 10.0 * spd
+                old_dist, old_av = self._snapshot_delay_state(tid)
+                new_dist = old_dist + raw_val * 10.0 * spd
                 if new_dist <= 1e-6:
-                    if (
-                        not getattr(sim, "_in_retarget_ready_batch", False)
-                        and cur_turn is not None
-                        and cur_turn.name == tid
-                    ):
-                        setattr(cur_turn, "_vm_immediate_jump", True)
                     sim.port.set_distance(tid, 0.0)
                 else:
                     sim.port.set_distance(tid, new_dist)
+                self._emit_delay_diag(tid, old_dist, old_av, f"mod_val({raw_val:+.4g})", ctx)
         else:
             val = self._eval_num(task.get("DelayValue") or task.get("Value"), ctx, 0.0)
             for tid in targets:
+                old_dist, old_av = self._snapshot_delay_state(tid)
                 if val <= -1.0 + 1e-6 and not getattr(sim, "_in_retarget_ready_batch", False):
                     if cur_turn is not None and cur_turn.name == tid:
-                        setattr(cur_turn, "_vm_immediate_jump", True)
+                        sim._pending_turn_reset_distance = 0.0
                     sim.port.set_distance(tid, 0.0)
                 elif abs(val) <= 1e-9:
                     _requeue_ready_if_zero(tid)
@@ -585,6 +709,7 @@ class ModifierOpsMixin:
                     sim.port.advance(ctx.caster_id, tid, abs(val))
                 elif val > 0:
                     sim.port.delay(ctx.caster_id, tid, val)
+                self._emit_delay_diag(tid, old_dist, old_av, f"mod_delay({val:+.4g})", ctx)
 
     def _op_reset_action_delay(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
@@ -592,8 +717,11 @@ class ModifierOpsMixin:
         skip_turn = bool(task.get("SkipTargetTurn", False))
         cur_turn = getattr(sim, "_current_turn_entity", None)
         for tid in targets:
+            old_dist, old_av = self._snapshot_delay_state(tid)
             sim.port.set_distance(tid, 10000.0)
+            self._emit_delay_diag(tid, old_dist, old_av, "reset", ctx)
             if skip_turn and cur_turn is not None and cur_turn.name == tid:
+                sim._pending_turn_reset_distance = None
                 setattr(cur_turn, "_vm_skip_current_turn", True)
                 setattr(cur_turn, "_vm_skip_reset_dist_on_turn_end", True)
 
@@ -612,9 +740,8 @@ class ModifierOpsMixin:
         multi_batch: List[str] = []
         multi_prev_av: dict[str, float] = {}
         for tid in targets:
+            old_dist, old_av = self._snapshot_delay_state(tid)
             if val <= 1e-6:
-                if cur_turn is not None and cur_turn.name == tid:
-                    setattr(cur_turn, "_vm_immediate_jump", True)
                 ent = sim.get_entity(tid)
                 rq = getattr(sim, "_ready_queue", None)
                 if ent is not None and isinstance(rq, list):
@@ -672,6 +799,7 @@ class ModifierOpsMixin:
                     spd = float(getattr(ent, "speed", 0.0) or 0.0) if ent is not None else 0.0
                     dist = val * 10.0 * spd if spd > 0.0 else val * 10000.0
                     sim.port.set_distance(tid, max(0.0, dist))
+            self._emit_delay_diag(tid, old_dist, old_av, f"set({val:.4g})", ctx)
 
     def _op_modify_current_skill_delay_cost(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
@@ -688,6 +816,8 @@ class ModifierOpsMixin:
             else:
                 new_d = max(0.0, base_d + val * 10000.0)
             sim._pending_turn_reset_distance = new_d
+            if getattr(cur_turn, "_vm_skip_reset_dist_on_turn_end", False):
+                setattr(cur_turn, "_vm_skip_reset_dist_on_turn_end", False)
             if new_d <= 0.0:
                 setattr(cur_turn, "_vm_immediate_jump", True)
 
@@ -870,14 +1000,21 @@ class ModifierOpsMixin:
             if prop == "CurExtraSpecialSP":
                 cur_val = float(getattr(ent, "extra_special_sp", 0.0) or 0.0)
                 if mfunc == "Set":
-                    nxt = val
+                    raw_nxt = val
                 elif mfunc in ("Sub", "Minus"):
-                    nxt = cur_val - val
+                    raw_nxt = cur_val - val
                 else:
-                    nxt = cur_val + val
+                    raw_nxt = cur_val + val
                 max_extra = me.get_entity_property(tid, "MaxExtraSpecialSP")
-                nxt = max(0.0, min(max_extra, nxt)) if max_extra > 0.0 else max(0.0, nxt)
+                nxt = max(0.0, min(max_extra, raw_nxt)) if max_extra > 0.0 else max(0.0, raw_nxt)
                 setattr(ent, "extra_special_sp", float(nxt))
+                me.record_property_delta(
+                    tid,
+                    "CurExtraSpecialSP",
+                    raw_delta=raw_nxt - cur_val,
+                    clamped_add=max(0.0, raw_nxt - nxt),
+                    was_clamped=abs(raw_nxt - nxt) > 1e-6,
+                )
             elif ctx.modifier_instance is not None and ctx.modifier_instance.owner_id == tid:
                 cur_val = float(ctx.modifier_instance.properties.get(prop, 0.0))
                 if mfunc == "Set":
@@ -1020,10 +1157,8 @@ class ModifierOpsMixin:
 
     def _op_consume_elation_echo_point(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         raw_amt = self._eval_num(task.get("AHCBJENOJHJ"), ctx, 0.0)
+        # EchoBlock 等传入 NLIAEJNBEKP=false 时消耗精确连续浮点意气值；欢愉伤害取整在 damage.py 结算
         amt = max(0.0, raw_amt)
-        if task.get("NLIAEJNBEKP") is False and amt > 0.0:
-            # 珍珠 EchoBlock 传 NLIAEJNBEKP=false：按四舍五入消耗整点意气
-            amt = float(math.floor(amt + 0.5))
         if amt <= 0.0:
             return
         targets = self._resolve_targets(task.get("HILNFHCPEAD"), ctx) or [ctx.modifier_owner_id or ctx.caster_id]
@@ -1114,6 +1249,7 @@ class ModifierOpsMixin:
         4: "STAT_DOT_Poison",
         5: "STAT_DOT_Bleed",
         8: "CustomEvent_MonsterChangePhaseTrigger",
+        13: 1006,
     }
 
     def _op_trigger_modifier_custom_event(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
@@ -1128,6 +1264,7 @@ class ModifierOpsMixin:
         key_hash = dotnet_hash(dyn_key) if dyn_key else 0
         dyn_val = self._eval_num(task.get("Value"), ctx, 1.0) if "Value" in task else None
         req_flag = self._DOT_CUSTOM_EVENT_FLAGS.get(ev_val) if enum_idx == 4 else None
+        include_limbo = bool(task.get("IncludeLimbo", False))
 
         sim = self.rt.sim
         for tid in targets:
@@ -1137,6 +1274,7 @@ class ModifierOpsMixin:
                 and float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0
                 and not getattr(tgt_ent, "is_infinite_hp", False)
                 and not getattr(tgt_ent, "_in_deathrattle_limbo", False)
+                and not (include_limbo and getattr(tgt_ent, "_vm_limbo_pending", False))
             ):
                 continue
             mods = list(me.get_modifiers(tid))
@@ -1151,10 +1289,10 @@ class ModifierOpsMixin:
                     continue
                 if enum_idx == 4:
                     if ev_val == 1:
-                        if not any(f == "STAT_DOT" or f.startswith("STAT_DOT_") for f in mod.behavior_flags):
+                        if not any(f == "STAT_DOT" or (isinstance(f, str) and f.startswith("STAT_DOT_")) for f in mod.behavior_flags):
                             continue
                     else:
-                        if not req_flag or req_flag not in mod.behavior_flags:
+                        if not req_flag or (req_flag not in mod.behavior_flags and str(req_flag) not in mod.behavior_flags):
                             continue
                 has_cb = any(
                     isinstance(cb, Mapping) and cb.get("Event") == "OnCustomEvent"
@@ -1168,15 +1306,17 @@ class ModifierOpsMixin:
                     prev_had = key_hash in mod.dynamic_values
                     prev_val = mod.dynamic_values.get(key_hash, 0.0)
                     mod.dynamic_values[key_hash] = dyn_val
+                is_phase_custom_ev = (enum_idx == 4 and ev_val in (8, 13))
                 cb_ctx = ExecutionContext(
                     runtime=self.rt,
                     caster_id=mod.caster_id,
                     ability_name=mod.ability_name,
                     modifier_owner_id=mod.owner_id,
                     modifier_instance=mod,
-                    param_entity_id=tid,
-                    param_entity2_id=ctx.caster_id,
+                    param_entity_id=(ctx.caster_id or tid) if is_phase_custom_ev else tid,
+                    param_entity2_id=tid if is_phase_custom_ev else ctx.caster_id,
                     custom_strings=dict(mod.custom_strings),
+                    custom_event_type=(enum_idx, ev_val),
                 )
                 try:
                     me.dispatch_modifier_callbacks(mod, "OnCustomEvent", cb_ctx)
@@ -1253,3 +1393,53 @@ class ModifierOpsMixin:
                 if not has_other_lock:
                     ent._action_delay_locked = False
                     ent._action_delay_lock_whitelist = set()
+
+    def _op_add_battle_extra_property_addition(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        loader = self.rt.loader
+        loader._ensure_avatar_skills()
+        for item in task.get("PropertyAdditionList") or ():
+            if not isinstance(item, Mapping):
+                continue
+            pname = str(item.get("PropertyName") or "")
+            if pname != "AvatarExtraSkillLevel":
+                continue
+            delta = int(round(self._eval_num(item.get("Value"), ctx, 0.0)))
+            if delta == 0:
+                continue
+            id_filter = {int(x) for x in (item.get("CharacterConfigIDFilter") or ()) if x is not None}
+            key_filter = {str(x) for x in (item.get("SkillTriggerKeyList") or ()) if x}
+            for eid, spec in self.rt.entity_specs.items():
+                if spec.is_servant or (id_filter and int(spec.unit_id) not in id_filter):
+                    continue
+                av = loader.get_avatar_config(spec.unit_id, enhanced=getattr(spec, "enhanced", False))
+                matched_keys: set[str] = set()
+                for sid in av.get("SkillList") or ():
+                    sid_i = int(sid)
+                    row1 = loader._avatar_skills.get((sid_i, 1))
+                    if not row1:
+                        continue
+                    tkey = str(row1.get("SkillTriggerKey") or "")
+                    if key_filter and tkey not in key_filter:
+                        continue
+                    max_lv = loader._avatar_skill_max_lv.get(sid_i, 1)
+                    cur_lv = int(spec.skill_levels.get(sid_i, 1))
+                    new_lv = max(1, min(max_lv, cur_lv + delta))
+                    spec.skill_levels[sid_i] = new_lv
+                    matched_keys.add(tkey)
+                if matched_keys:
+                    new_floats = loader.resolve_avatar_dynamic_floats(
+                        spec.unit_id,
+                        spec.config,
+                        eidolon=spec.eidolon,
+                        skill_levels=spec.skill_levels,
+                        enhanced=getattr(spec, "enhanced", False),
+                    )
+                    floats_cfg = (spec.config.get("DynamicValues") or {}).get("Floats") or {}
+                    dyn = self.rt.entity_dynamics.setdefault(eid, {})
+                    for h_str, entry in floats_cfg.items():
+                        ri = (entry.get("ReadInfo") or {}) if isinstance(entry, Mapping) else {}
+                        if ri.get("Type") == "SkillParam" and str(ri.get("TriggerKey") or "") in matched_keys:
+                            h = int(h_str)
+                            val = float(new_floats.get(h, 0.0))
+                            spec.dynamic_floats[h] = val
+                            dyn[h] = val

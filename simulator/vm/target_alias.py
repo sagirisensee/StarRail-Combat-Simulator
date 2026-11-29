@@ -33,6 +33,8 @@ class ExecutionContext:
     param_entity2_id: Optional[str] = None
     param_skill_targets: Tuple[str, ...] = ()
     template_param_targets: Tuple[str, ...] = ()
+    template_param_target_spec: Optional[Any] = None
+    template_param_parent_ctx: Optional["ExecutionContext"] = None
     local_dynamics: Dict[int, float] = field(default_factory=dict)
     damage_data: Optional[Dict[str, Any]] = None
     heal_data: Optional[Dict[str, Any]] = None
@@ -49,6 +51,10 @@ class ExecutionContext:
     custom_strings: Dict[str, str] = field(default_factory=dict)
     template_param_sequences: Mapping[str, Any] = field(default_factory=dict)
     param_strings: Tuple[str, ...] = ()
+    change_reason: str = ""
+    custom_event_type: Tuple[int, int] = (0, 0)
+    change_raw_delta: float = 0.0
+    change_clamped_add: float = 0.0
 
     def clone(self, **overrides: Any) -> "ExecutionContext":
         data = {
@@ -64,6 +70,8 @@ class ExecutionContext:
             "param_entity2_id": self.param_entity2_id,
             "param_skill_targets": self.param_skill_targets,
             "template_param_targets": self.template_param_targets,
+            "template_param_target_spec": self.template_param_target_spec,
+            "template_param_parent_ctx": self.template_param_parent_ctx,
             "local_dynamics": dict(self.local_dynamics),
             "damage_data": self.damage_data,
             "heal_data": self.heal_data,
@@ -80,6 +88,10 @@ class ExecutionContext:
             "custom_strings": dict(self.custom_strings),
             "template_param_sequences": self.template_param_sequences,
             "param_strings": self.param_strings,
+            "change_reason": self.change_reason,
+            "custom_event_type": self.custom_event_type,
+            "change_raw_delta": self.change_raw_delta,
+            "change_clamped_add": self.change_clamped_add,
         }
         data.update(overrides)
         return ExecutionContext(**data)
@@ -153,7 +165,8 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
         spatial_order: bool = False,
     ) -> List[str]:
         include_limbo = bool(getattr(rt, "_include_limbo", False))
-        include_phase_limbo = bool(getattr(rt, "_include_phase_limbo", False))
+        has_limbo_suffix = "GetAliveOrLimbo" in parts[1:]
+        include_phase_limbo = bool(getattr(rt, "_include_phase_limbo", False)) or has_limbo_suffix
         has_living_wave_enemy = include_limbo and any(
             getattr(x, "is_enemy", False) and not _is_battle_event(x) and _is_alive_entity(sim, x)
             for x in sim.entities
@@ -167,8 +180,14 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                 if not (
                     (
                         has_living_wave_enemy
-                        or (include_limbo and e.name in pending_dead)
-                        or (include_phase_limbo and getattr(e, "_vm_limbo_pending", False))
+                        or (include_limbo and (e.name in pending_dead or getattr(e, "_in_deathrattle_limbo", False)))
+                        or (
+                            include_phase_limbo
+                            and (
+                                getattr(e, "_vm_limbo_pending", False)
+                                or (has_limbo_suffix and getattr(e, "_in_deathrattle_limbo", False))
+                            )
+                        )
                     )
                     and any(m.owner_id == e.name for m in rt.modifier_engine.all_modifiers())
                 ):
@@ -266,6 +285,9 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
     elif base == "SnapshotPropertyEntity":
         eid = ctx.modifier_instance.caster_id if ctx.modifier_instance is not None else ctx.caster_id
         cur = [eid] if eid else []
+    elif base == "SnapshotEntityActualOwner":
+        eid = ctx.modifier_instance.caster_id if ctx.modifier_instance is not None else ctx.caster_id
+        cur = [_actual_owner_of(eid)] if eid else []
     elif base == "ModifierOwnerEntity":
         eid = ctx.modifier_owner_id or ctx.caster_id
         cur = [eid] if eid else []
@@ -356,6 +378,17 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                     cur = [n for n in adjoin if n in pool and pool.index(n) > p_idx]
     elif base in ("SkillTargetEntityList",):
         cur = list(ctx.skill_target_ids or ctx.ability_target_ids)
+    elif base == "SkillSubTargetEntityList":
+        cur = list(ctx.skill_target_ids[1:]) if len(ctx.skill_target_ids) > 1 else []
+    elif base == "CurrentDamageAttackerEntity":
+        aid = (ctx.damage_data or {}).get("AttackerID")
+        if not aid and ctx.param_entity_id and ctx.param_entity_id != ctx.modifier_owner_id:
+            aid = ctx.param_entity_id
+        if not aid:
+            aid = getattr(rt, "_active_damage_attacker_id", None) or getattr(rt, "_current_attacker_id", None)
+        if not aid:
+            aid = ctx.caster_id
+        cur = [aid] if aid else []
     elif base == "ParamEntitySkillTargetEntityList":
         cur = list(ctx.param_skill_targets or ctx.skill_target_ids)
     elif base == "TemplateParamEntityList":
@@ -664,6 +697,16 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
             cur = sorted(cur, key=_hp_ratio)
         elif mod == "Reverse":
             cur = list(reversed(cur))
+        elif mod == "SortByFormation":
+            ent_order = {e.name: i for i, e in enumerate(sim.entities)}
+            def _form_key(eid: str) -> Tuple[int, float, int]:
+                ent = sim.get_entity(eid)
+                pos_idx = ent_order.get(eid, 9999)
+                f_idx = getattr(ent, "_formation_index", None) if ent is not None else None
+                if f_idx is not None:
+                    return (0, float(f_idx), pos_idx)
+                return (1, float(pos_idx), pos_idx)
+            cur = sorted(cur, key=_form_key)
         elif mod == "SelectFirst":
             cur = cur[:1] if cur else []
         elif mod == "SelectLast":
@@ -780,6 +823,27 @@ def resolve_target_type(target_spec: Any, ctx: ExecutionContext) -> List[str]:
         return list(getattr(ctx.runtime, "elation_time_units", ()))
     if t == "RPG.GameCore.TargetFetchCurrentInsertTurnSource":
         return [ctx.caster_id] if ctx.caster_id else []
+    if t == "RPG.GameCore.TargetFetchCaster":
+        return [ctx.caster_id] if ctx.caster_id else []
+    if t == "RPG.GameCore.TargetFetchRelationGroupMember":
+        if str(target_spec.get("Relation", "")) != "HPShare":
+            return []
+        anchor = ctx.modifier_owner_id or ctx.caster_id
+        if not anchor:
+            return []
+        hp_map = getattr(ctx.runtime, "hp_shared_groups", None) or {}
+        if anchor in hp_map:
+            main_id = hp_map[anchor]
+        elif anchor in hp_map.values():
+            main_id = anchor
+        else:
+            return []
+        mtype = str(target_spec.get("MemberType", ""))
+        if mtype == "Main":
+            return [main_id]
+        if mtype == "Sub":
+            return [sid for sid, mid in hp_map.items() if mid == main_id]
+        return []
     if t == "RPG.GameCore.TargetQuery":
         sim = ctx.runtime.sim
         team_mask = str(target_spec.get("TeamTypeMask") or "")

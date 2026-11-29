@@ -77,6 +77,9 @@ class EnemyKit(ABC):
     def intercept_incoming_damage(self, target_id: str, raw_damage: float) -> float:
         return raw_damage
 
+    def intercept_hp_loss(self, target_id: str, raw_damage: float) -> float:
+        return raw_damage
+
     def on_battle_end(self) -> None:
         pass
 

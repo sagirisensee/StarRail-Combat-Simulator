@@ -163,6 +163,7 @@ class ModifierEngine:
         self._dirty_apc_entities: Set[str] = set()
         self._deferred_prev_props_by_uid: Dict[int, Dict[str, float]] = {}
         self._active_listener_events: Set[Tuple[int, str]] = set()
+        self._pending_prop_deltas: Dict[str, Dict[str, Tuple[float, float, bool]]] = {}
 
     def _get_cfg_callbacks(
         self, cfg: Dict[str, Any]
@@ -400,7 +401,13 @@ class ModifierEngine:
             return
         ent = self.rt.sim.get_entity(entity_id)
         if ent is not None:
-            ent.shield = max((m.shield_value for m in self.get_modifiers(entity_id) if m.shield_value > 0.0), default=0.0)
+            old_sh = float(getattr(ent, "shield", 0.0) or 0.0)
+            new_sh = max((m.shield_value for m in self.get_modifiers(entity_id) if m.shield_value > 0.0), default=0.0)
+            ent.shield = new_sh
+            if new_sh < old_sh - 1e-6:
+                diag_cb = getattr(self.rt.sim, "timeline_diag_cb", None)
+                if callable(diag_cb):
+                    diag_cb("SHIELD", f"sync target={entity_id} {old_sh:.2f}->{new_sh:.2f}")
 
     def recompute_entity_weaknesses(self, entity_id: str, *, unlock_if_unprotected: bool = False) -> None:
         """根据实体初始弱点与当前全部活跃 Modifier 的 StackWeakness / ClearWeakness 声明重算有效弱点列表。"""
@@ -1027,6 +1034,13 @@ class ModifierEngine:
         if mod._destroyed:
             return
         mod._destroyed = True
+        if "ElationEchoPoint" in mod.behavior_flags or "ElationEchoPoint" in mod.properties:
+            diag_cb = getattr(self.rt.sim, "timeline_diag_cb", None)
+            if callable(diag_cb):
+                diag_cb(
+                    "ECHO_D",
+                    f"target={mod.owner_id} mod={mod.name} uid={mod.uid} reason={reason} val={mod.properties.get('ElationEchoPoint', 0.0):g} lt={mod.life_time}",
+                )
 
         owner_ent = self.rt.sim.get_entity(mod.owner_id) if mod.owner_id != "__LEVEL__" else None
         if owner_ent is not None and "SingleBlock" in mod.behavior_flags:
@@ -1145,6 +1159,15 @@ class ModifierEngine:
                 )
             if "DirtyHPRatio" in mod.properties:
                 self._recompute_dirty_hp_ratio(mod.owner_id)
+            if "BaseSpeed" in mod.properties and getattr(owner_ent, "is_countdown", False):
+                stacked = sum(
+                    float(m.properties.get("BaseSpeed", 0.0))
+                    for m in self.get_modifiers(mod.owner_id)
+                    if not m._destroyed
+                )
+                init_ov = float(getattr(owner_ent, "_initial_override_base_speed", 0.0))
+                if stacked > 0.0 or init_ov > 0.0:
+                    owner_ent.base_speed = max(1.0, init_ov + stacked)
             if any(p in mod.properties for p in ELEMENT_RESISTANCE_DELTA_PROPS):
                 self.recompute_entity_damage_res(mod.owner_id)
         if mod.stacked_weaknesses:
@@ -1257,7 +1280,12 @@ class ModifierEngine:
                     ent.distance_remaining = 1e12
             elif prop_name == "BaseSpeed":
                 if getattr(ent, "is_countdown", False):
-                    ent.base_speed = max(1.0, float(val))
+                    stacked = sum(
+                        float(m.properties.get("BaseSpeed", 0.0))
+                        for m in self.get_modifiers(mod.owner_id)
+                        if not m._destroyed
+                    )
+                    ent.base_speed = max(1.0, float(getattr(ent, "_initial_override_base_speed", 0.0)) + stacked)
             elif prop_name == "DirtyHPRatio":
                 self._recompute_dirty_hp_ratio(mod.owner_id)
 
@@ -1300,6 +1328,13 @@ class ModifierEngine:
                     hp_left=float(ent.current_hp),
                     cause="DirtyHPRatio",
                 ))
+        elif old_hp > 1.0:
+            cap = max(1.0, ent.effective_hp_cap())
+            if float(ent.current_hp) > cap:
+                ent.current_hp = cap
+                from simulator.effects import sync_hp_shared_subtargets
+
+                sync_hp_shared_subtargets(self.rt.sim, ent)
 
     def _snapshot_entity_props(self, entity_id: str) -> Dict[str, float]:
         """在 UseSnapshotEntity 挂载/叠层瞬间快照施法者的面板属性（施法者阵亡离场后仍可读）。"""
@@ -1463,10 +1498,31 @@ class ModifierEngine:
             return float(port.stat(entity_id, mapping[0]))
         return 0.0
 
+    def record_property_delta(
+        self,
+        entity_id: str,
+        prop_name: str,
+        *,
+        raw_delta: float,
+        clamped_add: float,
+        was_clamped: bool,
+    ) -> None:
+        """记录带限幅裁剪的属性改变量，供 OnAbilityPropertyChange 读取 ClampedAdd/RawDelta。"""
+        if not entity_id or not prop_name:
+            return
+        bucket = self._pending_prop_deltas.setdefault(entity_id, {})
+        prev_raw, prev_clamped_add, prev_clamped = bucket.get(prop_name, (0.0, 0.0, False))
+        bucket[prop_name] = (
+            prev_raw + float(raw_delta),
+            prev_clamped_add + float(clamped_add),
+            bool(prev_clamped or was_clamped),
+        )
+
     def check_property_changes(self, entity_id: str) -> None:
         """检查该实体上订阅了 OnAbilityPropertyChange 的 Modifier 是否发生区间进入/变化/离开。"""
         if entity_id == "__LEVEL__" or self.rt.sim.get_entity(entity_id) is None:
             return
+        pending_for_entity = self._pending_prop_deltas.pop(entity_id, {})
         for mod in list(self.get_modifiers(entity_id)):
             if mod._destroyed:
                 continue
@@ -1484,13 +1540,24 @@ class ModifierEngine:
                 prev_val = self._last_apc_val.get(apc_key)
                 changed = prev_val is None or abs(cur_val - prev_val) > 1e-6
                 self._last_apc_val[apc_key] = cur_val
+                actual_delta = float(cur_val - prev_val) if prev_val is not None else 0.0
+                pend = pending_for_entity.get(prop_name)
+                if pend is not None:
+                    pend_raw, clamped_add, was_clamped = pend
+                    raw_delta = float(pend_raw)
+                else:
+                    raw_delta = actual_delta
+                    clamped_add = 0.0
+                    was_clamped = False
                 mod_ctx = ExecutionContext(
                     runtime=self.rt,
                     caster_id=mod.caster_id,
                     ability_name=mod.ability_name,
                     modifier_owner_id=mod.owner_id,
                     modifier_instance=mod,
-                    change_value=float(cur_val - prev_val) if prev_val is not None else 0.0,
+                    change_value=actual_delta,
+                    change_raw_delta=raw_delta,
+                    change_clamped_add=float(clamped_add),
                     custom_strings=dict(mod.custom_strings),
                 )
 
@@ -1503,10 +1570,11 @@ class ModifierEngine:
                         key = (prop_name, idx_apc, idx_rng)
                         was_in = mod.range_states.get(key, False)
                         mod.range_states[key] = in_range
+                        clamped_fire = bool(rng.get("TriggerClampedChange", False)) and was_clamped
                         if in_range and not was_in:
                             self.rt.execute_tasks(rng.get("OnEnterRange", []), mod_ctx)
                             self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
-                        elif in_range and was_in and changed:
+                        elif in_range and was_in and (changed or clamped_fire):
                             self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
                         elif not in_range and was_in:
                             self.rt.execute_tasks(rng.get("OnExitRange", []), mod_ctx)
@@ -1711,6 +1779,8 @@ class ModifierEngine:
         current_attack_type: str = "",
         param_flags: Tuple[str, ...] = (),
         param_strings: Tuple[str, ...] = (),
+        change_reason: str = "",
+        custom_event_type: Tuple[int, int] = (0, 0),
     ) -> None:
         """收集所有订阅该事件的 Modifier 回调，严格按 Priority 升序 (-92 -> -80 -> 0 -> +N) 执行。"""
         entries: List[Tuple[int, int, int, VMModifierInstance, List[Dict[str, Any]]]] = []
@@ -1787,6 +1857,8 @@ class ModifierEngine:
                     param_flags=param_flags,
                     param_strings=param_strings,
                     custom_strings=dict(mod.custom_strings),
+                    change_reason=change_reason,
+                    custom_event_type=custom_event_type,
                 )
                 if is_mod_lifecycle_listen:
                     self._active_listener_events.add(guard_key)
@@ -1871,3 +1943,40 @@ class ModifierEngine:
                 if raw_dmg <= 0.0:
                     break
         return max(0.0, raw_dmg)
+
+    def format_dirty_hp_diag(self, entity_ids: Sequence[str]) -> str:
+        """格式化指定实体的 DirtyHPRatio 与相关动态参数运行时状态，用于日志时间线排障。"""
+        watch_keys = (
+            "MDF_DirtyHPRatio",
+            "MDF_DirtyHPRatioPre",
+            "MDF_DirtyHPRatioBeforeClear",
+            "MDF_ParamEntityDirtyHPRatioBeforeClear",
+            "MDF_CanAddDirtyHP",
+            "MDF_PhaseKeepMaxRatio",
+            "MDF_DirtyHPDelta",
+        )
+        key_hashes = [(k, dotnet_hash(k)) for k in watch_keys]
+        hash_to_name = {h: k for k, h in key_hashes}
+        parts: List[str] = []
+        for eid in entity_ids:
+            ent = self.rt.sim.get_entity(eid)
+            hp_s = f"{float(getattr(ent, 'current_hp', 0.0)):.1f}" if ent is not None else "None"
+            ratio = self.get_entity_property(eid, "DirtyHPRatio")
+            edyn = self.rt.entity_dynamics.get(eid, {})
+            edyn_items = [f"{k}={edyn[h]:g}" for k, h in key_hashes if h in edyn]
+            mod_items: List[str] = []
+            for m in self.get_modifiers(eid):
+                if m._destroyed:
+                    continue
+                mdyn = {
+                    hash_to_name.get(h, str(h)): round(v, 6)
+                    for h, v in m.dynamic_values.items()
+                    if h in hash_to_name or "DirtyHP" in m.name or "DirtyHPRatio" in m.properties
+                }
+                if "DirtyHPRatio" in m.properties or "DirtyHP" in m.name or mdyn:
+                    mprop = {k: round(v, 6) for k, v in m.properties.items()}
+                    mod_items.append(f"{m.name}(props={mprop},dyn={mdyn})")
+            parts.append(
+                f"{eid}[hp={hp_s},DirtyProp={ratio:g},edyn={{{','.join(edyn_items)}}},mods=[{';'.join(mod_items)}]]"
+            )
+        return " | ".join(parts)

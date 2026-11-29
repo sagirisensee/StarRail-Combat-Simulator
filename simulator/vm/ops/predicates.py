@@ -210,7 +210,12 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByCompareCharacterNumber":
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
             if pred.get("AliveOnly", True):
-                targets = [tid for tid in targets if _is_alive(sim, tid)]
+                targets = [
+                    tid
+                    for tid in targets
+                    if _is_alive(sim, tid)
+                    and not getattr(sim.get_entity(tid), "_in_deathrattle_limbo", False)
+                ]
             sub_pred = pred.get("Predicate")
             if sub_pred:
                 targets = [tid for tid in targets if self.eval_predicate(sub_pred, ctx.clone(param_entity_id=tid))]
@@ -279,8 +284,22 @@ class PredicateOpsMixin:
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
             mask = str(pred.get("AliveStateMask", ""))
             want = "Dead" if "Dead" in mask else str(pred.get("AliveState", "Alive"))
+            allow_limbo = ("Limbo" in mask) or ("Revivable" in mask) or ("Deathrattle" in mask) or ("Dying" in mask)
+            allow_not_destroyed = ("NotDestroyed" in mask) or ("OnStage" in mask)
             for tid in targets:
-                alive = _is_alive(sim, tid)
+                ent = sim.get_entity(tid)
+                if ent is None:
+                    continue
+                if allow_not_destroyed:
+                    alive = tid == "__LEVEL__" or not bool(getattr(ent, "_is_destroyed", False))
+                else:
+                    alive = _is_alive(sim, tid) or (
+                        allow_limbo
+                        and bool(
+                            getattr(ent, "_in_deathrattle_limbo", False)
+                            or getattr(ent, "_vm_limbo_pending", False)
+                        )
+                    )
                 if want == "Alive" and alive:
                     return True
                 if want == "Dead" and not alive:
@@ -290,7 +309,19 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByIsTargetValid":
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
             if pred.get("AliveOnly"):
-                targets = [tid for tid in targets if _is_alive(sim, tid)]
+                include_limbo = bool(getattr(self.rt, "_include_limbo", False))
+                targets = [
+                    tid
+                    for tid in targets
+                    if _is_alive(sim, tid)
+                    or (
+                        include_limbo
+                        and bool(
+                            getattr(sim.get_entity(tid), "_in_deathrattle_limbo", False)
+                            or getattr(sim.get_entity(tid), "_vm_limbo_pending", False)
+                        )
+                    )
+                ]
             return len(targets) > 0
 
         if t == "RPG.GameCore.ByCurrentSkillType":
@@ -329,6 +360,8 @@ class PredicateOpsMixin:
                 ent = sim.get_entity(tid)
                 eff_tid = getattr(ent, "_avatar_change_source_id", None) or tid if ent is not None else tid
                 spec = rt.entity_specs.get(eff_tid)
+                if spec is None and ent is not None:
+                    spec = getattr(getattr(ent, "kit", None), "spec", None)
                 if spec is not None and not spec.is_servant:
                     av = rt.loader.get_avatar_config(spec.unit_id, enhanced=getattr(spec, "enhanced", False))
                     if av and av.get("AvatarBaseType") in wants:
@@ -336,7 +369,15 @@ class PredicateOpsMixin:
             return False
 
         if t == "RPG.GameCore.ByHaveEnemyAlive":
-            return any(getattr(e, "is_enemy", False) and e.current_hp > 0 for e in sim.entities)
+            return any(
+                getattr(e, "is_enemy", False)
+                and not getattr(e, "is_countdown", False)
+                and not getattr(e, "is_battle_event", False)
+                and not getattr(e, "_vm_limbo_pending", False)
+                and not getattr(e, "is_unselectable", False)
+                and (getattr(e, "current_hp", 0.0) > 0 or getattr(e, "is_infinite_hp", False))
+                for e in sim.entities
+            )
 
         if t == "RPG.GameCore.ByCheckFightFinish":
             has_enemy = any(getattr(e, "is_enemy", False) and e.current_hp > 0 for e in sim.entities)
@@ -973,6 +1014,87 @@ class PredicateOpsMixin:
 
         if t == "RPG.GameCore.ByIsCurrentModifierAlive":
             return bool(ctx.modifier_instance is not None and not getattr(ctx.modifier_instance, "_destroyed", False))
+
+        if t == "RPG.GameCore.ByCurrentAudioLanguage":
+            return str(pred.get("Language", "")).lower() == "cn"
+
+        if t == "RPG.GameCore.ByCasterAliveOrLimbo":
+            cid = ctx.caster_id
+            ent = sim.get_entity(cid) if cid else None
+            return bool(
+                cid
+                and (
+                    _is_alive(sim, cid)
+                    or (
+                        ent is not None
+                        and (
+                            getattr(ent, "_vm_limbo_pending", False)
+                            or getattr(ent, "_in_deathrattle_limbo", False)
+                        )
+                    )
+                )
+            )
+
+        if t == "RPG.GameCore.ByTargetListAll":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            sub_pred = pred.get("Predicate")
+            return bool(targets) and all(
+                self.eval_predicate(sub_pred, ctx.clone(param_entity_id=tid)) for tid in targets
+            )
+
+        if t == "RPG.GameCore.ByTargetRelationGroupMemberType":
+            targets = self._resolve_targets(pred.get("Target") or pred.get("TargetType"), ctx)
+            rel = str(pred.get("Relation", ""))
+            mtype = str(pred.get("MemberType", ""))
+            if rel != "HPShare":
+                return False
+            hp_map = getattr(rt, "hp_shared_groups", None) or {}
+            mains = set(hp_map.values())
+            if mtype == "Main":
+                return any(tid in mains for tid in targets)
+            if mtype == "Sub":
+                return any(tid in hp_map for tid in targets)
+            return False
+
+        if t == "RPG.GameCore.ByRelationGroupType":
+            return str(pred.get("Relation", "")) == "HPShare" and bool(getattr(rt, "hp_shared_groups", None))
+
+        if t == "RPG.GameCore.ByCompareModifierCustomEvent":
+            ev = pred.get("EventType") or {}
+            want = (int(ev.get("EnumIndex", 0) or 0), int(ev.get("Value", 0) or 0))
+            return getattr(ctx, "custom_event_type", (0, 0)) == want
+
+        if t == "RPG.GameCore.ByRankActivatedFromLineup":
+            aid = int(pred.get("AvatarID", 0) or 0)
+            req_rank = int(pred.get("Rank", 0) or 0)
+            if any(
+                (not spec.is_servant)
+                and int(spec.unit_id) == aid
+                and (int(spec.eidolon) >= req_rank or req_rank in spec.unlocked_ranks)
+                for spec in rt.entity_specs.values()
+            ):
+                return True
+            return any(
+                (not getattr(e, "is_enemy", False))
+                and not getattr(e, "is_memosprite", False)
+                and int(getattr(e, "avatar_id", 0) or 0) == aid
+                and int(getattr(e, "eidolon", 0) or 0) >= req_rank
+                for e in sim.entities
+            )
+
+        if t in ("RPG.GameCore.ByCheckInsertAction", "DCGNLKPJHKF"):
+            return False
+
+        if t == "EMGMPMKEKOD":
+            aid = int(round(self._eval_num(pred.get("ACCJKGEKHKP"), ctx, 0.0)))
+            return any(
+                (not spec.is_servant) and int(spec.unit_id) == aid
+                for spec in rt.entity_specs.values()
+            )
+
+        if t == "EPJLDNFONEE":
+            reasons = {str(r) for r in (pred.get("LJKFAPCKIHF") or ())}
+            return bool(ctx.change_reason and ctx.change_reason in reasons)
 
         if t == "LKAKGGLAHGA":
             return False

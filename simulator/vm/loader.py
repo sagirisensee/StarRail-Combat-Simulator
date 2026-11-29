@@ -239,6 +239,28 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "RPG.GameCore.ShowFrameCaptureUI",
     "RPG.GameCore.TransitEnvProfile",
     "RPG.GameCore.LockBattleOperation",
+    "RPG.GameCore.CreateAttachPoint",
+    "RPG.GameCore.EnableEmotion",
+    "RPG.GameCore.ModifierDetachEffect",
+    "RPG.GameCore.ReplaceFrameCaptureUIByCondition",
+    "RPG.GameCore.ShowBattleQTEUI",
+    "RPG.GameCore.StartBattleQTE",
+    "RPG.GameCore.SkipTriggerSound",
+    "EJPOBFLDHIA",
+    "LODGEMFGOHI",
+    "AKNGLJOKHJN",
+    "DGLBGFADHII",
+    "OHPBLENCFAK",
+    "LIGMIDILOAE",
+    "GCACHGBMAKD",
+    "MMBPCMGMMIH",
+    "CAJDCGPFPBA",
+    "MFHGBPDJJPE",
+    "CGHBOOLNOOJ",
+    "LLFEHBKEFDM",
+    "MJAPKPPJNLF",
+    "FCCIDFIMONC",
+    "PHJFJAOILHD",
 }
 
 # 经实证确认的纯表现/客户端无逻辑副作用节点，加载期裁剪以压缩 AST 体积
@@ -714,11 +736,12 @@ class GameDataLoader:
                 for row in self._read_excel("ElationSkill.json"):
                     sid = int(row.get("ElationSkillID", 0) or 0)
                     if sid > 0:
-                        table[sid] = int(row.get("PriorityValue", 500) or 500)
+                        raw_pv = row.get("PriorityValue")
+                        table[sid] = int(raw_pv) if raw_pv is not None else 9999
             except OSError:
                 pass
             self._elation_skill_priority = table
-        return self._elation_skill_priority.get(int(skill_id), 500)
+        return self._elation_skill_priority.get(int(skill_id), 9999)
 
     # --- ConfigAbility 索引 ---
     def _ingest_ability_file(self, path: str) -> None:
@@ -825,12 +848,19 @@ class GameDataLoader:
         )
 
     def _apply_ability_payload(self, payload: Mapping[str, Any]) -> None:
-        self._ability_by_name = dict(payload.get("abilities") or {})
-        self._global_mod_by_name = dict(payload.get("global_mods") or {})
-        self._global_target_alias_by_name = dict(payload.get("global_target_aliases") or {})
-        self._global_tpl_by_name = dict(payload.get("global_tpls") or {})
-        self._symbol_sources = dict(payload.get("symbol_sources") or {})
-        self._ability_mod_index = dict(payload.get("ability_mod_index") or {})
+        for attr, key in (
+            ("_ability_by_name", "abilities"),
+            ("_global_mod_by_name", "global_mods"),
+            ("_global_target_alias_by_name", "global_target_aliases"),
+            ("_global_tpl_by_name", "global_tpls"),
+            ("_symbol_sources", "symbol_sources"),
+            ("_ability_mod_index", "ability_mod_index"),
+        ):
+            merged = dict(payload.get(key) or {})
+            existing = getattr(self, attr, None)
+            if existing:
+                merged.update(existing)
+            setattr(self, attr, merged)
 
     def ensure_ability_index(self) -> None:
         if self._ability_index_built:
@@ -989,8 +1019,13 @@ class GameDataLoader:
             row = self._avatar_skills.get((sid, 1), {})
             tkey = row.get("SkillTriggerKey", "")
             atk_type = row.get("AttackType", "")
-            # 默认按养成满级（普攻 6、战技/终结技/天赋 10、秘技/额外 1）
-            default_lv = 1 if max_lv <= 1 else (6 if (atk_type == "Normal" or max_lv == 6) else 10)
+            # 默认按养成满级（普攻 6、战技/终结技/天赋 10、秘技/额外/阿哈技 1）
+            is_fixed_lv1 = (
+                max_lv <= 1
+                or tkey == "SkillAha"
+                or (max_lv == 2 and not row.get("LevelUpCostList"))
+            )
+            default_lv = 1 if is_fixed_lv1 else (6 if (atk_type == "Normal" or max_lv == 6) else 10)
             lv = trained.get(str(sid), trained.get(tkey, default_lv))
             levels[sid] = max(1, int(lv))
 

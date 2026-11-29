@@ -309,7 +309,7 @@ def run_trajectory_replay(
         sim.record_break_damage = has_break_in_log
 
     turn_items = [i for i in timeline if i.kind in ("basic", "skill")]
-    ult_queue = deque([(idx, i) for idx, i in enumerate(timeline) if i.kind == "ult"])
+    ult_queue = deque([(idx, i) for idx, i in enumerate(timeline) if i.kind in ("ult", "common_ult")])
     spirit_queues: Dict[int, deque] = {}
     for idx, i in enumerate(timeline):
         if i.kind == "spirit":
@@ -419,10 +419,19 @@ def run_trajectory_replay(
             )
         )
         _u_actor_ent = sim.get_entity(u_item.actor) if getattr(u_item, "actor", None) else None
-        _u_actor_full = (
-            _u_actor_ent is not None
-            and float(getattr(_u_actor_ent, "energy", 0.0)) >= float(getattr(_u_actor_ent, "max_energy", 1e9)) - 1e-6
-        )
+        if getattr(u_item, "kind", "") == "common_ult":
+            _vm_rt_blk = getattr(sim, "vm_runtime", None)
+            _u_actor_full = (
+                _vm_rt_blk is not None
+                and _vm_rt_blk.can_cast_common_skill(u_item.actor, u_item.skill_id)
+            )
+            if abs(now_av - u_item.av) <= 0.5 and not _u_actor_full:
+                return True
+        else:
+            _u_actor_full = (
+                _u_actor_ent is not None
+                and float(getattr(_u_actor_ent, "energy", 0.0)) >= float(getattr(_u_actor_ent, "max_energy", 1e9)) - 1e-6
+            )
         if (
             u_owner
             and u_owner not in _sim_player_actors(sim)
@@ -483,36 +492,54 @@ def run_trajectory_replay(
                 return True
         return False
 
+    def _dispatch_ult_item(item: Any, now_av: float, *, post: bool = False) -> None:
+        if getattr(item, "kind", "") == "common_ult":
+            vm_rt = getattr(sim, "vm_runtime", None)
+            if vm_rt is not None:
+                vm_rt.cast_common_skill(item.actor, item.skill_id)
+                if director is not None:
+                    director.after_step()
+            return
+        ent = sim.get_entity(item.actor)
+        if ent is None:
+            result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, None))
+            return
+        deficit = float(ent.max_energy) - float(ent.energy)
+        if deficit > 1e-4:
+            ent.energy = float(ent.max_energy)
+            result.ult_energy_granted += deficit
+            diag_cb = getattr(sim, "timeline_diag_cb", None)
+            if callable(diag_cb):
+                pfx = "post, " if post else ""
+                diag_cb("ULT_EN", f"{item.actor} +{deficit:.2f} ({pfx}need={item.av:.2f}, now={now_av:.2f})")
+        ok = sim.cast_ultimate(item.actor, target_ids=getattr(item, "target_ids", None))
+        if director is not None:
+            director.after_step()
+        result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, now_av if ok else None))
+
     def _fire_due_ults(*, allow_cur_enemy: bool = False) -> None:
         now_av = float(getattr(sim, "current_av", 0.0))
         while ult_queue and ult_queue[0][1].av <= now_av + 1e-4 and not _ult_blocked(ult_queue[0][0], ult_queue[0][1], now_av, allow_cur_enemy=allow_cur_enemy):
             if allow_cur_enemy and not getattr(ult_queue[0][1], "between_enemy_sub_actions", False):
-                _cand_ent = sim.get_entity(ult_queue[0][1].actor)
-                if _cand_ent is None or float(_cand_ent.energy) < float(_cand_ent.max_energy) - 1e-6:
-                    break
+                _head_u = ult_queue[0][1]
+                if getattr(_head_u, "kind", "") == "common_ult":
+                    _vm_rt_fd = getattr(sim, "vm_runtime", None)
+                    if _vm_rt_fd is None or not _vm_rt_fd.can_cast_common_skill(_head_u.actor, _head_u.skill_id):
+                        break
+                else:
+                    _cand_ent = sim.get_entity(_head_u.actor)
+                    if _cand_ent is None or float(_cand_ent.energy) < float(_cand_ent.max_energy) - 1e-6:
+                        break
             _idx, item = ult_queue.popleft()
             fired_master.add(_idx)
-            ent = sim.get_entity(item.actor)
-            if ent is None:
-                result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, None))
-                continue
-            deficit = float(ent.max_energy) - float(ent.energy)
-            if deficit > 1e-4:
-                ent.energy = float(ent.max_energy)
-                result.ult_energy_granted += deficit
-                diag_cb = getattr(sim, "timeline_diag_cb", None)
-                if callable(diag_cb):
-                    diag_cb("ULT_EN", f"{item.actor} +{deficit:.2f} (need={item.av:.2f}, now={now_av:.2f})")
-            ok = sim.cast_ultimate(item.actor, target_ids=getattr(item, "target_ids", None))
-            if director is not None:
-                director.after_step()
-            result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, now_av if ok else None))
+            _dispatch_ult_item(item, now_av, post=False)
 
     def _peek_next() -> Any:
         return sim.peek_next_actor()
 
     recorder = SequenceRecorder(sim)
-    replay = ReplayResult(decisions_total=len(turn_items) + len(ult_queue), turn_matched=0, turn_total=len(turn_items), ult_matched=0, ult_total=len(ult_queue), forced=True)
+    real_ult_total = sum(1 for _, i in ult_queue if i.kind == "ult")
+    replay = ReplayResult(decisions_total=len(turn_items) + real_ult_total, turn_matched=0, turn_total=len(turn_items), ult_matched=0, ult_total=real_ult_total, forced=True)
     prev_auto_ult = getattr(sim, "auto_ult", None)
     if prev_auto_ult is not None:
         sim.auto_ult = False
@@ -523,6 +550,7 @@ def run_trajectory_replay(
         while (
             ult_queue
             and ult_queue[0][1].av <= now_av + 1e-4
+            and not (pre_turn_end and getattr(ult_queue[0][1], "kind", "") == "common_ult")
             and (
                 (
                     pre_turn_end
@@ -531,7 +559,10 @@ def run_trajectory_replay(
                 )
                 or (
                     not pre_turn_end
-                    and ult_queue[0][1].actor == act_name
+                    and (
+                        ult_queue[0][1].actor == act_name
+                        or getattr(ult_queue[0][1], "kind", "") == "common_ult"
+                    )
                     and getattr(ult_queue[0][1], "turn_owner", "") == act_name
                 )
                 or (
@@ -548,21 +579,7 @@ def run_trajectory_replay(
         ):
             _idx, item = ult_queue.popleft()
             fired_master.add(_idx)
-            ent = sim.get_entity(item.actor)
-            if ent is not None:
-                deficit = float(ent.max_energy) - float(ent.energy)
-                if deficit > 1e-4:
-                    ent.energy = float(ent.max_energy)
-                    result.ult_energy_granted += deficit
-                    diag_cb = getattr(sim, "timeline_diag_cb", None)
-                    if callable(diag_cb):
-                        diag_cb("ULT_EN", f"{item.actor} +{deficit:.2f} (post, need={item.av:.2f}, now={now_av:.2f})")
-                ok = sim.cast_ultimate(item.actor, target_ids=getattr(item, "target_ids", None))
-                if director is not None:
-                    director.after_step()
-                result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, now_av if ok else None))
-            else:
-                result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, None))
+            _dispatch_ult_item(item, now_av, post=True)
 
     def _pre_turn_end_hook(actor_ent: Any) -> None:
         _vm_rt_pre = getattr(sim, "vm_runtime", None)
@@ -609,8 +626,40 @@ def run_trajectory_replay(
             return
         if u_item.av > now_sub_av + 1e-4:
             return
-        if u_ent_d is not None and float(u_ent_d.energy) >= float(u_ent_d.max_energy) - 1e-6:
+        if getattr(u_item, "kind", "") == "common_ult":
+            _vm_rt_sub = getattr(sim, "vm_runtime", None)
+            if _vm_rt_sub is not None and _vm_rt_sub.can_cast_common_skill(u_item.actor, u_item.skill_id):
+                _fire_due_ults(allow_cur_enemy=True)
+        elif u_ent_d is not None and float(u_ent_d.energy) >= float(u_ent_d.max_energy) - 1e-6:
             _fire_due_ults(allow_cur_enemy=True)
+
+    def _on_drain_boundary() -> None:
+        if getattr(sim.scheduler, "continuous_action_hold", False):
+            return
+        cur_t = getattr(sim, "current_turn_entity", None)
+        if cur_t is not None and getattr(cur_t, "is_enemy", False):
+            return
+        if not ult_queue:
+            return
+        now_av = float(getattr(sim, "current_av", 0.0))
+        while ult_queue:
+            u_idx, item = ult_queue[0]
+            if item.av > now_av + 1e-4:
+                break
+            if getattr(item, "kind", "") == "common_ult":
+                break
+            if _ult_blocked(u_idx, item, now_av):
+                break
+            ent = sim.get_entity(item.actor)
+            if ent is None or float(ent.energy) < float(ent.max_energy) - 1e-6:
+                break
+            if sim.scheduler.has_pending_ultimate(item.actor):
+                break
+            if not sim.request_ultimate(item.actor, target_ids=getattr(item, "target_ids", None)):
+                break
+            ult_queue.popleft()
+            fired_master.add(u_idx)
+            result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, now_av))
 
     actor_queues = defaultdict(deque)
     for idx, i in enumerate(timeline):
@@ -684,6 +733,7 @@ def run_trajectory_replay(
         on_turn_action_completed=_on_turn_action_completed,
         on_auto_chained_skill=_on_auto_chained_skill,
         decide_insert_action=lambda actor_name: _pop_actor_decision(actor_name, require_due=True),
+        on_drain_boundary=_on_drain_boundary,
     )
     if director is not None and hasattr(director, "drain_opening_actions"):
         before_master_len = len(master_fired)
@@ -854,6 +904,11 @@ def run_trajectory_replay(
     while ult_queue and ult_queue[0][1].av <= av_budget:
         _idx, item = ult_queue.popleft()
         fired_master.add(_idx)
+        if getattr(item, "kind", "") == "common_ult":
+            vm_rt = getattr(sim, "vm_runtime", None)
+            if vm_rt is not None and vm_rt.can_cast_common_skill(item.actor, item.skill_id):
+                _dispatch_ult_item(item, float(getattr(sim, "current_av", 0.0)), post=True)
+            continue
         ent = sim.get_entity(item.actor)
         if ent is not None:
             ent.energy = float(ent.max_energy)
@@ -865,7 +920,8 @@ def run_trajectory_replay(
             result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, None))
     while ult_queue:
         _idx, item = ult_queue.popleft()
-        result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, None))
+        if getattr(item, "kind", "") == "ult":
+            result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, None))
     _match_organic_spirits()
     for sid, q in spirit_queues.items():
         while q:

@@ -78,6 +78,9 @@ class KitHandler(ABC):
     def intercept_incoming_damage(self, target_id: str, raw_damage: float) -> float:
         return raw_damage
 
+    def intercept_hp_loss(self, target_id: str, raw_damage: float) -> float:
+        return raw_damage
+
     def can_cast_ultimate(self, entity: Any) -> bool:
         max_energy = getattr(entity, "max_energy", 120.0)
         energy = getattr(entity, "energy", 0.0)

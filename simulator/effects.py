@@ -229,6 +229,8 @@ class EffectResolver:
         main_kit = getattr(main_ent, "kit", None)
         if main_kit is not None and hasattr(main_kit, "intercept_incoming_damage"):
             shared_loss = main_kit.intercept_incoming_damage(main_id, shared_loss)
+        if shared_loss > 0.0 and main_kit is not None and hasattr(main_kit, "intercept_hp_loss"):
+            shared_loss = main_kit.intercept_hp_loss(main_id, shared_loss)
         was_alive = float(getattr(main_ent, "current_hp", 0.0)) > 0.0
         old_hp = float(main_ent.current_hp)
         main_ent.current_hp = max(0.0, old_hp - shared_loss)
@@ -493,6 +495,8 @@ class EffectResolver:
                                 kit = getattr(target, "kit", None)
                                 if kit is not None and hasattr(kit, "intercept_incoming_damage"):
                                     actual_break_loss = kit.intercept_incoming_damage(target.name, break_dmg)
+                                if actual_break_loss > 0.0 and kit is not None and hasattr(kit, "intercept_hp_loss"):
+                                    actual_break_loss = kit.intercept_hp_loss(target.name, actual_break_loss)
                                 target.current_hp = max(0.0, target.current_hp - actual_break_loss)
                                 sync_hp_shared_subtargets(self.simulator, target)
                                 break_killed = bool(
@@ -598,15 +602,19 @@ class EffectResolver:
                     if kit is not None and hasattr(kit, "intercept_incoming_damage"):
                         raw_dmg = kit.intercept_incoming_damage(target.name, raw_dmg)
 
-                if vm_rt is not None and not is_true_dmg and raw_dmg > 0.0:
-                    raw_dmg = vm_rt.modifier_engine.intercept_team_block_damage(target.name, raw_dmg)
-
-                # 3. 护盾优先吸收 (个人护盾 -> 队伍共享护盾)
+                # 2.5 护盾优先吸收 (个人护盾 -> 队伍共享护盾)，先于 TeamBlock 抵消
                 if hasattr(target, "shield") and target.shield > 0:
                     absorbed = min(target.shield, raw_dmg)
                     shield_absorbed = absorbed
                     target.shield -= absorbed
                     raw_dmg -= absorbed
+                    if absorbed > 0:
+                        diag_cb = getattr(self.simulator, "timeline_diag_cb", None)
+                        if callable(diag_cb):
+                            diag_cb(
+                                "SHIELD",
+                                f"absorb target={target.name} abs={absorbed:.2f} rem_shield={target.shield:.2f} raw_left={raw_dmg:.2f}",
+                            )
                     if absorbed > 0 and vm_rt is not None:
                         rem_abs = absorbed
                         for m_shd in vm_rt.modifier_engine.get_modifiers(target.name):
@@ -630,9 +638,16 @@ class EffectResolver:
                         t_abs = min(m_team.shield_value, raw_dmg)
                         if t_abs <= 0.0:
                             continue
-                        m_team.shield_value = max(0.0, m_team.shield_value - t_abs)
+                        cur_team_shd = m_team.shield_value
+                        m_team.shield_value = max(0.0, cur_team_shd - t_abs)
                         shield_absorbed += t_abs
                         raw_dmg -= t_abs
+                        diag_cb = getattr(self.simulator, "timeline_diag_cb", None)
+                        if callable(diag_cb):
+                            diag_cb(
+                                "SHIELD",
+                                f"absorb target={target.name} abs={t_abs:.2f} {cur_team_shd:.2f}->{m_team.shield_value:.2f} mod={m_team.name} raw_left={raw_dmg:.2f}",
+                            )
                         me_shd.dispatch_event(
                             "OnListenShieldChange",
                             param_entity_id="__LIGHT_TEAM__",
@@ -641,6 +656,10 @@ class EffectResolver:
                         if m_team.shield_value <= 1e-9:
                             m_team.shield_value = 0.0
                             me_shd.destroy_modifier(m_team)
+
+                # 3. TeamBlock 减伤抵消（如真珠 EchoBlock）在常规护盾消耗之后结算剩余伤害
+                if vm_rt is not None and not is_true_dmg and raw_dmg > 0.0:
+                    raw_dmg = vm_rt.modifier_engine.intercept_team_block_damage(target.name, raw_dmg)
 
             vm_atk_type = "DOT" if resolved_damage_type == DamageType.DOT else ""
             was_alive = getattr(target, "current_hp", 0.0) > 0 or getattr(target, "_in_deathrattle_limbo", False)
@@ -665,6 +684,9 @@ class EffectResolver:
                     self._propagate_hp_shared_group(target, raw_dmg, req_attacker, av, cycle)
                     hp_left = float(target.current_hp)
                 else:
+                    target_kit = getattr(target, "kit", None)
+                    if raw_dmg > 0.0 and target_kit is not None and hasattr(target_kit, "intercept_hp_loss"):
+                        raw_dmg = target_kit.intercept_hp_loss(target.name, raw_dmg)
                     old_hp = float(target.current_hp)
                     neg_enabled = (
                         not getattr(target, "is_enemy", False)

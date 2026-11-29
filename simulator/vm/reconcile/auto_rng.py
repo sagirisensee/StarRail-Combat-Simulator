@@ -595,9 +595,13 @@ def attach_auto_rng_plugin(
                 if abs(av - p_av) < 0.05 and expected_cname == cname:
                     vname = meta.enemy_uid_map.get(v_uid, "")
                     if vname in cand_by_name:
+                        if pass_used and callable(diag_cb := getattr(sim, "timeline_diag_cb", None)):
+                            diag_cb("RTWRAP", f"idx={idx}/{len(meta.enemy_retarget_picks)} caster={cname} picked={vname}")
                         if not pass_used:
                             used_retarget_indices.add(idx)
                         return cand_by_name[vname]
+                    elif not pass_used and callable(diag_cb := getattr(sim, "timeline_diag_cb", None)):
+                        diag_cb("RTSKIP", f"idx={idx}/{len(meta.enemy_retarget_picks)} caster={cname} missing={vname} cands={sorted(cand_by_name)}")
         if len(candidates) > 1:
             av_key = round(av, 2)
             c_uid = enemy_name_to_uid.get(cname, 0)
@@ -724,6 +728,36 @@ def attach_auto_rng_plugin(
         return False
 
     sim.random_chance_provider = _random_chance_provider
+
+    if meta.enemy_action_delay_deltas:
+        used_ad_delta_indices: Set[int] = set()
+
+        def _action_delay_chance_provider(
+            caster_id: str,
+            target_id: str,
+            succ_norm: float,
+            fail_norm: float,
+        ) -> Optional[bool]:
+            cur_av = float(getattr(sim, "current_av", 0.0) or 0.0)
+            ent = sim.get_entity(target_id) if (target_id and hasattr(sim, "get_entity")) else None
+            t_uid = int(getattr(ent, "avatar_id", 0) or 0) if ent is not None else 0
+            spd = float(getattr(ent, "speed", 0.0) or 0.0) if ent is not None else 0.0
+            if not t_uid or spd <= 0.0:
+                return None
+            for idx, (d_av, d_uid, d_val) in enumerate(meta.enemy_action_delay_deltas):
+                if idx in used_ad_delta_indices:
+                    continue
+                if d_uid != t_uid or abs(cur_av - d_av) > 0.30:
+                    continue
+                obs_norm = float(d_val) * spd / 10000.0
+                err_s = abs(obs_norm - float(succ_norm))
+                err_f = abs(obs_norm - float(fail_norm))
+                if min(err_s, err_f) <= 2e-3:
+                    used_ad_delta_indices.add(idx)
+                    return err_s <= err_f
+            return None
+
+        sim.action_delay_chance_provider = _action_delay_chance_provider
 
     if meta.gluttony_enemy_names:
         sim.gluttony_target_provider = lambda name: name in meta.gluttony_enemy_names

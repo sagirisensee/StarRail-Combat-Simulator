@@ -56,6 +56,9 @@ def extract_log_metadata(
     active_bomb_uid: int = 0
     bomb_ad_streak: list = []
     enemy_debuff_hits_list: list = []
+    in_enemy_action_ad_window: bool = False
+    enemy_turn_ad_reset_seen: bool = False
+    enemy_action_delay_deltas_list: list = []
 
     def _flush_bomb_ad_streak() -> None:
         if len(bomb_ad_streak) == 1 and bomb_ad_streak[0][0] == "Player":
@@ -102,6 +105,8 @@ def extract_log_metadata(
                 player_tracker.flush_pending_q_break()
                 sctx.cur_av = float(data.get("action_value", sctx.cur_av))
                 sctx.cur_turn_owner_team = enemy_tracker.on_turn_begin_owner(data.get("turn_owner"), sctx.cur_av)
+                in_enemy_action_ad_window = sctx.cur_turn_owner_team == "Enemy"
+                enemy_turn_ad_reset_seen = False
                 player_tracker.on_turn_begin_after_owner(data.get("turn_owner"))
                 roster_tracker.on_turn_begin_after_flush(data.get("turn_owner"))
                 player_tracker.flush_pending_player_atk()
@@ -114,6 +119,7 @@ def extract_log_metadata(
                     aha_tracker.cur_none_had_skill = True
                 av_ent = data.get("avatar") or {}
                 if av_ent.get("team") == "Player":
+                    in_enemy_action_ad_window = False
                     enemy_tracker.pause_if_active(sctx.cur_av)
                     uid = int(av_ent.get("uid") or 0)
                     skill = data.get("skill") or {}
@@ -129,7 +135,7 @@ def extract_log_metadata(
                     player_tracker.on_player_use_skill(sctx.cur_av, uid, cname, sk_type, sk_id)
             elif ev == "OnDamage":
                 roster_tracker.on_damage_for_init_hp(data)
-                player_tracker.on_damage(data, sctx.cur_av, _parse_log_time_ms(obj.get("time")), sctx.last_enemy_hp)
+                player_tracker.on_damage(data, sctx.cur_av, _parse_log_time_ms(obj.get("time")), sctx.last_enemy_hp, sctx=sctx)
             elif ev == "OnStatChange":
                 ent = data.get("entity") or {}
                 team_tag = ent.get("team")
@@ -141,15 +147,41 @@ def extract_log_metadata(
                 player_tracker.on_action_delay_zero(ptype, val)
                 if ptype == "ActionDelay":
                     bomb_ad_streak.append((team_tag, uid, sctx.cur_av))
+                    if in_enemy_action_ad_window and not enemy_turn_ad_reset_seen:
+                        if team_tag == "Enemy" and val > 10.0:
+                            enemy_turn_ad_reset_seen = True
+                        elif team_tag == "Player" and val <= 1e-6:
+                            enemy_turn_ad_reset_seen = True
+                        elif team_tag == "Player" and uid > 0 and 0.0 < val < 15.0:
+                            enemy_action_delay_deltas_list.append((sctx.cur_av, uid, val))
 
                 if team_tag == "Enemy" and uid:
                     player_tracker.on_enemy_stance_and_delay(uid, ptype, val)
                     roster_tracker.on_enemy_stat_change(uid, ptype, val, player_tracker.cur_player_sk_info)
+                    if ptype == "Speed":
+                        sctx.enemy_speed[uid] = val
+                        if val > 1e-6:
+                            sctx.enemy_inactive_benched_euids.discard(uid)
+                            sctx.enemy_hp_mirror_ghosts.discard(uid)
+                        elif sctx.enemy_delay.get(uid, 0.0) >= 9e11:
+                            sctx.enemy_inactive_benched_euids.add(uid)
+                    elif ptype == "ActionDelay":
+                        sctx.enemy_delay[uid] = val
+                        if 0.0 <= val < 1e9:
+                            sctx.enemy_inactive_benched_euids.discard(uid)
+                            sctx.enemy_hp_mirror_ghosts.discard(uid)
+                        elif val >= 9e11 and sctx.enemy_speed.get(uid, -1.0) == 0.0:
+                            sctx.enemy_inactive_benched_euids.add(uid)
                     if ptype == "CurrentSP":
+                        if val > 0.0:
+                            in_enemy_action_ad_window = True
+                            enemy_turn_ad_reset_seen = False
                         player_tracker.on_enemy_sp_hit(uid, val)
                         enemy_tracker.on_enemy_sp_change(uid, val, sctx.cur_av)
                     elif ptype == "CurrentHP":
                         prev = sctx.last_enemy_hp.get(uid)
+                        if val <= 0.0:
+                            sctx.enemy_direct_hit_euids.discard(uid)
                         player_tracker.update_tie_highest_hp(uid, val, prev, sctx.last_enemy_hp)
                         player_tracker.on_enemy_hp_neutral(val, prev, sctx.cur_av, _parse_log_time_ms(obj.get("time")))
                         if aha_tracker.is_active(sctx.cur_turn_owner_team) and prev is not None:
@@ -183,6 +215,7 @@ def extract_log_metadata(
                         max_sp = float(getattr(prof, "max_sp", 0) or 0) if prof is not None else 0.0
                         min_ult_spend = (max_sp * 0.8) if max_sp > 0.0 else 50.0
                         if val < -max(1.0, min_ult_spend):
+                            in_enemy_action_ad_window = False
                             enemy_tracker.pause_if_active(sctx.cur_av)
                         cname = _resolve_uid_name(uid, char_db)
                         prev_sp = sctx.last_player_sp.get(uid)
@@ -245,7 +278,7 @@ def extract_log_metadata(
         for uid, sks in roster_tracker.observed_skill_ids.items()
         if sks & enh_skill_map.get(int(uid), set())
     }
-    entry_element, entry_toughness = infer_entry_technique_stance(
+    entry_element, entry_toughness, entry_actor_uid = infer_entry_technique_stance(
         stage_spec,
         enemy_uid_map,
         initial_enemy_uids,
@@ -257,6 +290,13 @@ def extract_log_metadata(
         init_enemy_first_hp=roster_tracker.init_enemy_first_hp,
         init_enemy_first_dmg=roster_tracker.init_enemy_first_dmg,
         enhanced_avatars=enhanced_avatars,
+        pre_skill_stance_obs=roster_tracker.pre_skill_stance_obs,
+        pre_skill_dmg_attacker_uid=roster_tracker.pre_skill_dmg_attacker_uid,
+    )
+    team_leader_name = (
+        _resolve_uid_name(entry_actor_uid, char_db)
+        if (entry_actor_uid and entry_actor_uid in team_uids)
+        else None
     )
 
     enemy_hp_at_turn_end: Dict[Tuple[float, str], float] = {
@@ -297,8 +337,11 @@ def extract_log_metadata(
         },
         entry_element=entry_element,
         entry_toughness=entry_toughness,
+        team_leader_name=team_leader_name,
         player_obs_speeds=roster_tracker.player_obs_speeds,
         random_chance_triggers=player_tracker.random_chance_triggers,
         enhanced_avatars=enhanced_avatars,
         enemy_debuff_hits=tuple(enemy_debuff_hits_list),
+        enemy_action_delay_deltas=enemy_action_delay_deltas_list,
+        elation_rt_diags=player_tracker.elation_rt_diags,
     )

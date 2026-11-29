@@ -298,7 +298,7 @@ class DamageCalculator:
             barrier_mult = max(0.0, 1.0 - target_dmg_red)
 
         fatigue = 0.0
-        if hasattr(req.attacker, "simulator") and req.attacker.simulator:
+        if not is_elation_dmg and hasattr(req.attacker, "simulator") and req.attacker.simulator:
             fatigue = req.attacker.simulator.status_mgr.calculate_stat(req.attacker.name, 0.0, StatType.FATIGUE)
         raw_min_fatigue = getattr(req.attacker, "min_fatigue_ratio", None)
         min_fatigue = 0.2 if raw_min_fatigue is None else float(raw_min_fatigue)
