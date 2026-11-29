@@ -6140,7 +6140,7 @@
         "速度实战精算": 157.328,
         "暴击率 (CR)": "10.5%",
         "暴击伤害 (CD)": "55.1%",
-        "击破特攻 (BE)": "135.5%",
+        "击破特攻 (BE)": "135.596%",
         "能量恢复效率 (ERR)": "119.4%",
         "效果命中 (EHR)": "0.0%",
         "效果抵抗 (RES)": "33.9%",
@@ -8733,9 +8733,9 @@
       "level": 80,
       "eidolon": "E2",
       "light_cone": {
-        "item_id": 24003,
-        "name": "孤独的疗愈",
-        "superimposition": "S5",
+        "item_id": 23043,
+        "name": "谎言在风中飘扬",
+        "superimposition": "S1",
         "level": 80
       },
       "relic_count": 6,
@@ -8744,15 +8744,15 @@
         "劫火莲灯铸炼宫 (ID 316)"
       ],
       "stats_summary": {
-        "生命值 (HP)": 5066,
+        "生命值 (HP)": 4858,
         "攻击力 (ATK)": 1689,
         "防御力 (DEF)": 1153,
-        "速度 (SPD)": 176,
-        "速度面板显示": "176 (白字 102 + 绿字 +74)",
-        "速度实战精算": 176.36,
+        "速度 (SPD)": 194,
+        "速度面板显示": "194 (白字 102 + 绿字 +92)",
+        "速度实战精算": 194.812,
         "暴击率 (CR)": "21.8%",
         "暴击伤害 (CD)": "56.4%",
-        "击破特攻 (BE)": "134.6%",
+        "击破特攻 (BE)": "94.632%",
         "能量恢复效率 (ERR)": "119.4%",
         "效果命中 (EHR)": "4.3%",
         "效果抵抗 (RES)": "10.8%",
@@ -8760,16 +8760,16 @@
       },
       "breakdowns": {
         "hp": {
-          "base_white": 2183.0,
-          "flat_bonus": 2882.0,
+          "base_white": 2077.56,
+          "flat_bonus": 2781.190151,
           "percent_bonus": "132.02%",
-          "final_value": 5066.973835
+          "final_value": 4858.750151
         },
         "atk": {
-          "base_white": 1111.0,
-          "flat_bonus": 578.0,
+          "base_white": 1164.24,
+          "flat_bonus": 589.19,
           "percent_bonus": "52.03%",
-          "final_value": 1689.0
+          "final_value": 1753.43
         },
         "def": {
           "base_white": 954.0,
@@ -9095,7 +9095,7 @@
         "superimposition": "S1",
         "level": 80
       },
-      "relic_count": 5,
+      "relic_count": 6,
       "relic_sets": [
         "晨昏交界的翔鹰 (ID 110)",
         "劫火莲灯铸炼宫 (ID 316)"
@@ -9106,12 +9106,12 @@
         "防御力 (DEF)": 1018,
         "速度 (SPD)": 157,
         "速度面板显示": "157 (白字 98 + 绿字 +59)",
-        "速度实战精算": 157.784,
-        "暴击率 (CR)": "10.5%",
-        "暴击伤害 (CD)": "50.0%",
-        "击破特攻 (BE)": "72.9%",
+        "速度实战精算": 157.312,
+        "暴击率 (CR)": "18.9%",
+        "暴击伤害 (CD)": "56.5%",
+        "击破特攻 (BE)": "90.4%",
         "能量恢复效率 (ERR)": "119.4%",
-        "效果命中 (EHR)": "0.0%",
+        "效果命中 (EHR)": "4.3%",
         "效果抵抗 (RES)": "3.8%",
         "属性伤害加成 (DMG%)": "0.0%"
       },
@@ -9136,9 +9136,9 @@
         },
         "spd": {
           "base_white": 98.0,
-          "flat_bonus": 59.784,
+          "flat_bonus": 59.312,
           "percent_bonus": "0.00%",
-          "final_value": 157.784
+          "final_value": 157.312
         }
       },
       "substat_roll_stats": {
@@ -9178,10 +9178,10 @@
             {
               "name": "速度",
               "key": "spd",
-              "value": 6.048,
+              "value": 6.3,
               "count": 3,
-              "low_rolls": 3,
-              "mid_rolls": 0,
+              "low_rolls": 2,
+              "mid_rolls": 1,
               "high_rolls": 0,
               "is_pct": false
             },
@@ -9226,10 +9226,10 @@
             {
               "name": "速度",
               "key": "spd",
-              "value": 6.048,
+              "value": 6.3,
               "count": 3,
-              "low_rolls": 3,
-              "mid_rolls": 0,
+              "low_rolls": 2,
+              "mid_rolls": 1,
               "high_rolls": 0,
               "is_pct": false
             },
@@ -9240,6 +9240,54 @@
               "count": 2,
               "low_rolls": 1,
               "mid_rolls": 1,
+              "high_rolls": 0,
+              "is_pct": true
+            }
+          ]
+        },
+        {
+          "slot": 3,
+          "slot_name": "部件 3",
+          "set_name": "晨昏交界的翔鹰",
+          "main_affix": "治疗量加成 +34.6%",
+          "sub_affixes": [
+            {
+              "name": "暴击率",
+              "key": "crit_rate",
+              "value": 0.08424,
+              "count": 3,
+              "low_rolls": 1,
+              "mid_rolls": 2,
+              "high_rolls": 0,
+              "is_pct": true
+            },
+            {
+              "name": "暴击伤害",
+              "key": "crit_dmg",
+              "value": 0.0648,
+              "count": 1,
+              "low_rolls": 0,
+              "mid_rolls": 0,
+              "high_rolls": 1,
+              "is_pct": true
+            },
+            {
+              "name": "效果命中",
+              "key": "ehr",
+              "value": 0.0432,
+              "count": 1,
+              "low_rolls": 0,
+              "mid_rolls": 0,
+              "high_rolls": 1,
+              "is_pct": true
+            },
+            {
+              "name": "击破特攻",
+              "key": "break_effect",
+              "value": 0.17496,
+              "count": 3,
+              "low_rolls": 0,
+              "mid_rolls": 3,
               "high_rolls": 0,
               "is_pct": true
             }
@@ -9322,11 +9370,11 @@
             {
               "name": "速度",
               "key": "spd",
-              "value": 6.624,
+              "value": 7.2,
               "count": 3,
-              "low_rolls": 1,
+              "low_rolls": 0,
               "mid_rolls": 2,
-              "high_rolls": 0,
+              "high_rolls": 1,
               "is_pct": false
             },
             {
@@ -9370,10 +9418,10 @@
             {
               "name": "速度",
               "key": "spd",
-              "value": 8.064,
+              "value": 8.6,
               "count": 4,
-              "low_rolls": 4,
-              "mid_rolls": 0,
+              "low_rolls": 2,
+              "mid_rolls": 2,
               "high_rolls": 0,
               "is_pct": false
             },
