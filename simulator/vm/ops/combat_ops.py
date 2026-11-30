@@ -266,6 +266,7 @@ class CombatOpsMixin:
                 total_gain += max_ep * self._eval_num(task["AddMaxSPRatio"], ctx, 0.0) * err
             if "AddRatio" in task:
                 rt._skill_sp_ratio_granted = True
+                rt._skill_sp_explicit_modify_granted = True
                 total_gain += sp_base * self._eval_num(task["AddRatio"], ctx, 0.0) * err
             if "FixedAddValue" in task:
                 total_gain += self._eval_num(task["FixedAddValue"], ctx, 0.0)
@@ -273,6 +274,7 @@ class CombatOpsMixin:
                 total_gain += max_ep * self._eval_num(task["FixedAddMaxSPRatio"], ctx, 0.0)
             if "FixedAddRatio" in task:
                 rt._skill_sp_ratio_granted = True
+                rt._skill_sp_explicit_modify_granted = True
                 total_gain += sp_base * self._eval_num(task["FixedAddRatio"], ctx, 0.0)
 
             if total_gain > 0.0:
@@ -720,11 +722,12 @@ class CombatOpsMixin:
             setattr(rt, "_break_base_cache", cache)
         base_break = float(cache.get(atk_lvl, 3767.5535))
 
+        live_atk = sim.get_entity(spec.eff_attacker_id)
         mod_inst = ctx.modifier_instance
         snap_props = getattr(mod_inst, "caster_snapshot_props", None) if mod_inst is not None else None
-        if isinstance(snap_props, Mapping) and "BreakDamageAddedRatio" in snap_props:
+        if live_atk is None and isinstance(snap_props, Mapping) and "BreakDamageAddedRatio" in snap_props:
             be = float(snap_props["BreakDamageAddedRatio"])
-        elif isinstance(snap_props, Mapping) and "BreakDamageAddedRatioBase" in snap_props:
+        elif live_atk is None and isinstance(snap_props, Mapping) and "BreakDamageAddedRatioBase" in snap_props:
             be = float(snap_props["BreakDamageAddedRatioBase"])
         else:
             be = float(getattr(atk_ent, "base_break_effect", 0.0) or 0.0)
@@ -827,7 +830,10 @@ class CombatOpsMixin:
                 for m in me.get_modifiers(atk_ent.name)
                 if not m._destroyed
             )
-            base_mult_ratio = float(hit_dmg_data.get("Attacker_BaseDamageMultiRatio", 1.0) or 1.0)
+            base_mult_ratio = (
+                float(hit_dmg_data.get("Attacker_BaseDamageMultiRatio", 1.0) or 1.0)
+                * me.get_base_damage_multi_ratio(atk_ent.name)
+            )
             eff_flat = base_val * (1.0 + max(-0.99, extra_break_boost)) * base_mult_ratio
             extra_def_ignore = -float(hit_dmg_data.get("Defender_DefenceAddedRatio", 0.0)) - float(
                 tgt_hit_data.get("Defender_DefenceAddedRatio", 0.0)
@@ -1170,6 +1176,7 @@ class CombatOpsMixin:
             ):
                 rt.begin_being_attacked(spec.eff_attacker_id, real_targets)
             any_died_mid_aoe = False
+            any_alive_target_hit = False
             pending_limbo: List[str] = []
             pending_dying: List[str] = []
             prop_src_id = spec.prop_source_id or spec.eff_attacker_id
@@ -1220,6 +1227,8 @@ class CombatOpsMixin:
                     tgt_ent is not None
                     and (getattr(tgt_ent, "current_hp", 0.0) > 0.0 or getattr(tgt_ent, "_in_deathrattle_limbo", False))
                 )
+                if was_alive:
+                    any_alive_target_hit = True
                 was_strictly_alive = bool(tgt_ent is not None and getattr(tgt_ent, "current_hp", 0.0) > 0.0)
                 prev_tgt_hp = float(getattr(tgt_ent, "current_hp", 0.0)) if tgt_ent is not None else 0.0
                 shared_main_id_pre = (getattr(rt, "hp_shared_groups", None) or {}).get(tid)
@@ -1270,6 +1279,8 @@ class CombatOpsMixin:
                     setattr(tgt_ent, "_vm_base_damage_reduction", prev_dmg_red)
                 me._apc_defer_depth += 1
                 _apc_deferred = True
+                prev_hit_cutoff = getattr(me, "_active_hit_order_cutoff", None)
+                me._active_hit_order_cutoff = me._next_order
                 try:
                     if not spec.is_nested_sub:
                         me.dispatch_event(
@@ -1299,6 +1310,7 @@ class CombatOpsMixin:
                         )
                         me.notify_entangle_being_attacked(tid, spec.eff_attacker_id, attack_type=spec.atk_type)
                 except Exception:
+                    me._active_hit_order_cutoff = prev_hit_cutoff
                     me._apc_defer_depth -= 1
                     _apc_deferred = False
                     raise
@@ -1313,6 +1325,10 @@ class CombatOpsMixin:
                         hit_eff_pct,
                         hit_eff_flat,
                     ) = _extract_damage_modifiers(spec, hit_dmg_data, prep.hit_split)
+                    perm_base_mult = me.get_base_damage_multi_ratio(spec.eff_attacker_id)
+                    if abs(perm_base_mult - 1.0) > 1e-12 and not (spec.final_formula == "ByBaseDamage" and spec.pct == 0.0):
+                        hit_eff_pct *= perm_base_mult
+                        hit_eff_flat *= perm_base_mult
                     hit_res_delta = float(hit_dmg_data.get("Defender_AllDamageTypeResistance", 0.0)) - float(
                         dmg_data.get("Defender_AllDamageTypeResistance", 0.0)
                     )
@@ -1436,6 +1452,7 @@ class CombatOpsMixin:
                         setattr(tgt_ent, "_vm_damage_reduction_active", False)
                         setattr(tgt_ent, "_vm_base_damage_reduction", 0.0)
                     if _apc_deferred:
+                        me._active_hit_order_cutoff = prev_hit_cutoff
                         me._apc_defer_depth -= 1
                         if me._apc_defer_depth == 0:
                             me._flush_dirty_apc()
@@ -1523,6 +1540,34 @@ class CombatOpsMixin:
                             pending_dying.append(tid)
                         rt.lifecycle.enqueue_pending_dead(tid)
             sim.resolver.resolve_all()
+            if (
+                any_alive_target_hit
+                and not spec.is_true_dmg
+                and not spec.is_dot_dmg
+                and not spec.is_additional_dmg
+                and not spec.is_nested_sub
+                and caster_ent_pre is not None
+                and not getattr(caster_ent_pre, "is_enemy", False)
+                and not getattr(rt, "_skill_sp_explicit_modify_granted", False)
+            ):
+                act_sp_base = float(getattr(rt, "_active_skill_sp_base", 0.0) or 0.0)
+                atk_sp_ratio = self._eval_num(spec.atk_prop.get("SPHitRatio"), ctx, 0.0)
+                if act_sp_base > 0.0 and atk_sp_ratio > 0.0:
+                    raw_hit_split = self._eval_num(spec.atk_prop.get("HitSplitRatio"), ctx, 1.0)
+                    ep_tid = (
+                        (getattr(caster_ent_pre, "master_name", None) or spec.eff_attacker_id)
+                        if (getattr(caster_ent_pre, "is_memosprite", False) and getattr(caster_ent_pre, "max_energy", 0.0) <= 0.0)
+                        else spec.eff_attacker_id
+                    )
+                    ep_ent = sim.get_entity(ep_tid)
+                    if ep_ent is not None and not getattr(ep_ent, "uses_special_sp", False):
+                        err = float(sim.port.stat(ep_tid, StatType.ERR) or 1.0)
+                        sim.port.gain_energy(
+                            ep_tid,
+                            act_sp_base * atk_sp_ratio * raw_hit_split * err,
+                            cause=f"技能命中回能 {ctx.ability_name}",
+                        )
+                        rt._skill_sp_ratio_granted = True
             if pending_dying:
                 if spec.eff_attacker_id and spec.eff_attacker_id != "__LEVEL__":
                     rt._last_enemy_killer_id = spec.eff_attacker_id

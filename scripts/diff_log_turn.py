@@ -468,6 +468,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--summary", action="store_true", help="同时打印 reconcile_log 摘要")
     parser.add_argument("--dot-summary", action="store_true", help="按 AV 打印 DoT 分项对比摘要")
     parser.add_argument("--no-dot-rng", action="store_true", help="禁用 Layer-4 DoT RNG 自动求解（用于诊断基线偏差）")
+    parser.add_argument("--no-chance-rng", action="store_true", help="禁用 Layer-4 非 DoT CHANCE 抵抗自动求解（加速基线诊断）")
     parser.add_argument("--threshold", type=float, default=1e-6, help="判定误差阈值（默认 1e-6 = 0.0001%%）")
     args = parser.parse_args(argv)
 
@@ -559,6 +560,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             initial_energies=init_ep_override,
             technique_users=tech_users_override,
             resolve_dots=not bool(args.no_dot_rng),
+            resolve_chances=not bool(args.no_chance_rng),
         )
         if show_timeline:
             _print_sim_timeline_block(lp, args.av, args.av_window, sim_lines, tot_dmg[0])

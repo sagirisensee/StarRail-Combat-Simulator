@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from simulator.actions import DamageType
 from simulator.db.character_db import CharacterDB
-from simulator.events import BattleEvent, DamageAppliedEvent
+from simulator.events import ActionExecuteEvent, BattleEvent, DamageAppliedEvent
 from simulator.vm.reconcile.models import LogMetadata, ReconcileReport, _resolve_uid_name
 
 RngSlotKey = Tuple[float, str, str, str, int]
@@ -51,6 +51,7 @@ class RngTraceEntry:
     chosen_idx: int
     seq: int
     dot_epoch: int = 0
+    action_seq: int = 0
 
     @property
     def key(self) -> RngSlotKey:
@@ -154,6 +155,7 @@ def attach_dot_rng_hooks(
     rc_counts: Dict[Tuple[float, str, str, str], int] = defaultdict(int)
     ch_counts: Dict[Tuple[float, str, str, str], int] = defaultdict(int)
     dot_epoch_counts: Dict[Tuple[str, str], int] = defaultdict(int)
+    action_seq_ref = [0]
     pending_slot: List[Optional[Tuple[str, Tuple[float, str, str, str], int]]] = [None]
 
     def _randcfg_target_provider(
@@ -213,6 +215,7 @@ def attach_dot_rng_hooks(
                 chosen_idx=int(chosen_idx),
                 seq=pend[2],
                 dot_epoch=dot_epoch_counts[(base[2], base[1])],
+                action_seq=action_seq_ref[0],
             )
         )
 
@@ -221,6 +224,12 @@ def attach_dot_rng_hooks(
     sim.rng_trace_recorder = _rng_trace_recorder
 
     if hasattr(sim, "event_bus") and (sim_dot_hits_out is not None or rng_trace_out is not None):
+
+        def _on_action_exec(ev: BattleEvent) -> None:
+            if isinstance(ev, ActionExecuteEvent):
+                action_seq_ref[0] += 1
+
+        sim.event_bus.subscribe(ActionExecuteEvent, _on_action_exec)
 
         def _on_dot_dmg(ev: BattleEvent) -> None:
             if isinstance(ev, DamageAppliedEvent) and ev.damage_type == DamageType.DOT:

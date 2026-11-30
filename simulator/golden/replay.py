@@ -902,6 +902,8 @@ def run_trajectory_replay(
         if actor_ent is None or getattr(actor_ent, "current_hp", 0.0) <= 0.0:
             if actor_ent is not None and getattr(sim, "_current_turn_entity", None) is actor_ent:
                 sim._current_turn_entity = None
+            if getattr(sim, "scheduler", None) is not None and sim.scheduler.has_pending():
+                sim.scheduler.drain()
             if director is not None:
                 director.after_step()
             idle_steps += 1

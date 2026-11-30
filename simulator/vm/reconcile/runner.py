@@ -627,6 +627,7 @@ def reconcile_log(
     initial_energies: Optional[Mapping[Union[int, str], float]] = None,
     technique_users: Optional[Sequence[str]] = None,
     resolve_dots: bool = True,
+    resolve_chances: bool = True,
 ) -> ReconcileReport:
     """对任意官方战斗日志执行端到端 VM 对账并返回逐动诊断报告。"""
     char_db = db if db is not None else CharacterDB().load(DEFAULT_CHAR_DB_PATH)
@@ -818,36 +819,37 @@ def reconcile_log(
                     break
             if first_bad is None or not preceding:
                 break
+            probe_b = min(float(av_budget), first_bad.av + 0.25) if av_budget is not None else (first_bad.av + 0.25)
             improved_any = False
             for slot in reversed(preceding[-5:]):
                 resolved_keys.add(slot.key)
                 best_choice = slot.default_choice
                 best_err = first_bad.err
                 best_report = report
-                best_slots = ambiguous_slots
                 for cand in slot.candidates:
                     if cand == slot.default_choice:
                         continue
                     trial_ov = dict(overrides)
                     trial_ov[slot.key] = cand
-                    trial_rep, trial_slots, _ = _exec_pass(ov=trial_ov, rec_crits=False, ready_cb=None)
+                    trial_rep, _, _ = _exec_pass(
+                        ov=trial_ov, budget=probe_b, rec_crits=False, ready_cb=None, record_rng=False
+                    )
                     new_err = _eval_trial(trial_rep, best_report, best_err, first_bad.av)
                     if new_err is not None:
                         best_err = new_err
                         best_choice = cand
                         best_report = trial_rep
-                        best_slots = trial_slots
+                        if best_err < threshold:
+                            break
                 if best_choice != slot.default_choice:
                     overrides[slot.key] = best_choice
-                    report = best_report
-                    ambiguous_slots = best_slots
+                    report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
                     improved_any = True
                     break
             if not improved_any:
                 break
 
         if overrides:
-            report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
             for _nc_round in range(2):
                 newly_detected = _detect_non_crits_from_trace(g, crit_records) - non_crits
                 if not newly_detected:
@@ -856,12 +858,12 @@ def reconcile_log(
                 report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
 
     # Layer-4 非 DoT 概率负面状态（CHANCE）抵抗自动求解：仅针对可抵抗的玩家->敌方 AddModifier
-    if plugin_fn is None and rng_trace:
+    if resolve_chances and plugin_fn is None and rng_trace:
         resolved_ch_keys: Set[RngSlotKey] = set()
+        tried_patches: Set[Tuple[RngSlotKey, ...]] = set()
         tried_bad_avs: Set[float] = set()
-        ch_any_changed = False
         ch_err_floor = max(threshold, 1e-4)
-        for _ch_round in range(16):
+        for _ch_round in range(24):
             bad_turns = [
                 td
                 for td in report.turn_diffs
@@ -886,22 +888,77 @@ def reconcile_log(
             orig_earlier_errs = {
                 round(td.av, 2): td.err for td in report.turn_diffs if td.av < first_bad.av - 0.05
             }
-            # 优先尝试同 (av, caster, ability) 组同时翻转，再尝试单目标翻转
+            # 按 (av, action_seq, caster, target, ability) 聚合单次行动的多段命中，
+            # 再按同目标同基础能力（如光锥同时挂 Sub + Sub2）、同行动多目标组与单槽翻转
             trial_groups: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]] = []
-            seen_g: Set[Tuple[float, str, str]] = set()
-            for e in reversed(cand_entries[-32:]):
-                gk = (e.av, e.caster_id, e.ability_name)
+            seen_patches: Set[Tuple[RngSlotKey, ...]] = set()
+            seen_tg: Set[Tuple[float, int, str, str, str]] = set()
+            seen_btg: Set[Tuple[float, int, str, str, str]] = set()
+            seen_g: Set[Tuple[float, int, str, str]] = set()
+            ordered_tgs: List[Tuple[float, int, str, str, str]] = []
+            for e in reversed(cand_entries):
+                tgk = (e.av, e.action_seq, e.caster_id, e.target_id, e.ability_name)
+                if tgk not in seen_tg:
+                    seen_tg.add(tgk)
+                    ordered_tgs.append(tgk)
+                    if len(ordered_tgs) >= 16:
+                        break
+            for tgk in ordered_tgs:
+                t_grp = [
+                    x
+                    for x in cand_entries
+                    if (x.av, x.action_seq, x.caster_id, x.target_id, x.ability_name) == tgk
+                ]
+                if t_grp:
+                    t_keys = tuple(x.key for x in t_grp)
+                    if t_keys not in seen_patches:
+                        seen_patches.add(t_keys)
+                        trial_groups.append((t_keys, {x.key: not bool(x.chosen_idx) for x in t_grp}))
+                base_ab = tgk[4].split(":", 1)[0]
+                btgk = (tgk[0], tgk[1], tgk[2], tgk[3], base_ab)
+                if btgk not in seen_btg:
+                    seen_btg.add(btgk)
+                    b_grp = [
+                        x
+                        for x in cand_entries
+                        if (x.av, x.action_seq, x.caster_id, x.target_id, x.ability_name.split(":", 1)[0]) == btgk
+                    ]
+                    if len(t_grp) < len(b_grp) <= 12:
+                        b_keys = tuple(x.key for x in b_grp)
+                        if b_keys not in seen_patches:
+                            seen_patches.add(b_keys)
+                            trial_groups.append((b_keys, {x.key: not bool(x.chosen_idx) for x in b_grp}))
+                gk = (tgk[0], tgk[1], tgk[2], tgk[4])
                 if gk not in seen_g:
                     seen_g.add(gk)
-                    grp = [x for x in cand_entries if (x.av, x.caster_id, x.ability_name) == gk]
-                    if len(grp) > 1:
-                        trial_groups.append(
-                            (tuple(x.key for x in grp), {x.key: not bool(x.chosen_idx) for x in grp})
-                        )
-                trial_groups.append(((e.key,), {e.key: not bool(e.chosen_idx)}))
+                    a_grp = [
+                        x
+                        for x in cand_entries
+                        if (x.av, x.action_seq, x.caster_id, x.ability_name) == gk
+                    ]
+                    if len(t_grp) < len(a_grp) <= 12:
+                        a_keys = tuple(x.key for x in a_grp)
+                        if a_keys not in seen_patches:
+                            seen_patches.add(a_keys)
+                            trial_groups.append((a_keys, {x.key: not bool(x.chosen_idx) for x in a_grp}))
+            for e in reversed(cand_entries[-16:]):
+                s_keys = (e.key,)
+                if s_keys not in seen_patches:
+                    tg_cnt = sum(
+                        1
+                        for x in cand_entries
+                        if (x.av, x.action_seq, x.caster_id, x.target_id, x.ability_name)
+                        == (e.av, e.action_seq, e.caster_id, e.target_id, e.ability_name)
+                    )
+                    if tg_cnt <= 2:
+                        seen_patches.add(s_keys)
+                        trial_groups.append((s_keys, {e.key: not bool(e.chosen_idx)}))
+            best_keys: Optional[Tuple[RngSlotKey, ...]] = None
             best_patch: Optional[Dict[RngSlotKey, bool]] = None
             best_err = first_bad.err
             for keys_t, patch in trial_groups:
+                if keys_t in tried_patches:
+                    continue
                 trial_ch = dict(chance_overrides)
                 trial_ch.update(patch)
                 t_rep, _, _ = _exec_pass(ch_ov=trial_ch, budget=probe_b, rec_crits=False, ready_cb=None, record_rng=False)
@@ -915,22 +972,35 @@ def reconcile_log(
                 t_err = t_td.err if t_td is not None else 1.0
                 if t_err + 1e-5 < best_err:
                     best_err = t_err
+                    best_keys = keys_t
                     best_patch = patch
                     if t_err < threshold:
                         break
             if best_patch is not None:
+                if best_keys is not None:
+                    tried_patches.add(best_keys)
                 chance_overrides.update(best_patch)
-                if len(best_patch) == 1 or best_err < ch_err_floor:
-                    resolved_ch_keys.update(best_patch.keys())
                 min_patch_av = min(float(k[0]) for k in best_patch.keys())
                 tried_bad_avs = {a for a in tried_bad_avs if a < min_patch_av - 0.05}
-                ch_any_changed = True
+                prev_nc_len = len(non_crits)
                 report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
                 _converge_non_crits(50 + _ch_round * 4, 4, track_hp=False)
+                nc_changed = len(non_crits) != prev_nc_len
+                post_td = next((td for td in report.turn_diffs if abs(td.av - first_bad.av) < 0.05), None)
+                post_err = post_td.err if post_td is not None else 1.0
+                if (
+                    post_err < ch_err_floor
+                    or (
+                        not nc_changed
+                        and (
+                            len(best_patch) == 1
+                            or len({(k[0], k[1], k[2], k[3]) for k in best_patch}) == 1
+                        )
+                    )
+                ):
+                    resolved_ch_keys.update(best_patch.keys())
             else:
                 tried_bad_avs.add(round(first_bad.av, 2))
-        if ch_any_changed:
-            report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
 
     # Layer-4 通用 DoT RNG 求解与 non_crits 联合收敛（最多 3 轮）
     def _has_budget_dot_err(rep: ReconcileReport) -> bool:

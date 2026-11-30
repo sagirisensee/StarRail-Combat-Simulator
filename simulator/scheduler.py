@@ -396,17 +396,28 @@ class ActionScheduler:
         self._staging_intents.clear()
 
         if followups:
+            def _fua_rank_name(actor_id: str) -> str:
+                ent = self.sim.get_entity(actor_id)
+                if (
+                    ent is not None
+                    and getattr(ent, "is_battle_event", False)
+                    and getattr(ent, "master_name", None)
+                ):
+                    return str(ent.master_name)
+                return actor_id
+
             normal_actors = {
-                i.actor_id for i in followups if i.phase == FollowUpPhase.NORMAL
+                _fua_rank_name(i.actor_id) for i in followups if i.phase == FollowUpPhase.NORMAL
             }
             shifted_normal = self.get_normal_group_shifted_order(normal_actors)
             normal_rank = {name: idx for idx, name in enumerate(shifted_normal)}
 
             def _fua_sort_key(intent: ScheduledActionIntent):
+                rname = _fua_rank_name(intent.actor_id)
                 if intent.phase == FollowUpPhase.NORMAL:
-                    pos_rank = normal_rank.get(intent.actor_id, self._party_slot(intent.actor_id) + 100)
+                    pos_rank = normal_rank.get(rname, self._party_slot(rname) + 100)
                 else:
-                    pos_rank = self._party_slot(intent.actor_id)
+                    pos_rank = self._party_slot(rname)
                 return (intent.phase.value, pos_rank, intent.enqueue_seq)
 
             followups.sort(key=_fua_sort_key)

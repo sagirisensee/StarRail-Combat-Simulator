@@ -893,11 +893,13 @@ class ExecutionLifecycle:
         prev_sk_name = getattr(rt, "_current_skill_name", "")
         prev_sp_base = getattr(rt, "_active_skill_sp_base", 0.0)
         prev_sp_granted = getattr(rt, "_skill_sp_ratio_granted", False)
+        prev_sp_explicit = getattr(rt, "_skill_sp_explicit_modify_granted", False)
         if spec.skill_name is not None:
             rt._current_skill_name = spec.skill_name
         if spec.sp_base is not None:
             rt._active_skill_sp_base = float(spec.sp_base)
             rt._skill_sp_ratio_granted = False
+            rt._skill_sp_explicit_modify_granted = False
         if not spec.emit_after_skill and not spec.emit_action_end_hooks:
             act_id = int(getattr(sim, "_action_seq", 0) or 0)
             if act_id > 0:
@@ -973,6 +975,7 @@ class ExecutionLifecycle:
                     sp_granted = bool(getattr(rt, "_skill_sp_ratio_granted", False))
                     rt._active_skill_sp_base = prev_sp_base
                     rt._skill_sp_ratio_granted = prev_sp_granted
+                    rt._skill_sp_explicit_modify_granted = prev_sp_explicit
 
             if (
                 spec.sp_base is not None

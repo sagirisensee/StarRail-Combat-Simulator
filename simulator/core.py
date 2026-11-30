@@ -495,27 +495,9 @@ class TurnSimulator:
 
         with self.scheduler.action_frame():
             self.status_mgr.tick_on_turn_begin(active_entity)
-            if active_entity.is_enemy and active_entity.is_broken:
-                active_entity.is_broken = False
-                active_entity.current_toughness = active_entity.max_toughness
-                active_entity.current_stance_count = getattr(active_entity, "max_stance_count", 1)
-                self.emit_event(ToughnessRecoverEvent(
-                    av=round(self.current_av, 2),
-                    cycle=self.current_cycle,
-                    target_name=active_entity.name,
-                    max_toughness=active_entity.max_toughness
-                ))
-                vm_rt = getattr(self, "vm_runtime", None)
-                if vm_rt is not None:
-                    vm_rt.modifier_engine.dispatch_event(
-                        "OnEndBreak",
-                        owner_id=active_entity.name,
-                        param_entity_id=active_entity.name,
-                    )
-                    vm_rt.modifier_engine.dispatch_event(
-                        "OnListenEndBreak",
-                        param_entity_id=active_entity.name,
-                    )
+            vm_rt = getattr(self, "vm_runtime", None)
+            if vm_rt is None:
+                self.recover_enemy_break_on_turn_begin(active_entity)
             self._turn_began_broken = bool(active_entity.is_broken)
             self.emit_event(TurnBeginEvent(
                 av=round(self.current_av, 2),
@@ -525,9 +507,42 @@ class TurnSimulator:
                 speed=round(active_entity.speed, 1),
                 turn_id=self._turn_id
             ))
+            if vm_rt is not None and active_entity.is_enemy and active_entity.is_broken:
+                self.recover_enemy_break_on_turn_begin(active_entity)
             self.run_stage_turn_begin(active_entity)
             self.resolver.resolve_all()
         return active_entity
+
+    def recover_enemy_break_on_turn_begin(self, active_entity: Entity) -> None:
+        """在敌方回合开始（OnPhase1 持续伤害结算后）恢复韧性并触发 OnEndBreak。"""
+        if active_entity.is_enemy and active_entity.is_broken:
+            active_entity.is_broken = False
+            if active_entity is self._current_turn_entity:
+                self._turn_began_broken = False
+            active_entity.current_toughness = active_entity.max_toughness
+            active_entity.current_stance_count = getattr(active_entity, "max_stance_count", 1)
+            if hasattr(active_entity, "_phase_saved_toughness_dmg_reduction"):
+                active_entity.toughness_dmg_reduction = float(
+                    getattr(active_entity, "_phase_saved_toughness_dmg_reduction", 0.10)
+                )
+                delattr(active_entity, "_phase_saved_toughness_dmg_reduction")
+            self.emit_event(ToughnessRecoverEvent(
+                av=round(self.current_av, 2),
+                cycle=self.current_cycle,
+                target_name=active_entity.name,
+                max_toughness=active_entity.max_toughness
+            ))
+            vm_rt = getattr(self, "vm_runtime", None)
+            if vm_rt is not None:
+                vm_rt.modifier_engine.dispatch_event(
+                    "OnEndBreak",
+                    owner_id=active_entity.name,
+                    param_entity_id=active_entity.name,
+                )
+                vm_rt.modifier_engine.dispatch_event(
+                    "OnListenEndBreak",
+                    param_entity_id=active_entity.name,
+                )
 
     def run_stage_turn_begin(self, active_entity: Entity) -> None:
         """结算关卡机制插件的回合开始钩子 (如【血噬】回合初扣血)。
@@ -1049,6 +1064,11 @@ class TurnSimulator:
         if active_entity.is_broken and self._turn_began_broken:
             active_entity.is_broken = False
             active_entity.current_toughness = active_entity.max_toughness
+            if hasattr(active_entity, "_phase_saved_toughness_dmg_reduction"):
+                active_entity.toughness_dmg_reduction = float(
+                    getattr(active_entity, "_phase_saved_toughness_dmg_reduction", 0.10)
+                )
+                delattr(active_entity, "_phase_saved_toughness_dmg_reduction")
             self.emit_event(ToughnessRecoverEvent(
                 av=round(self.current_av, 2),
                 cycle=self.current_cycle,

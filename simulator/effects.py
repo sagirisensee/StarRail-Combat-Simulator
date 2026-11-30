@@ -561,6 +561,7 @@ class EffectResolver:
                                 for m in vm_rt.modifier_engine.get_modifiers(effect.attacker.name)
                                 if not m._destroyed
                             )
+                            vm_base_multi *= vm_rt.modifier_engine.get_base_damage_multi_ratio(effect.attacker.name)
                             if getattr(target, "is_enemy", False):
                                 me = vm_rt.modifier_engine
                                 tgt_hit_data = vm_rt.collect_target_being_hit_modifiers(

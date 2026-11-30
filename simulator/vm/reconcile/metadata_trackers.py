@@ -669,6 +669,7 @@ class PlayerTargetTracker:
         self.pending_hit_sp_euid: Optional[int] = None
         self.last_player_hit_euid: Optional[int] = None
         self._pre_turn_hit_euid: Optional[int] = None
+        self._pre_turn_fua_seen_euids: Dict[int, Set[int]] = {}
         self.pending_player_primary_dmg_hits: int = 0
         self.pending_player_is_servant: bool = False
         self.pending_player_skill_id: int = 0
@@ -1035,6 +1036,7 @@ class PlayerTargetTracker:
         self._seen_turn_begin = True
         self._cur_use_skill_uid = 0
         self._pending_hit_had_stance = False
+        self._pre_turn_fua_seen_euids.clear()
         if (
             isinstance(turn_owner, Mapping)
             and turn_owner.get("team") == "Player"
@@ -1108,6 +1110,7 @@ class PlayerTargetTracker:
         self._in_neutral_turn = False
         self._cur_use_skill_uid = uid
         self._pending_hit_had_stance = False
+        self._pre_turn_fua_seen_euids.clear()
         if sk_type == "BPSkill":
             self._bp_draw_caster_uid = uid
             self._bp_draw_av = round(cur_av, 2)
@@ -1273,10 +1276,18 @@ class PlayerTargetTracker:
             dtype == "Follow-Up"
             and atk_ent.get("team") == "Player"
             and self._pre_turn_hit_euid is not None
-            and int(atk_ent.get("uid") or 0) in _get_avatar_bounce_insert_uids()
         ):
-            self.enemy_retarget_picks.append((round(cur_av, 2), int(atk_ent.get("uid") or 0), self._pre_turn_hit_euid))
+            a_uid_fua = int(atk_ent.get("uid") or 0)
+            hit_euid = self._pre_turn_hit_euid
             self._pre_turn_hit_euid = None
+            if a_uid_fua in _get_avatar_bounce_insert_uids():
+                self.enemy_retarget_picks.append((round(cur_av, 2), a_uid_fua, hit_euid))
+            elif a_uid_fua > 0:
+                seen_set = self._pre_turn_fua_seen_euids.setdefault(a_uid_fua, set())
+                if hit_euid in seen_set and len(seen_set) >= 2:
+                    self.enemy_retarget_picks.append((round(cur_av, 2), a_uid_fua, hit_euid))
+                else:
+                    seen_set.add(hit_euid)
         if dtype in ("Additional", "True"):
             self.flush_pending_q_break()
         elif dtype == "Break" and atk_ent.get("team") == "Player":

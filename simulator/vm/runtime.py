@@ -703,6 +703,14 @@ class VMRuntime:
         # 终结技/追击等额外行动不经过 TurnBegin，不触发 OnPhase1。
         self.modifier_engine.dispatch_event("OnListenTurnBegin", param_entity_id=evt.actor_name)
         self.modifier_engine.dispatch_event("OnPhase1", owner_id=evt.actor_name)
+        actor_ent_brk = self.sim.get_entity(evt.actor_name)
+        if (
+            actor_ent_brk is not None
+            and getattr(actor_ent_brk, "is_enemy", False)
+            and getattr(actor_ent_brk, "is_broken", False)
+            and hasattr(self.sim, "recover_enemy_break_on_turn_begin")
+        ):
+            self.sim.recover_enemy_break_on_turn_begin(actor_ent_brk)
         self.modifier_engine.dispatch_event("OnListenTurnPhase1Begin", param_entity_id=evt.actor_name)
         self.turn_control_skill_snapshot[evt.actor_name] = self.control_skill_mapping.get((evt.actor_name, "ControlSkill01"), "Skill01")
         with self.lifecycle.turn_phase1_end_scope():

@@ -189,8 +189,9 @@ class ModifierOpsMixin:
                         if eff_prob <= 1e-9:
                             hit_ok = False
                         elif eff_prob < 1.0 - 1e-9:
+                            chance_tag = f"{ctx.ability_name}:{mname}" if mname else ctx.ability_name
                             t_prov = getattr(sim, "random_chance_target_provider", None)
-                            t_res = t_prov(eff_caster, tid, ctx.ability_name, eff_prob) if callable(t_prov) else None
+                            t_res = t_prov(eff_caster, tid, chance_tag, eff_prob) if callable(t_prov) else None
                             if t_res is not None:
                                 hit_ok = bool(t_res)
                             elif success_tasks or fail_tasks:
@@ -204,7 +205,7 @@ class ModifierOpsMixin:
                                     float(getattr(sim, "current_av", 0.0) or 0.0),
                                     eff_caster,
                                     tid,
-                                    ctx.ability_name,
+                                    chance_tag,
                                     (1.0 - eff_prob, eff_prob),
                                     2,
                                     1 if hit_ok else 0,
@@ -321,6 +322,12 @@ class ModifierOpsMixin:
         is_conv = bool(task.get("IsConvert", False))
         is_refresh = bool(task.get("IsRefresh", False))
         if ctx.modifier_instance is not None:
+            if bool(task.get("AliveOnly", True)):
+                owner_id = ctx.modifier_instance.owner_id
+                if owner_id not in ("__LEVEL__", "__LIGHT_TEAM__"):
+                    owner_ent = self.rt.sim.get_entity(owner_id)
+                    if owner_ent is not None and getattr(owner_ent, "_vm_limbo_pending", False):
+                        return
             if prop_name == "ElationEchoPoint":
                 diag_cb = getattr(self.rt.sim, "timeline_diag_cb", None)
                 if callable(diag_cb):

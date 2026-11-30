@@ -586,13 +586,23 @@ def attach_auto_rng_plugin(
     def _enemy_retarget_provider(caster: Any, candidates: List[Any]) -> Optional[Any]:
         av = float(getattr(sim, "current_av", 0.0))
         cname = getattr(caster, "name", "")
+        caster_names = {
+            nm
+            for nm in (
+                cname,
+                getattr(caster, "master_name", ""),
+                getattr(caster, "summoner_name", ""),
+                getattr(caster, "owner_name", ""),
+            )
+            if nm
+        }
         cand_by_name = {getattr(ent, "name", ""): ent for ent in candidates}
         for pass_used in (False, True):
             for idx, (p_av, c_uid, v_uid) in enumerate(meta.enemy_retarget_picks):
                 if (idx in used_retarget_indices) != pass_used:
                     continue
                 expected_cname = meta.enemy_uid_map.get(c_uid) or team_uid_map.get(c_uid, "")
-                if abs(av - p_av) < 0.05 and expected_cname == cname:
+                if abs(av - p_av) < 0.05 and expected_cname in caster_names:
                     vname = meta.enemy_uid_map.get(v_uid, "")
                     if vname in cand_by_name:
                         if pass_used and callable(diag_cb := getattr(sim, "timeline_diag_cb", None)):

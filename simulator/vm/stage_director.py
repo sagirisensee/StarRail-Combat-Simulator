@@ -241,7 +241,7 @@ class DataDrivenStageDirector:
                 rt.modifier_engine.dispatch_event_to_modifiers(new_mods, "OnEnterBattle")
 
     def _init_stage_battle_events(self) -> None:
-        """挂载关卡级 BattleEvent（如虚构叙事 31001 无限波次补怪与击杀回能修正）。"""
+        """挂载关卡级 BattleEvent（含无限波次补怪与带速度的倒计时警告事件）。"""
         rt = getattr(self.sim, "vm_runtime", None)
         if rt is None:
             return
@@ -249,16 +249,75 @@ class DataDrivenStageDirector:
         if not battle_events:
             return
         rt.loader.ensure_ability_index()
+        from simulator.vm.loader import CompiledCharacterSpec
         from simulator.vm.target_alias import ExecutionContext
 
-        before_uids = {m.uid for m in rt.modifier_engine.get_modifiers("__LEVEL__")}
+        before_all_uids = set(rt.modifier_engine.by_uid.keys())
         for be in battle_events:
-            if getattr(be, "team", "") not in ("", "TeamNeutral") or getattr(be, "event_sub_type", "") in (
+            sub_type = str(getattr(be, "event_sub_type", "") or "")
+            if getattr(be, "team", "") not in ("", "TeamNeutral") or sub_type in (
                 "AssistEvent",
                 "DummyCharacter",
             ):
                 continue
             param_list = [float(p) for p in getattr(be, "param_list", ())]
+            be_id = int(getattr(be, "battle_event_id", 0) or 0)
+            be_spd = float(getattr(be, "effective_speed", 0.0) or 0.0)
+            use_countdown_entity = bool(sub_type == "BattleVersusBarWarningEvent" and be_id > 0 and be_spd > 0.0)
+            host_id = "__LEVEL__"
+            if use_countdown_entity:
+                host_id = f"BattleEvent_{be_id}"
+                be_ent = self.sim.get_entity(host_id)
+                if be_ent is None:
+                    be_ent = Entity(
+                        name=host_id,
+                        level=0,
+                        base_speed=be_spd,
+                        base_atk=100.0,
+                        max_hp=1000.0,
+                        current_hp=1000.0,
+                        is_enemy=False,
+                        is_memosprite=False,
+                        is_countdown=True,
+                        master_name="__LEVEL__",
+                        avatar_id=be_id,
+                    )
+                    be_ent.is_battle_event = True  # type: ignore[attr-defined]
+                    be_ent._battle_event_sub_type = sub_type  # type: ignore[attr-defined]
+                    be_ent.is_unselectable = True
+                    self.sim.add_entity(be_ent, trigger_battle_start=False)
+                be_abilities: Dict[str, Dict[str, Any]] = {}
+                be_dyn: Dict[int, float] = {}
+                for ab_name in getattr(be, "ability_names", ()):
+                    for check_ab_name in (ab_name, f"{ab_name}_Insert"):
+                        chk_doc = rt.loader.get_ability(check_ab_name)
+                        if not isinstance(chk_doc, dict):
+                            continue
+                        be_abilities[check_ab_name] = chk_doc
+                        floats = (chk_doc.get("DynamicValues") or {}).get("Floats") or {}
+                        if isinstance(floats, Mapping):
+                            for h_str, entry in floats.items():
+                                if not isinstance(entry, Mapping):
+                                    continue
+                                ri = entry.get("ReadInfo") or {}
+                                if ri.get("Type") == "BattleEvent":
+                                    idx = int(ri.get("Index", 0) or 0)
+                                    if 0 <= idx < len(param_list):
+                                        be_dyn[int(h_str)] = param_list[idx]
+                be_spec = CompiledCharacterSpec(
+                    unit_id=be_id,
+                    is_servant=False,
+                    config={},
+                    abilities=be_abilities,
+                    global_modifiers=rt.loader._global_mod_by_name,
+                    global_templates=rt.loader._global_tpl_by_name,
+                    dynamic_floats=be_dyn,
+                    skill_levels={},
+                )
+                rt.register_character(host_id, be_spec)
+                be_list = rt.named_targets.setdefault("BattleEventEntityList", [])
+                if host_id not in be_list:
+                    be_list.append(host_id)
             for ab_name in getattr(be, "ability_names", ()):
                 ab = rt.loader.get_ability(ab_name)
                 if not ab:
@@ -276,26 +335,26 @@ class DataDrivenStageDirector:
                             if ri.get("Type") == "BattleEvent":
                                 idx = int(ri.get("Index", 0) or 0)
                                 if 0 <= idx < len(param_list):
-                                    rt.set_dynamic_value("__LEVEL__", int(h_str), param_list[idx], ability_name=check_ab_name)
+                                    rt.set_dynamic_value(host_id, int(h_str), param_list[idx], ability_name=check_ab_name)
                 on_add = ab.get("OnAdd") or []
                 if on_add:
                     ctx = ExecutionContext(
                         runtime=rt,
-                        caster_id="__LEVEL__",
+                        caster_id=host_id,
                         ability_name=ab_name,
-                        ability_target_ids=("__LEVEL__",),
-                        modifier_owner_id="__LEVEL__",
+                        ability_target_ids=(host_id,),
+                        modifier_owner_id=host_id,
                     )
                     rt.executor.execute_tasks(on_add, ctx)
-        new_level_mods = [m for m in rt.modifier_engine.get_modifiers("__LEVEL__") if m.uid not in before_uids]
+        new_be_mods = [m for m in rt.modifier_engine.by_uid.values() if m.uid not in before_all_uids]
         for ent in list(self.sim.entities):
             if getattr(ent, "is_countdown", False):
                 continue
             prev_max = float(self.sim.port.max_hp(ent.name)) if hasattr(self.sim, "port") else float(ent.max_hp)
             was_full = abs(float(ent.current_hp) - prev_max) <= 1.0
-            if new_level_mods:
+            if new_be_mods:
                 rt.modifier_engine.dispatch_event_to_modifiers(
-                    new_level_mods,
+                    new_be_mods,
                     "OnListenCharacterCreate",
                     param_entity_id=ent.name,
                 )
@@ -304,8 +363,13 @@ class DataDrivenStageDirector:
                 if new_max > ent.current_hp:
                     ent.current_hp = new_max
                     ent.max_hp = new_max
-        if new_level_mods and getattr(rt, "_battle_entered", False):
-            rt.modifier_engine.dispatch_event_to_modifiers(new_level_mods, "OnEnterBattle")
+        if new_be_mods and getattr(rt, "_battle_entered", False):
+            sched = getattr(self.sim, "scheduler", None)
+            if sched is not None:
+                with sched.action_frame():
+                    rt.modifier_engine.dispatch_event_to_modifiers(new_be_mods, "OnEnterBattle")
+            else:
+                rt.modifier_engine.dispatch_event_to_modifiers(new_be_mods, "OnEnterBattle")
 
     def _apply_wave_ability(self, wave_index: int) -> None:
         """挂载当前波次配置的 Wave Ability（如 FantasticStory_Wave_Ability_0001）。"""
@@ -1002,15 +1066,26 @@ class DataDrivenStageDirector:
                         param_entity_id=monster_name,
                         change_value=delta_hp,
                     )
-            rt.modifier_engine.dispatch_event(
-                "OnMonsterPhaseChanged",
-                owner_id=monster_name,
-                param_entity_id=monster_name,
-            )
-            rt.modifier_engine.dispatch_event(
-                "OnListenMonsterPhaseChanged",
-                param_entity_id=monster_name,
-            )
+            restore_limbo_phase = was_limbo_before and ent is not None and old_hp is not None
+            if restore_limbo_phase:
+                saved_hp_phase = float(ent.current_hp)
+                saved_limbo_phase = bool(getattr(ent, "_vm_limbo_pending", False))
+                ent.current_hp = float(old_hp)
+                ent._vm_limbo_pending = True
+            try:
+                rt.modifier_engine.dispatch_event(
+                    "OnMonsterPhaseChanged",
+                    owner_id=monster_name,
+                    param_entity_id=monster_name,
+                )
+                rt.modifier_engine.dispatch_event(
+                    "OnListenMonsterPhaseChanged",
+                    param_entity_id=monster_name,
+                )
+            finally:
+                if restore_limbo_phase:
+                    ent.current_hp = saved_hp_phase
+                    ent._vm_limbo_pending = saved_limbo_phase
             change_phase_mods = [
                 m
                 for m in rt.modifier_engine.get_modifiers(monster_name)
@@ -1066,8 +1141,17 @@ class DataDrivenStageDirector:
         rt_inf = getattr(self.sim, "vm_runtime", None)
         has_vm_infinite_summon = bool(
             rt_inf is not None
-            and rt_inf.modifier_engine.has_modifier(
-                "__LEVEL__", "BattleEventAbility_SummonMonsterInfinite_Modifier"
+            and (
+                rt_inf.modifier_engine.has_modifier(
+                    "__LEVEL__", "BattleEventAbility_SummonMonsterInfinite_Modifier"
+                )
+                or any(
+                    rt_inf.modifier_engine.has_modifier(
+                        e.name, "BattleEventAbility_SummonMonsterInfinite_Modifier"
+                    )
+                    for e in self.sim.entities
+                    if getattr(e, "is_battle_event", False)
+                )
             )
         )
         if (

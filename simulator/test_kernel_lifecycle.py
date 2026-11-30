@@ -417,6 +417,7 @@ class TestKernelLifecycle(unittest.TestCase):
             dispatched,
             [
                 "OnListenInsertAbilityStart",
+                "OnBeforeAction",
                 "OnBeforeSkillUse",
                 "OnListenBeforeSkillUse",
                 "OnAfterSkillUse",

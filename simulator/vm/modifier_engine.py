@@ -207,6 +207,19 @@ class ModifierEngine:
                 return True
         return False
 
+    def get_base_damage_multi_ratio(self, entity_id: str) -> float:
+        """聚合实体身上所有活跃 Modifier 的持久 BaseDamageMultiRatio 乘区（如异相仲裁狂暴 1.5x）。"""
+        if not entity_id or entity_id in ("__LEVEL__", "__LIGHT_TEAM__"):
+            return 1.0
+        mult = 1.0
+        for m in self.get_modifiers(entity_id):
+            if m._destroyed:
+                continue
+            v = float(m.properties.get("BaseDamageMultiRatio", 0.0) or 0.0)
+            if v > 0.0:
+                mult *= v
+        return mult
+
     def notify_entangle_being_attacked(
         self,
         owner_id: str,
@@ -821,6 +834,20 @@ class ModifierEngine:
                 self.dispatch_modifier_callbacks(mod, "OnCreate", mod_ctx)
 
             # OnStack 前清空动态 StackProperty（允许同窗内多层乘算/覆盖重算）
+            is_transient_replace_dip = bool(
+                not is_new
+                and stacking == "ReplaceByCaster"
+                and eff_max_layer == 1
+                and cfg.get("LayerAddWhenStack") is None
+                and not is_layer_add
+                and prev_props
+                and owner_id not in ("__LEVEL__", "__LIGHT_TEAM__")
+                and not any(p in MAX_HP_AFFECTING_PROPS for p in prev_props)
+            )
+            if is_transient_replace_dip:
+                self._deferred_prev_props_by_uid[mod.uid] = {}
+                self.check_property_changes(owner_id)
+                self._deferred_prev_props_by_uid[mod.uid] = prev_props
             self._apc_defer_depth += 1
             try:
                 mod.properties.clear()
@@ -911,7 +938,7 @@ class ModifierEngine:
                 else:
                     self._deferred_prev_props_by_uid.pop(mod.uid, None)
 
-        if self._apc_defer_depth == 0:
+        if self._apc_defer_depth == 0 or is_transient_replace_dip:
             self._flush_dirty_apc()
         # 处理 AdditionConfig.SubModifierList (如光环下发/刷新): 在本体 APC 刷新后逐目标按站位序结算，与实机 L2745-2767 一致
         self._attach_sub_modifiers(mod, mod_ctx)
@@ -1524,7 +1551,10 @@ class ModifierEngine:
                 return max((m.shield_value for m in self.get_modifiers("__LIGHT_TEAM__") if not m._destroyed and m.shield_value > 0.0), default=0.0)
             return float(getattr(ent, "shield", 0.0))
         if prop_name == "CurrentStance":
-            return float(getattr(ent, "current_toughness", 0.0))
+            cur_t = float(getattr(ent, "current_toughness", 0.0))
+            if cur_t <= 0.0 and getattr(ent, "red_stance_active", False):
+                return float(getattr(ent, "current_red_stance", 0.0) or 0.0)
+            return cur_t
         if prop_name == "MaxStance":
             return float(getattr(ent, "max_toughness", 0.0))
         if prop_name == "ActionDelay":
@@ -1856,8 +1886,11 @@ class ModifierEngine:
             if not bucket:
                 return []
             collected: List[Tuple[int, int, int, VMModifierInstance, List[Dict[str, Any]]]] = []
+            cutoff = getattr(self, "_active_hit_order_cutoff", None) if event_name == "OnBeforeHitAll" else None
             for mod in list(bucket.values()):
                 if mod._destroyed or mod.uid == exclude_modifier_uid:
+                    continue
+                if cutoff is not None and mod._spawn_order >= cutoff:
                     continue
                 if event_name == "OnTriggerBreak" and mod.name == "TriggerStanceCountDown_Test":
                     continue
