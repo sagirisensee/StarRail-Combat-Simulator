@@ -493,6 +493,12 @@ def run_trajectory_replay(
         return False
 
     def _dispatch_ult_item(item: Any, now_av: float, *, post: bool = False) -> None:
+        if director is not None and hasattr(director, "runner"):
+            if not any(
+                not getattr(e, "_is_stage_controller", False)
+                for e in director.runner.living_enemies()
+            ):
+                director.after_step()
         if getattr(item, "kind", "") == "common_ult":
             vm_rt = getattr(sim, "vm_runtime", None)
             if vm_rt is not None:
@@ -636,8 +642,21 @@ def run_trajectory_replay(
     def _on_drain_boundary() -> None:
         if getattr(sim.scheduler, "continuous_action_hold", False):
             return
+        if director is not None and hasattr(director, "runner"):
+            if not any(
+                not getattr(e, "_is_stage_controller", False)
+                for e in director.runner.living_enemies()
+            ):
+                return
         cur_t = getattr(sim, "current_turn_entity", None)
         if cur_t is not None and getattr(cur_t, "is_enemy", False):
+            return
+        if (
+            cur_t is not None
+            and not getattr(cur_t, "is_enemy", False)
+            and float(getattr(cur_t, "distance_remaining", 0.0)) <= 1e-6
+            and not sim.scheduler.has_pending()
+        ):
             return
         if not ult_queue:
             return

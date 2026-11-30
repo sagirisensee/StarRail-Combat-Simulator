@@ -663,6 +663,7 @@ class PlayerTargetTracker:
         self.pending_player_dmg_confirmed_euids: List[int] = []
         self.pending_player_sp_euids: List[int] = []
         self.pending_player_hit_dmgs: Dict[int, float] = {}
+        self.pending_player_hit_dmgs_min: Dict[int, float] = {}
         self.pending_hit_hp_euids: List[int] = []
         self.pending_hit_direct_euid: Optional[int] = None
         self.pending_hit_sp_euid: Optional[int] = None
@@ -915,6 +916,7 @@ class PlayerTargetTracker:
                     dmg_confirmed_euids=list(self.pending_player_dmg_confirmed_euids),
                     hit_dmgs=dict(self.pending_player_hit_dmgs),
                     sp_euids=list(self.pending_player_sp_euids),
+                    hit_dmgs_min=dict(self.pending_player_hit_dmgs_min),
                 )
             )
         self.pending_player_atk = None
@@ -922,6 +924,7 @@ class PlayerTargetTracker:
         self.pending_player_dmg_confirmed_euids = []
         self.pending_player_sp_euids = []
         self.pending_player_hit_dmgs = {}
+        self.pending_player_hit_dmgs_min = {}
         self.pending_hit_hp_euids.clear()
         self.pending_hit_direct_euid = None
         self.pending_hit_sp_euid = None
@@ -1256,6 +1259,11 @@ class PlayerTargetTracker:
                 dmg_val = float(data.get("damage") or 0.0)
                 if dmg_val > self.pending_player_hit_dmgs.get(confirmed_euid, 0.0):
                     self.pending_player_hit_dmgs[confirmed_euid] = dmg_val
+                if dmg_val > 0.0 and (
+                    confirmed_euid not in self.pending_player_hit_dmgs_min
+                    or dmg_val < self.pending_player_hit_dmgs_min[confirmed_euid]
+                ):
+                    self.pending_player_hit_dmgs_min[confirmed_euid] = dmg_val
             if dtype != "Break":
                 self.pending_hit_hp_euids.clear()
                 self.pending_hit_direct_euid = None

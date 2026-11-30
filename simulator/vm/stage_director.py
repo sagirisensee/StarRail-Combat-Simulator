@@ -1007,6 +1007,10 @@ class DataDrivenStageDirector:
                 owner_id=monster_name,
                 param_entity_id=monster_name,
             )
+            rt.modifier_engine.dispatch_event(
+                "OnListenMonsterPhaseChanged",
+                param_entity_id=monster_name,
+            )
             change_phase_mods = [
                 m
                 for m in rt.modifier_engine.get_modifiers(monster_name)
@@ -1232,7 +1236,9 @@ def build_data_driven_stage(
         ]
         stage_loader = getattr(runner.factory, "stage_loader", None)
         stage_affixes = list(getattr(runner.built_stage.source_spec, "stage_affix_abilities", ()))
-        _, inv_affixes = _resolve_stage_invasion_affixes(stage_loader, int(stage_id))
+        inv_info, inv_affixes = _resolve_stage_invasion_affixes(stage_loader, int(stage_id))
+        if inv_info is not None:
+            setattr(sim_inst, "_stage_invasion_info", inv_info)
         seen_abs = {ab for ab, _ in stage_affixes}
         for inv_ab, inv_params in inv_affixes:
             if inv_ab not in seen_abs:

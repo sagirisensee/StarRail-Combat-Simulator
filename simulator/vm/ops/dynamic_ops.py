@@ -442,10 +442,11 @@ class DynamicOpsMixin:
         val = 0.0
         inv_params = None
         director = getattr(sim, "_stage_director", None)
-        if director is not None:
-            inv_info = getattr(director, "_stage_invasion_info", None)
-            if isinstance(inv_info, Mapping):
-                inv_params = inv_info.get("monster_params")
+        inv_info = (
+            getattr(director, "_stage_invasion_info", None) if director is not None else None
+        ) or getattr(sim, "_stage_invasion_info", None)
+        if isinstance(inv_info, Mapping):
+            inv_params = inv_info.get("monster_params")
         if inv_params and 0 <= idx < len(inv_params):
             val = float(inv_params[idx])
         else:

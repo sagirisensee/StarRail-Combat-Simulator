@@ -623,13 +623,27 @@ class EffectResolver:
                                     actual_break_loss = kit.intercept_incoming_damage(target.name, break_dmg)
                                 if actual_break_loss > 0.0 and kit is not None and hasattr(kit, "intercept_hp_loss"):
                                     actual_break_loss = kit.intercept_hp_loss(target.name, actual_break_loss)
-                                target.current_hp = max(0.0, target.current_hp - actual_break_loss)
-                                sync_hp_shared_subtargets(self.simulator, target)
+                                old_hp_brk = float(target.current_hp)
+                                target.current_hp = max(0.0, old_hp_brk - actual_break_loss)
+                                real_break_loss = old_hp_brk - float(target.current_hp)
                                 break_killed = bool(
                                     was_strictly_alive
                                     and target.current_hp == 0.0
                                     and not getattr(target, "is_infinite_hp", False)
                                 )
+                                if real_break_loss > 0.0:
+                                    emit_sim_event(
+                                        self.simulator,
+                                        HPLostEvent(
+                                            av=round(av, 2),
+                                            cycle=cycle,
+                                            entity_name=target.name,
+                                            amount=real_break_loss,
+                                            hp_left=float(target.current_hp),
+                                            cause="attack_damage",
+                                        ),
+                                    )
+                                sync_hp_shared_subtargets(self.simulator, target)
 
                         entangle_applied = True
                         if not is_sub_stance and effect.element == "Quantum":

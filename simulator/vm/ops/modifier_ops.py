@@ -1379,6 +1379,23 @@ class ModifierOpsMixin:
                 if tid:
                     disabled_map.setdefault(tid, set()).update(types)
 
+    def _op_attach_insert_custom_tag_whitelist(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        """HCKGHEOLECJ: 在 Modifier 生效期间记录允许触发的插入行动 CustomTags 白名单。"""
+        raw_tags = task.get("GIHPNFAEJFK") or ()
+        tags = []
+        for item in raw_tags:
+            val = item.get("Value") if isinstance(item, Mapping) else item
+            if val:
+                tags.append(str(val))
+        if not tags:
+            return
+        if ctx.modifier_instance is not None:
+            wl = getattr(ctx.modifier_instance, "_allowed_insert_custom_tags", None)
+            if wl is None:
+                wl = set()
+                setattr(ctx.modifier_instance, "_allowed_insert_custom_tags", wl)
+            wl.update(tags)
+
     def _op_attach_entity_unselectable(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
         if ctx.modifier_instance is not None:

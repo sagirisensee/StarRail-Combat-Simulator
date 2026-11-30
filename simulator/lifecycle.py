@@ -477,8 +477,8 @@ class ExecutionLifecycle:
         self.finalize_inline_deathrattle(dead_tid)
 
     def trigger_or_defer_limbo(self, owner_id: str, param_entity_id: Optional[str]) -> bool:
-        """若当前处于攻击作用域或死亡批处理中，将转阶段回血延后至结算完成后触发，防止附加/真伤或自伤误扣新阶段 HP。"""
-        if self.in_dying_batch or self.in_attack_scope:
+        """若当前处于攻击作用域、AfterAttack 或死亡批处理中，将转阶段回血延后至结算完成后触发，防止附加/超击破/自伤误扣新阶段 HP。"""
+        if self.in_dying_batch or self.in_attack_scope or self.in_after_attack:
             if not any(tid == owner_id for tid, _ in self.pending_limbo_after_dying):
                 self.pending_limbo_after_dying.append((owner_id, param_entity_id))
             return True
@@ -696,6 +696,24 @@ class ExecutionLifecycle:
                 self.in_after_attack = False
             self.drain_dying_batch()
             self.flush_listen_die()
+            if not self.in_dying_batch and self.pending_limbo_after_dying:
+                limbo_batch2 = list(self.pending_limbo_after_dying)
+                self.pending_limbo_after_dying.clear()
+                for limbo_tid, limbo_killer in limbo_batch2:
+                    ent = sim.get_entity(limbo_tid)
+                    kit = getattr(ent, "kit", None) if ent is not None else None
+                    runner = getattr(kit, "runner", None) if kit is not None else None
+                    if runner is not None:
+                        try:
+                            mrs = runner.get_enemy_state(limbo_tid)
+                            setattr(mrs, "_limbo_pending", False)
+                        except KeyError:
+                            pass
+                    me.dispatch_event(
+                        "OnLimboWaitHeal",
+                        owner_id=limbo_tid,
+                        param_entity_id=limbo_killer,
+                    )
 
         # Stage 7
         if self.attack_blocked_targets:

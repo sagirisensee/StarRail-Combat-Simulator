@@ -716,6 +716,11 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
             )
         elif mod == "Reverse":
             cur = list(reversed(cur))
+        elif mod == "Shuffle":
+            cur = list(cur)
+            rng = getattr(sim, "rng", None)
+            if rng is not None and hasattr(rng, "shuffle"):
+                rng.shuffle(cur)
         elif mod == "SortByFormation":
             ent_order = {e.name: i for i, e in enumerate(sim.entities)}
             def _form_key(eid: str) -> Tuple[int, float, int]:

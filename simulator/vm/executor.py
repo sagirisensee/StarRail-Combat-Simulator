@@ -1164,6 +1164,7 @@ class TaskExecutor(
         "RPG.GameCore.ModifyProperty": ModifierOpsMixin._op_modify_property,
         "RPG.GameCore.ModifySkillPropertyByName": ModifierOpsMixin._op_modify_skill_property_by_name,
         "RPG.GameCore.AttachSkillTypeDisable": ModifierOpsMixin._op_attach_skill_type_disable,
+        "HCKGHEOLECJ": ModifierOpsMixin._op_attach_insert_custom_tag_whitelist,
         "RPG.GameCore.AttachEntityUnselectable": ModifierOpsMixin._op_attach_entity_unselectable,
         "BDDPLIAEAIN": ModifierOpsMixin._op_modify_current_modifier_dynamic_value,
         "EGAIKBNEPOG": ModifierOpsMixin._op_set_skill_tag,

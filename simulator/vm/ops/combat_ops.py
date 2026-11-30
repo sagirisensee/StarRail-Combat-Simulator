@@ -747,7 +747,7 @@ class CombatOpsMixin:
         hook_atk_type = "Dot" if spec.atk_type == "DOT" else spec.atk_type
         for tid in spec.real_targets:
             tgt_ent = sim.get_entity(tid)
-            if tgt_ent is None or float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0:
+            if tgt_ent is None or float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0 or getattr(tgt_ent, "_vm_limbo_pending", False):
                 continue
             if spec.element == "Quantum" and spec.atk_type == "Pursued":
                 tough_mult = 0.5 + (float(getattr(tgt_ent, "max_toughness", 0.0) or 0.0) / 120.0)
@@ -845,6 +845,11 @@ class CombatOpsMixin:
                 if isinstance(getattr(tgt_ent, "damage_res", None), dict)
                 else 0.0
             )
+            was_strictly_alive = bool(
+                getattr(tgt_ent, "is_enemy", False)
+                and float(getattr(tgt_ent, "current_hp", 0.0)) > 0.0
+                and not getattr(tgt_ent, "is_infinite_hp", False)
+            )
             try:
                 req = DamageRequest(
                     attacker=atk_ent,
@@ -876,6 +881,34 @@ class CombatOpsMixin:
                     tgt_ent.damage_reduction = prev_dmg_red
                 setattr(tgt_ent, "_vm_damage_reduction_active", prev_vm_red_active)
                 setattr(tgt_ent, "_vm_base_damage_reduction", prev_vm_base_red)
+            if getattr(tgt_ent, "is_enemy", False):
+                director = getattr(sim, "_stage_director", None)
+                runner = getattr(director, "runner", None) if director is not None else None
+                if runner is not None:
+                    try:
+                        mrs = runner.get_enemy_state(tid)
+                        if getattr(mrs, "_limbo_pending", False):
+                            setattr(mrs, "_limbo_pending", False)
+                            if not rt.trigger_or_defer_limbo(tid, atk_ent.name):
+                                me.dispatch_event("OnLimboWaitHeal", owner_id=tid, param_entity_id=atk_ent.name)
+                    except KeyError:
+                        pass
+            if was_strictly_alive and float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0:
+                if me.has_behavior_flag(tid, "Deathrattle"):
+                    summoner_id = getattr(tgt_ent, "summoner_name", None)
+                    if not summoner_id or not me.has_behavior_flag(summoner_id, "Break"):
+                        enter_deathrattle_limbo(tgt_ent)
+                if atk_ent.name and atk_ent.name != "__LEVEL__":
+                    rt._last_enemy_killer_id = atk_ent.name
+                deferred = rt.lifecycle.enqueue_or_process_dying(
+                    tid,
+                    atk_ent.name,
+                    defer_in_after_attack=True,
+                )
+                if deferred or rt.lifecycle.in_attack_scope or rt.lifecycle.in_after_attack:
+                    rt.lifecycle.enqueue_pending_dead(tid)
+                elif not getattr(tgt_ent, "_in_deathrattle_limbo", False) and float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0:
+                    rt.lifecycle.finalize_dead_enemy(tid)
         return True
 
     def _try_execute_base_damage_fastpath(

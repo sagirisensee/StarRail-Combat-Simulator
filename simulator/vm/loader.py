@@ -266,6 +266,11 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "MJAPKPPJNLF",
     "FCCIDFIMONC",
     "PHJFJAOILHD",
+    "AIGHNCCAJPL",  # 自动战斗 AI 技能优先级覆写（BPSkillPriority 等，无战斗数值副作用）
+    "AGPCKNGHOAH",  # 自动战斗 AI 技能优先级覆写移除（与 AIGHNCCAJPL 成对，无战斗数值副作用）
+    "CLMMOEFOCNP",  # 纯 UI 提示状态切换（Skill11_Hint 等，无战斗数值副作用）
+    "RPG.GameCore.SaveModelWhenDead",  # 死亡时保留模型表现（纯客户端视觉，无战斗数值副作用）
+    "RPG.GameCore.HideSkillDisplayInfo",  # 隐藏技能展示信息（纯 UI 表现，无战斗数值副作用）
 }
 
 # 经实证确认的纯表现/客户端无逻辑副作用节点，加载期裁剪以压缩 AST 体积

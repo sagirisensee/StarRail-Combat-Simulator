@@ -762,9 +762,9 @@ class PredicateOpsMixin:
             if loc_type == "Max":
                 return idx == len(pool) - 1
             if loc_type == "Left":
-                return idx <= (len(pool) - 1) // 2
+                return idx == 0
             if loc_type == "Right":
-                return idx > (len(pool) - 1) // 2
+                return idx == len(pool) - 1
             if loc_type.startswith("Pos") and loc_type[3:].isdigit():
                 return idx == int(loc_type[3:]) - 1
             return False
@@ -990,15 +990,19 @@ class PredicateOpsMixin:
             # 再回退至 sim.gluttony_target_provider
             targets = self._resolve_targets(pred.get("HILNFHCPEAD") or pred.get("TargetType"), ctx)
             director = getattr(sim, "_stage_director", None)
-            inv_info = getattr(director, "_stage_invasion_info", None) if director is not None else None
+            inv_info = (
+                getattr(director, "_stage_invasion_info", None) if director is not None else None
+            ) or getattr(sim, "_stage_invasion_info", None)
             if isinstance(inv_info, Mapping) and inv_info.get("monster_rules"):
                 rules = inv_info["monster_rules"]
-                seen_counts: dict[int, int] = getattr(director, "_invasion_spawn_counts", {})
-                if not hasattr(director, "_invasion_spawn_counts"):
-                    setattr(director, "_invasion_spawn_counts", seen_counts)
-                decided: dict[str, bool] = getattr(director, "_invasion_entity_decided", {})
-                if not hasattr(director, "_invasion_entity_decided"):
-                    setattr(director, "_invasion_entity_decided", decided)
+                seen_counts: dict[int, int] = getattr(sim, "_invasion_spawn_counts", None)
+                if seen_counts is None:
+                    seen_counts = {}
+                    setattr(sim, "_invasion_spawn_counts", seen_counts)
+                decided: dict[str, bool] = getattr(sim, "_invasion_entity_decided", None)
+                if decided is None:
+                    decided = {}
+                    setattr(sim, "_invasion_entity_decided", decided)
                 for tid in targets:
                     if tid in decided:
                         if decided[tid]:

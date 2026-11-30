@@ -418,19 +418,17 @@ class DataDrivenEnemyKit(EnemyKit):
             return
         from simulator.vm.expr import dotnet_hash
 
-        h_cp = dotnet_hash("ChangePhase")
-        if mrs.max_phase > 1 and str(h_cp) in floats and rt.get_dynamic_value(self.owner_id, h_cp) == 0.0:
-            rt.set_dynamic_value(self.owner_id, h_cp, 1.0)
-        h_ic = dotnet_hash("InsertCheck")
-        if (
-            mrs.max_phase > 1
-            and str(h_ic) in floats
-            and "InsertCheck" not in custom_vals
-            and h_ic not in mrs.custom_values
-            and "InsertCheck" not in mrs.custom_values
-            and rt.get_dynamic_value(self.owner_id, h_ic) == 0.0
-        ):
-            rt.set_dynamic_value(self.owner_id, h_ic, 1.0)
+        if mrs.max_phase > 1:
+            for phase_flag in ("ChangePhase", "InsertCheck", "PhaseInsertCheck", "ChangePhaseCheck"):
+                h_pf = dotnet_hash(phase_flag)
+                if (
+                    str(h_pf) in floats
+                    and phase_flag not in custom_vals
+                    and h_pf not in mrs.custom_values
+                    and phase_flag not in mrs.custom_values
+                    and rt.get_dynamic_value(self.owner_id, h_pf) == 0.0
+                ):
+                    rt.set_dynamic_value(self.owner_id, h_pf, 1.0)
         for h_str, entry in floats.items():
             if not isinstance(entry, Mapping):
                 continue

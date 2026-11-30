@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from simulator.db.character_db import CharacterDB
@@ -32,6 +32,7 @@ class PlayerAttackRecord:
     dmg_confirmed_euids: List[int]
     hit_dmgs: Dict[int, float]
     sp_euids: List[int]
+    hit_dmgs_min: Dict[int, float] = field(default_factory=dict)
 
 
 def base_enemy_name(uid: int, enemy_uid_map: Mapping[int, str]) -> str:
@@ -95,14 +96,16 @@ def build_enemy_uid_map(
             inf_seen_cnt[nm] = inf_seen_cnt.get(nm, 0) + 1
             cnt = inf_seen_cnt[nm]
             enemy_uid_map.setdefault(euid, nm if cnt == 1 else f"{nm}_{cnt}")
-        all_wave_monster_names = {m.name for w in stage_spec.waves for m in w.monsters}
-        only_summon_names = summon_monster_names - all_wave_monster_names
+        later_wave_monster_names = {m.name for w in stage_spec.waves[1:] for m in w.monsters}
+        only_summon_names = summon_monster_names - later_wave_monster_names
+        summon_seq_by_name: Dict[str, int] = {}
         for euid, ename in spawn_events_raw:
-            inf_seen_cnt[ename] = inf_seen_cnt.get(ename, 0) + 1
-            cnt = inf_seen_cnt[ename]
             if ename in only_summon_names:
-                enemy_uid_map[euid] = f"{ename}_{cnt}"
+                summon_seq_by_name[ename] = summon_seq_by_name.get(ename, 0) + 1
+                enemy_uid_map[euid] = f"{ename}_{summon_seq_by_name[ename]}"
             else:
+                inf_seen_cnt[ename] = inf_seen_cnt.get(ename, 0) + 1
+                cnt = inf_seen_cnt[ename]
                 enemy_uid_map[euid] = ename if cnt == 1 else f"{ename}_{cnt}"
     else:
         spawn_seq_by_name: Dict[str, int] = {}
@@ -242,6 +245,11 @@ def resolve_player_and_servant_targets(
             if non_formation_euids
             else rec.hit_dmgs
         )
+        p_hit_dmgs_min = (
+            {u: d for u, d in rec.hit_dmgs_min.items() if u not in non_formation_euids}
+            if non_formation_euids
+            else rec.hit_dmgs_min
+        )
         p_sp_euids = [u for u in rec.sp_euids if u not in non_formation_euids] if non_formation_euids else rec.sp_euids
 
         if rec.is_servant:
@@ -259,6 +267,10 @@ def resolve_player_and_servant_targets(
                         sorted_dmgs = sorted(p_hit_dmgs.items(), key=lambda kv: kv[1], reverse=True)
                         if sorted_dmgs[1][1] > 0.0 and sorted_dmgs[0][1] > sorted_dmgs[1][1] * 1.4:
                             inferred_primary = sorted_dmgs[0][0]
+                        elif len(p_hit_dmgs_min) >= 2:
+                            sorted_min = sorted(p_hit_dmgs_min.items(), key=lambda kv: kv[1], reverse=True)
+                            if sorted_min[1][1] > 0.0 and sorted_min[0][1] > sorted_min[1][1] * 1.4:
+                                inferred_primary = sorted_min[0][0]
                 servant_targets_raw.setdefault(p_atk, []).append(inferred_primary)
             elif not sk_eff:
                 servant_euid = _servant_primary_euid(p_dmg_confirmed if p_dmg_confirmed else p_hit_euids)
@@ -287,6 +299,10 @@ def resolve_player_and_servant_targets(
                         sorted_dmgs = sorted(p_hit_dmgs.items(), key=lambda kv: kv[1], reverse=True)
                         if sorted_dmgs[1][1] > 0.0 and sorted_dmgs[0][1] > sorted_dmgs[1][1] * 1.4:
                             inferred_pri = sorted_dmgs[0][0]
+                        elif len(p_hit_dmgs_min) >= 2:
+                            sorted_min = sorted(p_hit_dmgs_min.items(), key=lambda kv: kv[1], reverse=True)
+                            if sorted_min[1][1] > 0.0 and sorted_min[0][1] > sorted_min[1][1] * 1.4:
+                                inferred_pri = sorted_min[0][0]
                     elif len(set(p_hit_euids)) == 1:
                         inferred_pri = p_hit_euids[0]
                     if inferred_pri is not None:

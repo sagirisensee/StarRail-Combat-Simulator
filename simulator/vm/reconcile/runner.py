@@ -860,11 +860,12 @@ def reconcile_log(
         resolved_ch_keys: Set[RngSlotKey] = set()
         tried_bad_avs: Set[float] = set()
         ch_any_changed = False
-        for _ch_round in range(12):
+        ch_err_floor = max(threshold, 1e-4)
+        for _ch_round in range(16):
             bad_turns = [
                 td
                 for td in report.turn_diffs
-                if td.err >= threshold
+                if td.err >= ch_err_floor
                 and (av_budget is None or td.av <= float(av_budget) + 1e-6)
                 and round(td.av, 2) not in tried_bad_avs
             ]
@@ -888,7 +889,7 @@ def reconcile_log(
             # 优先尝试同 (av, caster, ability) 组同时翻转，再尝试单目标翻转
             trial_groups: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]] = []
             seen_g: Set[Tuple[float, str, str]] = set()
-            for e in reversed(cand_entries[-64:]):
+            for e in reversed(cand_entries[-32:]):
                 gk = (e.av, e.caster_id, e.ability_name)
                 if gk not in seen_g:
                     seen_g.add(gk)
@@ -919,8 +920,10 @@ def reconcile_log(
                         break
             if best_patch is not None:
                 chance_overrides.update(best_patch)
-                resolved_ch_keys.update(best_patch.keys())
-                tried_bad_avs.clear()
+                if len(best_patch) == 1 or best_err < ch_err_floor:
+                    resolved_ch_keys.update(best_patch.keys())
+                min_patch_av = min(float(k[0]) for k in best_patch.keys())
+                tried_bad_avs = {a for a in tried_bad_avs if a < min_patch_av - 0.05}
                 ch_any_changed = True
                 report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
                 _converge_non_crits(50 + _ch_round * 4, 4, track_hp=False)
