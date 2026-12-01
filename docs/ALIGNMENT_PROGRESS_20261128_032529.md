@@ -73,4 +73,4 @@
 
 ## 3. Workspace Status
 
-- Workspace check (`git status -s`): clean of stray temp files; all fixes, tests, and this progress doc remain uncommitted awaiting review/commit confirmation.
+- Committed in `20cc891` (`dev`) and superseded by [VM_COVERAGE_PROGRESS_20261201.md](VM_COVERAGE_PROGRESS_20261201.md) (`9f3df98`).
