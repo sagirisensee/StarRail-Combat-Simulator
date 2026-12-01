@@ -624,7 +624,7 @@ class PredicateOpsMixin:
 
         if t == "RPG.GameCore.ByCompareStageType":
             director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = getattr(director, "runner", None) if director is not None else getattr(sim, "_stage_runner", None)
             cur_st = str(getattr(getattr(runner, "built_stage", None), "stage_type", "")) if runner is not None else ""
             want_st = str(pred.get("StageType") or pred.get("CurrentStageType") or "")
             return bool(cur_st and want_st and cur_st == want_st)
