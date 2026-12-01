@@ -38,17 +38,14 @@ IGNORED_MECHANICAL_TASK_STUBS: Set[str] = {
     "RPG.GameCore.TriggerCustomString",
     "RPG.GameCore.ChangeCharacterRowData",
     "RPG.GameCore.StackStatusResistance",
-    "RPG.GameCore.SetResilience",
     "RPG.GameCore.CharacterChangePhase",
     "RPG.GameCore.LockTargetActionDelay",
     "RPG.GameCore.SummonPartner",
     "RPG.GameCore.SetStanceCount",
-    "RPG.GameCore.PerformDelayExecute",
     "RPG.GameCore.RemoveEntityFromRelationGroup",
     "RPG.GameCore.SetEntityRelationGroup",
     "RPG.GameCore.SwitchCaseByAttackDamageType",
     "RPG.GameCore.TargetFetchUniqueNameEntity",
-    "RPG.GameCore.TargetFilterAliveState",
     "RPG.GameCore.TriggerBreak",
     "RPG.GameCore.SwitchByCommandType",
     "RPG.GameCore.ToggleSpecialSkillMark",
@@ -110,8 +107,10 @@ class TaskExecutor(
         self.rt = runtime
         self.strict = strict
         self._damage_capture_stack: List[List[float]] = []
+        self._last_damage_is_crit: bool = False
 
     def on_damage_applied(self, evt: DamageAppliedEvent) -> None:
+        self._last_damage_is_crit = bool(getattr(evt, "is_crit", False))
         if self._damage_capture_stack:
             tgt = self.rt.sim.get_entity(evt.target_name)
             bg = bool(tgt is not None and getattr(tgt, "barrier_guarded", False))
@@ -264,7 +263,34 @@ class TaskExecutor(
                             if isinstance(pname, str) and pname in cur:
                                 cur = [pname] + [cid for cid in cur if cid != pname]
                     elif st == "RPG.GameCore.TargetSortByFormation":
-                        if bool(step.get("HighestFirst", False)):
+                        highest = bool(step.get("HighestFirst", False))
+                        if cur and all(not getattr(sim.get_entity(tid), "is_enemy", False) for tid in cur):
+                            avatars = [
+                                e.name
+                                for e in sim.entities
+                                if not getattr(e, "is_enemy", False)
+                                and not getattr(e, "is_memosprite", False)
+                                and not getattr(e, "is_countdown", False)
+                                and not getattr(e, "is_battle_event", False)
+                            ]
+                            av_idx = {name: i for i, name in enumerate(avatars)}
+                            n_av = len(avatars)
+
+                            def _light_form_key(tid: str) -> float:
+                                e = sim.get_entity(tid)
+                                if e is None:
+                                    return 0.0
+                                if tid in av_idx:
+                                    return float(av_idx[tid])
+                                if getattr(e, "is_memosprite", False):
+                                    m_idx = av_idx.get(getattr(e, "master_name", "") or "", n_av - 1)
+                                    if m_idx < n_av / 2.0:
+                                        return -1.0 - (n_av - m_idx) * 0.01
+                                    return float(n_av) + m_idx * 0.01
+                                return float(n_av) + 1.0
+
+                            cur = sorted(cur, key=_light_form_key, reverse=not highest)
+                        elif highest:
                             cur = list(reversed(cur))
                     elif st == "RPG.GameCore.TargetSortMonsterRank":
                         highest = bool(step.get("HighestFirst", True))
@@ -316,6 +342,58 @@ class TaskExecutor(
                                 seen_ao.add(resolved_id)
                                 nxt.append(resolved_id)
                         cur = nxt
+                    elif st == "RPG.GameCore.TargetFilterAliveState":
+                        mask = str(step.get("Mask") or "Mask_AliveOnly")
+                        if "Dead" in mask:
+                            cur = [tid for tid in cur if (e := sim.get_entity(tid)) is not None and float(getattr(e, "current_hp", 0.0)) <= 0.0]
+                        else:
+                            cur = [
+                                tid for tid in cur
+                                if (e := sim.get_entity(tid)) is not None
+                                and not getattr(e, "_vm_limbo_pending", False)
+                                and (float(getattr(e, "current_hp", 0.0)) > 0.0 or getattr(e, "is_infinite_hp", False))
+                            ]
+                    elif st == "RPG.GameCore.TargetFetchRelationGroupMember":
+                        hp_map = getattr(self.rt, "hp_shared_groups", None) or {}
+                        mtype = str(step.get("MemberType") or "Sub")
+                        nxt_rg: List[str] = []
+                        seen_rg: set[str] = set()
+                        for tid in cur:
+                            if mtype == "Main":
+                                mid = hp_map.get(tid)
+                                if mid and mid not in seen_rg:
+                                    seen_rg.add(mid)
+                                    nxt_rg.append(mid)
+                            else:
+                                for sid, mid in hp_map.items():
+                                    if mid == tid and sid not in seen_rg:
+                                        seen_rg.add(sid)
+                                        nxt_rg.append(sid)
+                        cur = nxt_rg
+                    elif st == "RPG.GameCore.TargetSortByModifierValue":
+                        mname = _str_val(step.get("ModifierName"))
+                        vtype = str(step.get("ValueType") or "Layer")
+                        highest = bool(step.get("HighestFirst", True))
+                        def _mod_val(tid: str) -> float:
+                            mods = me.get_modifiers(tid, mname) if mname else []
+                            if not mods:
+                                return 0.0
+                            return float(mods[0].life_time or 0.0) if vtype == "LifeTime" else float(mods[0].layer)
+                        cur = sorted(cur, key=_mod_val, reverse=highest)
+                    elif st == "RPG.GameCore.TargetSortByElationPriority":
+                        def _elation_prio(tid: str) -> int:
+                            spec = self.rt.entity_specs.get(tid)
+                            if spec is not None:
+                                for sk in spec.config.get("SkillList") or ():
+                                    if isinstance(sk, Mapping) and str(sk.get("SkillType") or "") == "Elation":
+                                        ea = str(sk.get("EntryAbility") or "")
+                                        sid, _ = self._resolve_insert_skill_meta(tid, ea) if ea else (0, 0.0)
+                                        if sid > 0:
+                                            return self.rt.loader.get_elation_skill_priority(sid)
+                            return 9999
+                        cur = sorted(cur, key=_elation_prio)
+                    elif st == "RPG.GameCore.TargetMapTeamFormation":
+                        pass
                     else:
                         cur = self._resolve_targets(step, ctx)
                 return cur
@@ -1049,12 +1127,15 @@ class TaskExecutor(
             targets = self._resolve_targets(task.get("TargetType"), ctx)
         finally:
             rt._include_limbo = prev_limbo
+        want_mod_name = _str_val(task.get("ModifierName"))
         bf_filter = {str(f) for f in (task.get("BehaviorFlagFilter") or ()) if f}
         pred_filter = task.get("PredicateFilter")
         task_list = task.get("TaskList") or ()
         for tid in targets:
             for m in list(me.get_modifiers(tid)):
                 if m._destroyed:
+                    continue
+                if want_mod_name and m.name != want_mod_name:
                     continue
                 if bf_filter and not (m.behavior_flags & bf_filter):
                     continue
@@ -1076,6 +1157,35 @@ class TaskExecutor(
 
     def _op_sequence_config(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         self.execute_tasks(task.get("TaskList") or (), ctx)
+
+    def _op_loop_target_list(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if "TargetType" in task
+            else list(ctx.template_param_targets or ctx.ability_target_ids)
+        )
+        tlist = task.get("TaskList") or ()
+        for tid in targets:
+            self.execute_tasks(tlist, ctx.clone(param_entity_id=tid, ability_target_ids=(tid,)))
+
+    def _op_perform_delay_execute(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        tlist = task.get("PerformTaskList") or task.get("TaskList") or ()
+        if "TargetType" in task:
+            for tid in self._resolve_targets(task.get("TargetType"), ctx):
+                self.execute_tasks(tlist, ctx.clone(param_entity_id=tid, ability_target_ids=(tid,)))
+        else:
+            self.execute_tasks(tlist, ctx)
+
+    def _op_apply_operation(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sub = task.get("TaskList") or ()
+        if sub:
+            self.execute_tasks(sub, ctx)
+
+    def _op_bikkdnamgmg(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        flags = [str(f) for f in (task.get("HMOBDKGBECE") or ()) if f]
+        owner_id = ctx.modifier_owner_id or ctx.caster_id
+        if owner_id and flags and any(self.rt.modifier_engine.has_behavior_flag(owner_id, fl) for fl in flags):
+            self.execute_tasks(task.get("OMFLDIGGPHC") or (), ctx)
 
     # ------------------------------------------------------------------
     # Task 静态分发表（105 个官方 Task $type）与执行入口
@@ -1250,8 +1360,33 @@ class TaskExecutor(
         "LAJIKDENEOO": DynamicOpsMixin._op_modify_dynamic_value_clamped,
         "RPG.GameCore.ModifyEntityBoostPoint": ModifierOpsMixin._op_modify_entity_boost_point,
         "RPG.GameCore.TriggerSkipDeadHandler": _op_noop,
+        "RPG.GameCore.SetResilience": _op_noop,
         "RPG.GameCore.StackRedStance": StageOpsMixin._op_stack_red_stance,
         "RPG.GameCore.SetCurrentTurnActionEntity": TurnOpsMixin._op_set_current_turn_action_entity,
+        # 6. 五星角色扩展算子（动态值、标签、目标迭代、行动延迟、感染与兼容占位）
+        "RPG.GameCore.SetDynamicValueByWeaknessCount": DynamicOpsMixin._op_set_dynamic_value_by_weakness_count,
+        "RPG.GameCore.SetDynamicValueByShield": DynamicOpsMixin._op_set_dynamic_value_by_shield,
+        "RPG.GameCore.SetDynamicValueByBreakBaseDamage": DynamicOpsMixin._op_set_dynamic_value_by_break_base_damage,
+        "RPG.GameCore.SetDynamicValueByAttackDamageData": DynamicOpsMixin._op_set_dynamic_value_by_attack_damage_data,
+        "RPG.GameCore.SetDynamicValueByWorldLevel": DynamicOpsMixin._op_set_dynamic_value_by_world_level,
+        "RPG.GameCore.SetDynamicValueByWaveStageCount": DynamicOpsMixin._op_set_dynamic_value_by_wave_stage_count,
+        "RPG.GameCore.SetDynamicValueByTargetToTeamCenterDistance": DynamicOpsMixin._op_set_dynamic_value_by_target_to_team_center_distance,
+        "RPG.GameCore.DefineDynamicString": DynamicOpsMixin._op_define_dynamic_string,
+        "GBNPHKMEIHA": DynamicOpsMixin._op_read_elation_point_original,
+        "RPG.GameCore.AddRegardAsAttackType": ModifierOpsMixin._op_add_regard_as_attack_type,
+        "RPG.GameCore.ClearRegardAsAttackType": ModifierOpsMixin._op_clear_regard_as_attack_type,
+        "RPG.GameCore.SetActionDelayNearTarget": ModifierOpsMixin._op_set_action_delay_near_target,
+        "RPG.GameCore.RedirectActionDelayChange": ModifierOpsMixin._op_redirect_action_delay_change,
+        "RPG.GameCore.ChangeBattleEventOwner": ModifierOpsMixin._op_change_battle_event_owner,
+        "RPG.GameCore.InfectModifier": ModifierOpsMixin._op_infect_modifier,
+        "RPG.GameCore.StackCustomUnselectable": ModifierOpsMixin._op_stack_custom_unselectable,
+        "RPG.GameCore.SetAvatarGlobalBuffState": ModifierOpsMixin._op_set_avatar_global_buff_state,
+        "RPG.GameCore.FireWaveProjectile": _op_fire_projectile,
+        "RPG.GameCore.LoopTargetList": _op_loop_target_list,
+        "RPG.GameCore.GoNextTargetInList": _op_noop,
+        "RPG.GameCore.PerformDelayExecute": _op_perform_delay_execute,
+        "RPG.GameCore.ApplyOperation": _op_apply_operation,
+        "BIKKDNAMGMG": _op_bikkdnamgmg,
     }
 
     def execute_tasks(self, tasks: Sequence[Mapping[str, Any]], ctx: ExecutionContext) -> None:

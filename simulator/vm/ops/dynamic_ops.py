@@ -671,3 +671,95 @@ class DynamicOpsMixin:
                     val = float(self.rt.modifier_engine.get_entity_property(ent.name, prop))
                 break
         self._write_dyn(task, ctx, key_h, val)
+
+    def _op_set_dynamic_value_by_weakness_count(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        targets = self._resolve_targets(task.get("ReadTargetType") or task.get("TargetType"), ctx)
+        ent = self.rt.sim.get_entity(targets[0]) if targets else None
+        cnt = float(len(getattr(ent, "weaknesses", ()) or ())) if ent is not None else 0.0
+        key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
+        self._write_dyn(task, ctx, key_h, cnt)
+
+    def _op_set_dynamic_value_by_shield(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        me = self.rt.modifier_engine
+        targets = self._resolve_targets(task.get("ReadTargetType") or task.get("TargetType"), ctx)
+        vtype = str(task.get("ValueType") or "Self")
+        if vtype == "Team":
+            val = sum(
+                float(getattr(e, "shield", 0.0) or 0.0)
+                for e in sim.entities
+                if not getattr(e, "is_enemy", False)
+                and not getattr(e, "is_countdown", False)
+                and not getattr(e, "is_battle_event", False)
+            )
+            val += sum(
+                float(getattr(m, "shield_value", 0.0) or 0.0)
+                for m in me.get_modifiers("__LIGHT_TEAM__")
+                if not m._destroyed
+            )
+        else:
+            ent = sim.get_entity(targets[0]) if targets else None
+            val = float(getattr(ent, "shield", 0.0) or 0.0) if ent is not None else 0.0
+        key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
+        self._write_dyn(task, ctx, key_h, val)
+
+    def _op_set_dynamic_value_by_break_base_damage(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        rt = self.rt
+        targets = self._resolve_targets(task.get("ReadTargetType") or task.get("TargetType") or {"Alias": "Caster"}, ctx)
+        ent = rt.sim.get_entity(targets[0]) if targets else None
+        lv = int(getattr(ent, "level", 80) or 80)
+        cache = getattr(rt, "_break_base_cache", None)
+        if cache is None:
+            cache = {}
+            try:
+                for row in rt.loader._read_excel("AvatarBreakDamage.json"):
+                    rlv = int(row.get("Level", 0) or 0)
+                    bv = row.get("BreakBaseDamage", {})
+                    if rlv > 0:
+                        cache[rlv] = float(bv.get("Value", 3767.5535) if isinstance(bv, Mapping) else bv)
+            except Exception:
+                pass
+            setattr(rt, "_break_base_cache", cache)
+        val = float(cache.get(lv, 3767.5535))
+        key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
+        self._write_dyn(task, ctx, key_h, val)
+
+    def _op_set_dynamic_value_by_attack_damage_data(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        dd = ctx.damage_data or {}
+        if str(task.get("SumAlgorithm") or "") == "IgnoreConvert" and bool(dd.get("IsConvertDamage", False)):
+            val = 0.0
+        else:
+            val = float(dd.get("FinalDamage", dd.get("Result_FinalDamageBase", 0.0)) or 0.0)
+        key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
+        self._write_dyn(task, ctx, key_h, val)
+
+    def _op_set_dynamic_value_by_world_level(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        val = float(getattr(self.rt.sim, "world_level", 6) or 6)
+        key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
+        self._write_dyn(task, ctx, key_h, val)
+
+    def _op_set_dynamic_value_by_wave_stage_count(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        val = float(getattr(self.rt.sim, "current_wave", 1) or 1)
+        key_h = dotnet_hash(_str_val(task.get("WriteToKey") or task.get("DynamicKey") or task.get("Key")))
+        self._write_dyn(task, ctx, key_h, val)
+
+    def _op_set_dynamic_value_by_target_to_team_center_distance(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
+        self._write_dyn(task, ctx, key_h, 0.0)
+
+    def _op_define_dynamic_string(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        key = _str_val(task.get("DynamicKey") or task.get("Key"))
+        if not key:
+            return
+        val = _str_val(task.get("ResetValue") if "ResetValue" in task else task.get("Value"))
+        ctx.custom_strings[key] = val
+        if ctx.modifier_instance is not None:
+            ctx.modifier_instance.custom_strings[key] = val
+        tid = self._dyn_scope_entity(task, ctx)
+        if tid:
+            self.rt.entity_dynamic_strings.setdefault(tid, {})[key] = val
+
+    def _op_read_elation_point_original(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        key_h = dotnet_hash(_str_val(task.get("FHLJGDGMMHK")))
+        val = float(getattr(self.rt, "elation_points", 0.0) or 0.0)
+        self._write_dyn(task, ctx, key_h, val)

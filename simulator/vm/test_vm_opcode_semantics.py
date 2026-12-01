@@ -1102,5 +1102,1054 @@ class TestVMOpcodeSemantics(unittest.TestCase):
             rt.loader.get_avatar_config = orig_avatar_cfg  # type: ignore[method-assign]
 
 
+    def test_relic_and_lc_predicates_and_tasks(self) -> None:
+        """验证遗器与五星光锥补齐的 8 个节点语义（SetResilience/TargetFetchActualOwner 与 6 个 Predicate）。"""
+        from simulator.vm.audit_vm_coverage import STRUCTURAL_DATA_TYPES
+
+        ally_a = Entity(
+            name="星穹队友A",
+            avatar_id=1003,
+            base_speed=100.0,
+            base_atk=1200.0,
+            max_hp=5000.0,
+            current_hp=5000.0,
+            base_crit_rate=1.0,
+            base_crit_dmg=1.5,
+        )
+        ally_b = Entity(
+            name="非列车队友B",
+            avatar_id=1212,
+            base_speed=100.0,
+            base_atk=1200.0,
+            max_hp=5000.0,
+            current_hp=5000.0,
+            base_crit_rate=0.0,
+            base_crit_dmg=1.5,
+        )
+        enemy_a = Entity(
+            name="敌方木桩A",
+            base_speed=90.0,
+            base_atk=800.0,
+            max_hp=100_000.0,
+            current_hp=100_000.0,
+            is_enemy=True,
+        )
+        enemy_b = Entity(
+            name="敌方木桩B",
+            base_speed=90.0,
+            base_atk=800.0,
+            max_hp=100_000.0,
+            current_hp=100_000.0,
+            is_enemy=True,
+        )
+        sim = TurnSimulator(entities=[ally_a, ally_b, enemy_a, enemy_b], use_techniques=False, auto_ult=False)
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        ex = rt.executor
+
+        # 1. TargetFetchActualOwner 已纳入 STRUCTURAL_DATA_TYPES 且 TargetSequence 解析正常
+        self.assertIn("RPG.GameCore.TargetFetchActualOwner", STRUCTURAL_DATA_TYPES)
+        ctx_base = ExecutionContext(
+            runtime=rt,
+            caster_id=ally_a.name,
+            modifier_owner_id=ally_a.name,
+            param_entity_id=ally_b.name,
+            ability_name="TestStep1",
+        )
+        resolved = ex._resolve_targets(
+            {
+                "$type": "RPG.GameCore.TargetSequence",
+                "Sequence": [
+                    {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    {"$type": "RPG.GameCore.TargetFetchActualOwner"},
+                ],
+            },
+            ctx_base,
+        )
+        self.assertEqual(resolved, [ally_b.name])
+
+        # 2. SetResilience 在 strict 模式下正常注册并无副作用通过
+        rt.execute_tasks(
+            [
+                {"$type": "RPG.GameCore.SetResilience"},
+                {"$type": "RPG.GameCore.SetResilience", "DoReset": True},
+            ],
+            ctx_base,
+        )
+
+        # 3. ByStatusCount & ByCompareCurrentModifierStatusType
+        rt.loader._global_mod_by_name["MSynth_TestDebuff1"] = {"StatusType": "Debuff"}
+        rt.loader._global_mod_by_name["MSynth_TestDebuff2"] = {"StatusType": "Debuff"}
+        rt.loader._global_mod_by_name["MSynth_TestBuff1"] = {"StatusType": "Buff"}
+        rt.loader._global_mod_by_name["MSynth_CritListener"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnAfterHit",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {"$type": "RPG.GameCore.ByIsDamageCritical"},
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                    "Key": {"Value": "_synth_crit_hits"},
+                                    "AddValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        try:
+            m_deb1 = rt.modifier_engine.add_modifier(
+                owner_id=enemy_a.name, caster_id=ally_a.name, mod_name="MSynth_TestDebuff1", ability_name="TestStep1"
+            )
+            rt.modifier_engine.add_modifier(
+                owner_id=enemy_a.name, caster_id=ally_b.name, mod_name="MSynth_TestDebuff2", ability_name="TestStep1"
+            )
+            m_buf1 = rt.modifier_engine.add_modifier(
+                owner_id=enemy_a.name, caster_id=ally_a.name, mod_name="MSynth_TestBuff1", ability_name="TestStep1"
+            )
+            ctx_enemy = ctx_base.clone(param_entity_id=enemy_a.name)
+            self.assertTrue(
+                ex.eval_predicate(
+                    {
+                        "$type": "RPG.GameCore.ByStatusCount",
+                        "TargetType": {"Alias": "ParamEntity"},
+                        "StatusType": "Debuff",
+                        "CompareType": "GreaterEqual",
+                        "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 2}},
+                    },
+                    ctx_enemy,
+                )
+            )
+            self.assertFalse(
+                ex.eval_predicate(
+                    {
+                        "$type": "RPG.GameCore.ByStatusCount",
+                        "TargetType": {"Alias": "ParamEntity"},
+                        "StatusType": "Debuff",
+                        "CasterFilter": {"Alias": "Caster"},
+                        "CompareType": "GreaterEqual",
+                        "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 2}},
+                    },
+                    ctx_enemy,
+                )
+            )
+            self.assertTrue(
+                ex.eval_predicate(
+                    {
+                        "$type": "RPG.GameCore.ByStatusCount",
+                        "TargetType": {"Alias": "ParamEntity"},
+                        "StatusType": "Buff",
+                        "CompareType": "Equal",
+                        "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                    },
+                    ctx_enemy,
+                )
+            )
+
+            self.assertTrue(
+                ex.eval_predicate(
+                    {"$type": "RPG.GameCore.ByCompareCurrentModifierStatusType", "TargetStatusType": "Debuff"},
+                    ctx_base.clone(callback_status_type="Debuff"),
+                )
+            )
+            self.assertFalse(
+                ex.eval_predicate(
+                    {"$type": "RPG.GameCore.ByCompareCurrentModifierStatusType", "TargetStatusType": "Buff"},
+                    ctx_base.clone(callback_status_type="Debuff"),
+                )
+            )
+            self.assertTrue(
+                ex.eval_predicate(
+                    {"$type": "RPG.GameCore.ByCompareCurrentModifierStatusType", "TargetStatusType": "Debuff"},
+                    ctx_base.clone(modifier_instance=m_deb1),
+                )
+            )
+
+            # 4. ByIsDamageCritical（端到端 DamageByAttackProperty -> OnAfterHit）
+            rt.modifier_engine.add_modifier(
+                owner_id=ally_a.name, caster_id=ally_a.name, mod_name="MSynth_CritListener", ability_name="TestStep1"
+            )
+            rt.modifier_engine.add_modifier(
+                owner_id=ally_b.name, caster_id=ally_b.name, mod_name="MSynth_CritListener", ability_name="TestStep1"
+            )
+            atk_task = {
+                "$type": "RPG.GameCore.DamageByAttackProperty",
+                "TargetType": {"Alias": "ParamEntity"},
+                "AttackProperty": {
+                    "$type": "RPG.GameCore.AttackData",
+                    "DamageType": {"DamageType": "Fire"},
+                    "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                    "AttackType": "Normal",
+                },
+            }
+            rt.execute_tasks([atk_task], ExecutionContext(runtime=rt, caster_id=ally_a.name, param_entity_id=enemy_a.name, ability_name="TestCrit"))
+            rt.execute_tasks([atk_task], ExecutionContext(runtime=rt, caster_id=ally_b.name, param_entity_id=enemy_a.name, ability_name="TestNoCrit"))
+            self.assertAlmostEqual(rt.get_dynamic_value(ally_a.name, dotnet_hash("_synth_crit_hits")), 1.0)
+            self.assertAlmostEqual(rt.get_dynamic_value(ally_b.name, dotnet_hash("_synth_crit_hits")), 0.0)
+
+            # 5. ByIsTeammate
+            pred_tm = {"$type": "RPG.GameCore.ByIsTeammate", "TargetType": {"Alias": "ParamEntity"}}
+            self.assertTrue(ex.eval_predicate(pred_tm, ctx_base.clone(param_entity_id=ally_b.name)))
+            self.assertTrue(ex.eval_predicate(pred_tm, ctx_base.clone(param_entity_id=ally_a.name)))
+            self.assertFalse(ex.eval_predicate(pred_tm, ctx_base.clone(param_entity_id=enemy_a.name)))
+            self.assertTrue(
+                ex.eval_predicate(
+                    pred_tm,
+                    ExecutionContext(runtime=rt, caster_id=enemy_a.name, modifier_owner_id=enemy_a.name, param_entity_id=enemy_b.name),
+                )
+            )
+
+            # 6. ByCheckModifierCallBackIsSelf
+            pred_self = {"$type": "RPG.GameCore.ByCheckModifierCallBackIsSelf"}
+            self.assertTrue(ex.eval_predicate(pred_self, ctx_base.clone(modifier_instance=m_deb1, callback_modifier_instance=m_deb1)))
+            self.assertFalse(ex.eval_predicate(pred_self, ctx_base.clone(modifier_instance=m_deb1, callback_modifier_instance=m_buf1)))
+            self.assertTrue(ex.eval_predicate(pred_self, ctx_base.clone(param_entity_id=ally_a.name)))
+            self.assertFalse(ex.eval_predicate(pred_self, ctx_base.clone(param_entity_id=ally_b.name)))
+
+            # 7. ByIsInCharacterIDGroup（数据驱动加载 GameCoreConstValue.json）
+            self.assertTrue(
+                ex.eval_predicate(
+                    {
+                        "$type": "RPG.GameCore.ByIsInCharacterIDGroup",
+                        "TargetType": {"Alias": "Caster"},
+                        "Group": "AstralExpress",
+                    },
+                    ctx_base,
+                )
+            )
+            self.assertFalse(
+                ex.eval_predicate(
+                    {
+                        "$type": "RPG.GameCore.ByIsInCharacterIDGroup",
+                        "TargetType": {"Alias": "ParamEntity"},
+                        "Group": "AstralExpress",
+                    },
+                    ctx_base,
+                )
+            )
+            self.assertFalse(
+                ex.eval_predicate(
+                    {
+                        "$type": "RPG.GameCore.ByIsInCharacterIDGroup",
+                        "TargetType": {"Alias": "Caster"},
+                        "Group": "NonExistentGroup",
+                    },
+                    ctx_base,
+                )
+            )
+        finally:
+            for k in ("MSynth_TestDebuff1", "MSynth_TestDebuff2", "MSynth_TestBuff1", "MSynth_CritListener"):
+                rt.loader._global_mod_by_name.pop(k, None)
+
+
+    def test_five_star_avatar_remaining_predicates(self) -> None:
+        """验证 5StarAvatar 补齐的 16 个 Predicate 语义（战技点、血量共享、波次、再动、拉条锁定等）。"""
+        sim, rt, ally, enemy = _make_sim_with_vm()
+        ex = rt.executor
+        ctx = ExecutionContext(
+            runtime=rt,
+            caster_id=ally.name,
+            modifier_owner_id=ally.name,
+            param_entity_id=enemy.name,
+            ability_target_ids=(enemy.name,),
+            ability_name="TestStep2",
+            current_skill_type="BPSkill",
+        )
+
+        # 1. ByCompareBP
+        sim.sp.current_sp = 4
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareBP",
+                    "CompareType": "GreaterEqual",
+                    "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 4}},
+                },
+                ctx,
+            )
+        )
+        self.assertFalse(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareBP",
+                    "CompareType": "Greater",
+                    "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 4}},
+                },
+                ctx,
+            )
+        )
+
+        # 2. ByIsSubTargetOfHpSharedGroup
+        rt.hp_shared_groups[enemy.name] = ally.name
+        self.assertTrue(
+            ex.eval_predicate(
+                {"$type": "RPG.GameCore.ByIsSubTargetOfHpSharedGroup", "TargetType": {"Alias": "ParamEntity"}},
+                ctx,
+            )
+        )
+        self.assertFalse(
+            ex.eval_predicate(
+                {"$type": "RPG.GameCore.ByIsSubTargetOfHpSharedGroup", "TargetType": {"Alias": "Caster"}},
+                ctx,
+            )
+        )
+
+        # 3. ByIsStageFirstWave
+        sim.current_wave = 1
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByIsStageFirstWave"}, ctx))
+        sim.current_wave = 2
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByIsStageFirstWave"}, ctx))
+
+        # 4. ByTurnOwnerHasPendingOneMore
+        sim._current_turn_entity = ally
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByTurnOwnerHasPendingOneMore"}, ctx))
+        rt._pending_use_skill_one_more[ally.name] = ["ControlSkill01"]
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByTurnOwnerHasPendingOneMore"}, ctx))
+        rt._pending_use_skill_one_more.pop(ally.name, None)
+
+        # 5. ByIsForbidChangeOthersActionDelay
+        pred_forbid = {
+            "$type": "RPG.GameCore.ByIsForbidChangeOthersActionDelay",
+            "TargetType": {"Alias": "Caster"},
+            "ActionDelayTargetType": {"Alias": "AbilityTargetEntity"},
+            "ChangeType": "Bit_Decrease",
+        }
+        self.assertFalse(ex.eval_predicate(pred_forbid, ctx))
+        enemy._action_delay_locked = True
+        enemy._action_delay_lock_whitelist = set()
+        self.assertTrue(ex.eval_predicate(pred_forbid, ctx))
+        enemy._action_delay_lock_whitelist = {ally.name}
+        self.assertFalse(ex.eval_predicate(pred_forbid, ctx))
+
+        # 6. ByIsCurrentSkillActive
+        self.assertTrue(
+            ex.eval_predicate({"$type": "RPG.GameCore.ByIsCurrentSkillActive", "TargetType": {"Alias": "Caster"}}, ctx)
+        )
+        self.assertFalse(
+            ex.eval_predicate(
+                {"$type": "RPG.GameCore.ByIsCurrentSkillActive", "TargetType": {"Alias": "Caster"}},
+                ctx.clone(current_skill_type="Insert"),
+            )
+        )
+
+        # 7. ByCurrentSkillTargetType & ByCompareTargetCountClientOnly
+        self.assertFalse(
+            ex.eval_predicate({"$type": "RPG.GameCore.ByCurrentSkillTargetType", "IsDynamic": "True"}, ctx)
+        )
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareTargetCountClientOnly",
+                    "TargetType": {"Alias": "AllDarkTeam"},
+                    "CompareType": "Equal",
+                    "Number": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                },
+                ctx,
+            )
+        )
+
+        # 8. ByIsFirstInsertAbilityInQueue & KKGGBIEDPKJ
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByIsFirstInsertAbilityInQueue"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "KKGGBIEDPKJ", "GMPGDEINODK": "PierceCost"}, ctx))
+        self.assertTrue(
+            ex.eval_predicate(
+                {"$type": "KKGGBIEDPKJ", "GMPGDEINODK": "PierceCost"},
+                ctx.clone(param_strings=("PierceCost",)),
+            )
+        )
+
+        # 9. BodyPart & 表现/UI 预览谓词
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByIsBodyPart", "TargetType": {"Alias": "ParamEntity"}}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByIsBodyPartClientOnly", "TargetType": {"Alias": "ParamEntity"}}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByIsBodyPartOwner", "TargetType": {"Alias": "ParamEntity"}}, ctx))
+        enemy.is_body_part = True  # type: ignore[attr-defined]
+        enemy.is_body_part_owner = True  # type: ignore[attr-defined]
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByIsBodyPart", "TargetType": {"Alias": "ParamEntity"}}, ctx))
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByIsBodyPartOwner", "TargetType": {"Alias": "ParamEntity"}}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByCompareTeamFormationWidth"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByAnimatorParam"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByPreShowStanceBreak"}, ctx))
+
+
+    def test_global_remaining_predicates_for_be_and_monster(self) -> None:
+        """验证 BattleEvent 与 Monster 清零补齐的 26 个 Predicate 语义。"""
+        sim, rt, ally, enemy = _make_sim_with_vm()
+        ex = rt.executor
+        ctx = ExecutionContext(
+            runtime=rt,
+            caster_id=ally.name,
+            modifier_owner_id=ally.name,
+            param_entity_id=enemy.name,
+            ability_target_ids=(enemy.name,),
+            ability_name="TestStep3",
+            current_skill_type="BPSkill",
+        )
+
+        # 1. ByCompareAliveEnemyNumber & ByCheckDarkTeamDestroy
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareAliveEnemyNumber",
+                    "CompareType": "Equal",
+                    "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                },
+                ctx,
+            )
+        )
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByCheckDarkTeamDestroy"}, ctx))
+        enemy.current_hp = 0.0
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByCheckDarkTeamDestroy"}, ctx))
+        enemy.current_hp = 100_000.0
+
+        # 2. ByCompareStanceRatio & ByTargetIsStanceWeakForCurrentHit
+        enemy.max_toughness = 100.0
+        enemy.current_toughness = 50.0
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareStanceRatio",
+                    "TargetType": {"Alias": "ParamEntity"},
+                    "CompareType": "Equal",
+                    "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 0.5}},
+                },
+                ctx,
+            )
+        )
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByTargetIsStanceWeakForCurrentHit",
+                    "TargetType": {"Alias": "ParamEntity"},
+                },
+                ctx.clone(damage_data={"Element": "Ice"}),
+            )
+        )
+        self.assertFalse(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByTargetIsStanceWeakForCurrentHit",
+                    "TargetType": {"Alias": "ParamEntity"},
+                },
+                ctx.clone(damage_data={"Element": "Fire"}),
+            )
+        )
+
+        # 3. ByTargetLockHP & ByIsEntityActionState & ByCompareTeamFormationRowIndex
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByTargetLockHP", "TargetType": {"Alias": "ParamEntity"}}, ctx))
+        enemy._locked_hp_thresholds = {"LockA": 1.0}  # type: ignore[attr-defined]
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByTargetLockHP", "TargetType": {"Alias": "ParamEntity"}, "LockKey": "LockA"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByTargetLockHP", "TargetType": {"Alias": "ParamEntity"}, "LockKey": "LockB"}, ctx))
+
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByIsEntityActionState", "TargetType": {"Alias": "ParamEntity"}}, ctx))
+        enemy._action_state_false_keys = {"FreezeState"}  # type: ignore[attr-defined]
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByIsEntityActionState", "TargetType": {"Alias": "ParamEntity"}}, ctx))
+
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareTeamFormationRowIndex",
+                    "TargetType": {"Alias": "Caster"},
+                    "CompareType": "Equal",
+                    "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 0}},
+                },
+                ctx,
+            )
+        )
+
+        # 4. ByHeroGender & ByIsIndirectDamage & ByCompareResistChance
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByHeroGender", "Gender": "GENDER_MAN"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByHeroGender", "Gender": "GENDER_WOMAN"}, ctx))
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByIsIndirectDamage"}, ctx.clone(damage_data={"IsIndirect": True})))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByIsIndirectDamage"}, ctx.clone(damage_data={"IsIndirect": False})))
+        enemy.base_effect_res = 0.3
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareResistChance",
+                    "TargetType": {"Alias": "ParamEntity"},
+                    "CompareType": "LessEqual",
+                    "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 0.5}},
+                },
+                ctx,
+            )
+        )
+
+        # 5. SkillEffect / InsertQueue / Turn / Limbo / DeathSource / SpecialAvatar / BPPreview / Stubs
+        rt._current_skill_effect = "Blast"  # type: ignore[attr-defined]
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByAttackSkillEffect", "SkillEffects": ["AoEAttack", "Blast"]}, ctx))
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByCurrentSkillEffect", "SkillEffectList": ["Blast"]}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByCompareSelectSkillEffect", "SkillEffectList": ["SingleAttack"]}, ctx))
+
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareUnusedInsertAbilityCount",
+                    "CompareType": "Equal",
+                    "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 0}},
+                },
+                ctx,
+            )
+        )
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByHasInsertAbilityPending"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByHaveInsertUltraWait"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByTurnOwnerHasActionInTurn"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByCheckIsLimboRevivable", "TargetType": {"Alias": "ParamEntity"}}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByCheckModifierDeathSource", "DeathSource": "CasterDead"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByCompareSpecialAvatarType", "TargetType": {"Alias": "Caster"}, "CompareType": "TYPE_TRIAL"}, ctx))
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareSkillBPChangePreview",
+                    "CompareType": "Equal",
+                    "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 0}},
+                },
+                ctx,
+            )
+        )
+        self.assertFalse(ex.eval_predicate({"$type": "IMNNDJAAKBC"}, ctx))
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByBattleMissionTalkFinish"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByAnimStateLogicType"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByIsFirstChallengeBattle"}, ctx))
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByCheckCharacterFly"}, ctx))
+
+
+    def test_five_star_avatar_remaining_tasks_and_target_selectors(self) -> None:
+        """验证 5StarAvatar 补齐的机械 Task 与 TargetSequence 选择器语义。"""
+        sim, rt, ally, enemy = _make_sim_with_vm()
+        ally.shield = 1500.0
+        enemy.weaknesses = ["Ice", "Quantum", "Fire"]
+        ctx = ExecutionContext(
+            runtime=rt,
+            caster_id=ally.name,
+            modifier_owner_id=ally.name,
+            param_entity_id=enemy.name,
+            ability_target_ids=(enemy.name,),
+            ability_name="TestStep4",
+            damage_data={"FinalDamage": 12345.0},
+        )
+
+        # 1. Dynamic ops: weakness count, shield, break base damage, attack dmg, world level, wave, dynamic string, elation point
+        rt.elation_points = 7.0
+        rt.execute_tasks(
+            [
+                {"$type": "RPG.GameCore.SetDynamicValueByWeaknessCount", "TargetType": {"Alias": "ParamEntity"}, "DynamicKey": "_weak_cnt"},
+                {"$type": "RPG.GameCore.SetDynamicValueByShield", "TargetType": {"Alias": "Caster"}, "DynamicKey": "_self_shd"},
+                {"$type": "RPG.GameCore.SetDynamicValueByShield", "TargetType": {"Alias": "Caster"}, "DynamicKey": "_team_shd", "ValueType": "Team"},
+                {"$type": "RPG.GameCore.SetDynamicValueByBreakBaseDamage", "ReadTargetType": {"Alias": "Caster"}, "DynamicKey": "_brk_base"},
+                {"$type": "RPG.GameCore.SetDynamicValueByAttackDamageData", "DynamicKey": "_atk_dmg"},
+                {"$type": "RPG.GameCore.SetDynamicValueByWorldLevel", "DynamicKey": "_wlv"},
+                {"$type": "RPG.GameCore.SetDynamicValueByWaveStageCount", "WriteToKey": "_wave_cnt"},
+                {"$type": "RPG.GameCore.DefineDynamicString", "DynamicKey": {"Value": "TestDynStr"}, "ResetValue": {"Value": "GroupA"}},
+                {"$type": "GBNPHKMEIHA", "FHLJGDGMMHK": "_orig_elation"},
+            ],
+            ctx,
+        )
+        self.assertAlmostEqual(rt.get_dynamic_value(enemy.name, dotnet_hash("_weak_cnt")), 3.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_self_shd")), 1500.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_team_shd")), 1500.0)
+        self.assertGreater(rt.get_dynamic_value(ally.name, dotnet_hash("_brk_base")), 3000.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_atk_dmg")), 12345.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_wlv")), 6.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_wave_cnt")), 1.0)
+        self.assertEqual(ctx.custom_strings.get("TestDynStr"), "GroupA")
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_orig_elation")), 7.0)
+
+        # 2. Modifier/ActionDelay ops: RegardAsAttackType, SetActionDelayNearTarget, InfectModifier, LoopTargetList
+        rt.loader._global_mod_by_name["MSynth_Infect"] = {"StatusType": "Debuff"}
+        try:
+            rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_Infect", ability_name="TestStep4")
+            enemy.distance_remaining = 2000.0
+            rt.execute_tasks(
+                [
+                    {"$type": "RPG.GameCore.AddRegardAsAttackType", "UniqueName": "U1", "TargetType": {"Alias": "Caster"}, "OriginalAttackType": "Insert", "RegardAttackType": "Ultra"},
+                    {"$type": "RPG.GameCore.SetActionDelayNearTarget", "TargetType": {"Alias": "Caster"}, "NearTargetType": {"Alias": "ParamEntity"}},
+                    {"$type": "RPG.GameCore.InfectModifier", "SourceType": {"Alias": "Caster"}, "TargetType": {"Alias": "ParamEntity"}, "ModifierName": "MSynth_Infect"},
+                    {
+                        "$type": "RPG.GameCore.LoopTargetList",
+                        "TargetType": {"Alias": "AllDarkTeam"},
+                        "TaskList": [
+                            {"$type": "RPG.GameCore.GoNextTargetInList"},
+                            {"$type": "RPG.GameCore.SetDynamicValueByAddValue", "TargetType": {"Alias": "Caster"}, "Key": {"Value": "_loop_hits"}, "AddValue": {"IsDynamic": False, "FixedValue": {"Value": 1}}},
+                        ],
+                    },
+                ],
+                ctx,
+            )
+            self.assertEqual(getattr(rt, "_regard_as_attack_types", {}).get((ally.name, "Insert", "U1")), "Ultra")
+            self.assertTrue(rt.modifier_engine.has_modifier(enemy.name, "MSynth_Infect"))
+            self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_loop_hits")), 1.0)
+
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.ClearRegardAsAttackType", "UniqueName": "U1", "TargetType": {"Alias": "Caster"}, "OriginalAttackType": "Insert"}],
+                ctx,
+            )
+            self.assertNotIn((ally.name, "Insert", "U1"), getattr(rt, "_regard_as_attack_types", {}))
+        finally:
+            rt.loader._global_mod_by_name.pop("MSynth_Infect", None)
+
+        # 3. TargetSequence new steps: TargetFilterAliveState & TargetFetchRelationGroupMember
+        rt.hp_shared_groups[enemy.name] = ally.name
+        sub_res = rt.executor._resolve_targets(
+            {
+                "$type": "RPG.GameCore.TargetSequence",
+                "Sequence": [
+                    {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                    {"$type": "RPG.GameCore.TargetFetchRelationGroupMember", "Relation": "HPShare", "MemberType": "Sub"},
+                    {"$type": "RPG.GameCore.TargetFilterAliveState", "Mask": "Mask_AliveOnly"},
+                ],
+            },
+            ctx,
+        )
+        self.assertEqual(sub_res, [enemy.name])
+
+
+    def test_p0_fixes_scheduler_queues_infect_loop_delay_unselectable_and_consumers(self) -> None:
+        """回归验证 6 项 P0 修复及 AddRegardAsAttackType / RedirectActionDelayChange 消费端闭环。"""
+        from simulator.actions import ActionScheduleCategory
+
+        sim, rt, ally, enemy = _make_sim_with_vm()
+        ex = rt.executor
+        ctx = ExecutionContext(
+            runtime=rt,
+            caster_id=ally.name,
+            modifier_owner_id=ally.name,
+            param_entity_id=enemy.name,
+            ability_target_ids=(enemy.name,),
+            ability_name="TestP0",
+            current_attack_type="Insert",
+        )
+
+        # 1. 4 个调度队列谓词读取真实 5 条队列
+        sim.scheduler.enqueue(
+            ally.name,
+            lambda: None,
+            name="TestFUA",
+            category=ActionScheduleCategory.FOLLOW_UP,
+        )
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByHasInsertAbilityPending"}, ctx))
+        self.assertTrue(
+            ex.eval_predicate(
+                {
+                    "$type": "RPG.GameCore.ByCompareUnusedInsertAbilityCount",
+                    "CompareType": "Equal",
+                    "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                },
+                ctx,
+            )
+        )
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByHaveInsertUltraWait"}, ctx))
+        sim.scheduler.enqueue(
+            ally.name,
+            lambda: None,
+            name="TestUlt",
+            category=ActionScheduleCategory.ULTIMATE,
+            action_kind=ActionKind.ULTIMATE,
+        )
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByHaveInsertUltraWait"}, ctx))
+
+        # 2. InfectModifier 支持 UseParamModifierToInfect，不泄漏其他被动
+        rt.loader._global_mod_by_name["MSynth_InfA"] = {"StatusType": "Buff"}
+        rt.loader._global_mod_by_name["MSynth_InfB"] = {"StatusType": "Buff"}
+        rt.loader._global_mod_by_name["MSynth_Unselect"] = {}
+        try:
+            m_a = rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_InfA", ability_name="TestP0")
+            rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_InfB", ability_name="TestP0")
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.InfectModifier",
+                        "TargetType": {"Alias": "ParamEntity"},
+                        "UseParamModifierToInfect": True,
+                        "InfectType": "Override",
+                    }
+                ],
+                ctx.clone(callback_modifier_instance=m_a),
+            )
+            self.assertTrue(rt.modifier_engine.has_modifier(enemy.name, "MSynth_InfA"))
+            self.assertFalse(rt.modifier_engine.has_modifier(enemy.name, "MSynth_InfB"))
+
+            # 3. StackCustomUnselectable 绑定 _attached_unselectable，移除 Modifier 自动恢复可选中
+            m_u = rt.modifier_engine.add_modifier(owner_id=enemy.name, caster_id=ally.name, mod_name="MSynth_Unselect", ability_name="TestP0")
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.StackCustomUnselectable", "TargetType": {"Alias": "ParamEntity"}}],
+                ctx.clone(modifier_instance=m_u),
+            )
+            self.assertTrue(enemy.is_unselectable)
+            assert m_u is not None
+            rt.modifier_engine.destroy_modifier(m_u)
+            self.assertFalse(enemy.is_unselectable)
+        finally:
+            for k in ("MSynth_InfA", "MSynth_InfB", "MSynth_Unselect"):
+                rt.loader._global_mod_by_name.pop(k, None)
+
+        # 4. LoopTargetList 同时更新 AbilityTargetEntity；PerformDelayExecute 传递 TargetType -> ParamEntity
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.LoopTargetList",
+                    "TargetType": {"Alias": "AllDarkTeam"},
+                    "TaskList": [
+                        {"$type": "RPG.GameCore.GoNextTargetInList"},
+                        {
+                            "$type": "RPG.GameCore.SetDynamicValue",
+                            "TargetType": {"Alias": "AbilityTargetEntity"},
+                            "DynamicKey": "_loop_seen_ab_tgt",
+                            "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                        },
+                    ],
+                },
+                {
+                    "$type": "RPG.GameCore.PerformDelayExecute",
+                    "TargetType": {"Alias": "ParamEntity"},
+                    "PerformTaskList": [
+                        {
+                            "$type": "RPG.GameCore.SetDynamicValue",
+                            "TargetType": {"Alias": "ParamEntity"},
+                            "DynamicKey": "_delay_seen_param",
+                            "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                        }
+                    ],
+                },
+            ],
+            ctx.clone(ability_target_ids=(ally.name,)),
+        )
+        self.assertAlmostEqual(rt.get_dynamic_value(enemy.name, dotnet_hash("_loop_seen_ab_tgt")), 1.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(enemy.name, dotnet_hash("_delay_seen_param")), 1.0)
+
+        # 5. SetActionDelayNearTarget 支持 NearType="After" 在就绪队列中排在主目标之后
+        ally.distance_remaining = 0.0
+        enemy.distance_remaining = 5000.0
+        sim._ready_queue = [ally.name]
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.SetActionDelayNearTarget",
+                    "TargetType": {"Alias": "ParamEntity"},
+                    "NearTargetType": {"Alias": "Caster"},
+                    "NearType": "After",
+                }
+            ],
+            ctx,
+        )
+        self.assertEqual(sim._ready_queue, [ally.name, enemy.name])
+
+        # 6. AddRegardAsAttackType 接通 ByAttackType；RedirectActionDelayChange 接通 ModifyActionDelay；IgnoreConvert 生效
+        self.assertFalse(ex.eval_predicate({"$type": "RPG.GameCore.ByAttackType", "AttackType": "Ultra"}, ctx))
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.AddRegardAsAttackType",
+                    "UniqueName": "U_Test",
+                    "TargetType": {"Alias": "Caster"},
+                    "OriginalAttackType": "Insert",
+                    "RegardAttackType": "Ultra",
+                },
+                {
+                    "$type": "RPG.GameCore.RedirectActionDelayChange",
+                    "FromTargetType": {"Alias": "Caster"},
+                    "ToTargetType": {"Alias": "ParamEntity"},
+                },
+            ],
+            ctx,
+        )
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByAttackType", "AttackType": "Ultra"}, ctx))
+        enemy.distance_remaining = 5000.0
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.ModifyActionDelay",
+                    "TargetType": {"Alias": "Caster"},
+                    "AddNormalizedValue": {"IsDynamic": False, "FixedValue": {"Value": -0.2}},
+                },
+                {
+                    "$type": "RPG.GameCore.SetDynamicValueByAttackDamageData",
+                    "DynamicKey": "_ignore_conv",
+                    "SumAlgorithm": "IgnoreConvert",
+                },
+            ],
+            ctx.clone(damage_data={"FinalDamage": 9999.0, "IsConvertDamage": True}),
+        )
+        self.assertLess(enemy.distance_remaining, 5000.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_ignore_conv")), 0.0)
+
+    def test_review_fixes_remodifier_cancel_regard_insert_first_and_team_unselectable(self) -> None:
+        """覆盖 Remodifier 过滤、Redirect 取消、AddRegard 跨监听与 ByAttackType、插队首顺位及分阵营不可选中回收。"""
+        from simulator.actions import ActionScheduleCategory
+
+        ally = Entity(
+            name="主攻手",
+            base_speed=100.0,
+            base_atk=1200.0,
+            max_hp=5000.0,
+            current_hp=5000.0,
+            base_crit_rate=0.5,
+            base_crit_dmg=1.5,
+        )
+        teammate = Entity(
+            name="辅助队友",
+            base_speed=110.0,
+            base_atk=1000.0,
+            max_hp=4000.0,
+            current_hp=4000.0,
+        )
+        enemy = Entity(
+            name="测试敌人",
+            base_speed=90.0,
+            base_atk=800.0,
+            max_hp=100_000.0,
+            current_hp=100_000.0,
+            is_enemy=True,
+            weaknesses=["Physical"],
+        )
+        sim = TurnSimulator(entities=[ally, teammate, enemy], use_techniques=False, auto_ult=False)
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        ex = rt.executor
+        ctx = ExecutionContext(
+            runtime=rt,
+            caster_id=ally.name,
+            modifier_owner_id=ally.name,
+            param_entity_id=enemy.name,
+            ability_target_ids=(enemy.name,),
+            ability_name="TestReview",
+        )
+
+        # 1. Remodifier(ModifierName=...) + InfectModifier(UseParamModifierToInfect=True) 仅传染指定 Modifier
+        rt.loader._global_mod_by_name["MSynth_InfA"] = {"StatusType": "Buff"}
+        rt.loader._global_mod_by_name["MSynth_InfB"] = {"StatusType": "Buff"}
+        rt.loader._global_mod_by_name["MSynth_SupBuff"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnBeforeHitAll",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {"$type": "RPG.GameCore.ByAttackType", "AttackType": "Insert"},
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"Alias": "Caster"},
+                                    "DynamicKey": "_hit_all_matched",
+                                    "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        rt.loader._global_mod_by_name["MSynth_TeamListen"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnListenBeforeHitAll",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {"$type": "RPG.GameCore.ByAttackType", "AttackType": "Insert"},
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"Alias": "Caster"},
+                                    "DynamicKey": "_listen_hit_matched",
+                                    "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "Event": "OnListenAfterAttack",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {"$type": "RPG.GameCore.ByAttackType", "AttackType": "Insert"},
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"Alias": "Caster"},
+                                    "DynamicKey": "_listen_after_matched",
+                                    "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+        rt.loader._global_mod_by_name["MSynth_EnemyDebuff"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnBeforeBeingHitAll",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {"$type": "RPG.GameCore.ByAttackType", "AttackType": "Insert"},
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"Alias": "Caster"},
+                                    "DynamicKey": "_being_hit_matched",
+                                    "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        rt.loader._global_mod_by_name["MSynth_TeamUnsel"] = {}
+        try:
+            rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_InfA", ability_name="TestReview")
+            rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_InfB", ability_name="TestReview")
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.Remodifier",
+                        "TargetType": {"Alias": "Caster"},
+                        "ModifierName": "MSynth_InfA",
+                        "TaskList": [
+                            {
+                                "$type": "RPG.GameCore.InfectModifier",
+                                "TargetType": {"Alias": "AllDarkTeam"},
+                                "InfectType": "Override",
+                                "UseParamModifierToInfect": True,
+                            }
+                        ],
+                    }
+                ],
+                ctx,
+            )
+            self.assertTrue(rt.modifier_engine.has_modifier(enemy.name, "MSynth_InfA"))
+            self.assertFalse(rt.modifier_engine.has_modifier(enemy.name, "MSynth_InfB"))
+
+            # 2. RedirectActionDelayChange(IsCancel=True) 即使带非空 ToTargetType 也取消重定向
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.RedirectActionDelayChange",
+                        "FromTargetType": {"Alias": "Caster"},
+                        "ToTargetType": {"Alias": "ParamEntity"},
+                    },
+                    {
+                        "$type": "RPG.GameCore.RedirectActionDelayChange",
+                        "FromTargetType": {"Alias": "Caster"},
+                        "ToTargetType": {"Alias": "ParamEntity"},
+                        "IsCancel": True,
+                    },
+                ],
+                ctx,
+            )
+            ally.distance_remaining = 5000.0
+            enemy.distance_remaining = 5000.0
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.ModifyActionDelay",
+                        "TargetType": {"Alias": "Caster"},
+                        "AddNormalizedValue": {"IsDynamic": False, "FixedValue": {"Value": -0.2}},
+                    }
+                ],
+                ctx,
+            )
+            self.assertLess(ally.distance_remaining, 5000.0)
+            self.assertAlmostEqual(enemy.distance_remaining, 5000.0)
+
+            # 3. AddRegardAsAttackType 在支援 Buff / 队友监听 / 敌方受击监听的 ByAttackType 中均可识别真实攻击者
+            rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=teammate.name, mod_name="MSynth_SupBuff", ability_name="TestReview")
+            rt.modifier_engine.add_modifier(owner_id=teammate.name, caster_id=teammate.name, mod_name="MSynth_TeamListen", ability_name="TestReview")
+            rt.modifier_engine.add_modifier(owner_id=enemy.name, caster_id=teammate.name, mod_name="MSynth_EnemyDebuff", ability_name="TestReview")
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.AddRegardAsAttackType",
+                        "UniqueName": "U_NormalAsInsert",
+                        "TargetType": {"Alias": "Caster"},
+                        "OriginalAttackType": "Normal",
+                        "RegardAttackType": "Insert",
+                    },
+                    {
+                        "$type": "RPG.GameCore.DamageByAttackProperty",
+                        "TargetType": {"Alias": "ParamEntity"},
+                        "AttackProperty": {
+                            "DamageType": "Physical",
+                            "AttackType": "Normal",
+                            "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                        },
+                    },
+                ],
+                ctx,
+            )
+            self.assertAlmostEqual(rt.get_dynamic_value(teammate.name, dotnet_hash("_hit_all_matched")), 1.0)
+            self.assertAlmostEqual(rt.get_dynamic_value(teammate.name, dotnet_hash("_listen_hit_matched")), 1.0)
+            self.assertAlmostEqual(rt.get_dynamic_value(teammate.name, dotnet_hash("_listen_after_matched")), 1.0)
+            self.assertAlmostEqual(rt.get_dynamic_value(teammate.name, dotnet_hash("_being_hit_matched")), 1.0)
+
+            # 4. ByIsFirstInsertAbilityInQueue：连续两个插队回调，第 1 个为 True、第 2 个为 False
+            results: list[bool] = []
+            sim.scheduler.enqueue(
+                ally.name,
+                lambda: results.append(ex.eval_predicate({"$type": "RPG.GameCore.ByIsFirstInsertAbilityInQueue"}, ctx)),
+                name="Insert1",
+                category=ActionScheduleCategory.FOLLOW_UP,
+            )
+            sim.scheduler.enqueue(
+                ally.name,
+                lambda: results.append(ex.eval_predicate({"$type": "RPG.GameCore.ByIsFirstInsertAbilityInQueue"}, ctx)),
+                name="Insert2",
+                category=ActionScheduleCategory.FOLLOW_UP,
+            )
+            with sim.scheduler.drain_window():
+                sim.scheduler.drain()
+            self.assertEqual(results, [True, False])
+
+            # 5. StackCustomUnselectable 分阵营（TeamDark 对敌不可选、对友可选）及跨目标全局挂载销毁恢复
+            m_team = rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_TeamUnsel", ability_name="TestReview")
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.StackCustomUnselectable", "TeamTypes": "TeamDark"}],
+                ctx.clone(modifier_instance=m_team),
+            )
+            self.assertFalse(getattr(ally, "is_unselectable", False))
+            enemy_ctx = ctx.clone(caster_id=enemy.name, modifier_owner_id=enemy.name)
+            ally_ctx = ctx.clone(caster_id=teammate.name, modifier_owner_id=teammate.name)
+            self.assertNotIn(ally.name, ex._resolve_targets({"Alias": "AllLightTeam"}, enemy_ctx))
+            self.assertIn(ally.name, ex._resolve_targets({"Alias": "AllLightTeam"}, ally_ctx))
+            self.assertNotIn(
+                ally.name,
+                ex._resolve_targets({"Alias": "AllLightTeamWithAllLightTeamUnselectable.RemoveUnselectable"}, enemy_ctx),
+            )
+            self.assertIn(
+                ally.name,
+                ex._resolve_targets({"Alias": "AllLightTeamWithAllLightTeamUnselectable.RemoveUnselectable"}, ally_ctx),
+            )
+            assert m_team is not None
+            rt.modifier_engine.destroy_modifier(m_team)
+            self.assertIn(ally.name, ex._resolve_targets({"Alias": "AllLightTeam"}, enemy_ctx))
+
+            m_cross = rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_TeamUnsel", ability_name="TestReview")
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.StackCustomUnselectable", "TargetType": {"Alias": "ParamEntity"}}],
+                ctx.clone(modifier_instance=m_cross),
+            )
+            self.assertTrue(enemy.is_unselectable)
+            assert m_cross is not None
+            rt.modifier_engine.destroy_modifier(m_cross)
+            self.assertFalse(enemy.is_unselectable)
+        finally:
+            for k in (
+                "MSynth_InfA",
+                "MSynth_InfB",
+                "MSynth_SupBuff",
+                "MSynth_TeamListen",
+                "MSynth_EnemyDebuff",
+                "MSynth_TeamUnsel",
+            ):
+                rt.loader._global_mod_by_name.pop(k, None)
+
+
 if __name__ == "__main__":
     unittest.main()

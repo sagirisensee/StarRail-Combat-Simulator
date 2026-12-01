@@ -214,7 +214,7 @@ class PredicateOpsMixin:
                     return True
             return False
 
-        if t == "RPG.GameCore.ByCompareTargetCount":
+        if t in ("RPG.GameCore.ByCompareTargetCount", "RPG.GameCore.ByCompareTargetCountClientOnly"):
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
             if pred.get("AliveOnly"):
                 targets = [tid for tid in targets if _is_alive(sim, tid)]
@@ -347,11 +347,18 @@ class PredicateOpsMixin:
             return got == want_norm
 
         if t == "RPG.GameCore.ByAttackType":
+            cur_types = {ctx.current_attack_type} if ctx.current_attack_type else set()
+            reg = getattr(rt, "_regard_as_attack_types", None)
+            atk_id = ctx.attack_attacker_id or getattr(rt, "_active_damage_attacker_id", None) or ctx.caster_id
+            if isinstance(reg, dict) and atk_id and ctx.current_attack_type:
+                for (r_tid, r_orig, _r_un), r_mapped in reg.items():
+                    if r_tid == atk_id and r_orig == ctx.current_attack_type:
+                        cur_types.add(r_mapped)
             want_list = pred.get("AttackTypes")
             if isinstance(want_list, list):
-                return ctx.current_attack_type in [str(x) for x in want_list]
+                return bool(cur_types & {str(x) for x in want_list})
             want = str(pred.get("AttackType", ""))
-            return ctx.current_attack_type == want
+            return want in cur_types
 
         if t == "RPG.GameCore.ByCharacterDamageType":
             targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx)
@@ -1232,6 +1239,452 @@ class PredicateOpsMixin:
                     1 if outcome else 0,
                 )
             return outcome
+
+        if t == "RPG.GameCore.ByStatusCount":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            want_st = str(pred.get("StatusType") or "Debuff")
+            caster_filter = (
+                set(self._resolve_targets(pred.get("CasterFilter"), ctx))
+                if pred.get("CasterFilter") is not None
+                else None
+            )
+            cnt = 0
+            for tid in targets:
+                for m in me.get_modifiers(tid):
+                    if m._destroyed:
+                        continue
+                    if caster_filter is not None and m.caster_id not in caster_filter:
+                        continue
+                    if me.get_modifier_status_type(m) == want_st:
+                        cnt += 1
+            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+            return _compare_values(float(cnt), rhs, str(pred.get("CompareType", "GreaterEqual")))
+
+        if t == "RPG.GameCore.ByCompareCurrentModifierStatusType":
+            want = str(pred.get("TargetStatusType") or "")
+            if not want:
+                return False
+            got = ctx.callback_status_type
+            if not got:
+                mod = ctx.callback_modifier_instance or ctx.modifier_instance
+                if mod is not None:
+                    got = me.get_modifier_status_type(mod)
+            return got == want
+
+        if t == "RPG.GameCore.ByIsDamageCritical":
+            return bool((ctx.damage_data or {}).get("IsCrit", False))
+
+        if t == "RPG.GameCore.ByIsTeammate":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            owner_id = ctx.modifier_owner_id or ctx.caster_id
+            if not owner_id or not targets:
+                return False
+            owner_ent = sim.get_entity(owner_id)
+            if owner_ent is not None:
+                owner_is_enemy = bool(getattr(owner_ent, "is_enemy", False))
+            elif owner_id in getattr(rt, "_entity_is_enemy", {}):
+                owner_is_enemy = bool(rt.is_enemy_entity_id(owner_id))
+            else:
+                return False
+            for tid in targets:
+                if not tid or tid == "__LEVEL__":
+                    continue
+                t_ent = sim.get_entity(tid)
+                if t_ent is not None:
+                    t_is_enemy = bool(getattr(t_ent, "is_enemy", False))
+                elif tid in getattr(rt, "_entity_is_enemy", {}):
+                    t_is_enemy = bool(rt.is_enemy_entity_id(tid))
+                else:
+                    continue
+                if t_is_enemy == owner_is_enemy:
+                    return True
+            return False
+
+        if t == "RPG.GameCore.ByCheckModifierCallBackIsSelf":
+            if ctx.callback_modifier_instance is not None and ctx.modifier_instance is not None:
+                return ctx.callback_modifier_instance is ctx.modifier_instance
+            owner_id = ctx.modifier_owner_id or ctx.caster_id
+            return bool(owner_id and ctx.param_entity_id == owner_id)
+
+        if t == "RPG.GameCore.ByIsInCharacterIDGroup":
+            targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx)
+            group_name = str(pred.get("Group") or "")
+            group_ids = rt.loader.get_character_id_group(group_name)
+            if not group_ids:
+                return False
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                eff_tid = getattr(ent, "_avatar_change_source_id", None) or tid if ent is not None else tid
+                aid = int(getattr(ent, "avatar_id", 0) or 0) if ent is not None else 0
+                if aid <= 0 or eff_tid != tid:
+                    spec = rt.entity_specs.get(eff_tid)
+                    if spec is None and ent is not None:
+                        spec = getattr(getattr(ent, "kit", None), "spec", None)
+                    if spec is not None and not spec.is_servant:
+                        aid = int(spec.unit_id)
+                if aid in group_ids:
+                    return True
+            return False
+
+        if t == "RPG.GameCore.ByCompareBP":
+            lhs = float(sim.sp.current_sp)
+            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+            return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
+
+        if t == "RPG.GameCore.ByIsSubTargetOfHpSharedGroup":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            hp_map = getattr(rt, "hp_shared_groups", None) or {}
+            return any(tid in hp_map for tid in targets)
+
+        if t == "RPG.GameCore.ByIsStageFirstWave":
+            return int(getattr(sim, "current_wave", 1) or 1) == 1
+
+        if t == "RPG.GameCore.ByTurnOwnerHasPendingOneMore":
+            cur_ent = getattr(sim, "current_turn_entity", None) or getattr(sim, "_current_turn_entity", None)
+            return bool(cur_ent is not None and getattr(rt, "_pending_use_skill_one_more", {}).get(cur_ent.name))
+
+        if t == "RPG.GameCore.ByIsForbidChangeOthersActionDelay":
+            sources = set(self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx))
+            delay_targets = self._resolve_targets(pred.get("ActionDelayTargetType"), ctx)
+            for tid in delay_targets:
+                ent = sim.get_entity(tid)
+                if ent is not None and getattr(ent, "_action_delay_locked", False):
+                    wl = getattr(ent, "_action_delay_lock_whitelist", ())
+                    if not sources or not any(s in wl for s in sources):
+                        return True
+            return False
+
+        if t == "RPG.GameCore.ByIsCurrentSkillActive":
+            targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx)
+            active_types = {"Normal", "BPSkill", "Skill", "Ultra", "Servant", "Elation"}
+            return bool(ctx.current_skill_type in active_types and (not targets or ctx.caster_id in targets))
+
+        if t == "RPG.GameCore.ByCurrentSkillTargetType":
+            if "IsDynamic" in pred:
+                want_dyn = str(pred.get("IsDynamic")).lower() == "true"
+                return bool(getattr(rt, "_current_skill_is_dynamic_target", False)) == want_dyn
+            want_tt = str(pred.get("TargetType") or "")
+            return bool(want_tt and getattr(rt, "_current_skill_target_type", "") == want_tt)
+
+        if t == "RPG.GameCore.ByIsFirstInsertAbilityInQueue":
+            sched = getattr(sim, "scheduler", None)
+            if sched is None:
+                return True
+            if getattr(sched, "active_intent", None) is not None:
+                return int(getattr(sched, "_drain_executed_count", 1) or 1) <= 1
+            return not sched.has_pending()
+
+        if t == "KKGGBIEDPKJ":
+            want_tag = str(pred.get("GMPGDEINODK") or "")
+            return bool(want_tag and (want_tag in ctx.param_strings or ctx.change_reason == want_tag))
+
+        if t in ("RPG.GameCore.ByIsBodyPart", "RPG.GameCore.ByIsBodyPartClientOnly"):
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            return any(bool(getattr(sim.get_entity(tid), "is_body_part", False)) for tid in targets)
+
+        if t == "RPG.GameCore.ByIsBodyPartOwner":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            return any(bool(getattr(sim.get_entity(tid), "is_body_part_owner", False)) for tid in targets)
+
+        if t in (
+            "RPG.GameCore.ByCompareTeamFormationWidth",
+            "RPG.GameCore.ByAnimatorParam",
+            "RPG.GameCore.ByPreShowStanceBreak",
+        ):
+            return False
+
+        if t == "RPG.GameCore.ByCompareAliveEnemyNumber":
+            cnt = sum(
+                1 for e in sim.entities
+                if getattr(e, "is_enemy", False)
+                and not getattr(e, "is_countdown", False)
+                and not getattr(e, "is_battle_event", False)
+                and not getattr(e, "is_unselectable", False)
+                and _is_alive(sim, e.name)
+            )
+            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+            return _compare_values(float(cnt), rhs, str(pred.get("CompareType", "Equal")))
+
+        if t == "RPG.GameCore.ByCheckDarkTeamDestroy":
+            return not any(
+                getattr(e, "is_enemy", False)
+                and not getattr(e, "is_countdown", False)
+                and not getattr(e, "is_battle_event", False)
+                and not getattr(e, "is_unselectable", False)
+                and _is_alive(sim, e.name)
+                for e in sim.entities
+            )
+
+        if t == "RPG.GameCore.ByCompareStanceRatio":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+            cmp_type = str(pred.get("CompareType", "Equal"))
+            inc_red = bool(pred.get("IncludeRedStance", False))
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                if ent is None:
+                    continue
+                if inc_red and getattr(ent, "red_stance_active", False) and float(getattr(ent, "max_red_stance", 0.0) or 0.0) > 0.0:
+                    ratio = float(getattr(ent, "current_red_stance", 0.0) or 0.0) / float(ent.max_red_stance)
+                else:
+                    max_t = float(getattr(ent, "max_toughness", 0.0) or 0.0)
+                    ratio = (float(getattr(ent, "current_toughness", 0.0) or 0.0) / max_t) if max_t > 0.0 else 0.0
+                if _compare_values(ratio, rhs, cmp_type):
+                    return True
+            return False
+
+        if t == "RPG.GameCore.ByTargetLockHP":
+            targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "ModifierOwnerEntity"}, ctx)
+            lock_key = str(pred.get("LockKey") or "")
+            director = getattr(sim, "_stage_director", None)
+            runner = getattr(director, "runner", None) if director is not None else None
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                if ent is None:
+                    continue
+                locks = getattr(ent, "_locked_hp_thresholds", None)
+                if isinstance(locks, dict) and locks:
+                    if not lock_key or lock_key in locks:
+                        return True
+                if not lock_key and runner is not None:
+                    try:
+                        mrs = runner.get_enemy_state(tid)
+                        if mrs.lock_hp_ratio is not None and mrs.lock_hp_ratio > 0.0:
+                            return True
+                    except KeyError:
+                        pass
+            return False
+
+        if t == "RPG.GameCore.ByIsEntityActionState":
+            targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "ParamEntity"}, ctx)
+            return any(
+                (ent := sim.get_entity(tid)) is not None and not bool(getattr(ent, "_action_state_false_keys", None))
+                for tid in targets
+            )
+
+        if t == "RPG.GameCore.ByCompareTeamFormationRowIndex":
+            targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx)
+            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+            cmp_type = str(pred.get("CompareType", "Equal"))
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                if ent is None:
+                    continue
+                row_idx = float(getattr(ent, "formation_row_index", 0) or 0)
+                if _compare_values(row_idx, rhs, cmp_type):
+                    return True
+            return False
+
+        if t == "RPG.GameCore.ByHeroGender":
+            gender = str(pred.get("Gender") or "GENDER_MAN")
+            return gender == str(getattr(sim, "player_gender", "GENDER_MAN"))
+
+        if t in (
+            "RPG.GameCore.ByAttackSkillEffect",
+            "RPG.GameCore.ByCurrentSkillEffect",
+            "RPG.GameCore.ByCompareSelectSkillEffect",
+        ):
+            wants = {str(x) for x in (pred.get("SkillEffects") or pred.get("SkillEffectList") or ()) if x}
+            if not wants:
+                return False
+            cur_eff = str(getattr(rt, "_current_skill_effect", "") or "")
+            if not cur_eff and ctx.caster_id:
+                spec = rt.entity_specs.get(ctx.caster_id)
+                if spec is not None:
+                    cur_sk = str(getattr(rt, "_current_skill_name", "") or "")
+                    if not cur_sk and ctx.ability_name:
+                        for item in spec.config.get("SkillAbilityList") or ():
+                            if ctx.ability_name in (item.get("AbilityList") or ()):
+                                cur_sk = str(item.get("Skill") or "")
+                                break
+                    if cur_sk:
+                        rt.loader._ensure_avatar_skills()
+                        av = rt.loader.get_avatar_config(spec.unit_id, enhanced=getattr(spec, "enhanced", False))
+                        for sid in (av.get("SkillList") or ()) if av else ():
+                            row = rt.loader._avatar_skills.get((int(sid), 1))
+                            if row and row.get("SkillTriggerKey") == cur_sk:
+                                cur_eff = str(row.get("SkillEffect") or "")
+                                break
+            return bool(cur_eff and cur_eff in wants)
+
+        if t == "RPG.GameCore.ByTargetIsStanceWeakForCurrentHit":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            dd_elem = normalize_element(str((ctx.damage_data or {}).get("Element", "") or ""))
+            elems = [dd_elem] if dd_elem else []
+            if not elems:
+                atk_ids = (
+                    self._resolve_targets(pred.get("AttackerType"), ctx)
+                    if "AttackerType" in pred
+                    else ([ctx.caster_id] if ctx.caster_id else [])
+                )
+                for aid in atk_ids:
+                    a_ent = sim.get_entity(aid)
+                    if a_ent is not None:
+                        ae = normalize_element(str(getattr(a_ent, "element", "") or ""))
+                        if ae:
+                            elems.append(ae)
+            for tid in targets:
+                t_ent = sim.get_entity(tid)
+                if t_ent is None:
+                    continue
+                weak = getattr(t_ent, "weaknesses", ())
+                prot = getattr(t_ent, "_protected_weaknesses", ())
+                if any(el in weak and el not in prot for el in elems):
+                    return True
+            return False
+
+        if t == "RPG.GameCore.ByIsIndirectDamage":
+            if ctx.damage_data is not None and "IsIndirect" in ctx.damage_data:
+                return bool(ctx.damage_data["IsIndirect"])
+            return ctx.current_attack_type in ("DOT", "ElementDamage", "TrueDamage")
+
+        if t == "RPG.GameCore.ByCompareResistChance":
+            from ...status import StatType
+
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+            cmp_type = str(pred.get("CompareType", "Equal"))
+            flags = [str(f) for f in (pred.get("BehaviorFlagList") or ()) if f]
+            sm = getattr(sim, "status_mgr", None)
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                if ent is None:
+                    continue
+                eff_res = (
+                    float(sm.calculate_stat(tid, getattr(ent, "base_effect_res", 0.0), StatType.EFFECT_RES))
+                    if sm is not None
+                    else float(getattr(ent, "base_effect_res", 0.0) or 0.0)
+                )
+                if flags and any(me.has_behavior_flag(tid, f"Immune_{fl}") for fl in flags):
+                    eff_res = 1.0
+                if _compare_values(min(1.0, max(0.0, eff_res)), rhs, cmp_type):
+                    return True
+            return False
+
+        if t == "RPG.GameCore.ByCompareUnusedInsertAbilityCount":
+            sched = getattr(sim, "scheduler", None)
+            owners = (
+                self._resolve_targets(pred.get("AbilityOwnerType"), ctx)
+                if "AbilityOwnerType" in pred
+                else [ctx.modifier_owner_id or ctx.caster_id]
+            )
+            ab_name = _str_val(pred.get("AbilityName"))
+            cnt = 0
+            if sched is not None:
+                if ab_name:
+                    cnt = sum(sched.count_pending_actions(oid, ab_name) for oid in owners)
+                else:
+                    from ...actions import ActionScheduleCategory
+
+                    insert_cats = (ActionScheduleCategory.FOLLOW_UP, ActionScheduleCategory.IMMEDIATE_EXTRA_TURN)
+                    for q in (
+                        sched._staging_intents,
+                        sched._immediate_queue,
+                        sched._followup_queue,
+                        sched._reserved_queue,
+                        sched._voyage_queue,
+                    ):
+                        for it in q:
+                            if it.actor_id in owners and it.category in insert_cats:
+                                cnt += 1
+            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+            return _compare_values(float(cnt), rhs, str(pred.get("CompareType", "Equal")))
+
+        if t == "RPG.GameCore.ByHasInsertAbilityPending":
+            from ...actions import ActionScheduleCategory
+
+            sched = getattr(sim, "scheduler", None)
+            if sched is None:
+                return False
+            insert_cats = (ActionScheduleCategory.FOLLOW_UP, ActionScheduleCategory.IMMEDIATE_EXTRA_TURN)
+            return any(
+                it.category in insert_cats
+                for q in (
+                    sched._staging_intents,
+                    sched._immediate_queue,
+                    sched._followup_queue,
+                    sched._reserved_queue,
+                    sched._voyage_queue,
+                )
+                for it in q
+            )
+
+        if t == "RPG.GameCore.ByHaveInsertUltraWait":
+            from ...actions import ActionKind, ActionScheduleCategory
+
+            sched = getattr(sim, "scheduler", None)
+            if sched is None:
+                return False
+            return any(
+                (it.category == ActionScheduleCategory.ULTIMATE or it.action_kind == ActionKind.ULTIMATE)
+                for q in (
+                    sched._staging_intents,
+                    sched._immediate_queue,
+                    sched._followup_queue,
+                    sched._reserved_queue,
+                    sched._voyage_queue,
+                )
+                for it in q
+            )
+
+        if t == "RPG.GameCore.ByTurnOwnerHasActionInTurn":
+            return bool(getattr(sim, "_turn_primary_action_done", False))
+
+        if t == "RPG.GameCore.ByCheckIsLimboRevivable":
+            targets = (
+                self._resolve_targets(pred.get("TargetType"), ctx)
+                if "TargetType" in pred
+                else [ctx.modifier_owner_id or ctx.caster_id]
+            )
+            return any(
+                (ent := sim.get_entity(tid)) is not None
+                and bool(getattr(ent, "_in_deathrattle_limbo", False) or getattr(ent, "_vm_limbo_pending", False))
+                for tid in targets
+            )
+
+        if t == "RPG.GameCore.ByCheckModifierDeathSource":
+            want = str(pred.get("DeathSource") or "")
+            return bool(want and getattr(ctx, "modifier_death_source", "") == want)
+
+        if t == "RPG.GameCore.ByCompareSpecialAvatarType":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            want = str(pred.get("CompareType") or "")
+            return any(
+                (ent := sim.get_entity(tid)) is not None
+                and str(getattr(ent, "special_avatar_type", "") or "") == want
+                for tid in targets
+            )
+
+        if t == "RPG.GameCore.ByCompareSkillBPChangePreview":
+            lhs = 0.0
+            if pred.get("UseCurrentSkill") and ctx.caster_id:
+                spec = rt.entity_specs.get(ctx.caster_id)
+                cur_sk = str(getattr(rt, "_current_skill_name", "") or "")
+                if spec is not None and cur_sk:
+                    rt.loader._ensure_avatar_skills()
+                    av = rt.loader.get_avatar_config(spec.unit_id, enhanced=getattr(spec, "enhanced", False))
+                    for sid in (av.get("SkillList") or ()) if av else ():
+                        row = rt.loader._avatar_skills.get((int(sid), 1))
+                        if row and row.get("SkillTriggerKey") == cur_sk:
+                            bp_need = float(((row.get("BPNeed") or {}).get("Value", 0.0)) if isinstance(row.get("BPNeed"), Mapping) else (row.get("BPNeed") or 0.0))
+                            bp_add = float(((row.get("BPAdd") or {}).get("Value", 0.0)) if isinstance(row.get("BPAdd"), Mapping) else (row.get("BPAdd") or 0.0))
+                            lhs = bp_add - bp_need
+                            break
+            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+            return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
+
+        if t == "IMNNDJAAKBC":
+            return bool(getattr(rt, "_vtuber_in_field", False))
+
+        if t == "RPG.GameCore.ByBattleMissionTalkFinish":
+            return True
+
+        if t in (
+            "RPG.GameCore.ByAnimStateLogicType",
+            "RPG.GameCore.ByIsFirstChallengeBattle",
+            "RPG.GameCore.ByCheckCharacterFly",
+        ):
+            return False
 
         director = getattr(sim, "_stage_director", None)
         runner = getattr(director, "runner", None) if director is not None else None

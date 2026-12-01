@@ -638,8 +638,13 @@ class ModifierOpsMixin:
 
     def _filter_action_delay_unlocked(self, targets: List[str], ctx: ExecutionContext) -> List[str]:
         sim = self.rt.sim
+        redir = getattr(self.rt, "_action_delay_redirects", None)
         unlocked: List[str] = []
-        for tid in targets:
+        seen: Set[str] = set()
+        for raw_tid in targets:
+            tid = redir.get(raw_tid, raw_tid) if isinstance(redir, dict) else raw_tid
+            if not tid or tid in seen:
+                continue
             ent = sim.get_entity(tid)
             if (
                 ent is not None
@@ -647,6 +652,7 @@ class ModifierOpsMixin:
                 and ctx.caster_id not in getattr(ent, "_action_delay_lock_whitelist", ())
             ):
                 continue
+            seen.add(tid)
             unlocked.append(tid)
         return unlocked
 
@@ -1563,3 +1569,214 @@ class ModifierOpsMixin:
                             val = float(new_floats.get(h, 0.0))
                             spec.dynamic_floats[h] = val
                             dyn[h] = val
+
+    def _op_add_regard_as_attack_type(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        targets = self._resolve_targets(task.get("TargetType"), ctx) or [ctx.modifier_owner_id or ctx.caster_id]
+        orig_t = str(task.get("OriginalAttackType") or "")
+        regard_t = str(task.get("RegardAttackType") or "")
+        uname = str(task.get("UniqueName") or "")
+        if not orig_t or not regard_t:
+            return
+        reg = getattr(self.rt, "_regard_as_attack_types", None)
+        if reg is None:
+            reg = {}
+            setattr(self.rt, "_regard_as_attack_types", reg)
+        for tid in targets:
+            if tid:
+                reg[(tid, orig_t, uname)] = regard_t
+
+    def _op_clear_regard_as_attack_type(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        targets = self._resolve_targets(task.get("TargetType"), ctx) or [ctx.modifier_owner_id or ctx.caster_id]
+        orig_t = str(task.get("OriginalAttackType") or "")
+        uname = str(task.get("UniqueName") or "")
+        reg = getattr(self.rt, "_regard_as_attack_types", None)
+        if not isinstance(reg, dict):
+            return
+        for tid in targets:
+            for k in [k for k in reg if k[0] == tid and (not orig_t or k[1] == orig_t) and (not uname or k[2] == uname)]:
+                reg.pop(k, None)
+
+    def _op_set_action_delay_near_target(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        targets = self._filter_action_delay_unlocked(self._resolve_targets(task.get("TargetType"), ctx), ctx)
+        near_targets = self._resolve_targets(task.get("NearTargetType"), ctx)
+        if not targets or not near_targets:
+            return
+        near_id = near_targets[0]
+        near_ent = sim.get_entity(near_id)
+        if near_ent is None:
+            return
+        near_type = str(task.get("NearType") or "After")
+        near_spd = float(getattr(near_ent, "speed", 0.0) or 0.0)
+        near_dist = float(getattr(near_ent, "distance_remaining", 0.0) or 0.0)
+        near_av = (near_dist / near_spd) if near_spd > 0.0 else 0.0
+        rq = getattr(sim, "_ready_queue", None)
+        for tid in targets:
+            if tid == near_id:
+                continue
+            ent = sim.get_entity(tid)
+            if ent is None:
+                continue
+            spd = float(getattr(ent, "speed", 0.0) or 0.0)
+            if near_dist <= 1e-6:
+                ent.distance_remaining = 0.0
+                if isinstance(rq, list):
+                    if tid in rq:
+                        rq.remove(tid)
+                    if near_id in rq:
+                        idx = rq.index(near_id)
+                        rq.insert(idx + 1 if near_type == "After" else idx, tid)
+                    else:
+                        sim.notify_entity_ready(tid, allow_jump_natural=(near_type == "Before"))
+                else:
+                    sim.port.set_distance(tid, 0.0)
+            else:
+                eps_av = 1e-4 if near_type == "After" else -1e-4
+                target_dist = max(0.0, (near_av + eps_av) * spd) if spd > 0.0 else max(0.0, near_dist + (1e-2 if near_type == "After" else -1e-2))
+                sim.port.set_distance(tid, target_dist)
+
+    def _op_redirect_action_delay_change(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        from_t = self._resolve_targets(task.get("FromTargetType"), ctx)
+        to_t = self._resolve_targets(task.get("ToTargetType"), ctx)
+        raw_cancel = task.get("IsCancel", False)
+        is_cancel = raw_cancel.lower() == "true" if isinstance(raw_cancel, str) else bool(raw_cancel)
+        redir = getattr(self.rt, "_action_delay_redirects", None)
+        if redir is None:
+            redir = {}
+            setattr(self.rt, "_action_delay_redirects", redir)
+        for fid in from_t:
+            if is_cancel or not to_t:
+                redir.pop(fid, None)
+            else:
+                redir[fid] = to_t[0]
+
+    def _op_change_battle_event_owner(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        bes = self._resolve_targets(task.get("BattleEvent"), ctx)
+        owners = self._resolve_targets(task.get("Owner"), ctx)
+        if not bes or not owners:
+            return
+        new_owner = owners[0]
+        for bid in bes:
+            be_ent = sim.get_entity(bid)
+            if be_ent is not None:
+                be_ent.master_name = new_owner
+
+    def _op_infect_modifier(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        me = self.rt.modifier_engine
+        targets = self._resolve_targets(task.get("TargetType"), ctx)
+        if not targets:
+            return
+        infect_type = str(task.get("InfectType") or "")
+        if task.get("UseParamModifierToInfect"):
+            cb_mod = ctx.callback_modifier_instance
+            if cb_mod is None or cb_mod._destroyed:
+                return
+            for tid in targets:
+                if tid == cb_mod.owner_id:
+                    continue
+                if infect_type == "Override":
+                    me.remove_modifier(tid, cb_mod.name)
+                me.add_modifier(
+                    owner_id=tid,
+                    caster_id=cb_mod.caster_id,
+                    mod_name=cb_mod.name,
+                    ability_name=cb_mod.ability_name,
+                    life_time=cb_mod.life_time,
+                    count=cb_mod.layer,
+                    resolved_dynamics=dict(cb_mod.dynamic_values),
+                )
+            return
+        sources = self._resolve_targets(task.get("SourceType"), ctx)
+        want_name = _str_val(task.get("ModifierName"))
+        want_st = str(task.get("StatusType") or "")
+        st_list = {str(x) for x in (task.get("StatusTypeListFilter") or ()) if x}
+        for sid in sources:
+            for m in list(me.get_modifiers(sid)):
+                if m._destroyed:
+                    continue
+                if want_name and m.name != want_name:
+                    continue
+                if want_st and me.get_modifier_status_type(m) != want_st:
+                    continue
+                if st_list and me.get_modifier_status_type(m) not in st_list:
+                    continue
+                for tid in targets:
+                    if tid == sid:
+                        continue
+                    if infect_type == "Override":
+                        me.remove_modifier(tid, m.name)
+                    me.add_modifier(
+                        owner_id=tid,
+                        caster_id=m.caster_id,
+                        mod_name=m.name,
+                        ability_name=m.ability_name,
+                        life_time=m.life_time,
+                        count=m.layer,
+                        resolved_dynamics=dict(m.dynamic_values),
+                    )
+
+    def _op_stack_custom_unselectable(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        team_types_raw = task.get("TeamTypes")
+        if isinstance(team_types_raw, (list, tuple, set)):
+            team_tokens = {str(x).strip() for x in team_types_raw if str(x).strip()}
+        elif team_types_raw:
+            raw_str = str(team_types_raw)
+            team_tokens = {tok for tok in ("TeamLight", "TeamDark", "TeamNeutral", "All") if tok in raw_str}
+            if not team_tokens:
+                team_tokens = {tok.strip() for tok in raw_str.replace(",", " ").replace("|", " ").split() if tok.strip()}
+        else:
+            team_tokens = set()
+        is_global = (not team_tokens) or ("All" in team_tokens) or ("TeamLight" in team_tokens and "TeamDark" in team_tokens)
+        scoped_teams = {tok for tok in team_tokens if tok in ("TeamLight", "TeamDark", "TeamNeutral")}
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if "TargetType" in task
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        for tid in targets:
+            ent = sim.get_entity(tid) if tid and tid != "__LEVEL__" else None
+            if ent is None:
+                continue
+            if is_global:
+                ent.is_unselectable = True
+                if ctx.modifier_instance is not None:
+                    ctx.modifier_instance._attached_unselectable = True
+                    attached_targets = getattr(ctx.modifier_instance, "_attached_unselectable_targets", None)
+                    if attached_targets is None:
+                        attached_targets = set()
+                        setattr(ctx.modifier_instance, "_attached_unselectable_targets", attached_targets)
+                    attached_targets.add(tid)
+                else:
+                    setattr(ent, "_static_unselectable", True)
+            elif scoped_teams:
+                tset = getattr(ent, "_unselectable_by_teams", None)
+                if tset is None:
+                    tset = set()
+                    setattr(ent, "_unselectable_by_teams", tset)
+                tset.update(scoped_teams)
+                if ctx.modifier_instance is not None:
+                    entries = getattr(ctx.modifier_instance, "_attached_unselectable_team_entries", None)
+                    if entries is None:
+                        entries = []
+                        setattr(ctx.modifier_instance, "_attached_unselectable_team_entries", entries)
+                    for tname in scoped_teams:
+                        if (tid, tname) not in entries:
+                            entries.append((tid, tname))
+                else:
+                    stset = getattr(ent, "_static_unselectable_by_teams", None)
+                    if stset is None:
+                        stset = set()
+                        setattr(ent, "_static_unselectable_by_teams", stset)
+                    stset.update(scoped_teams)
+
+    def _op_set_avatar_global_buff_state(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        buff_id = int(task.get("BuffID", 0) or 0)
+        is_active = str(task.get("IsActive", "True")).lower() == "true"
+        left_cnt = int(round(self._eval_num(task.get("LeftCount"), ctx, 0.0)))
+        states = getattr(self.rt, "_avatar_global_buff_states", None)
+        if states is None:
+            states = {}
+            setattr(self.rt, "_avatar_global_buff_states", states)
+        states[buff_id] = {"is_active": is_active, "left_count": left_cnt}

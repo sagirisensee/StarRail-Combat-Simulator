@@ -650,6 +650,7 @@ class CombatOpsMixin:
             "AttackData_RawDamagePercentage": spec.pct,
             "AttackData_RawDamageValue": spec.flat,
             "IsConvertDamage": bool(spec.is_true_dmg),
+            "IsIndirect": bool(spec.is_indirect),
         }
         base_before_hit_all = dict(dmg_data)
 
@@ -1406,6 +1407,7 @@ class CombatOpsMixin:
                         extra_elation_extra = float(
                             hit_dmg_data.get("Attacker_ElationDamageExtraAddedRatio", 0.0) or 0.0
                         )
+                    self._last_damage_is_crit = False
                     sim.port.attack(
                         spec.eff_attacker_id,
                         tid,
@@ -1444,6 +1446,7 @@ class CombatOpsMixin:
                                 energy_tid = (getattr(tgt_ent, "master_name", None) or tid) if getattr(tgt_ent, "is_memosprite", False) else tid
                                 sim.port.gain_hit_energy(energy_tid, base_amount=sp_hit)
                     sim.resolver.resolve_all()
+                    hit_dmg_data["IsCrit"] = bool(getattr(self, "_last_damage_is_crit", False))
                 finally:
                     rt._active_damage_attacker_id = prev_active_atk
                     rt._active_damage_attack_type = prev_active_dmg_type

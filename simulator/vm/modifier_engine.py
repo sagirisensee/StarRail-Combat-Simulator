@@ -115,6 +115,8 @@ class VMModifierInstance:
     behavior_flags: Set[str] = field(default_factory=set)
     _disabled_skill_types: Set[str] = field(default_factory=set)
     _attached_unselectable: bool = False
+    _attached_unselectable_targets: Set[str] = field(default_factory=set)
+    _attached_unselectable_team_entries: List[Tuple[str, str]] = field(default_factory=list)
     sub_modifier_links: List[Tuple[str, str, int]] = field(default_factory=list)  # (target_id, mod_name, uid)
     is_halo: bool = False
     halo_parent_uid: Optional[int] = None
@@ -1242,20 +1244,48 @@ class ModifierEngine:
             if owner_ent.max_red_stance <= 0.0 or owner_ent.base_red_stance_count <= 0:
                 owner_ent.red_stance_active = False
                 owner_ent.current_red_stance = 0.0
-        if owner_ent is not None and getattr(mod, "_attached_unselectable", False):
-            has_other_unsel = any(
-                not m._destroyed
-                and m.uid != mod.uid
-                and getattr(m, "_attached_unselectable", False)
-                for m in self.get_modifiers(mod.owner_id)
-            )
-            if (
-                not has_other_unsel
-                and not getattr(owner_ent, "_static_unselectable", False)
-                and not getattr(owner_ent, "_not_in_formation", False)
-                and not getattr(owner_ent, "_is_stage_controller", False)
-            ):
-                owner_ent.is_unselectable = False
+        if getattr(mod, "_attached_unselectable", False):
+            mod_targets = getattr(mod, "_attached_unselectable_targets", None) or ()
+            affected_ids = set(mod_targets) | ({mod.owner_id} if mod.owner_id else set())
+            for tid in affected_ids:
+                t_ent = self.rt.sim.get_entity(tid) if tid != "__LEVEL__" else None
+                if t_ent is None:
+                    continue
+                has_other_unsel = any(
+                    not m._destroyed
+                    and m.uid != mod.uid
+                    and getattr(m, "_attached_unselectable", False)
+                    and (
+                        tid in (getattr(m, "_attached_unselectable_targets", None) or ())
+                        or (not getattr(m, "_attached_unselectable_targets", None) and m.owner_id == tid)
+                    )
+                    for m in self.by_uid.values()
+                )
+                if (
+                    not has_other_unsel
+                    and not getattr(t_ent, "_static_unselectable", False)
+                    and not getattr(t_ent, "_not_in_formation", False)
+                    and not getattr(t_ent, "_is_stage_controller", False)
+                ):
+                    t_ent.is_unselectable = False
+        team_entries = getattr(mod, "_attached_unselectable_team_entries", None) or ()
+        if team_entries:
+            affected_team_ids = {tid for tid, _ in team_entries if tid}
+            for tid in affected_team_ids:
+                t_ent = self.rt.sim.get_entity(tid) if tid != "__LEVEL__" else None
+                if t_ent is None:
+                    continue
+                new_teams = set(getattr(t_ent, "_static_unselectable_by_teams", None) or ())
+                for m in self.by_uid.values():
+                    if m._destroyed or m.uid == mod.uid:
+                        continue
+                    for m_tid, m_team in getattr(m, "_attached_unselectable_team_entries", None) or ():
+                        if m_tid == tid and m_team:
+                            new_teams.add(m_team)
+                if new_teams:
+                    setattr(t_ent, "_unselectable_by_teams", new_teams)
+                elif hasattr(t_ent, "_unselectable_by_teams"):
+                    t_ent._unselectable_by_teams.clear()
         if owner_ent is not None and getattr(mod, "_enabled_negative_hp", False):
             has_other_neg = any(
                 not m._destroyed
@@ -2039,6 +2069,7 @@ class ModifierEngine:
         param_strings: Tuple[str, ...] = (),
         change_reason: str = "",
         custom_event_type: Tuple[int, int] = (0, 0),
+        attack_attacker_id: Optional[str] = None,
     ) -> None:
         """收集所有订阅该事件的 Modifier 回调，严格按 Priority 升序 (-92 -> -80 -> 0 -> +N) 执行。"""
         is_owner_scoped = owner_id is not None and not event_name.startswith("OnListen")
@@ -2114,6 +2145,14 @@ class ModifierEngine:
         )
         initial_next_uid = self._next_uid
         dispatched_cbs: Set[Tuple[int, int]] = set()
+        eff_attack_attacker_id = attack_attacker_id
+        if not eff_attack_attacker_id and current_attack_type:
+            if event_name.startswith("OnListen") and "Being" in event_name:
+                eff_attack_attacker_id = param_entity2_id
+            elif event_name.startswith("OnListen") or "Being" in event_name or event_name == "OnHPChange":
+                eff_attack_attacker_id = param_entity_id
+            elif owner_id:
+                eff_attack_attacker_id = owner_id
 
         def _run_entry_list(batch: List[Tuple[int, int, int, VMModifierInstance, List[Dict[str, Any]]]]) -> None:
             for _, _, cb_idx, mod, tasks in batch:
@@ -2150,6 +2189,7 @@ class ModifierEngine:
                     custom_strings=dict(mod.custom_strings),
                     change_reason=change_reason,
                     custom_event_type=custom_event_type,
+                    attack_attacker_id=eff_attack_attacker_id,
                 )
                 if is_mod_lifecycle_listen:
                     self._active_listener_events.add(guard_key)

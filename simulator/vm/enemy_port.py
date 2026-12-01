@@ -141,6 +141,7 @@ class BaseEnemyCombatPortImpl:
                 and e.current_hp > 0
                 and not getattr(e, "is_countdown", False)
                 and not getattr(e, "is_unselectable", False)
+                and "TeamDark" not in (getattr(e, "_unselectable_by_teams", None) or ())
             ]
             if living:
                 chosen = target_provider(attacker, living, 0)
@@ -157,6 +158,7 @@ class BaseEnemyCombatPortImpl:
                 and e.current_hp > 0
                 and not getattr(e, "is_countdown", False)
                 and not getattr(e, "is_unselectable", False)
+                and "TeamDark" not in (getattr(e, "_unselectable_by_teams", None) or ())
             ]
             blast_provider = getattr(self.sim, "blast_target_provider", None)
             if blast_provider is not None:

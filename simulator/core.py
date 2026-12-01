@@ -1064,11 +1064,6 @@ class TurnSimulator:
         if active_entity.is_broken and self._turn_began_broken:
             active_entity.is_broken = False
             active_entity.current_toughness = active_entity.max_toughness
-            if hasattr(active_entity, "_phase_saved_toughness_dmg_reduction"):
-                active_entity.toughness_dmg_reduction = float(
-                    getattr(active_entity, "_phase_saved_toughness_dmg_reduction", 0.10)
-                )
-                delattr(active_entity, "_phase_saved_toughness_dmg_reduction")
             self.emit_event(ToughnessRecoverEvent(
                 av=round(self.current_av, 2),
                 cycle=self.current_cycle,

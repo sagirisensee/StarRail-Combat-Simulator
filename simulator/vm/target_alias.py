@@ -55,6 +55,7 @@ class ExecutionContext:
     custom_event_type: Tuple[int, int] = (0, 0)
     change_raw_delta: float = 0.0
     change_clamped_add: float = 0.0
+    attack_attacker_id: Optional[str] = None
 
     def clone(self, **overrides: Any) -> "ExecutionContext":
         data = {
@@ -92,6 +93,7 @@ class ExecutionContext:
             "custom_event_type": self.custom_event_type,
             "change_raw_delta": self.change_raw_delta,
             "change_clamped_add": self.change_clamped_add,
+            "attack_attacker_id": self.attack_attacker_id,
         }
         data.update(overrides)
         return ExecutionContext(**data)
@@ -127,6 +129,29 @@ def _is_battle_event(ent: Any) -> bool:
     return bool(getattr(ent, "is_countdown", False) or getattr(ent, "is_battle_event", False))
 
 
+def _is_unselectable_for_ctx(sim: Any, ent: Any, ctx: Optional[ExecutionContext] = None) -> bool:
+    """判断目标相对当前执行上下文观测方是否处于全局或分阵营不可选中状态。"""
+    if ent is None:
+        return False
+    if getattr(ent, "is_unselectable", False) or getattr(ent, "unselectable", False):
+        return True
+    team_unsel = getattr(ent, "_unselectable_by_teams", None)
+    if not team_unsel or ctx is None:
+        return False
+    viewer_id = (
+        ctx.caster_id
+        if (ctx.caster_id and ctx.caster_id != "__LEVEL__")
+        else (ctx.modifier_owner_id if (ctx.modifier_owner_id and ctx.modifier_owner_id != "__LEVEL__") else "")
+    )
+    if not viewer_id:
+        return False
+    viewer = sim.get_entity(viewer_id)
+    if viewer is None:
+        return False
+    viewer_team = "TeamDark" if getattr(viewer, "is_enemy", False) else "TeamLight"
+    return viewer_team in team_unsel
+
+
 def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
     """解析去除空白和 +/- 后的单个原子或带点修饰符表达式。"""
     parts = [p.strip() for p in token.split(".") if p.strip()]
@@ -146,7 +171,7 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                 continue
             if _is_battle_event(e):
                 continue
-            if not include_unselectable and (getattr(e, "is_unselectable", False) or getattr(e, "is_proxy", False)):
+            if not include_unselectable and (_is_unselectable_for_ctx(sim, e, ctx) or getattr(e, "is_proxy", False)):
                 continue
             res.append(e.name)
         return res
@@ -160,7 +185,7 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                 continue
             if not include_countdown and _is_battle_event(e):
                 continue
-            if not include_unselectable and (getattr(e, "is_unselectable", False) or getattr(e, "is_proxy", False)):
+            if not include_unselectable and (_is_unselectable_for_ctx(sim, e, ctx) or getattr(e, "is_proxy", False)):
                 continue
             res.append(e.name)
         return res
@@ -200,7 +225,7 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                     continue
             if not include_countdown and _is_battle_event(e):
                 continue
-            if not include_unselectable and getattr(e, "is_unselectable", False):
+            if not include_unselectable and _is_unselectable_for_ctx(sim, e, ctx):
                 continue
             matched.append((idx, e))
         if not spatial_order:
@@ -627,8 +652,7 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
         elif mod == "RemoveUnselectable":
             cur = [
                 eid for eid in cur
-                if not getattr(sim.get_entity(eid), "unselectable", False)
-                and not getattr(sim.get_entity(eid), "is_unselectable", False)
+                if not _is_unselectable_for_ctx(sim, sim.get_entity(eid), ctx)
             ]
         elif mod == "GetCharacterChangeTarget":
             nxt = []
@@ -907,7 +931,7 @@ def resolve_target_type(target_spec: Any, ctx: ExecutionContext) -> List[str]:
                 ):
                     out.append(e.name)
             elif getattr(e, "current_hp", 0.0) > 0.0 or getattr(e, "is_infinite_hp", False):
-                if not getattr(e, "is_unselectable", False):
+                if not _is_unselectable_for_ctx(sim, e, ctx):
                     out.append(e.name)
         return out
     # 默认回退：若含 Alias 字段

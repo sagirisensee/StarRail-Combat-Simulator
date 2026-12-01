@@ -272,6 +272,47 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "RPG.GameCore.SaveModelWhenDead",  # 死亡时保留模型表现（纯客户端视觉，无战斗数值副作用）
     "RPG.GameCore.HideSkillDisplayInfo",  # 隐藏技能展示信息（纯 UI 表现，无战斗数值副作用）
     "RPG.GameCore.PlayMonsterHPBarTween",  # 怪物血条渐变动画（纯 UI 表现，无战斗数值副作用）
+    "RPG.GameCore.RPGColorGradingCurveEffect",
+    "RPG.GameCore.MoveStageOnTargetForward",
+    "RPG.GameCore.PlayCrossHairPreviewFadeIn",
+    "RPG.GameCore.SetUltraSkillAssetPreload",
+    "RPG.GameCore.SetTargetCrossHairVisible",
+    "RPG.GameCore.SetDynamicAttachPointEffectAdaptionConfig",
+    "RPG.GameCore.SetTargetDamageTextVisible",
+    "RPG.GameCore.CameraFollowEntityTimeScale",
+    "RPG.GameCore.SetCameraRootFollow",
+    "RPG.GameCore.WaitFrame",
+    "RPG.GameCore.WaitFrameForBattleServer",
+    "RPG.GameCore.SetPhainonChargePointPreshow",
+    "RPG.GameCore.SetPhainonChargePoint",
+    "RPG.GameCore.SetDeathDragonLinjian",
+    "RPG.GameCore.SetDeathDragonSkillButtonState",
+    "RPG.GameCore.PauseEntityFollowAttach",
+    "RPG.GameCore.EnableFieldEffectSoftZOffset",
+    "RPG.GameCore.ModifyCharacterOutlineTargetRender",
+    "RPG.GameCore.ShowUltraSkillAlternative",
+    "RPG.GameCore.StopEffectFollow",
+    "RPG.GameCore.SetModifierEffectVisible",
+    "RPG.GameCore.TriggerAdditiveAnimState",
+    "RPG.GameCore.TeamLookAt",
+    "RPG.GameCore.WriteCustomValueToStatistic",
+    "RPG.GameCore.SetNoShadowCaster",
+    "RPG.GameCore.SetTargetEntityFadeWithAnim",
+    "RPG.GameCore.SetGlobalShaderProperty",
+    "RPG.GameCore.SetExcludeInMultiCharacterFormation",
+    "RPG.GameCore.ShowSkillReadyCamera",
+    "RPG.GameCore.SetLayerWeight",
+    "RPG.GameCore.BattlePlayVideo",
+    "RPG.GameCore.TriggerUINotifyWithTarget",
+    "RPG.GameCore.SetEffectFrameCaptureMatTex",
+    "RPG.GameCore.SetShenJunActionBar",
+    "RPG.GameCore.LockAnimatorSpeed",
+    "RPG.GameCore.RefreshWeaknessUI",
+    "EJLHBEGHAME",  # VFX/镜头 HitBox（纯表现）
+    "OEPOKOJHKEL",  # OrbitAgent 视觉轨道参数（纯表现）
+    "BHJLLBNDCLL",  # OrbitAgent 视觉轨道绑定（纯表现）
+    "MABKFJCEPFH",  # OrbitAgent 视觉轨道开关（纯表现）
+    "KLJDOJPBEJC",  # MirrorTransitionCurve 镜头曲线（纯表现）
 }
 
 # 经实证确认的纯表现/客户端无逻辑副作用节点，加载期裁剪以压缩 AST 体积
@@ -526,6 +567,7 @@ class GameDataLoader:
         self._elation_level_dmg: Optional[Dict[int, float]] = None
         self._elation_skill_priority: Optional[Dict[int, int]] = None
         self._common_skill_pools: Optional[Dict[str, Dict[str, Any]]] = None
+        self._character_id_groups: Optional[Dict[str, FrozenSet[int]]] = None
         self._compiled_char_cache: Dict[Tuple[int, int, Tuple[Tuple[str, int], ...], bool], CompiledCharacterSpec] = {}
 
     def get_common_skill_pool(self, pool_name: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
@@ -773,6 +815,22 @@ class GameDataLoader:
                 pass
             self._elation_skill_priority = table
         return self._elation_skill_priority.get(int(skill_id), 9999)
+
+    def get_character_id_group(self, group_name: str) -> FrozenSet[int]:
+        """从官方 Config/GlobalConfig/GameCoreConstValue.json 查询 CharacterIDGroups 分组角色 ID 集合。"""
+        if self._character_id_groups is None:
+            groups: Dict[str, FrozenSet[int]] = {}
+            try:
+                data = self._read_json(os.path.join("Config", "GlobalConfig", "GameCoreConstValue.json"))
+                if isinstance(data, Mapping):
+                    for entry in data.get("CharacterIDGroups") or ():
+                        if isinstance(entry, Mapping) and entry.get("Group"):
+                            gname = str(entry["Group"])
+                            groups[gname] = frozenset(int(x) for x in (entry.get("IDList") or ()))
+            except OSError:
+                pass
+            self._character_id_groups = groups
+        return self._character_id_groups.get(str(group_name or ""), frozenset())
 
     # --- ConfigAbility 索引 ---
     def _ingest_ability_file(self, path: str) -> None:

@@ -72,6 +72,7 @@ class ActionScheduler:
         self._action_frame_depth: int = 0
         self._hold_depth: int = 0
         self.active_intent: Optional[ScheduledActionIntent] = None
+        self._drain_executed_count: int = 0
         self.last_drain_blocked: bool = False
         self.last_drain_result: DrainResult = DrainResult(0, False)
 
@@ -521,6 +522,7 @@ class ActionScheduler:
             return self.last_drain_result
 
         self._draining = True
+        self._drain_executed_count = 0
         executed_count = 0
         blocked = False
         try:
@@ -551,6 +553,7 @@ class ActionScheduler:
                     continue
 
                 executed_count += 1
+                self._drain_executed_count = executed_count
                 if executed_count > MAX_SCHEDULED_ACTIONS_PER_DRAIN:
                     raise RuntimeError(
                         f"派生动作调度步数超过上限 ({MAX_SCHEDULED_ACTIONS_PER_DRAIN})，检测到潜在的无限递归追击/追加回合！"
@@ -639,6 +642,7 @@ class ActionScheduler:
                     self.commit_staging_wave()
         finally:
             self._draining = False
+            self._drain_executed_count = 0
 
         self.last_drain_blocked = blocked
         self.last_drain_result = DrainResult(executed_count=executed_count, blocked=blocked)
