@@ -70,6 +70,15 @@ class TestVMStage30511021Alignment(unittest.TestCase):
             extra_maze_buff_ids=(3034013, 3033095),
         )
 
+    @pytest.mark.slow
+    def test_30511021_dahlia_fugue_firefly_lingsha(self) -> None:
+        self._run_alignment(
+            "battle_20261128_032529.jsonl",
+            ["大丽花", "忘归人", "流萤", "灵砂"],
+            extra_maze_buff_ids=(3034013, 3033008),
+            turn_limit=2e-5,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

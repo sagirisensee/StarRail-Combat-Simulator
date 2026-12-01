@@ -419,6 +419,10 @@ class LogMetadata:
     enemy_debuff_hits: Tuple[Tuple[float, int, str], ...] = ()
     enemy_action_delay_deltas: List[Tuple[float, int, float]] = field(default_factory=list)
     elation_rt_diags: List[Tuple[float, int, str, str]] = field(default_factory=list)
+    enemy_shield_avs: Tuple[float, ...] = ()
+    player_shield_avs: Tuple[float, ...] = ()
+    neutral_turn_avs: Tuple[float, ...] = ()
+    shake_aoe_avs: Tuple[float, ...] = ()
 
 
 @dataclass

@@ -41,7 +41,7 @@ class SimDotHit:
 class RngTraceEntry:
     """单次目标级可调 RNG 抽样记录（仅记录未被 top-level oracle 锁定的调用）。"""
 
-    kind: str  # "RANDCFG" | "CHANCE"
+    kind: str  # "RANDCFG" | "CHANCE" | "MOD_CHANCE"
     av: float
     caster_id: str
     target_id: str
@@ -201,7 +201,10 @@ def attach_dot_rng_hooks(
         if rng_trace_out is None:
             return
         base = (round(float(av), 2), str(caster_id or ""), str(target_id or ""), str(ability_name or ""))
-        if pend is None or pend[0] != kind or pend[1] != base:
+        kind_ok = pend is not None and (
+            pend[0] == kind or (pend[0] == "CHANCE" and kind == "MOD_CHANCE")
+        )
+        if not kind_ok or pend[1] != base:
             return
         rng_trace_out.append(
             RngTraceEntry(

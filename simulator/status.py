@@ -35,6 +35,7 @@ class StackPolicy(Enum):
 
 class StatType(Enum):
     """战斗属性枚举。"""
+    __hash__ = object.__hash__
     SPEED = "speed"              # 速度
     ATK_BASE = "atk_base"        # 基础攻击
     ATK_PERCENT = "atk_pct"      # 攻击百分比
@@ -64,7 +65,18 @@ class StatType(Enum):
     FATIGUE = "fatigue"                   # 疲惫/出伤衰减 (Damage = max(MinFatigue, 1 - FatigueRatio))
 
 
+_ATK_STATS = frozenset((StatType.ATK_BASE, StatType.ATK_PERCENT, StatType.ATK))
+_DEF_STATS = frozenset((StatType.DEF_PERCENT, StatType.DEF, StatType.DEF_BASE))
+_ADDITIVE_STATS = frozenset((
+    StatType.CRIT_RATE, StatType.CRIT_DMG, StatType.DMG_BOOST,
+    StatType.RES_PEN, StatType.VULNERABILITY, StatType.BREAK_EFFECT,
+    StatType.DEF_SHRED, StatType.OUTGOING_HEALING, StatType.EFFECT_RES,
+    StatType.EHR, StatType.ERR, StatType.ELATION, StatType.ELATION_EXTRA,
+))
+
+
 class ModifierOp(Enum):
+    __hash__ = object.__hash__
     ADD = auto()                 # 加算 (如 +12% 暴击率, +10 速度)
     PERCENT = auto()             # 百分比算 (基于白字属性)
 
@@ -503,9 +515,9 @@ class StatusManager:
             if ent:
                 if stat_type == StatType.SPEED:
                     white_base = getattr(ent, "base_white_speed", 0.0)
-                elif stat_type in (StatType.ATK_BASE, StatType.ATK_PERCENT, StatType.ATK):
+                elif stat_type in _ATK_STATS:
                     white_base = getattr(ent, "base_white_atk", 0.0)
-                elif stat_type in (StatType.DEF_PERCENT, StatType.DEF, StatType.DEF_BASE):
+                elif stat_type in _DEF_STATS:
                     white_base = getattr(ent, "base_white_def", 0.0)
                 elif stat_type == StatType.MAX_HP_PERCENT:
                     white_base = getattr(ent, "base_white_hp", 0.0)
@@ -513,73 +525,63 @@ class StatusManager:
         flat_sum = 0.0
         pct_sum = 0.0
 
-        def _accumulate(mod_stat: StatType, mod_op: ModifierOp, total_mod_val: float) -> None:
-            nonlocal flat_sum, pct_sum
-            if stat_type in (StatType.ATK_BASE, StatType.ATK_PERCENT, StatType.ATK):
-                if mod_stat in (StatType.ATK_BASE, StatType.ATK_PERCENT, StatType.ATK):
-                    if mod_op == ModifierOp.ADD:
-                        if mod_stat in (StatType.ATK_PERCENT, StatType.ATK):
+        legacy_statuses = self.statuses.get(entity_name)
+        if legacy_statuses:
+            def _accumulate(mod_stat: StatType, mod_op: ModifierOp, total_mod_val: float) -> None:
+                nonlocal flat_sum, pct_sum
+                if stat_type in _ATK_STATS:
+                    if mod_stat in _ATK_STATS:
+                        if mod_op == ModifierOp.ADD:
+                            if mod_stat in (StatType.ATK_PERCENT, StatType.ATK):
+                                pct_sum += total_mod_val
+                            else:
+                                flat_sum += total_mod_val
+                        elif mod_op == ModifierOp.PERCENT:
                             pct_sum += total_mod_val
-                        else:
-                            flat_sum += total_mod_val
+                elif stat_type == StatType.SPEED and mod_stat == StatType.SPEED:
+                    if mod_op == ModifierOp.ADD:
+                        flat_sum += total_mod_val
                     elif mod_op == ModifierOp.PERCENT:
                         pct_sum += total_mod_val
-            elif stat_type == StatType.SPEED and mod_stat == StatType.SPEED:
-                if mod_op == ModifierOp.ADD:
-                    flat_sum += total_mod_val
-                elif mod_op == ModifierOp.PERCENT:
-                    pct_sum += total_mod_val
-            elif stat_type in (StatType.DEF_PERCENT, StatType.DEF, StatType.DEF_BASE) and mod_stat in (StatType.DEF_PERCENT, StatType.DEF, StatType.DEF_BASE):
-                if mod_op == ModifierOp.ADD:
-                    flat_sum += total_mod_val
-                elif mod_op == ModifierOp.PERCENT:
-                    pct_sum += total_mod_val
-            elif stat_type == StatType.MAX_HP_PERCENT and mod_stat == StatType.MAX_HP_PERCENT:
-                if mod_op == ModifierOp.PERCENT:
-                    pct_sum += total_mod_val
-                elif mod_op == ModifierOp.ADD:
-                    if total_mod_val > 1.0:
+                elif stat_type in _DEF_STATS and mod_stat in _DEF_STATS:
+                    if mod_op == ModifierOp.ADD:
                         flat_sum += total_mod_val
-                    else:
+                    elif mod_op == ModifierOp.PERCENT:
                         pct_sum += total_mod_val
-            elif mod_stat == stat_type:
-                if mod_op == ModifierOp.ADD:
-                    flat_sum += total_mod_val
-                elif mod_op == ModifierOp.PERCENT:
-                    pct_sum += total_mod_val
+                elif stat_type == StatType.MAX_HP_PERCENT and mod_stat == StatType.MAX_HP_PERCENT:
+                    if mod_op == ModifierOp.PERCENT:
+                        pct_sum += total_mod_val
+                    elif mod_op == ModifierOp.ADD:
+                        if total_mod_val > 1.0:
+                            flat_sum += total_mod_val
+                        else:
+                            pct_sum += total_mod_val
+                elif mod_stat == stat_type:
+                    if mod_op == ModifierOp.ADD:
+                        flat_sum += total_mod_val
+                    elif mod_op == ModifierOp.PERCENT:
+                        pct_sum += total_mod_val
 
-        for status in self.get_statuses(entity_name, exclude_tags=exclude_tags, category=category):
-            for mod in status.modifiers:
-                _accumulate(mod.stat, mod.op, mod.value * status.stacks)
+            for status in self.get_statuses(entity_name, exclude_tags=exclude_tags, category=category):
+                for mod in status.modifiers:
+                    _accumulate(mod.stat, mod.op, mod.value * status.stacks)
 
         vm_rt = getattr(self.simulator, "vm_runtime", None) if self.simulator else None
         me = getattr(vm_rt, "modifier_engine", None) if vm_rt is not None else None
         if me is not None:
-            for mod_stat, mod_op, mod_val in me.iter_stat_modifiers(
+            vm_flat, vm_pct = me.get_stat_sums(
                 entity_name,
+                stat_type,
                 exclude_tags=exclude_tags,
                 category=category,
-            ):
-                _accumulate(mod_stat, mod_op, mod_val)
+            )
+            flat_sum += vm_flat
+            pct_sum += vm_pct
 
-        if stat_type in (StatType.ATK_BASE, StatType.ATK_PERCENT, StatType.ATK):
+        if stat_type in _ATK_STATS or stat_type == StatType.SPEED or stat_type in _DEF_STATS or stat_type == StatType.MAX_HP_PERCENT:
             eff_base = white_base if white_base > 0 else base_val
             return base_val + (eff_base * pct_sum) + flat_sum
-        elif stat_type == StatType.SPEED:
-            eff_base = white_base if white_base > 0 else base_val
-            return base_val + (eff_base * pct_sum) + flat_sum
-        elif stat_type in (StatType.DEF_PERCENT, StatType.DEF, StatType.DEF_BASE):
-            eff_base = white_base if white_base > 0 else base_val
-            return base_val + (eff_base * pct_sum) + flat_sum
-        elif stat_type == StatType.MAX_HP_PERCENT:
-            eff_base = white_base if white_base > 0 else base_val
-            return base_val + (eff_base * pct_sum) + flat_sum
-        elif stat_type in (
-            StatType.CRIT_RATE, StatType.CRIT_DMG, StatType.DMG_BOOST,
-            StatType.RES_PEN, StatType.VULNERABILITY, StatType.BREAK_EFFECT,
-            StatType.DEF_SHRED, StatType.OUTGOING_HEALING, StatType.EFFECT_RES,
-            StatType.EHR, StatType.ERR, StatType.ELATION, StatType.ELATION_EXTRA
-        ):
+        elif stat_type in _ADDITIVE_STATS:
             return base_val + flat_sum + pct_sum
 
         return (base_val + flat_sum) * (1.0 + pct_sum)

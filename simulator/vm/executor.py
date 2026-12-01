@@ -367,12 +367,12 @@ class TaskExecutor(
         ad_prov = getattr(self.rt.sim, "action_delay_chance_provider", None)
         if (
             callable(ad_prov)
-            and isinstance(pred, Mapping)
+            and (isinstance(pred, dict) or isinstance(pred, Mapping))
             and pred.get("$type") == "RPG.GameCore.ByRandomChance"
             and len(succ_l) == 1
             and len(fail_l) == 1
-            and isinstance(succ_l[0], Mapping)
-            and isinstance(fail_l[0], Mapping)
+            and (isinstance(succ_l[0], dict) or isinstance(succ_l[0], Mapping))
+            and (isinstance(fail_l[0], dict) or isinstance(fail_l[0], Mapping))
             and succ_l[0].get("$type") == "RPG.GameCore.ModifyActionDelay"
             and fail_l[0].get("$type") == "RPG.GameCore.ModifyActionDelay"
             and succ_l[0].get("AddNormalizedValue") is not None
@@ -648,7 +648,7 @@ class TaskExecutor(
     def _task_has_wait_timestamp(self, task: Any) -> bool:
         if isinstance(task, list):
             return any(self._task_has_wait_timestamp(x) for x in task)
-        if not isinstance(task, Mapping):
+        if not (isinstance(task, dict) or isinstance(task, Mapping)):
             return False
         if task.get("$type") == "RPG.GameCore.WaitParallelTimeStamp":
             return True
@@ -669,7 +669,7 @@ class TaskExecutor(
             }]
         resolved_calls: List[tuple[str, str, tuple[str, ...], float]] = []
         for item in entries:
-            if not isinstance(item, Mapping):
+            if not (isinstance(item, dict) or isinstance(item, Mapping)):
                 continue
             ab_name = _str_val(item.get("AbilityName"))
             if not ab_name or ab_name.endswith("_Camera") or "_Camera_" in ab_name:
@@ -763,7 +763,7 @@ class TaskExecutor(
                     continue
                 t_item = tasks_seq[pos]
                 frame[1] = pos + 1
-                if not isinstance(t_item, Mapping):
+                if not (isinstance(t_item, dict) or isinstance(t_item, Mapping)):
                     continue
                 tt = t_item.get("$type", "")
                 if tt == "RPG.GameCore.WaitParallelTimeStamp":
@@ -791,7 +791,7 @@ class TaskExecutor(
         sim = rt.sim
 
         def _targets_dying_state(tspec: Any) -> bool:
-            if not isinstance(tspec, Mapping):
+            if not (isinstance(tspec, dict) or isinstance(tspec, Mapping)):
                 return False
             if tspec.get("$type") == "RPG.GameCore.TargetQuery" and any(
                 tok in str(tspec.get("AliveStateMask") or "")

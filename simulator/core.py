@@ -1144,8 +1144,11 @@ class TurnSimulator:
                 if active_entity is None:
                     raise RuntimeError("场上无可用实体执行行动")
 
+        _vm_rt_ctrl = getattr(self, "vm_runtime", None)
         if getattr(active_entity, "_vm_skip_current_turn", False):
             active_entity._vm_skip_current_turn = False
+        elif _vm_rt_ctrl is not None and _vm_rt_ctrl.modifier_engine.has_behavior_flag(active_entity.name, "DisableAction"):
+            pass
         else:
             self._execute_action(
                 active_entity,

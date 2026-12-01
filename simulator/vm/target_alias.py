@@ -98,6 +98,12 @@ class ExecutionContext:
 
 
 def _dedup_preserve(items: Sequence[str]) -> List[str]:
+    n = len(items)
+    if n == 0:
+        return []
+    if n == 1:
+        x = items[0]
+        return [x] if x else []
     seen = set()
     out: List[str] = []
     for x in items:
@@ -764,6 +770,22 @@ def resolve_target_alias(alias: str, ctx: ExecutionContext) -> List[str]:
     s = alias.strip()
     if not s:
         return []
+    if s == "Caster":
+        return [ctx.caster_id] if ctx.caster_id else []
+    if s == "ParamEntity":
+        return [ctx.param_entity_id] if ctx.param_entity_id else []
+    if s == "ModifierOwnerEntity":
+        eid = ctx.modifier_owner_id or ctx.caster_id
+        return [eid] if eid else []
+    if s == "ParamEntity2":
+        return [ctx.param_entity2_id] if ctx.param_entity2_id else []
+    if s == "SnapshotPropertyEntity":
+        eid = ctx.modifier_instance.caster_id if ctx.modifier_instance is not None else ctx.caster_id
+        return [eid] if eid else []
+    if s in ("AbilityTargetEntity", "InherentTargetEntity"):
+        return _dedup_preserve(ctx.ability_target_ids) if ctx.ability_target_ids else ([ctx.caster_id] if ctx.caster_id else [])
+    if s == "AbilityTargetGroup":
+        return _dedup_preserve(ctx.ability_target_ids)
     if "+" not in s and "-" not in s:
         return _dedup_preserve(_resolve_single_token(s, ctx))
     # 将 + / - 拆分为运算符和表达式项

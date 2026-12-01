@@ -430,7 +430,8 @@ class CombatOpsMixin:
             if sv_aid and tkey_st:
                 rt.loader._ensure_servant_skills()
                 prefix = str(int(sv_aid))
-                tgt_alias_st = str((task.get("TargetType") or {}).get("Alias", "")) if isinstance(task.get("TargetType"), Mapping) else ""
+                tgt_raw = task.get("TargetType")
+                tgt_alias_st = str((tgt_raw or {}).get("Alias", "")) if (isinstance(tgt_raw, dict) or isinstance(tgt_raw, Mapping)) else ""
                 is_sub_target_st = ("-" in tgt_alias_st) or ("Adjoin" in tgt_alias_st)
 
                 def _pick_ssl(srow_in: Mapping[str, Any]) -> float:
@@ -481,23 +482,23 @@ class CombatOpsMixin:
             return None
         override_atk_spec = task.get("OverrideAttacker")
         eff_attacker_id = ctx.caster_id
-        if isinstance(override_atk_spec, Mapping):
+        if isinstance(override_atk_spec, dict) or isinstance(override_atk_spec, Mapping):
             ov_targets = self._resolve_targets(override_atk_spec, ctx)
             if ov_targets:
                 eff_attacker_id = ov_targets[0]
         prop_source_id = eff_attacker_id
         override_prop_spec = task.get("OverrideDamagePropertySource")
-        if isinstance(override_prop_spec, Mapping):
+        if isinstance(override_prop_spec, dict) or isinstance(override_prop_spec, Mapping):
             prop_targets = self._resolve_targets(override_prop_spec, ctx)
             if prop_targets:
                 prop_source_id = prop_targets[0]
 
         dt_obj = atk_prop.get("DamageType", {})
-        if isinstance(dt_obj, Mapping) and dt_obj.get("SourceType") in ("ReadTargetType", "ReadTargetTypeNew"):
+        if (isinstance(dt_obj, dict) or isinstance(dt_obj, Mapping)) and dt_obj.get("SourceType") in ("ReadTargetType", "ReadTargetTypeNew"):
             rt_list = self._resolve_targets(dt_obj.get("ReadTargetType"), ctx)
             src_ent = sim.get_entity(rt_list[0]) if rt_list else sim.get_entity(eff_attacker_id)
             element = getattr(src_ent, "element", "Physical") or "Physical"
-        elif isinstance(dt_obj, Mapping):
+        elif isinstance(dt_obj, dict) or isinstance(dt_obj, Mapping):
             element = dt_obj.get("DamageType", "Physical")
         else:
             element = str(dt_obj or "Physical")
@@ -725,9 +726,9 @@ class CombatOpsMixin:
         live_atk = sim.get_entity(spec.eff_attacker_id)
         mod_inst = ctx.modifier_instance
         snap_props = getattr(mod_inst, "caster_snapshot_props", None) if mod_inst is not None else None
-        if live_atk is None and isinstance(snap_props, Mapping) and "BreakDamageAddedRatio" in snap_props:
+        if live_atk is None and (isinstance(snap_props, dict) or isinstance(snap_props, Mapping)) and "BreakDamageAddedRatio" in snap_props:
             be = float(snap_props["BreakDamageAddedRatio"])
-        elif live_atk is None and isinstance(snap_props, Mapping) and "BreakDamageAddedRatioBase" in snap_props:
+        elif live_atk is None and (isinstance(snap_props, dict) or isinstance(snap_props, Mapping)) and "BreakDamageAddedRatioBase" in snap_props:
             be = float(snap_props["BreakDamageAddedRatioBase"])
         else:
             be = float(getattr(atk_ent, "base_break_effect", 0.0) or 0.0)
@@ -1532,7 +1533,7 @@ class CombatOpsMixin:
                         if dead_id_cand not in pending_dying:
                             pending_dying.append(dead_id_cand)
                         rt.lifecycle.enqueue_pending_dead(dead_id_cand)
-                elif tgt_ent is not None and getattr(tgt_ent, "is_memosprite", False):
+                elif tgt_ent is not None and not getattr(tgt_ent, "is_enemy", False) and not getattr(tgt_ent, "is_countdown", False):
                     if was_strictly_alive and float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0:
                         if me.has_behavior_flag(tid, "Deathrattle"):
                             enter_deathrattle_limbo(tgt_ent)

@@ -405,11 +405,13 @@ class EffectResolver:
                         )
                     rem_amount = eff_amount
                     for _brk_iter in range(8):
-                        if rem_amount <= 1e-9 or float(getattr(target, "current_hp", 0.0)) <= 0.0:
+                        if rem_amount <= 1e-9:
+                            break
+                        if _brk_iter > 0 and float(getattr(target, "current_hp", 0.0)) <= 0.0:
                             break
                         in_red = bool(getattr(target, "is_broken", False))
                         if in_red:
-                            if not (
+                            if float(getattr(target, "current_hp", 0.0)) <= 0.0 or not (
                                 getattr(target, "red_stance_active", False)
                                 and float(getattr(target, "current_red_stance", 0.0) or 0.0) > 0.0
                             ):

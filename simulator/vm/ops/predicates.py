@@ -28,9 +28,13 @@ def _compare_values(lhs: float, rhs: float, cmp_type: str) -> bool:
 
 
 def _str_val(v: Any) -> str:
+    if isinstance(v, str):
+        return v
+    if v is None:
+        return ""
     if isinstance(v, dict) or isinstance(v, Mapping):
         return str(v.get("Value", ""))
-    return str(v or "")
+    return str(v)
 
 
 def _is_alive(sim: Any, eid: str) -> bool:
@@ -174,7 +178,7 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByRankActivated":
             targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx)
             tk = pred.get("TriggerKey", {})
-            th = int(tk.get("Hash", 0)) if isinstance(tk, Mapping) else 0
+            th = int(tk.get("Hash", 0)) if (isinstance(tk, dict) or isinstance(tk, Mapping)) else 0
             for tid in targets:
                 spec = rt.entity_specs.get(tid)
                 if spec is None:
@@ -352,7 +356,7 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByCharacterDamageType":
             targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx)
             dt = pred.get("DamageType", {})
-            raw_want = dt.get("DamageType", "") if isinstance(dt, Mapping) else str(dt)
+            raw_want = dt.get("DamageType", "") if (isinstance(dt, dict) or isinstance(dt, Mapping)) else str(dt)
             want = normalize_element(raw_want)
             for tid in targets:
                 ent = sim.get_entity(tid)
@@ -431,7 +435,7 @@ class PredicateOpsMixin:
 
         if t == "RPG.GameCore.ByCheckModifierCallBackName":
             mname_spec = pred.get("ModifierName")
-            if isinstance(mname_spec, Mapping) and mname_spec.get("Custom"):
+            if (isinstance(mname_spec, dict) or isinstance(mname_spec, Mapping)) and mname_spec.get("Custom"):
                 want_name = (
                     ctx.custom_strings.get(str(mname_spec.get("Key", "")))
                     or _str_val(pred.get("ReferenceModifierName"))
@@ -500,13 +504,13 @@ class PredicateOpsMixin:
                 spec = rt.entity_specs.get(tid)
                 if spec is not None:
                     for sk in spec.config.get("SkillList", ()):
-                        if not isinstance(sk, Mapping):
+                        if not (isinstance(sk, dict) or isinstance(sk, Mapping)):
                             continue
                         sk_name = str(sk.get("Name") or sk.get("Skill") or sk.get("SkillTriggerKey") or "")
                         if target_tag in rem_map.get(sk_name, ()):
                             continue
                         for tg in sk.get("Tags", ()):
-                            if isinstance(tg, Mapping) and (
+                            if (isinstance(tg, dict) or isinstance(tg, Mapping)) and (
                                 int(tg.get("EnumIndex", 0) or 0),
                                 int(tg.get("Value", 0) or 0),
                             ) == target_tag:
@@ -570,7 +574,7 @@ class PredicateOpsMixin:
                 "Boss": 5,
             }
             director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = getattr(director, "runner", None) if director is not None else getattr(sim, "_stage_runner", None)
             cmp_val = pred.get("CompareValue")
             cmp_type = str(pred.get("CompareType", "Equal"))
             for tid in targets:
@@ -597,7 +601,7 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByCompareMonsterPhase":
             targets = self._resolve_targets(pred.get("TargetType"), ctx) or ([ctx.caster_id] if ctx.caster_id else [])
             director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = getattr(director, "runner", None) if director is not None else getattr(sim, "_stage_runner", None)
             rhs = self._eval_num(pred.get("CompareValue"), ctx, 1.0)
             cmp_type = str(pred.get("CompareType", "Equal"))
             for tid in targets:
@@ -699,7 +703,7 @@ class PredicateOpsMixin:
                 return False
 
             def _norm_tag(tag: Any) -> Any:
-                if isinstance(tag, Mapping):
+                if isinstance(tag, dict) or isinstance(tag, Mapping):
                     return (int(tag.get("EnumIndex", 0) or 0), int(tag.get("Value", 0) or 0))
                 return str(tag)
 
@@ -762,9 +766,11 @@ class PredicateOpsMixin:
             if loc_type == "Max":
                 return idx == len(pool) - 1
             if loc_type == "Left":
-                return idx == 0
+                return idx * 2 <= len(pool) - 1
             if loc_type == "Right":
-                return idx == len(pool) - 1
+                return idx * 2 >= len(pool) - 1
+            if loc_type == "Medium":
+                return 0 < idx < len(pool) - 1
             if loc_type.startswith("Pos") and loc_type[3:].isdigit():
                 return idx == int(loc_type[3:]) - 1
             return False
@@ -773,7 +779,7 @@ class PredicateOpsMixin:
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
             wt = pred.get("WeakType", {})
             raw_elem = ""
-            if isinstance(wt, Mapping):
+            if isinstance(wt, dict) or isinstance(wt, Mapping):
                 if wt.get("SourceType") == "ReadTargetType" and wt.get("ReadTargetType"):
                     src_ids = self._resolve_targets(wt.get("ReadTargetType"), ctx)
                     if src_ids:
@@ -827,10 +833,10 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByCheckCustomValueBool":
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
             key_raw = pred.get("Key", "")
-            if isinstance(key_raw, Mapping) and "Hash" in key_raw:
+            if (isinstance(key_raw, dict) or isinstance(key_raw, Mapping)) and "Hash" in key_raw:
                 h = int(key_raw["Hash"])
             else:
-                key_str = str(key_raw.get("Value", "") if isinstance(key_raw, Mapping) else key_raw)
+                key_str = str(key_raw.get("Value", "") if (isinstance(key_raw, dict) or isinstance(key_raw, Mapping)) else key_raw)
                 h = dotnet_hash(key_str)
             expected = bool(pred.get("ExpectedValue", True))
             if not targets:
@@ -934,7 +940,7 @@ class PredicateOpsMixin:
             allowed = {normalize_element(str(d)) for d in (pred.get("DamageTypeList") or ())}
             if not allowed and "DamageType" in pred:
                 dt_val = pred["DamageType"]
-                if isinstance(dt_val, Mapping):
+                if isinstance(dt_val, dict) or isinstance(dt_val, Mapping):
                     allowed.add(normalize_element(str(dt_val.get("DamageType", ""))))
                 else:
                     allowed.add(normalize_element(str(dt_val)))
@@ -993,7 +999,7 @@ class PredicateOpsMixin:
             inv_info = (
                 getattr(director, "_stage_invasion_info", None) if director is not None else None
             ) or getattr(sim, "_stage_invasion_info", None)
-            if isinstance(inv_info, Mapping) and inv_info.get("monster_rules"):
+            if (isinstance(inv_info, dict) or isinstance(inv_info, Mapping)) and inv_info.get("monster_rules"):
                 rules = inv_info["monster_rules"]
                 seen_counts: dict[int, int] = getattr(sim, "_invasion_spawn_counts", None)
                 if seen_counts is None:
@@ -1184,12 +1190,12 @@ class PredicateOpsMixin:
             sk_id = int(getattr(sk_spec, "skill_id", 0) or 0) if sk_spec is not None else 0
             tpl_id = int(getattr(ai_spec, "monster_template_id", 0) or 0) if ai_spec is not None else 0
             usage_key: Any = sk_id if sk_id > 0 else (tpl_id, sk_key)
-            if isinstance(global_usage, Mapping) and usage_key in global_usage:
+            if (isinstance(global_usage, dict) or isinstance(global_usage, Mapping)) and usage_key in global_usage:
                 cur_global_turn = int(getattr(sim, "_turn_id", 0) or 0)
                 return (cur_global_turn - int(global_usage[usage_key])) >= max(1, delay_req)
             usage_map = getattr(kit, "_skill_usage_turn", None)
             cur_turn = int(getattr(kit, "_turn_count", 0) or 0)
-            if not isinstance(usage_map, Mapping) or sk_key not in usage_map:
+            if not (isinstance(usage_map, dict) or isinstance(usage_map, Mapping)) or sk_key not in usage_map:
                 return True
             return (cur_turn - int(usage_map[sk_key])) >= max(1, delay_req)
 

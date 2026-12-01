@@ -162,6 +162,29 @@ class TestSchedulerMechanics(unittest.TestCase):
         sim.port.delay("木桩", "角色A", 0.5)
         self.assertAlmostEqual(a.remaining_av, 50.0, places=4)
 
+    def test_has_pending_ahead_of_staging_ult(self) -> None:
+        """验证仅含同波次 RESERVED/VOYAGE 暂存意图时不阻断环境终结技入队；含更高优暂存或已提交队列时阻断。"""
+        a = _make_dummy_entity("角色A", speed=100.0)
+        enemy = _make_dummy_entity("木桩", speed=80.0, is_enemy=True)
+        sim = TurnSimulator(entities=[a, enemy], use_techniques=False, auto_ult=False)
+        sched = sim.scheduler
+
+        self.assertFalse(sched.has_pending_ahead_of_staging_ult())
+
+        sched.enqueue("角色A", lambda: None, category=ActionScheduleCategory.RESERVED_EXTRA_TURN)
+        sched.enqueue("角色A", lambda: None, category=ActionScheduleCategory.VOYAGE_EXTRA_TURN)
+        self.assertTrue(sched.has_pending())
+        self.assertFalse(sched.has_pending_ahead_of_staging_ult())
+
+        sched.enqueue("角色A", lambda: None, category=ActionScheduleCategory.ULTIMATE)
+        self.assertTrue(sched.has_pending_ahead_of_staging_ult())
+
+        sched._staging_intents.clear()
+        sched.enqueue("角色A", lambda: None, category=ActionScheduleCategory.RESERVED_EXTRA_TURN)
+        self.assertFalse(sched.has_pending_ahead_of_staging_ult())
+        sched.commit_staging_wave()
+        self.assertTrue(sched.has_pending_ahead_of_staging_ult())
+
 
 if __name__ == "__main__":
     unittest.main()

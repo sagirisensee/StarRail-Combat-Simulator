@@ -640,6 +640,7 @@ class PlayerTargetTracker:
         self._turn_start_ally_sp_owner: int = 0
         self._in_neutral_turn: bool = False
         self._neutral_last_player_hp_uid: int = 0
+        self._neutral_last_hit_player_uid: int = 0
         self._neutral_last_enemy_burst_ts_ms: Optional[float] = None
         self.random_config_draws: List[Tuple[float, int, int]] = []
         self.random_chance_triggers: List[Tuple[float, int]] = []
@@ -1048,6 +1049,7 @@ class PlayerTargetTracker:
             self._turn_start_ally_sp_owner = 0
             self._in_neutral_turn = turn_owner is None
         self._neutral_last_player_hp_uid = 0
+        self._neutral_last_hit_player_uid = 0
         self._neutral_last_enemy_burst_ts_ms = None
         if self.pending_ally_ult_caster is not None and self.pending_ally_ult_sp_fallback is not None:
             self.ally_ult_targets.setdefault(self.pending_ally_ult_caster, []).append(
@@ -1084,9 +1086,12 @@ class PlayerTargetTracker:
             self._neutral_last_player_hp_uid = 0
 
     def on_player_hp_neutral(self, uid: int, val: float, prev: Optional[float]) -> None:
-        if self._in_neutral_turn and prev is not None and abs(val - prev) <= 1e-3:
-            self._neutral_last_player_hp_uid = uid
-            self._neutral_last_enemy_burst_ts_ms = None
+        if self._in_neutral_turn:
+            if prev is not None and abs(val - prev) <= 1e-3:
+                self._neutral_last_player_hp_uid = uid
+                self._neutral_last_enemy_burst_ts_ms = None
+            if prev is None or val <= prev + 1e-3:
+                self._neutral_last_hit_player_uid = uid
 
     def on_enemy_hp_neutral(
         self,
@@ -1108,6 +1113,7 @@ class PlayerTargetTracker:
         self.flush_active_elation_insert()
         self._turn_start_ally_sp_owner = 0
         self._in_neutral_turn = False
+        self._neutral_last_hit_player_uid = 0
         self._cur_use_skill_uid = uid
         self._pending_hit_had_stance = False
         self._pre_turn_fua_seen_euids.clear()
@@ -1328,10 +1334,18 @@ class PlayerTargetTracker:
             if self.pending_player_atk is not None and self.pending_hit_hp_euids:
                 self.pending_hit_direct_euid = uid
 
-    def on_enemy_sp_hit(self, uid: int, val: float) -> None:
+    def on_enemy_sp_hit(self, uid: int, val: float, cur_av: float = 0.0) -> None:
         if self.pending_player_atk is not None and self.pending_hit_hp_euids and val > 0.0:
             self.pending_hit_direct_euid = uid
             self.pending_hit_sp_euid = uid
+        elif (
+            self._in_neutral_turn
+            and self.pending_player_atk is None
+            and val > 0.0
+            and self._neutral_last_hit_player_uid > 0
+        ):
+            self.ally_retarget_picks.append((round(cur_av, 2), uid, self._neutral_last_hit_player_uid))
+            self._neutral_last_hit_player_uid = 0
 
     @staticmethod
     def _is_enemy_hp_drop(val: float, prev: Optional[float]) -> bool:

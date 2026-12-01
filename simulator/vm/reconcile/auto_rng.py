@@ -106,6 +106,39 @@ def attach_auto_rng_plugin(
 
     sim.enemy_debuff_hit_provider = _enemy_debuff_hit_provider
 
+    def _card_buff_selection_provider(caster_id: str, candidates: List[Dict[str, Any]], ctx: Any) -> Optional[int]:
+        av = float(getattr(sim, "current_av", 0.0) or 0.0)
+        has_neutral_turn = any(abs(a - av) <= 0.5 for a in getattr(meta, "neutral_turn_avs", ()))
+        has_enemy_shield = any(abs(a - av) <= 0.5 for a in getattr(meta, "enemy_shield_avs", ()))
+        has_player_shield = any(abs(a - av) <= 0.5 for a in getattr(meta, "player_shield_avs", ()))
+        has_shake_aoe = any(abs(a - av) <= 0.5 for a in getattr(meta, "shake_aoe_avs", ()))
+
+        def _is_dark_eliminated(c: Dict[str, Any]) -> bool:
+            d_id = int(c.get("dark_buff_id", 0) or 0)
+            if d_id == 700028 and has_enemy_shield:
+                return True
+            if d_id == 700030 and has_shake_aoe:
+                return True
+            return False
+
+        def _is_light_confirmed(c: Dict[str, Any]) -> bool:
+            l_id = int(c.get("light_buff_id", 0) or 0)
+            if l_id == 700027 and has_player_shield:
+                return True
+            return False
+
+        surviving = [c for c in candidates if not _is_dark_eliminated(c)]
+        for c in surviving:
+            if _is_light_confirmed(c):
+                return int(c["index"])
+        if len(surviving) == 1:
+            return int(surviving[0]["index"])
+        if surviving:
+            return int(max(surviving, key=lambda c: float(c.get("weight", 0.0)))["index"])
+        return None
+
+    sim.card_buff_selection_provider = _card_buff_selection_provider
+
     # 4. 自动阿哈回合处理器（直接回放日志中的敌方弹射扣血与我方伴生微伤）
     if meta.aha_turns:
         triggered_aha: Set[int] = set()
@@ -637,17 +670,27 @@ def attach_auto_rng_plugin(
             cur_av = float(getattr(sim, "current_av", 0.0) or 0.0)
             av_key = round(cur_av, 2)
             caster_uid = int(getattr(caster, "avatar_id", 0) or 0)
-            if caster_uid and meta.ally_retarget_picks:
-                for idx, (p_av, p_cuid, p_auid) in enumerate(meta.ally_retarget_picks):
-                    if idx in used_ally_retarget_indices:
-                        continue
-                    if p_cuid == caster_uid and abs(cur_av - p_av) <= 0.25:
-                        for ent in candidates:
-                            if int(getattr(ent, "avatar_id", 0) or 0) == p_auid:
-                                used_ally_retarget_indices.add(idx)
-                                return ent
             cname = getattr(caster, "name", "")
             c_uid = enemy_name_to_uid.get(cname, 0)
+            if meta.ally_retarget_picks:
+                if caster_uid:
+                    for idx, (p_av, p_cuid, p_auid) in enumerate(meta.ally_retarget_picks):
+                        if idx in used_ally_retarget_indices:
+                            continue
+                        if p_cuid == caster_uid and abs(cur_av - p_av) <= 0.25:
+                            for ent in candidates:
+                                if int(getattr(ent, "avatar_id", 0) or 0) == p_auid:
+                                    used_ally_retarget_indices.add(idx)
+                                    return ent
+                elif getattr(caster, "is_enemy", False):
+                    for idx, (p_av, p_cuid, p_auid) in enumerate(meta.ally_retarget_picks):
+                        if idx in used_ally_retarget_indices:
+                            continue
+                        if (p_cuid == c_uid or p_cuid in meta.enemy_uid_map) and abs(cur_av - p_av) <= 0.25:
+                            for ent in candidates:
+                                if int(getattr(ent, "avatar_id", 0) or 0) == p_auid:
+                                    used_ally_retarget_indices.add(idx)
+                                    return ent
             ov_key = (av_key, c_uid, "ally_retarget")
             if ov_key in overrides and overrides[ov_key]:
                 chosen_name = overrides[ov_key][0]

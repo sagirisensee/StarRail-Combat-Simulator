@@ -60,6 +60,17 @@ PROPERTY_TO_STAT: Dict[str, Tuple[StatType, ModifierOp, bool]] = {
     "AttackConvert": (StatType.ATK_BASE, ModifierOp.ADD, True),
 }
 
+_ATK_STAT_GROUP = frozenset((StatType.ATK_BASE, StatType.ATK_PERCENT, StatType.ATK))
+_DEF_STAT_GROUP = frozenset((StatType.DEF_PERCENT, StatType.DEF, StatType.DEF_BASE))
+
+
+def _canonical_stat_bucket(stat_type: StatType) -> StatType:
+    if stat_type in _ATK_STAT_GROUP:
+        return StatType.ATK
+    if stat_type in _DEF_STAT_GROUP:
+        return StatType.DEF
+    return stat_type
+
 CONVERT_PROPERTY_PAIR: Dict[str, str] = {
     "SpeedConvert": "Speed",
     "CriticalDamageConvert": "CriticalDamageBase",
@@ -155,8 +166,12 @@ class ModifierEngine:
         self.by_owner: Dict[str, List[VMModifierInstance]] = {}
         self.by_uid: Dict[int, VMModifierInstance] = {}
         self._by_event: Dict[str, Dict[int, VMModifierInstance]] = {}
+        self._by_event_owner: Dict[Tuple[str, str], Dict[int, VMModifierInstance]] = {}
+        self._apc_mods_by_owner: Dict[str, List[VMModifierInstance]] = {}
+        self._stat_cache_by_owner: Dict[str, Dict[Tuple[bool, Optional[str]], Dict[StatType, Tuple[float, float]]]] = {}
         self._dvc_mods: Dict[int, VMModifierInstance] = {}
         self._cfg_cb_cache: Dict[int, Tuple[Dict[str, Any], Dict[str, Tuple[Tuple[int, int, List[Dict[str, Any]]], ...]]]] = {}
+        self._cb_atk_dmg_cache: Dict[Tuple[int, int], Tuple[Mapping[str, Any], bool]] = {}
         self._mod_cfg_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
         # 追踪实体上一次属性采样值（用于 OnAbilityPropertyChange）
         self._last_props: Dict[Tuple[str, str], float] = {}
@@ -191,6 +206,36 @@ class ModifierEngine:
         res = {ev: tuple(items) for ev, items in grouped.items()}
         self._cfg_cb_cache[cid] = (cfg, res)
         return res
+
+    def _cb_has_attack_damage(
+        self, cfg: Mapping[str, Any], cb_idx: int, tasks: List[Dict[str, Any]]
+    ) -> bool:
+        """检查回调任务树中是否包含 RPG.GameCore.DamageByAttackProperty（结果按配置对象与回调序号缓存）。"""
+        key = (id(cfg), cb_idx)
+        cached = self._cb_atk_dmg_cache.get(key)
+        if cached is not None and cached[0] is cfg:
+            return cached[1]
+        found = False
+        stack: List[Any] = list(tasks or ())
+        while stack:
+            node = stack.pop()
+            if isinstance(node, Mapping):
+                if node.get("$type") == "RPG.GameCore.DamageByAttackProperty":
+                    found = True
+                    break
+                for sub_key in ("TaskList", "SuccessTaskList", "FailedTaskList", "CallbackConfig"):
+                    sub = node.get(sub_key)
+                    if sub:
+                        stack.extend(sub)
+                tpl_seqs = node.get("TemplateParamSequences")
+                if isinstance(tpl_seqs, Mapping):
+                    for seq_val in tpl_seqs.values():
+                        if seq_val is not None:
+                            stack.append(seq_val)
+            elif isinstance(node, (list, tuple)):
+                stack.extend(node)
+        self._cb_atk_dmg_cache[key] = (cfg, found)
+        return found
 
     def all_modifiers(self) -> List[VMModifierInstance]:
         return list(self.by_uid.values())
@@ -339,6 +384,59 @@ class ModifierEngine:
                     continue
             for item in mapped:
                 yield item
+
+    def _invalidate_stat_cache(self, owner_id: str) -> None:
+        self._stat_cache_by_owner.pop(owner_id, None)
+
+    def get_stat_sums(
+        self,
+        entity_name: str,
+        stat_type: StatType,
+        *,
+        exclude_tags: Tuple[str, ...] = (),
+        category: Optional[str] = None,
+    ) -> Tuple[float, float]:
+        """按 (exclude_transfers, category) 缓存实体全部 VM Modifier 的 `(flat_sum, pct_sum)` 聚合表。"""
+        exclude_transfers = StatusTag.EXCLUDE_FROM_STAT_TRANSFERS in exclude_tags
+        cache_key = (exclude_transfers, category)
+        owner_cache = self._stat_cache_by_owner.get(entity_name)
+        frozen_table = owner_cache.get(cache_key) if owner_cache is not None else None
+        if frozen_table is None:
+            table: Dict[StatType, List[float]] = {}
+            for mod_stat, mod_op, mod_val in self.iter_stat_modifiers(
+                entity_name,
+                exclude_tags=exclude_tags,
+                category=category,
+            ):
+                bucket_key = _canonical_stat_bucket(mod_stat)
+                pair = table.get(bucket_key)
+                if pair is None:
+                    pair = [0.0, 0.0]
+                    table[bucket_key] = pair
+                if bucket_key == StatType.ATK:
+                    if mod_op == ModifierOp.ADD:
+                        if mod_stat == StatType.ATK_BASE:
+                            pair[0] += mod_val
+                        else:
+                            pair[1] += mod_val
+                    elif mod_op == ModifierOp.PERCENT:
+                        pair[1] += mod_val
+                elif bucket_key == StatType.MAX_HP_PERCENT:
+                    if mod_op == ModifierOp.PERCENT:
+                        pair[1] += mod_val
+                    elif mod_op == ModifierOp.ADD:
+                        if mod_val > 1.0:
+                            pair[0] += mod_val
+                        else:
+                            pair[1] += mod_val
+                else:
+                    if mod_op == ModifierOp.ADD:
+                        pair[0] += mod_val
+                    elif mod_op == ModifierOp.PERCENT:
+                        pair[1] += mod_val
+            frozen_table = {k: (v[0], v[1]) for k, v in table.items()}
+            self._stat_cache_by_owner.setdefault(entity_name, {})[cache_key] = frozen_table
+        return frozen_table.get(_canonical_stat_bucket(stat_type), (0.0, 0.0))
 
     def iter_snapshot_buffs(self, entity_name: str) -> List[Dict[str, Any]]:
         """生成面向 `StatusManager.get_detailed_snapshot()` 的只读 VM 状态快照列表。"""
@@ -781,15 +879,21 @@ class ModifierEngine:
                 custom_strings=parsed_strs,
             )
             self.by_owner.setdefault(owner_id, []).append(mod)
+            self._invalidate_stat_cache(owner_id)
             self.by_uid[uid] = mod
             for ev_name in self._get_cfg_callbacks(cfg):
                 self._by_event.setdefault(ev_name, {})[uid] = mod
+                self._by_event_owner.setdefault((ev_name, owner_id), {})[uid] = mod
+            apcs_cfg = cfg.get("OnAbilityPropertyChange")
+            if isinstance(apcs_cfg, list) and apcs_cfg:
+                self._apc_mods_by_owner.setdefault(owner_id, []).append(mod)
             if cfg.get("OnDynamicValueChange"):
                 self._dvc_mods[uid] = mod
 
         had_defer_entry = mod.uid in self._deferred_prev_props_by_uid
         prev_defer_entry = self._deferred_prev_props_by_uid.get(mod.uid)
         self._deferred_prev_props_by_uid[mod.uid] = prev_props
+        self._invalidate_stat_cache(owner_id)
         try:
             # 执行静态 Properties（若配置有直接写 Property 字段）
             self._apply_static_modifier_props(mod)
@@ -846,11 +950,14 @@ class ModifierEngine:
             )
             if is_transient_replace_dip:
                 self._deferred_prev_props_by_uid[mod.uid] = {}
+                self._invalidate_stat_cache(owner_id)
                 self.check_property_changes(owner_id)
                 self._deferred_prev_props_by_uid[mod.uid] = prev_props
+                self._invalidate_stat_cache(owner_id)
             self._apc_defer_depth += 1
             try:
                 mod.properties.clear()
+                self._invalidate_stat_cache(owner_id)
                 mod.convert_properties.clear()
                 self._apply_static_modifier_props(mod)
                 self.dispatch_modifier_callbacks(mod, "OnStack", mod_ctx)
@@ -871,6 +978,7 @@ class ModifierEngine:
                     self._deferred_prev_props_by_uid[mod.uid] = prev_defer_entry
                 else:
                     self._deferred_prev_props_by_uid.pop(mod.uid, None)
+                self._invalidate_stat_cache(owner_id)
                 self._apply_modifier_side_effects(mod, old_max_hp=old_max_hp_add)
 
                 # 触发全局 OnModifierAdd / OnListenModifierAdd / OnModifierOnStack / OnListenModifierOnStack
@@ -937,6 +1045,7 @@ class ModifierEngine:
                     self._deferred_prev_props_by_uid[mod.uid] = prev_defer_entry
                 else:
                     self._deferred_prev_props_by_uid.pop(mod.uid, None)
+                self._invalidate_stat_cache(owner_id)
 
         if self._apc_defer_depth == 0 or is_transient_replace_dip:
             self._flush_dirty_apc()
@@ -965,10 +1074,14 @@ class ModifierEngine:
     def _apply_static_modifier_props(self, mod: VMModifierInstance) -> None:
         props_cfg = mod.config.get("Properties")
         if isinstance(props_cfg, dict):
+            wrote = False
             for prop_name, val_spec in props_cfg.items():
                 val = eval_dynamic_float(val_spec, lambda h: self._resolve_mod_hash(mod, h), 0.0)
                 if val:
                     mod.properties[prop_name] = mod.properties.get(prop_name, 0.0) + val
+                    wrote = True
+            if wrote:
+                self._invalidate_stat_cache(mod.owner_id)
 
     def _attach_sub_modifiers(self, mod: VMModifierInstance, mod_ctx: ExecutionContext) -> None:
         add_cfg = mod.config.get("AdditionConfig")
@@ -1204,8 +1317,20 @@ class ModifierEngine:
             bucket = self._by_event.get(ev_name)
             if bucket is not None:
                 bucket.pop(mod.uid, None)
+            owner_bucket = self._by_event_owner.get((ev_name, mod.owner_id))
+            if owner_bucket is not None:
+                owner_bucket.pop(mod.uid, None)
+                if not owner_bucket:
+                    self._by_event_owner.pop((ev_name, mod.owner_id), None)
         if mod.owner_id in self.by_owner:
             self.by_owner[mod.owner_id] = [m for m in self.by_owner[mod.owner_id] if m.uid != mod.uid]
+        if mod.owner_id in self._apc_mods_by_owner:
+            rem_apc = [m for m in self._apc_mods_by_owner[mod.owner_id] if m.uid != mod.uid]
+            if rem_apc:
+                self._apc_mods_by_owner[mod.owner_id] = rem_apc
+            else:
+                self._apc_mods_by_owner.pop(mod.owner_id, None)
+        self._invalidate_stat_cache(mod.owner_id)
         if owner_alive:
             if had_max_hp and sm_rem is not None and old_max_hp_rem is not None:
                 sm_rem.sync_entity_hp_after_max_hp_change(
@@ -1308,6 +1433,7 @@ class ModifierEngine:
                 mod.properties[prop_name] = value
             else:
                 mod.properties[prop_name] = mod.properties.get(prop_name, 0.0) + value
+        self._invalidate_stat_cache(mod.owner_id)
         if not is_deferred:
             self._apply_modifier_side_effects(mod, old_max_hp=old_max_hp_sp)
         if mod.owner_id != "__LEVEL__":
@@ -1614,10 +1740,29 @@ class ModifierEngine:
 
     def check_property_changes(self, entity_id: str) -> None:
         """检查该实体上订阅了 OnAbilityPropertyChange 的 Modifier 是否发生区间进入/变化/离开。"""
-        if entity_id == "__LEVEL__" or self.rt.sim.get_entity(entity_id) is None:
+        if entity_id == "__LEVEL__":
+            return
+        apc_mods = self._apc_mods_by_owner.get(entity_id)
+        if not apc_mods:
+            self._pending_prop_deltas.pop(entity_id, None)
+            return
+        if self.rt.sim.get_entity(entity_id) is None:
             return
         pending_for_entity = self._pending_prop_deltas.pop(entity_id, {})
-        for mod in list(self.get_modifiers(entity_id)):
+
+        def _eval_bound(spec: Any, mod_inst: VMModifierInstance, default: float) -> float:
+            if spec is None:
+                return default
+            if isinstance(spec, (int, float)):
+                return float(spec)
+            if isinstance(spec, dict) and not spec.get("IsDynamic") and "FixedValue" in spec:
+                fv = spec["FixedValue"]
+                if isinstance(fv, Mapping):
+                    return float(fv.get("Value", default))
+                return float(fv)
+            return eval_dynamic_float(spec, lambda h: self._resolve_mod_hash(mod_inst, h), default)
+
+        for mod in list(apc_mods):
             if mod._destroyed:
                 continue
             apcs = mod.config.get("OnAbilityPropertyChange")
@@ -1643,35 +1788,54 @@ class ModifierEngine:
                     raw_delta = actual_delta
                     clamped_add = 0.0
                     was_clamped = False
-                mod_ctx = ExecutionContext(
-                    runtime=self.rt,
-                    caster_id=mod.caster_id,
-                    ability_name=mod.ability_name,
-                    modifier_owner_id=mod.owner_id,
-                    modifier_instance=mod,
-                    change_value=actual_delta,
-                    change_raw_delta=raw_delta,
-                    change_clamped_add=float(clamped_add),
-                    custom_strings=dict(mod.custom_strings),
-                )
+                mod_ctx: Optional[ExecutionContext] = None
+
+                def _get_mod_ctx(
+                    _mod: VMModifierInstance = mod,
+                    _actual_delta: float = actual_delta,
+                    _raw_delta: float = raw_delta,
+                    _clamped_add: float = clamped_add,
+                ) -> ExecutionContext:
+                    nonlocal mod_ctx
+                    if mod_ctx is None:
+                        mod_ctx = ExecutionContext(
+                            runtime=self.rt,
+                            caster_id=_mod.caster_id,
+                            ability_name=_mod.ability_name,
+                            modifier_owner_id=_mod.owner_id,
+                            modifier_instance=_mod,
+                            change_value=_actual_delta,
+                            change_raw_delta=_raw_delta,
+                            change_clamped_add=float(_clamped_add),
+                            custom_strings=dict(_mod.custom_strings),
+                        )
+                    return mod_ctx
 
                 self._checking_apc.add(apc_key)
                 try:
                     for idx_rng, rng in enumerate(apc.get("Ranges", [])):
-                        lo = eval_dynamic_float(rng.get("Min"), lambda h: self._resolve_mod_hash(mod, h), -1e18)
-                        hi = eval_dynamic_float(rng.get("Max"), lambda h: self._resolve_mod_hash(mod, h), 1e18)
+                        lo = _eval_bound(rng.get("Min"), mod, -1e18)
+                        hi = _eval_bound(rng.get("Max"), mod, 1e18)
                         in_range = (lo <= cur_val <= hi)
                         key = (prop_name, idx_apc, idx_rng)
                         was_in = mod.range_states.get(key, False)
                         mod.range_states[key] = in_range
                         clamped_fire = bool(rng.get("TriggerClampedChange", False)) and was_clamped
                         if in_range and not was_in:
-                            self.rt.execute_tasks(rng.get("OnEnterRange", []), mod_ctx)
-                            self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
+                            enter_tasks = rng.get("OnEnterRange")
+                            change_tasks = rng.get("OnChange")
+                            if enter_tasks:
+                                self.rt.execute_tasks(enter_tasks, _get_mod_ctx())
+                            if change_tasks:
+                                self.rt.execute_tasks(change_tasks, _get_mod_ctx())
                         elif in_range and was_in and (changed or clamped_fire):
-                            self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
+                            change_tasks = rng.get("OnChange")
+                            if change_tasks:
+                                self.rt.execute_tasks(change_tasks, _get_mod_ctx())
                         elif not in_range and was_in:
-                            self.rt.execute_tasks(rng.get("OnExitRange", []), mod_ctx)
+                            exit_tasks = rng.get("OnExitRange")
+                            if exit_tasks:
+                                self.rt.execute_tasks(exit_tasks, _get_mod_ctx())
                 finally:
                     self._checking_apc.discard(apc_key)
 
@@ -1877,12 +2041,20 @@ class ModifierEngine:
         custom_event_type: Tuple[int, int] = (0, 0),
     ) -> None:
         """收集所有订阅该事件的 Modifier 回调，严格按 Priority 升序 (-92 -> -80 -> 0 -> +N) 执行。"""
-        entries: List[Tuple[int, int, int, VMModifierInstance, List[Dict[str, Any]]]] = []
         is_owner_scoped = owner_id is not None and not event_name.startswith("OnListen")
+        if event_name != "OnEndBreak":
+            if not self._by_event.get(event_name):
+                return
+            if is_owner_scoped and not self._by_event_owner.get((event_name, owner_id)):  # type: ignore[arg-type]
+                return
         owner_set = set(owner_ids) if (owner_ids is not None and not event_name.startswith("OnListen")) else None
 
         def _collect_entries(already_done: Optional[Set[Tuple[int, int]]] = None) -> List[Tuple[int, int, int, VMModifierInstance, List[Dict[str, Any]]]]:
-            bucket = self._by_event.get(event_name)
+            bucket = (
+                self._by_event_owner.get((event_name, owner_id))  # type: ignore[arg-type]
+                if is_owner_scoped
+                else self._by_event.get(event_name)
+            )
             if not bucket:
                 return []
             collected: List[Tuple[int, int, int, VMModifierInstance, List[Dict[str, Any]]]] = []
@@ -1902,20 +2074,35 @@ class ModifierEngine:
                     if already_done is not None and (mod.uid, cb_idx) in already_done:
                         continue
                     collected.append((prio, mod._spawn_order, cb_idx, mod, cb_cfg))
-            if event_name == "OnAfterAttack":
-                collected.sort(
-                    key=lambda item: (
-                        1 if str(item[3].ability_name or "").startswith("Ability2") else 0,
-                        item[0],
-                        item[1],
-                        item[2],
+            if len(collected) > 1:
+                if event_name == "OnAfterAttack":
+                    # 官方 OnAfterAttack 按 Priority 升序 (-100 -> 0 -> +100)，非直伤型光锥 debuff (Ability2*) 在超击破 (Priority=100) 之后结算
+                    collected.sort(
+                        key=lambda item: (
+                            1
+                            if (
+                                str(item[3].ability_name or "").startswith("Ability2")
+                                and not self._cb_has_attack_damage(item[3].config, item[2], item[4])
+                            )
+                            else 0,
+                            item[0],
+                            item[1],
+                            item[2],
+                        )
                     )
-                )
-            else:
-                collected.sort(key=lambda item: (item[0], item[1], item[2]))
+                else:
+                    collected.sort(key=lambda item: (item[0], item[1], item[2]))
             return collected
 
         entries = _collect_entries()
+        propagate_newly_added = event_name in (
+            "OnBeforeHitAll",
+            "OnBeforeBeingHitAll",
+            "OnBeforeHit",
+            "OnBeforeBeingHit",
+        )
+        if not entries and not propagate_newly_added and event_name != "OnEndBreak":
+            return
         is_mod_lifecycle_listen = event_name in (
             "OnListenModifierAdd",
             "OnListenModifierOnStack",
@@ -1924,12 +2111,6 @@ class ModifierEngine:
             "OnModifierOnStack",
             "OnModifierRemove",
             "OnAddModifierSuc",
-        )
-        propagate_newly_added = event_name in (
-            "OnBeforeHitAll",
-            "OnBeforeBeingHitAll",
-            "OnBeforeHit",
-            "OnBeforeBeingHit",
         )
         initial_next_uid = self._next_uid
         dispatched_cbs: Set[Tuple[int, int]] = set()
@@ -1991,7 +2172,8 @@ class ModifierEngine:
         if event_name == "OnLimboWaitHeal":
             self.rt._include_phase_limbo = True
         try:
-            _run_entry_list(entries)
+            if entries:
+                _run_entry_list(entries)
             if propagate_newly_added:
                 for _ in range(4):
                     if self._next_uid == initial_next_uid:

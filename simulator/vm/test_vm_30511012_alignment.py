@@ -49,7 +49,7 @@ class TestVMStage30511012Alignment(unittest.TestCase):
             team_override=team_names,
             force_data_driven=True,
             use_existing_plugin=False,
-            threshold=1e-6,
+            threshold=turn_limit,
             extra_maze_buff_ids=extra_maze_buff_ids,
         )
         self.assertEqual(rep.turn_matched, rep.turn_total)

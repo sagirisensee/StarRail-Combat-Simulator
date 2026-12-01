@@ -458,6 +458,10 @@ def run_trajectory_replay(
         if actor_ent is not None and getattr(actor_ent, "_avatar_change_target_id", None) is not None:
             return True
         u_turn_seq = getattr(u_item, "turn_seq", 0)
+        if u_owner in _sim_player_actors(sim) and abs(now_av - u_item.av) <= 0.5:
+            _vm_rt_dis = getattr(sim, "vm_runtime", None)
+            if _vm_rt_dis is not None and _vm_rt_dis.modifier_engine.has_behavior_flag(u_owner, "DisableAction"):
+                return True
         if (
             u_owner in _sim_player_actors(sim)
             and abs(now_av - u_item.av) <= 0.5
@@ -490,6 +494,24 @@ def run_trajectory_replay(
                 and _spirit_due(sp_head)
             ):
                 return True
+        if (
+            u_owner == "环境/插队"
+            and u_item.av > 1e-4
+            and abs(now_av - u_item.av) <= 0.5
+            and (cur_turn is None or not getattr(cur_turn, "is_countdown", False))
+            and any(
+                getattr(e, "is_countdown", False)
+                and not getattr(e, "is_enemy", False)
+                and getattr(e, "master_name", None) in _sim_player_actors(sim)
+                and float(getattr(e, "current_hp", 0.0)) > 0.0
+                and (
+                    e.name in getattr(sim, "_ready_queue", ())
+                    or float(getattr(e, "remaining_av", 1e9)) <= 1e-3
+                )
+                for e in getattr(sim, "entities", ())
+            )
+        ):
+            return True
         return False
 
     def _dispatch_ult_item(item: Any, now_av: float, *, post: bool = False) -> None:
@@ -667,6 +689,8 @@ def run_trajectory_replay(
                 break
             if getattr(item, "kind", "") == "common_ult":
                 break
+            if getattr(item, "turn_owner", "") == "环境/插队" and sim.scheduler.has_pending_ahead_of_staging_ult():
+                break
             if _ult_blocked(u_idx, item, now_av):
                 break
             ent = sim.get_entity(item.actor)
@@ -697,9 +721,18 @@ def run_trajectory_replay(
         if head.kind == "skill":
             sp = getattr(sim, "sp", None)
             vm_rt = getattr(sim, "vm_runtime", None)
+            ent_sp = sim.get_entity(head.actor)
+            sp_cost = 1
+            if ent_sp is not None and getattr(ent_sp, "kit", None) is not None:
+                try:
+                    sk_defn = ent_sp.kit.definition(ActionKind.SKILL)
+                    if sk_defn is not None:
+                        sp_cost = max(0, int(getattr(getattr(sk_defn, "cost", None), "sp", 1)))
+                except Exception:
+                    pass
             extra_bp = int(vm_rt.entity_boost_points.get(head.actor, 0.0)) if vm_rt is not None else 0
-            if sp is not None and (int(sp.current_sp) + extra_bp) < 1:
-                deficit = 1 - (int(sp.current_sp) + extra_bp)
+            if sp is not None and sp_cost > 0 and (int(sp.current_sp) + extra_bp) < sp_cost:
+                deficit = sp_cost - (int(sp.current_sp) + extra_bp)
                 if deficit > 0:
                     sp.generate(deficit, head.actor, "轨迹回放强制补足", float(getattr(sim, "current_av", 0.0)))
                     result.sp_granted += deficit
@@ -787,7 +820,13 @@ def run_trajectory_replay(
         steps += 1
         if getattr(sim, "_current_turn_entity", None) is None and delays < 800:
             nxt = _peek_next()
-            if nxt is not None and nxt.name in _sim_player_actors(sim) and not getattr(nxt, "_is_avatar_change_target", False):
+            _vm_rt_d = getattr(sim, "vm_runtime", None)
+            _nxt_disabled = bool(
+                nxt is not None
+                and _vm_rt_d is not None
+                and _vm_rt_d.modifier_engine.has_behavior_flag(nxt.name, "DisableAction")
+            )
+            if nxt is not None and nxt.name in _sim_player_actors(sim) and not getattr(nxt, "_is_avatar_change_target", False) and not _nxt_disabled:
                 land_av = float(getattr(sim, "current_av", 0.0)) + float(nxt.remaining_av)
                 q = actor_queues.get(nxt.name)
                 if q:
@@ -913,7 +952,12 @@ def run_trajectory_replay(
         idle_steps = 0
         override = None
         target_ids = None
-        if actor_ent.name in _sim_player_actors(sim):
+        _vm_rt_act = getattr(sim, "vm_runtime", None)
+        _act_disabled = bool(
+            _vm_rt_act is not None
+            and _vm_rt_act.modifier_engine.has_behavior_flag(actor_ent.name, "DisableAction")
+        )
+        if actor_ent.name in _sim_player_actors(sim) and not _act_disabled:
             override, target_ids = _pop_actor_decision(actor_ent.name, require_due=False)
         sim.step(action_override=override, target_ids=target_ids)
         if director is not None:

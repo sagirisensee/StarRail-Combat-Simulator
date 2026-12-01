@@ -520,9 +520,13 @@ class StageRunner:
             mrs.entity.current_hp = new_hp
             phase_toughnesses = getattr(mrs.blueprint, "phase_max_toughnesses", ())
             if phase_toughnesses and (new_phase - 1) < len(phase_toughnesses):
+                old_toughness = float(getattr(mrs.entity, "max_toughness", 0.0) or 0.0)
                 new_toughness = float(phase_toughnesses[new_phase - 1])
                 if new_toughness > 0.0:
                     mrs.entity.max_toughness = new_toughness
+                    cur_max_rs = float(getattr(mrs.entity, "max_red_stance", 0.0) or 0.0)
+                    if old_toughness > 0.0 and cur_max_rs > 0.0 and abs(new_toughness - old_toughness) > 1e-6:
+                        mrs.entity.max_red_stance = cur_max_rs * (new_toughness / old_toughness)
             was_broken = bool(mrs.entity.is_broken or mrs.entity.current_toughness <= 0.0)
             self.execute_reset_stance(monster_name, forbid_when_empty=False)
             if new_phase >= 2 and was_broken:
@@ -545,11 +549,17 @@ class StageRunner:
         forbid_when_empty: bool = False,
     ) -> None:
         mrs = self.get_enemy_state(target_name)
+        was_broken = bool(mrs.entity.is_broken or mrs.entity.current_toughness <= 0.0)
         if forbid_when_empty and mrs.entity.current_toughness <= 0.0:
             return
         mrs.entity.current_toughness = mrs.entity.max_toughness
         mrs.entity.current_stance_count = getattr(mrs.entity, "max_stance_count", 1)
         mrs.entity.is_broken = False
+        if was_broken and hasattr(mrs.entity, "_phase_saved_toughness_dmg_reduction"):
+            mrs.entity.toughness_dmg_reduction = float(
+                getattr(mrs.entity, "_phase_saved_toughness_dmg_reduction", 0.10)
+            )
+            delattr(mrs.entity, "_phase_saved_toughness_dmg_reduction")
 
     # ------------------------------------------------------------------
     # 战斗中召唤 (SummonMonster)

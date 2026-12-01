@@ -520,6 +520,7 @@ class TurnOpsMixin:
                 ins_skill_id = int(getattr(defn, "skill_id", 0) or 0)
                 preset_targets = tuple(self._resolve_targets(ability_tgt_spec, ctx)) if ability_tgt_spec is not None else ()
                 active_pred = task.get("ActivePredicate")
+                on_insert_abort = task.get("OnInsertAbort")
                 pred_ctx = ctx.clone()
 
                 def _run_avatar_tag_insert_action(
@@ -528,13 +529,20 @@ class TurnOpsMixin:
                     _tgts: Tuple[str, ...] = preset_targets,
                     _tags: Tuple[str, ...] = custom_tags,
                     _active_pred: Any = active_pred,
+                    _on_abort: Any = on_insert_abort,
                     _pred_ctx: ExecutionContext = pred_ctx,
                 ) -> None:
                     if isinstance(_active_pred, Mapping) and not self.eval_predicate(_active_pred, _pred_ctx):
+                        if _on_abort:
+                            self.execute_tasks(_on_abort, _pred_ctx.clone(caster_id=a_id))
                         return
                     if a_ent.current_hp <= 0.0 and not getattr(a_ent, "is_infinite_hp", False):
                         return
                     me = rt.modifier_engine
+                    if me.has_behavior_flag(a_id, "DisableAction") or me.has_behavior_flag(a_id, "STAT_CTRL"):
+                        if _on_abort:
+                            self.execute_tasks(_on_abort, _pred_ctx.clone(caster_id=a_id))
+                        return
                     me.dispatch_event("OnBeforeInsertActionPrepare", owner_id=a_id, param_entity_id=a_id, param_strings=_tags)
                     me.dispatch_event("OnInsertActionStart", owner_id=a_id, param_entity_id=a_id, param_strings=_tags)
                     me.dispatch_event("OnListenInsertActionStart", param_entity_id=a_id, param_strings=_tags)
@@ -690,42 +698,43 @@ class TurnOpsMixin:
             )
         else:
             eff_tgts = (tid,)
-        sim._action_seq += 1
-        sim._av_batch_seq += 1
-        desc_prefix = "自动施放绑定超必杀" if require_auto_bound else "施放绑定超必杀"
-        emit_sim_event(
-            sim,
-            ActionExecuteEvent(
-                av=round(sim.current_av, 2),
-                cycle=sim.current_cycle,
-                actor_id=tid,
-                actor_name=tid,
-                action_type=sk_name,
-                description=f"{desc_prefix}【{sk_name}】",
-                action_kind=ActionKind.TALENT,
-                skill_config_id=sk_id,
-                action_id=sim._action_seq,
-            ),
-        )
-        rt.lifecycle.run_ability_frame(
-            AbilityFrameSpec(
-                caster_id=tid,
-                ability_name=entry_ab,
-                target_ids=eff_tgts,
-                skill_target_ids=eff_tgts,
-                skill_type="Unknown",
-                attack_type="Unknown",
-                skill_name=sk_name,
-                sp_base=0.0,
-                energy_cause="",
-                emit_before_skill=True,
-                emit_listen_before_skill=True,
-                pass_skill_targets_to_before_hooks=True,
-                emit_after_skill=True,
-                emit_action_end_hooks=True,
-                emit_settle_callback=True,
+        with sim.scheduler.action_frame():
+            sim._action_seq += 1
+            sim._av_batch_seq += 1
+            desc_prefix = "自动施放绑定超必杀" if require_auto_bound else "施放绑定超必杀"
+            emit_sim_event(
+                sim,
+                ActionExecuteEvent(
+                    av=round(sim.current_av, 2),
+                    cycle=sim.current_cycle,
+                    actor_id=tid,
+                    actor_name=tid,
+                    action_type=sk_name,
+                    description=f"{desc_prefix}【{sk_name}】",
+                    action_kind=ActionKind.TALENT,
+                    skill_config_id=sk_id,
+                    action_id=sim._action_seq,
+                ),
             )
-        )
+            rt.lifecycle.run_ability_frame(
+                AbilityFrameSpec(
+                    caster_id=tid,
+                    ability_name=entry_ab,
+                    target_ids=eff_tgts,
+                    skill_target_ids=eff_tgts,
+                    skill_type="Unknown",
+                    attack_type="Unknown",
+                    skill_name=sk_name,
+                    sp_base=0.0,
+                    energy_cause="",
+                    emit_before_skill=True,
+                    emit_listen_before_skill=True,
+                    pass_skill_targets_to_before_hooks=True,
+                    emit_after_skill=True,
+                    emit_action_end_hooks=True,
+                    emit_settle_callback=True,
+                )
+            )
         return True
 
     def _execute_auto_use_ultra_skill(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:

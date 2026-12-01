@@ -146,6 +146,23 @@ class ActionScheduler:
             or self._voyage_queue
         )
 
+    def has_pending_ahead_of_staging_ult(self) -> bool:
+        """判断是否存在已提交队列动作或同波次中顺位不低于终结技的暂存意图。"""
+        if (
+            self._immediate_queue
+            or self._followup_queue
+            or self._reserved_queue
+            or self._voyage_queue
+        ):
+            return True
+        return any(
+            it.category not in (
+                ActionScheduleCategory.RESERVED_EXTRA_TURN,
+                ActionScheduleCategory.VOYAGE_EXTRA_TURN,
+            )
+            for it in self._staging_intents
+        )
+
     def has_executable_pending(self) -> bool:
         """判断当前是否存在未被 continuous_action_hold 锁死的可执行派生动作。"""
         if self._staging_intents or self._immediate_queue or self._followup_queue:

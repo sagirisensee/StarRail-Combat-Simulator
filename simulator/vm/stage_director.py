@@ -1291,7 +1291,8 @@ def build_data_driven_stage(
             elem_key = "Thunder" if entry_elem == "Lightning" else entry_elem
             cand_ab = f"StageAbility_MazeCommon_EnterBattle_{elem_key}"
             has_vm_team = any(hasattr(getattr(e, "kit", None), "_ensure_registered") for e in team)
-            if has_vm_team and runner.factory.game_loader is not None:
+            has_elem_caster = any(str(getattr(e, "element", "") or "").capitalize() == entry_elem for e in team)
+            if has_vm_team and has_elem_caster and runner.factory.game_loader is not None:
                 runner.factory.game_loader.ensure_ability_index()
                 if runner.factory.game_loader.get_ability(cand_ab) is not None:
                     enter_battle_ab_name = cand_ab
@@ -1314,6 +1315,7 @@ def build_data_driven_stage(
 
         sim_inst._entry_element = entry_elem
         setattr(sim_inst, "current_wave", 1)
+        setattr(sim_inst, "_stage_runner", runner)
         allies_pre = [
             e for e in sim_inst.entities
             if not getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
@@ -1356,13 +1358,19 @@ def build_data_driven_stage(
                 ability_name="StageAbility_MazeCommon_EnterBattle_CheckTeamLeader",
             )
             if use_vm_enter_battle_stance and enter_battle_ab_name and entry_toughness > 0.0:
+                eb_caster = leader_ent
+                if entry_elem and str(getattr(eb_caster, "element", "") or "").capitalize() != entry_elem:
+                    for ent_cand in allies_pre:
+                        if str(getattr(ent_cand, "element", "") or "").capitalize() == entry_elem:
+                            eb_caster = ent_cand
+                            break
                 rt.trigger_ability(
-                    caster_id=leader_ent.name,
+                    caster_id=eb_caster.name,
                     ability_name=enter_battle_ab_name,
-                    target_ids=(leader_ent.name,),
+                    target_ids=(eb_caster.name,),
                 )
                 eb_mod_name = f"{enter_battle_ab_name}_Modifier"
-                for m_eb in rt.modifier_engine.get_modifiers(leader_ent.name):
+                for m_eb in rt.modifier_engine.get_modifiers(eb_caster.name):
                     if m_eb.name == eb_mod_name:
                         m_eb.dynamic_values[-1699110901] = 0.0
                         m_eb.dynamic_values[1486738352] = float(entry_toughness)

@@ -103,7 +103,7 @@ class ModifierOpsMixin:
         targets = self._resolve_targets(task.get("TargetType"), ctx)
         mname_spec = task.get("ModifierName")
         ref_mname = _str_val(task.get("ReferenceModifierName"))
-        if isinstance(mname_spec, Mapping) and mname_spec.get("Custom"):
+        if (isinstance(mname_spec, dict) or isinstance(mname_spec, Mapping)) and mname_spec.get("Custom"):
             custom_key = str(mname_spec.get("Key") or "")
             mname = ctx.custom_strings.get(custom_key) or ref_mname
         else:
@@ -201,7 +201,7 @@ class ModifierOpsMixin:
                             rec = getattr(sim, "rng_trace_recorder", None)
                             if callable(rec):
                                 rec(
-                                    "CHANCE",
+                                    "CHANCE" if (success_tasks or fail_tasks) else "MOD_CHANCE",
                                     float(getattr(sim, "current_av", 0.0) or 0.0),
                                     eff_caster,
                                     tid,
@@ -309,6 +309,7 @@ class ModifierOpsMixin:
                     m.behavior_flags.update(flags)
                 else:
                     m.behavior_flags.difference_update(flags)
+                me._invalidate_stat_cache(m.owner_id)
 
     def _op_add_behavior_flag_for_modifier(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         self._update_modifier_behavior_flags(task, ctx, add=True)
@@ -365,9 +366,20 @@ class ModifierOpsMixin:
                     )
                 ]
             if order == "LastAdded":
-                cands.sort(key=lambda m: getattr(m, "_spawn_order", 0), reverse=True)
+                cands.sort(
+                    key=lambda m: (
+                        1 if "DispelPriorityHigh" in m.behavior_flags else 0,
+                        getattr(m, "_spawn_order", 0),
+                    ),
+                    reverse=True,
+                )
             else:
-                cands.sort(key=lambda m: getattr(m, "_spawn_order", 0))
+                cands.sort(
+                    key=lambda m: (
+                        0 if "DispelPriorityHigh" in m.behavior_flags else 1,
+                        getattr(m, "_spawn_order", 0),
+                    )
+                )
             for m in cands[:count]:
                 me.destroy_modifier(m)
 
@@ -693,10 +705,49 @@ class ModifierOpsMixin:
                 rq.remove(tid)
                 sim.notify_entity_ready(tid, allow_jump_natural=False)
 
+        rq_list = getattr(sim, "_ready_queue", None)
+        pre_rq: Set[str] = set(rq_list) if isinstance(rq_list, list) else set()
+        batch_prev_av: dict[str, float] = {}
+
+        def _sort_newly_ready_batch() -> None:
+            if len(targets) <= 1 or not isinstance(rq_list, list):
+                return
+            newly_ready = [name for name in rq_list if name in batch_prev_av and name not in pre_rq]
+            if len(newly_ready) < 2:
+                return
+            first_idx = min(rq_list.index(name) for name in newly_ready)
+            newly_set = set(newly_ready)
+            newly_ready.sort(
+                key=lambda name: (
+                    round(float(batch_prev_av.get(name, 0.0)), 4),
+                    -float(getattr(sim.get_entity(name), "speed", 0.0) or 0.0),
+                    int(getattr(sim.get_entity(name), "_spawn_seq", 0) or 0),
+                )
+            )
+            rest_before = [name for name in rq_list[:first_idx] if name not in newly_set]
+            rest_after = [name for name in rq_list[first_idx:] if name not in newly_set]
+            rq_list[:] = rest_before + newly_ready + rest_after
+
+        def _apply_post_action_turn_delta(tid: str, delta_dist: float) -> bool:
+            if (
+                cur_turn is not None
+                and cur_turn.name == tid
+                and not getattr(cur_turn, "is_enemy", False)
+                and getattr(sim, "_turn_primary_action_done", False)
+                and float(getattr(cur_turn, "distance_remaining", 0.0) or 0.0) <= 1e-6
+            ):
+                _cur_pend = getattr(sim, "_pending_turn_reset_distance", None)
+                _base_d = 10000.0 if _cur_pend is None else float(_cur_pend)
+                sim._pending_turn_reset_distance = max(0.0, _base_d + delta_dist)
+                return True
+            return False
+
         if task.get("AddNormalizedValue") is not None:
             val = self._eval_num(task.get("AddNormalizedValue"), ctx, 0.0)
             for tid in targets:
                 old_dist, old_av = self._snapshot_delay_state(tid)
+                if -1.0 + 1e-6 < val < 0.0:
+                    batch_prev_av[tid] = old_av
                 if val <= -1.0 + 1e-6 and not getattr(sim, "_in_retarget_ready_batch", False):
                     if cur_turn is not None and cur_turn.name == tid:
                         sim._pending_turn_reset_distance = 0.0
@@ -704,10 +755,13 @@ class ModifierOpsMixin:
                 elif abs(val) <= 1e-9:
                     _requeue_ready_if_zero(tid)
                 elif val < 0:
-                    sim.port.advance(ctx.caster_id, tid, abs(val))
+                    if not _apply_post_action_turn_delta(tid, val * 10000.0):
+                        sim.port.advance(ctx.caster_id, tid, abs(val))
                 elif val > 0:
-                    sim.port.delay(ctx.caster_id, tid, val)
+                    if not _apply_post_action_turn_delta(tid, val * 10000.0):
+                        sim.port.delay(ctx.caster_id, tid, val)
                 self._emit_delay_diag(tid, old_dist, old_av, f"mod_norm({val:+.4g})", ctx)
+            _sort_newly_ready_batch()
         elif task.get("AddValue") is not None:
             raw_val = self._eval_num(task.get("AddValue"), ctx, 0.0)
             for tid in targets:
@@ -718,16 +772,22 @@ class ModifierOpsMixin:
                 if spd <= 0.0:
                     continue
                 old_dist, old_av = self._snapshot_delay_state(tid)
-                new_dist = old_dist + raw_val * 10.0 * spd
-                if new_dist <= 1e-6:
-                    sim.port.set_distance(tid, 0.0)
-                else:
-                    sim.port.set_distance(tid, new_dist)
+                if raw_val < 0:
+                    batch_prev_av[tid] = old_av
+                if not _apply_post_action_turn_delta(tid, raw_val * 10.0 * spd):
+                    new_dist = old_dist + raw_val * 10.0 * spd
+                    if new_dist <= 1e-6:
+                        sim.port.set_distance(tid, 0.0)
+                    else:
+                        sim.port.set_distance(tid, new_dist)
                 self._emit_delay_diag(tid, old_dist, old_av, f"mod_val({raw_val:+.4g})", ctx)
+            _sort_newly_ready_batch()
         else:
             val = self._eval_num(task.get("DelayValue") or task.get("Value"), ctx, 0.0)
             for tid in targets:
                 old_dist, old_av = self._snapshot_delay_state(tid)
+                if -1.0 + 1e-6 < val < 0.0:
+                    batch_prev_av[tid] = old_av
                 if val <= -1.0 + 1e-6 and not getattr(sim, "_in_retarget_ready_batch", False):
                     if cur_turn is not None and cur_turn.name == tid:
                         sim._pending_turn_reset_distance = 0.0
@@ -735,10 +795,13 @@ class ModifierOpsMixin:
                 elif abs(val) <= 1e-9:
                     _requeue_ready_if_zero(tid)
                 elif val < 0:
-                    sim.port.advance(ctx.caster_id, tid, abs(val))
+                    if not _apply_post_action_turn_delta(tid, val * 10000.0):
+                        sim.port.advance(ctx.caster_id, tid, abs(val))
                 elif val > 0:
-                    sim.port.delay(ctx.caster_id, tid, val)
+                    if not _apply_post_action_turn_delta(tid, val * 10000.0):
+                        sim.port.delay(ctx.caster_id, tid, val)
                 self._emit_delay_diag(tid, old_dist, old_av, f"mod_delay({val:+.4g})", ctx)
+            _sort_newly_ready_batch()
 
     def _op_reset_action_delay(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
@@ -1238,6 +1301,7 @@ class ModifierOpsMixin:
                 self.rt.set_dynamic_value(tid, echo_hash, new_m, modifier=m)
                 if "ElationEchoPoint" in m.properties and abs(float(m.properties.get("ElationEchoPoint", 0.0)) - new_m) > 1e-9:
                     m.properties["ElationEchoPoint"] = new_m
+                    me._invalidate_stat_cache(m.owner_id)
                     me.check_property_changes(tid)
                 if new_m <= 1e-9 and not m._destroyed:
                     me.destroy_modifier(m)

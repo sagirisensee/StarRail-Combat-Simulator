@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import importlib
+import multiprocessing
+import os
 import re
+import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from simulator.db.character_db import CharacterDB
@@ -263,6 +266,105 @@ def _prune_stale_non_crits(
     return stale
 
 
+def _calc_crit_adjusted_focus_err(
+    g: Any,
+    t_td_cand: Optional[TurnDiffEntry],
+    t_crits: Sequence[Tuple[float, int, int, str, str, bool, float, float, float]],
+    non_crits: Set[Any],
+    threshold: float,
+) -> float:
+    """用单轮探针内的暴击/非暴击与 GT 单段比值提前修正焦点回合误差。"""
+    if t_td_cand is None:
+        return 1.0
+    raw_err = t_td_cand.err
+    if raw_err < threshold or t_td_cand.gt_total <= 0.0 or not t_crits:
+        return raw_err
+    focus_av_k = round(t_td_cand.av, 2)
+    delta = 0.0
+    for key, s_list, g_list, same_len in _group_gt_and_sim_hits(g, t_crits):
+        if abs(key[0] - focus_av_k) >= 0.05:
+            continue
+        for (act_i, hit_i, is_crit, eff_cr, crit_mult, s_dmg), g_dmg in zip(s_list, g_list):
+            if g_dmg <= 0.0:
+                if not same_len:
+                    break
+                continue
+            if abs(s_dmg - g_dmg) / g_dmg < 1e-4:
+                continue
+            if is_crit and crit_mult > 1.05 and eff_cr < 0.999:
+                ratio = s_dmg / g_dmg
+                if abs(ratio - crit_mult) / crit_mult < 0.06:
+                    delta -= s_dmg - (s_dmg / crit_mult)
+                    if not same_len:
+                        break
+                    continue
+            elif (act_i, hit_i) in non_crits and not is_crit and s_dmg > 0.0:
+                inv_ratio = g_dmg / s_dmg
+                if eff_cr >= 0.999 or (crit_mult > 1.05 and abs(inv_ratio - crit_mult) / crit_mult < 0.06):
+                    delta += (s_dmg * crit_mult) - s_dmg
+            if not same_len:
+                break
+    if abs(delta) <= 1e-6:
+        return raw_err
+    adj_err = abs((t_td_cand.sim_total + delta) - t_td_cand.gt_total) / t_td_cand.gt_total
+    return min(raw_err, adj_err)
+
+
+_FORK_PROBE_CTX: Optional[Dict[str, Any]] = None
+
+
+def _chance_probe_worker(
+    args: Tuple[
+        Dict[RngSlotKey, bool],
+        Set[Any],
+        float,
+        float,
+        Dict[float, float],
+    ],
+) -> Tuple[bool, float]:
+    """在 POSIX fork 子进程中执行单个 CHANCE 试探（零序列化共享只读 GameData/日志）。"""
+    ctx = _FORK_PROBE_CTX
+    assert ctx is not None
+    trial_ch, nc_set, probe_b, focus_av, orig_earlier_errs = args
+    threshold = float(ctx["threshold"])
+    g = ctx["g"]
+    t_rep, _, t_crits = _run_single_pass(
+        ctx["log_path"],
+        ctx["meta"],
+        g,
+        ctx["tl"],
+        char_db=ctx["char_db"],
+        vm_loader=ctx["vm_loader"],
+        force_data_driven=ctx["force_data_driven"],
+        plugin_fn=None,
+        non_crits=nc_set,
+        av_budget=probe_b,
+        loadouts=ctx["loadouts"],
+        memosprite_overrides=ctx["overrides"],
+        aha_dmg_overrides=ctx["aha_dmg_overrides"],
+        sim_enemy_hp_out=None,
+        record_crits=True,
+        extra_maze_buff_ids=ctx["extra_maze_buff_ids"],
+        on_sim_ready=None,
+        initial_energies=ctx["initial_energies"],
+        technique_users=ctx["technique_users"],
+        randcfg_overrides=ctx["randcfg_overrides"],
+        chance_overrides=trial_ch,
+        rng_trace_out=None,
+        sim_dot_hits_out=None,
+        hit_targets_out=None,
+        stage_factory=ctx["stage_factory"],
+    )
+    if any(
+        td.av < focus_av - 0.05
+        and td.err >= max(threshold, orig_earlier_errs.get(round(td.av, 2), 0.0) + 1e-6)
+        for td in t_rep.turn_diffs
+    ):
+        return True, 1.0
+    t_td = next((td for td in t_rep.turn_diffs if abs(td.av - focus_av) < 0.05), None)
+    return False, _calc_crit_adjusted_focus_err(g, t_td, t_crits, nc_set, threshold)
+
+
 def _run_single_pass(
     log_path: str,
     meta: LogMetadata,
@@ -288,6 +390,7 @@ def _run_single_pass(
     chance_overrides: Optional[Mapping[RngSlotKey, bool]] = None,
     rng_trace_out: Optional[List[RngTraceEntry]] = None,
     sim_dot_hits_out: Optional[List[SimDotHit]] = None,
+    hit_targets_out: Optional[Dict[float, Set[str]]] = None,
     stage_factory: Optional[StageFactory] = None,
 ) -> Tuple[ReconcileReport, List[AmbiguousMemospriteSlot], List[Tuple[float, int, int, str, float, float, float]]]:
     team = build_vm_team(
@@ -387,6 +490,19 @@ def _run_single_pass(
             )
 
     sim.on_enemy_skill_resolved = _on_enemy_skill_resolved
+    if hit_targets_out is not None:
+        from simulator.events import DamageAppliedEvent as _HitDAE
+
+        def _on_hit_tgt(ev: _HitDAE) -> None:
+            tname = getattr(ev, "target_name", "") or ""
+            if not tname or getattr(ev, "damage", 0.0) <= 0.0:
+                return
+            tent = sim.get_entity(tname)
+            if tent is not None and getattr(tent, "is_enemy", False):
+                av_k = round(float(getattr(sim, "current_av", 0.0)), 2)
+                hit_targets_out.setdefault(av_k, set()).add(tname)
+
+        sim.event_bus.subscribe(_HitDAE, _on_hit_tgt)
     if sim_enemy_hp_out is not None:
         from simulator.events import BattleEvent, DamageAppliedEvent, TurnEndEvent
 
@@ -654,6 +770,7 @@ def reconcile_log(
     sim_enemy_hp: Dict[Tuple[float, str], float] = {}
     rng_trace: List[RngTraceEntry] = []
     sim_dot_hits: List[SimDotHit] = []
+    hit_targets_by_av: Dict[float, Set[str]] = {}
 
     def _exec_pass(
         *,
@@ -669,6 +786,7 @@ def reconcile_log(
         if record_rng:
             rng_trace.clear()
             sim_dot_hits.clear()
+            hit_targets_by_av.clear()
         return _run_single_pass(
             log_path,
             meta,
@@ -693,6 +811,7 @@ def reconcile_log(
             chance_overrides=chance_overrides if ch_ov is None else ch_ov,
             rng_trace_out=rng_trace if (plugin_fn is None and record_rng) else None,
             sim_dot_hits_out=sim_dot_hits if (plugin_fn is None and record_rng) else None,
+            hit_targets_out=hit_targets_by_av if (plugin_fn is None and record_rng) else None,
             stage_factory=stage_factory,
         )
 
@@ -857,152 +976,7 @@ def reconcile_log(
                 non_crits = set(non_crits) | newly_detected
                 report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
 
-    # Layer-4 非 DoT 概率负面状态（CHANCE）抵抗自动求解：仅针对可抵抗的玩家->敌方 AddModifier
-    if resolve_chances and plugin_fn is None and rng_trace:
-        resolved_ch_keys: Set[RngSlotKey] = set()
-        tried_patches: Set[Tuple[RngSlotKey, ...]] = set()
-        tried_bad_avs: Set[float] = set()
-        ch_err_floor = max(threshold, 1e-4)
-        for _ch_round in range(24):
-            bad_turns = [
-                td
-                for td in report.turn_diffs
-                if td.err >= ch_err_floor
-                and (av_budget is None or td.av <= float(av_budget) + 1e-6)
-                and round(td.av, 2) not in tried_bad_avs
-            ]
-            if not bad_turns:
-                break
-            first_bad = bad_turns[0]
-            cand_entries = [
-                e
-                for e in rng_trace
-                if e.kind == "CHANCE"
-                and e.av <= first_bad.av + 0.05
-                and e.key not in resolved_ch_keys
-            ]
-            if not cand_entries:
-                tried_bad_avs.add(round(first_bad.av, 2))
-                continue
-            probe_b = min(float(av_budget), first_bad.av + 0.25) if av_budget is not None else (first_bad.av + 0.25)
-            orig_earlier_errs = {
-                round(td.av, 2): td.err for td in report.turn_diffs if td.av < first_bad.av - 0.05
-            }
-            # 按 (av, action_seq, caster, target, ability) 聚合单次行动的多段命中，
-            # 再按同目标同基础能力（如光锥同时挂 Sub + Sub2）、同行动多目标组与单槽翻转
-            trial_groups: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]] = []
-            seen_patches: Set[Tuple[RngSlotKey, ...]] = set()
-            seen_tg: Set[Tuple[float, int, str, str, str]] = set()
-            seen_btg: Set[Tuple[float, int, str, str, str]] = set()
-            seen_g: Set[Tuple[float, int, str, str]] = set()
-            ordered_tgs: List[Tuple[float, int, str, str, str]] = []
-            for e in reversed(cand_entries):
-                tgk = (e.av, e.action_seq, e.caster_id, e.target_id, e.ability_name)
-                if tgk not in seen_tg:
-                    seen_tg.add(tgk)
-                    ordered_tgs.append(tgk)
-                    if len(ordered_tgs) >= 16:
-                        break
-            for tgk in ordered_tgs:
-                t_grp = [
-                    x
-                    for x in cand_entries
-                    if (x.av, x.action_seq, x.caster_id, x.target_id, x.ability_name) == tgk
-                ]
-                if t_grp:
-                    t_keys = tuple(x.key for x in t_grp)
-                    if t_keys not in seen_patches:
-                        seen_patches.add(t_keys)
-                        trial_groups.append((t_keys, {x.key: not bool(x.chosen_idx) for x in t_grp}))
-                base_ab = tgk[4].split(":", 1)[0]
-                btgk = (tgk[0], tgk[1], tgk[2], tgk[3], base_ab)
-                if btgk not in seen_btg:
-                    seen_btg.add(btgk)
-                    b_grp = [
-                        x
-                        for x in cand_entries
-                        if (x.av, x.action_seq, x.caster_id, x.target_id, x.ability_name.split(":", 1)[0]) == btgk
-                    ]
-                    if len(t_grp) < len(b_grp) <= 12:
-                        b_keys = tuple(x.key for x in b_grp)
-                        if b_keys not in seen_patches:
-                            seen_patches.add(b_keys)
-                            trial_groups.append((b_keys, {x.key: not bool(x.chosen_idx) for x in b_grp}))
-                gk = (tgk[0], tgk[1], tgk[2], tgk[4])
-                if gk not in seen_g:
-                    seen_g.add(gk)
-                    a_grp = [
-                        x
-                        for x in cand_entries
-                        if (x.av, x.action_seq, x.caster_id, x.ability_name) == gk
-                    ]
-                    if len(t_grp) < len(a_grp) <= 12:
-                        a_keys = tuple(x.key for x in a_grp)
-                        if a_keys not in seen_patches:
-                            seen_patches.add(a_keys)
-                            trial_groups.append((a_keys, {x.key: not bool(x.chosen_idx) for x in a_grp}))
-            for e in reversed(cand_entries[-16:]):
-                s_keys = (e.key,)
-                if s_keys not in seen_patches:
-                    tg_cnt = sum(
-                        1
-                        for x in cand_entries
-                        if (x.av, x.action_seq, x.caster_id, x.target_id, x.ability_name)
-                        == (e.av, e.action_seq, e.caster_id, e.target_id, e.ability_name)
-                    )
-                    if tg_cnt <= 2:
-                        seen_patches.add(s_keys)
-                        trial_groups.append((s_keys, {e.key: not bool(e.chosen_idx)}))
-            best_keys: Optional[Tuple[RngSlotKey, ...]] = None
-            best_patch: Optional[Dict[RngSlotKey, bool]] = None
-            best_err = first_bad.err
-            for keys_t, patch in trial_groups:
-                if keys_t in tried_patches:
-                    continue
-                trial_ch = dict(chance_overrides)
-                trial_ch.update(patch)
-                t_rep, _, _ = _exec_pass(ch_ov=trial_ch, budget=probe_b, rec_crits=False, ready_cb=None, record_rng=False)
-                if any(
-                    td.av < first_bad.av - 0.05
-                    and td.err >= max(threshold, orig_earlier_errs.get(round(td.av, 2), 0.0) + 1e-6)
-                    for td in t_rep.turn_diffs
-                ):
-                    continue
-                t_td = next((td for td in t_rep.turn_diffs if abs(td.av - first_bad.av) < 0.05), None)
-                t_err = t_td.err if t_td is not None else 1.0
-                if t_err + 1e-5 < best_err:
-                    best_err = t_err
-                    best_keys = keys_t
-                    best_patch = patch
-                    if t_err < threshold:
-                        break
-            if best_patch is not None:
-                if best_keys is not None:
-                    tried_patches.add(best_keys)
-                chance_overrides.update(best_patch)
-                min_patch_av = min(float(k[0]) for k in best_patch.keys())
-                tried_bad_avs = {a for a in tried_bad_avs if a < min_patch_av - 0.05}
-                prev_nc_len = len(non_crits)
-                report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
-                _converge_non_crits(50 + _ch_round * 4, 4, track_hp=False)
-                nc_changed = len(non_crits) != prev_nc_len
-                post_td = next((td for td in report.turn_diffs if abs(td.av - first_bad.av) < 0.05), None)
-                post_err = post_td.err if post_td is not None else 1.0
-                if (
-                    post_err < ch_err_floor
-                    or (
-                        not nc_changed
-                        and (
-                            len(best_patch) == 1
-                            or len({(k[0], k[1], k[2], k[3]) for k in best_patch}) == 1
-                        )
-                    )
-                ):
-                    resolved_ch_keys.update(best_patch.keys())
-            else:
-                tried_bad_avs.add(round(first_bad.av, 2))
-
-    # Layer-4 通用 DoT RNG 求解与 non_crits 联合收敛（最多 3 轮）
+    # Layer-4 通用 DoT RNG 求解与 non_crits 联合收敛（优先于通用 CHANCE 求解，避免 DoT 分支错配触发冗余 CHANCE 试探）
     def _has_budget_dot_err(rep: ReconcileReport) -> bool:
         return any(
             d.err >= threshold and (av_budget is None or d.av <= float(av_budget) + 1e-6)
@@ -1010,50 +984,309 @@ def reconcile_log(
         )
 
     dot_rng_details: List[str] = []
-    if resolve_dots and plugin_fn is None and _has_budget_dot_err(report):
-        gt_dot_hits = extract_gt_dot_hits(log_path, meta=meta, char_db=char_db)
-        if gt_dot_hits:
-            effective_final_av = float(av_budget) if av_budget is not None else 0.0
+    gt_dot_hits_cache: Optional[List[Any]] = None
 
-            def _dot_probe(
-                rc_ov: Dict[RngSlotKey, int],
-                ch_ov: Dict[RngSlotKey, bool],
-                probe_budget: Optional[float],
-                rec_crits: bool,
-            ) -> Tuple[ReconcileReport, List[RngTraceEntry], List[SimDotHit]]:
-                p_rep, _, p_crits = _exec_pass(
-                    rc_ov=rc_ov,
-                    ch_ov=ch_ov,
-                    budget=probe_budget,
-                    rec_crits=rec_crits,
-                    track_hp=False,
-                    ready_cb=on_sim_ready if rec_crits else None,
-                )
-                if rec_crits:
-                    crit_records.clear()
-                    crit_records.extend(p_crits)
-                return p_rep, list(rng_trace), list(sim_dot_hits)
+    def _run_resolve_dots(round_base: int = 100) -> bool:
+        nonlocal report, randcfg_overrides, chance_overrides, gt_dot_hits_cache
+        if not (resolve_dots and plugin_fn is None and _has_budget_dot_err(report)):
+            return False
+        if gt_dot_hits_cache is None:
+            gt_dot_hits_cache = extract_gt_dot_hits(log_path, meta=meta, char_db=char_db)
+        if not gt_dot_hits_cache:
+            return False
+        effective_final_av = float(av_budget) if av_budget is not None else 0.0
 
-            for _dot_outer in range(3):
-                if not _has_budget_dot_err(report):
+        def _dot_probe(
+            rc_ov: Dict[RngSlotKey, int],
+            ch_ov: Dict[RngSlotKey, bool],
+            probe_budget: Optional[float],
+            rec_crits: bool,
+        ) -> Tuple[ReconcileReport, List[RngTraceEntry], List[SimDotHit]]:
+            p_rep, _, p_crits = _exec_pass(
+                rc_ov=rc_ov,
+                ch_ov=ch_ov,
+                budget=probe_budget,
+                rec_crits=rec_crits,
+                track_hp=False,
+                ready_cb=on_sim_ready if rec_crits else None,
+            )
+            if rec_crits:
+                crit_records.clear()
+                crit_records.extend(p_crits)
+            return p_rep, list(rng_trace), list(sim_dot_hits)
+
+        any_dot_pass = False
+        for _dot_outer in range(3):
+            if not _has_budget_dot_err(report):
+                break
+            dot_changed, report, cur_trace, cur_dots, randcfg_overrides, chance_overrides = resolve_dot_rng(
+                gt_hits=gt_dot_hits_cache,
+                initial_report=report,
+                initial_trace=rng_trace,
+                initial_sim_dots=sim_dot_hits,
+                probe_runner=_dot_probe,
+                randcfg_overrides=randcfg_overrides,
+                chance_overrides=chance_overrides,
+                final_av=effective_final_av,
+                threshold=threshold,
+                details_out=dot_rng_details,
+            )
+            rng_trace[:] = cur_trace
+            sim_dot_hits[:] = cur_dots
+            nc_changed = _converge_non_crits(round_base + _dot_outer * 10, 4, track_hp=False)
+            if dot_changed or nc_changed:
+                any_dot_pass = True
+            if not dot_changed and not nc_changed:
+                break
+        return any_dot_pass
+
+    _run_resolve_dots(round_base=40)
+
+    # Layer-4 非 DoT 概率负面状态（CHANCE / MOD_CHANCE）抵抗自动求解：仅针对可抵抗的玩家->敌方 AddModifier
+    ch_any_changed = False
+    if resolve_chances and plugin_fn is None and rng_trace:
+        global _FORK_PROBE_CTX
+        resolved_ch_keys: Set[RngSlotKey] = set()
+        tried_patches: Set[Tuple[RngSlotKey, ...]] = set()
+        tried_bad_avs: Set[float] = set()
+        ch_err_floor = max(threshold, 1e-4)
+        ch_early_stop = max(threshold, 2e-5)
+        consecutive_misses = 0
+        probe_pool: Any = None
+        n_probe_workers = min(6, max(1, (os.cpu_count() or 1) - 1))
+        can_fork_probe = (
+            n_probe_workers >= 2
+            and os.name == "posix"
+            and "fork" in multiprocessing.get_all_start_methods()
+            and multiprocessing.current_process().name == "MainProcess"
+            and not os.environ.get("PYTEST_XDIST_WORKER")
+            and threading.active_count() == 1
+            and os.environ.get("STARRAIL_DISABLE_FORK_PROBE", "") not in ("1", "true", "TRUE")
+        )
+        try:
+            for _ch_round in range(24):
+                bad_turns = [
+                    td
+                    for td in report.turn_diffs
+                    if td.err >= ch_err_floor
+                    and (av_budget is None or td.av <= float(av_budget) + 1e-6)
+                    and round(td.av, 2) not in tried_bad_avs
+                ]
+                if not bad_turns:
                     break
-                dot_changed, report, cur_trace, cur_dots, randcfg_overrides, chance_overrides = resolve_dot_rng(
-                    gt_hits=gt_dot_hits,
-                    initial_report=report,
-                    initial_trace=rng_trace,
-                    initial_sim_dots=sim_dot_hits,
-                    probe_runner=_dot_probe,
-                    randcfg_overrides=randcfg_overrides,
-                    chance_overrides=chance_overrides,
-                    final_av=effective_final_av,
-                    threshold=threshold,
-                    details_out=dot_rng_details,
+                first_bad = bad_turns[0]
+                cand_entries = [
+                    e
+                    for e in rng_trace
+                    if e.kind in ("CHANCE", "MOD_CHANCE")
+                    and e.av <= first_bad.av + 0.05
+                    and e.key not in resolved_ch_keys
+                ]
+                if not cand_entries:
+                    tried_bad_avs.add(round(first_bad.av, 2))
+                    continue
+                probe_b = min(float(av_budget), first_bad.av + 0.25) if av_budget is not None else (first_bad.av + 0.25)
+                orig_earlier_errs = {
+                    round(td.av, 2): td.err for td in report.turn_diffs if td.av < first_bad.av - 0.05
+                }
+                # 按最小扰动优先排序：先尝试所有单目标 (t_grp / b_grp)，再尝试同行动多目标组 (a_grp)，最后单槽翻转
+                single_target_groups: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]] = []
+                multi_target_groups: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]] = []
+                single_slot_groups: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]] = []
+                seen_patches: Set[Tuple[RngSlotKey, ...]] = set()
+                seen_tg: Set[Tuple[float, int, str, str, str]] = set()
+                seen_btg: Set[Tuple[float, int, str, str, str]] = set()
+                seen_g: Set[Tuple[float, int, str, str]] = set()
+                ordered_tgs: List[Tuple[float, int, str, str, str]] = []
+                for e in reversed(cand_entries):
+                    tgk = (e.av, e.action_seq, e.caster_id, e.target_id, e.ability_name)
+                    if tgk not in seen_tg:
+                        seen_tg.add(tgk)
+                        ordered_tgs.append(tgk)
+                        if len(ordered_tgs) >= 16:
+                            break
+                for tgk in ordered_tgs:
+                    t_grp = [
+                        x
+                        for x in cand_entries
+                        if (x.av, x.action_seq, x.caster_id, x.target_id, x.ability_name) == tgk
+                    ]
+                    if t_grp:
+                        t_keys = tuple(x.key for x in t_grp)
+                        if t_keys not in seen_patches:
+                            seen_patches.add(t_keys)
+                            single_target_groups.append((t_keys, {x.key: not bool(x.chosen_idx) for x in t_grp}))
+                    base_ab = tgk[4].split(":", 1)[0]
+                    btgk = (tgk[0], tgk[1], tgk[2], tgk[3], base_ab)
+                    if btgk not in seen_btg:
+                        seen_btg.add(btgk)
+                        b_grp = [
+                            x
+                            for x in cand_entries
+                            if (x.av, x.action_seq, x.caster_id, x.target_id, x.ability_name.split(":", 1)[0]) == btgk
+                        ]
+                        if len(t_grp) < len(b_grp) <= 12:
+                            b_keys = tuple(x.key for x in b_grp)
+                            if b_keys not in seen_patches:
+                                seen_patches.add(b_keys)
+                                single_target_groups.append((b_keys, {x.key: not bool(x.chosen_idx) for x in b_grp}))
+                    gk = (tgk[0], tgk[1], tgk[2], tgk[4])
+                    if gk not in seen_g:
+                        seen_g.add(gk)
+                        a_grp = [
+                            x
+                            for x in cand_entries
+                            if (x.av, x.action_seq, x.caster_id, x.ability_name) == gk
+                        ]
+                        if len(t_grp) < len(a_grp) <= 12:
+                            a_keys = tuple(x.key for x in a_grp)
+                            if a_keys not in seen_patches:
+                                seen_patches.add(a_keys)
+                                multi_target_groups.append((a_keys, {x.key: not bool(x.chosen_idx) for x in a_grp}))
+                for e in reversed(cand_entries[-16:]):
+                    s_keys = (e.key,)
+                    if s_keys not in seen_patches:
+                        tg_cnt = sum(
+                            1
+                            for x in cand_entries
+                            if (x.av, x.action_seq, x.caster_id, x.target_id, x.ability_name)
+                            == (e.av, e.action_seq, e.caster_id, e.target_id, e.ability_name)
+                        )
+                        if tg_cnt <= 2:
+                            seen_patches.add(s_keys)
+                            single_slot_groups.append((s_keys, {e.key: not bool(e.chosen_idx)}))
+
+                focus_av_k = round(first_bad.av, 2)
+                focus_targets = hit_targets_by_av.get(focus_av_k, set())
+
+                def _order_tier(
+                    grp_list: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]]
+                ) -> List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]]:
+                    if not focus_targets:
+                        return grp_list
+                    hi = [item for item in grp_list if any(k[2] in focus_targets for k in item[0])]
+                    lo = [item for item in grp_list if not any(k[2] in focus_targets for k in item[0])]
+                    return hi + lo
+
+                trial_groups = (
+                    _order_tier(single_target_groups)
+                    + _order_tier(multi_target_groups)
+                    + _order_tier(single_slot_groups)
                 )
-                rng_trace = list(cur_trace)
-                sim_dot_hits = list(cur_dots)
-                nc_changed = _converge_non_crits(100 + _dot_outer * 10, 4, track_hp=False)
-                if not dot_changed and not nc_changed:
-                    break
+                pending_groups = [(kt, p) for kt, p in trial_groups if kt not in tried_patches]
+
+                def _probe_group(patch_map: Dict[RngSlotKey, bool]) -> Tuple[bool, float]:
+                    trial_ch = dict(chance_overrides)
+                    trial_ch.update(patch_map)
+                    t_rep, _, t_crits = _exec_pass(ch_ov=trial_ch, budget=probe_b, rec_crits=True, ready_cb=None, record_rng=False)
+                    if any(
+                        td.av < first_bad.av - 0.05
+                        and td.err >= max(threshold, orig_earlier_errs.get(round(td.av, 2), 0.0) + 1e-6)
+                        for td in t_rep.turn_diffs
+                    ):
+                        return True, 1.0
+                    t_td = next((td for td in t_rep.turn_diffs if abs(td.av - first_bad.av) < 0.05), None)
+                    return False, _calc_crit_adjusted_focus_err(g, t_td, t_crits, non_crits, threshold)
+
+                best_keys: Optional[Tuple[RngSlotKey, ...]] = None
+                best_patch: Optional[Dict[RngSlotKey, bool]] = None
+                best_err = first_bad.err
+                if can_fork_probe and len(pending_groups) >= 3 and probe_b >= 40.0:
+                    if probe_pool is None:
+                        _FORK_PROBE_CTX = {
+                            "log_path": log_path,
+                            "meta": meta,
+                            "g": g,
+                            "tl": tl,
+                            "char_db": char_db,
+                            "vm_loader": vm_loader,
+                            "force_data_driven": force_data_driven,
+                            "loadouts": loadouts,
+                            "overrides": overrides,
+                            "aha_dmg_overrides": aha_dmg_overrides,
+                            "extra_maze_buff_ids": extra_maze_buff_ids,
+                            "initial_energies": initial_energies,
+                            "technique_users": technique_users,
+                            "randcfg_overrides": randcfg_overrides,
+                            "stage_factory": stage_factory,
+                            "threshold": threshold,
+                        }
+                        probe_pool = multiprocessing.get_context("fork").Pool(n_probe_workers)
+                    nc_snap = set(non_crits)
+                    found_early = False
+                    for b_start in range(0, len(pending_groups), n_probe_workers):
+                        batch = pending_groups[b_start : b_start + n_probe_workers]
+                        worker_args = []
+                        for _kt, patch in batch:
+                            trial_ch = dict(chance_overrides)
+                            trial_ch.update(patch)
+                            worker_args.append((trial_ch, nc_snap, probe_b, first_bad.av, orig_earlier_errs))
+                        batch_res = probe_pool.map(_chance_probe_worker, worker_args)
+                        for (keys_t, patch), (regressed, t_err) in zip(batch, batch_res):
+                            if regressed:
+                                continue
+                            if t_err + 1e-5 < best_err:
+                                best_err = t_err
+                                best_keys = keys_t
+                                best_patch = patch
+                                if t_err < ch_early_stop:
+                                    found_early = True
+                                    break
+                        if found_early:
+                            break
+                else:
+                    for keys_t, patch in pending_groups:
+                        regressed, t_err = _probe_group(patch)
+                        if regressed:
+                            continue
+                        if t_err + 1e-5 < best_err:
+                            best_err = t_err
+                            best_keys = keys_t
+                            best_patch = patch
+                            if t_err < ch_early_stop:
+                                break
+                if best_patch is not None:
+                    ch_any_changed = True
+                    consecutive_misses = 0
+                    if best_keys is not None:
+                        tried_patches.add(best_keys)
+                    chance_overrides.update(best_patch)
+                    min_patch_av = min(float(k[0]) for k in best_patch.keys())
+                    tried_bad_avs = {a for a in tried_bad_avs if a < min_patch_av - 0.05}
+                    prev_nc_len = len(non_crits)
+                    report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
+                    _converge_non_crits(50 + _ch_round * 4, 4, track_hp=False)
+                    nc_changed = len(non_crits) != prev_nc_len
+                    post_td = next((td for td in report.turn_diffs if abs(td.av - first_bad.av) < 0.05), None)
+                    post_err = post_td.err if post_td is not None else 1.0
+                    if (
+                        post_err < ch_err_floor
+                        or (
+                            not nc_changed
+                            and (
+                                len(best_patch) == 1
+                                or len({(k[0], k[1], k[2], k[3]) for k in best_patch}) == 1
+                            )
+                        )
+                    ):
+                        resolved_ch_keys.update(best_patch.keys())
+                else:
+                    tried_bad_avs.add(round(first_bad.av, 2))
+                    consecutive_misses += 1
+                    if (
+                        (first_bad.err >= 0.99 and consecutive_misses >= 2)
+                        or (report.turn_matched < report.turn_total and consecutive_misses >= 3)
+                        or consecutive_misses >= 6
+                    ):
+                        break
+        finally:
+            if probe_pool is not None:
+                probe_pool.close()
+                probe_pool.join()
+            _FORK_PROBE_CTX = None
+
+    if ch_any_changed:
+        _run_resolve_dots(round_base=100)
 
     report.non_crits = set(non_crits)
     report.non_crit_details = list(non_crit_details)

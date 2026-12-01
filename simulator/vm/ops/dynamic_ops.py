@@ -77,7 +77,7 @@ class DynamicOpsMixin:
             else:
                 target_id = self._dyn_scope_entity(task, ctx)
                 t_ent = sim.get_entity(target_id)
-                if target_id == "__LEVEL__" or (t_ent is not None and getattr(t_ent, "is_enemy", False)):
+                if scope == "TargetEntity" or target_id == "__LEVEL__" or (t_ent is not None and getattr(t_ent, "is_enemy", False)):
                     if scope == "TargetEntity" or key_h not in rt.entity_dynamics.get(target_id, {}):
                         self._write_dyn(task, ctx, key_h, 0.0)
 
@@ -274,7 +274,7 @@ class DynamicOpsMixin:
         elif vtype == "MaxMonsterPhase":
             owner_tid = ctx.modifier_owner_id or ctx.caster_id
             director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = getattr(director, "runner", None) if director is not None else getattr(sim, "_stage_runner", None)
             val = 1.0
             if runner is not None:
                 try:

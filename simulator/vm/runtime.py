@@ -616,6 +616,7 @@ class VMRuntime:
                 base_elation=getattr(master, "base_elation", 0.0),
                 element=master.element,
                 path=master.path,
+                max_energy=0.0,
                 is_memosprite=True,
                 master_name=master_id,
                 avatar_id=servant_id,
@@ -630,6 +631,8 @@ class VMRuntime:
             sv_entity.base_dmg_boost = getattr(master, "base_dmg_boost", 0.0)
             sv_entity.base_elem_dmg_boost = getattr(master, "base_elem_dmg_boost", 0.0)
             sv_entity.base_elation = getattr(master, "base_elation", 0.0)
+            sv_entity.max_energy = 0.0
+            sv_entity.energy = 0.0
             sv_entity.current_hp = sv_max_hp
             sv_entity.master_name = master_id
 
@@ -1204,7 +1207,7 @@ class ConfigAbilityKitAdapter(KitHandler):
                     if snap and snap in self._skill_abilities:
                         return snap
             mapped = rt.control_skill_mapping.get((self.owner_id, ctrl_type))
-            if mapped and mapped in self._skill_abilities:
+            if mapped and mapped in self._skill_abilities and (self.owner_id, mapped) not in rt.common_skills:
                 return mapped
         return default_key
 
@@ -1390,7 +1393,7 @@ class ConfigAbilityKitAdapter(KitHandler):
             ]
             chosen_ent = None
             tp = getattr(rt.sim, "target_provider", None)
-            if tp is not None and picked_ents:
+            if tp is not None and picked_ents and sk_key not in self._hold_turn_skills:
                 actor_ent = rt.sim.get_entity(self.owner_id)
                 if actor_ent is not None:
                     chosen_ent = tp(actor_ent, picked_ents, 0)
