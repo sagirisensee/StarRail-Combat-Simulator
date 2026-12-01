@@ -101,7 +101,7 @@ class StageOpsMixin:
                     owner_id=master_id,
                     param_entity_id=tid,
                 )
-                if not mute_death:
+                if not mute_death and me.has_modifier(tid, "MMonster_W4_Griffin_00_Debuff_Avatar_Status"):
                     me.dispatch_event("OnTriggerDeath", owner_id=tid, param_entity_id=tid)
                     done_set = getattr(rt, "_pre_despawn_trigger_death_done", None)
                     if done_set is None:

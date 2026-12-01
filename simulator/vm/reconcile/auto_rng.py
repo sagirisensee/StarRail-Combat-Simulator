@@ -615,6 +615,7 @@ def attach_auto_rng_plugin(
     }
 
     used_retarget_indices: Set[int] = set()
+    used_neutral_hp_indices: Set[int] = set()
 
     def _enemy_retarget_provider(caster: Any, candidates: List[Any]) -> Optional[Any]:
         av = float(getattr(sim, "current_av", 0.0))
@@ -645,6 +646,15 @@ def attach_auto_rng_plugin(
                         return cand_by_name[vname]
                     elif not pass_used and callable(diag_cb := getattr(sim, "timeline_diag_cb", None)):
                         diag_cb("RTSKIP", f"idx={idx}/{len(meta.enemy_retarget_picks)} caster={cname} missing={vname} cands={sorted(cand_by_name)}")
+        if getattr(caster, "is_battle_event", False) and meta.neutral_enemy_hp_hits:
+            for idx, (h_av, v_uid) in enumerate(meta.neutral_enemy_hp_hits):
+                if idx in used_neutral_hp_indices:
+                    continue
+                if abs(av - h_av) < 0.05:
+                    vname = meta.enemy_uid_map.get(v_uid, "")
+                    if vname in cand_by_name:
+                        used_neutral_hp_indices.add(idx)
+                        return cand_by_name[vname]
         if len(candidates) > 1:
             av_key = round(av, 2)
             c_uid = enemy_name_to_uid.get(cname, 0)
@@ -814,3 +824,24 @@ def attach_auto_rng_plugin(
 
     if meta.gluttony_enemy_names:
         sim.gluttony_target_provider = lambda name: name in meta.gluttony_enemy_names
+
+    fs_seq: Dict[Tuple[float, int, str], int] = {}
+
+    def _friend_select_provider(caster_id: str, skill_id: int, candidates: List[str]) -> Optional[str]:
+        if not candidates:
+            return None
+        av_k = round(float(getattr(sim, "current_av", 0.0) or 0.0), 2)
+        seq_key = (av_k, int(skill_id), caster_id)
+        seq = fs_seq.get(seq_key, 0)
+        fs_seq[seq_key] = seq + 1
+        kind = f"friend_select:{caster_id}:{seq}"
+        k = (av_k, int(skill_id), kind)
+        if k in overrides:
+            ov = overrides[k]
+            if ov and ov[0] in candidates:
+                return ov[0]
+        if len(candidates) > 1:
+            _record_ambig(av_k, int(skill_id), kind, [(c,) for c in candidates], (candidates[0],))
+        return candidates[0]
+
+    sim.friend_select_provider = _friend_select_provider

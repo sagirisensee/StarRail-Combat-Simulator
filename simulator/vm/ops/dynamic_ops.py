@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from ..expr import dotnet_hash
 from ..target_alias import ExecutionContext
-from .predicates import _str_val
+from .predicates import _format_dynamic_raw_string, _str_val
 
 
 class DynamicOpsMixin:
@@ -18,6 +18,11 @@ class DynamicOpsMixin:
         if scope == "SummonerEntity":
             t = self._resolve_targets(task.get("TargetType") or {"Alias": "CasterSummoner"}, ctx)
             return t[0] if t else ctx.caster_id
+        if scope == "TargetEntity":
+            if "TargetType" in task:
+                t = self._resolve_targets(task["TargetType"], ctx)
+                return t[0] if t else ""
+            return ctx.modifier_owner_id or ctx.caster_id
         if "TargetType" in task:
             t = self._resolve_targets(task["TargetType"], ctx)
             if t:
@@ -26,24 +31,28 @@ class DynamicOpsMixin:
             return ctx.modifier_owner_id or ctx.caster_id
         return ctx.caster_id
 
-    def _write_dyn(
+    def _dyn_scope_entities(self, task: Mapping[str, Any], ctx: ExecutionContext) -> List[str]:
+        scope = task.get("ContextScope", "")
+        if scope == "TargetEntity":
+            if "TargetType" in task:
+                return self._resolve_targets(task["TargetType"], ctx)
+            tid = ctx.modifier_owner_id or ctx.caster_id
+            return [tid] if tid else []
+        tid = self._dyn_scope_entity(task, ctx)
+        return [tid] if tid else []
+
+    def _write_dyn_to_target(
         self,
         task: Mapping[str, Any],
         ctx: ExecutionContext,
+        target_id: str,
         key_h: int,
         value: float,
     ) -> None:
+        if not target_id:
+            return
         mod_target = None
         scope = task.get("ContextScope", "")
-        if scope == "ContextTaskTemplate" or (
-            not scope
-            and ctx.template_dynamics is not None
-            and key_h in ctx.template_dynamics
-        ):
-            store = ctx.template_dynamics if ctx.template_dynamics is not None else ctx.local_dynamics
-            store[key_h] = float(value)
-            return
-        target_id = self._dyn_scope_entity(task, ctx)
         if ctx.modifier_instance is not None:
             if scope in ("Modifier", "ContextModifier"):
                 mod_target = ctx.modifier_instance
@@ -61,6 +70,25 @@ class DynamicOpsMixin:
             ability_name=eff_ab,
         )
 
+    def _write_dyn(
+        self,
+        task: Mapping[str, Any],
+        ctx: ExecutionContext,
+        key_h: int,
+        value: float,
+    ) -> None:
+        scope = task.get("ContextScope", "")
+        if scope == "ContextTaskTemplate" or (
+            not scope
+            and ctx.template_dynamics is not None
+            and key_h in ctx.template_dynamics
+        ):
+            store = ctx.template_dynamics if ctx.template_dynamics is not None else ctx.local_dynamics
+            store[key_h] = float(value)
+            return
+        for target_id in self._dyn_scope_entities(task, ctx):
+            self._write_dyn_to_target(task, ctx, target_id, key_h, value)
+
     def _op_define_dynamic_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt
         sim = rt.sim
@@ -75,18 +103,18 @@ class DynamicOpsMixin:
             if scope == "ContextTaskTemplate":
                 self._write_dyn(task, ctx, key_h, 0.0)
             else:
-                target_id = self._dyn_scope_entity(task, ctx)
-                t_ent = sim.get_entity(target_id)
-                if scope == "TargetEntity" or target_id == "__LEVEL__" or (t_ent is not None and getattr(t_ent, "is_enemy", False)):
-                    if scope == "TargetEntity" or key_h not in rt.entity_dynamics.get(target_id, {}):
-                        self._write_dyn(task, ctx, key_h, 0.0)
+                for target_id in self._dyn_scope_entities(task, ctx):
+                    t_ent = sim.get_entity(target_id)
+                    if scope == "TargetEntity" or target_id == "__LEVEL__" or (t_ent is not None and getattr(t_ent, "is_enemy", False)):
+                        if scope == "TargetEntity" or key_h not in rt.entity_dynamics.get(target_id, {}):
+                            self._write_dyn_to_target(task, ctx, target_id, key_h, 0.0)
 
     def _op_set_dynamic_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         key_h = dotnet_hash(_str_val(task.get("DynamicKey") or task.get("Key")))
         val = self._eval_num(task.get("Value"), ctx, 0.0)
         if val < 0.0:
             target_id = self._dyn_scope_entity(task, ctx)
-            spec = self.rt.entity_specs.get(target_id)
+            spec = self.rt.entity_specs.get(target_id) if target_id else None
             if spec is not None:
                 c_floats = (spec.config.get("DynamicValues") or {}).get("Floats") or {}
                 f_def = c_floats.get(str(key_h))
@@ -121,14 +149,30 @@ class DynamicOpsMixin:
         key_str = _str_val(task.get("DynamicKey") or task.get("Key"))
         key_h = dotnet_hash(key_str)
         delta = self._eval_num(task.get("AddValue") or task.get("Value"), ctx, 0.0)
-        target_id = self._dyn_scope_entity(task, ctx)
-        cur = self.rt.get_dynamic_value(target_id, key_h, ability_name=ctx.ability_name, local_ctx=ctx)
-        nxt = cur + delta
-        if "Min" in task:
-            nxt = max(self._eval_num(task["Min"], ctx, nxt), nxt)
-        if "Max" in task:
-            nxt = min(self._eval_num(task["Max"], ctx, nxt), nxt)
-        self._write_dyn(task, ctx, key_h, nxt)
+        scope = task.get("ContextScope", "")
+        if scope == "ContextTaskTemplate" or (
+            not scope
+            and ctx.template_dynamics is not None
+            and key_h in ctx.template_dynamics
+        ):
+            target_id = self._dyn_scope_entity(task, ctx)
+            cur = self.rt.get_dynamic_value(target_id, key_h, ability_name=ctx.ability_name, local_ctx=ctx)
+            nxt = cur + delta
+            if "Min" in task:
+                nxt = max(self._eval_num(task["Min"], ctx, nxt), nxt)
+            if "Max" in task:
+                nxt = min(self._eval_num(task["Max"], ctx, nxt), nxt)
+            store = ctx.template_dynamics if ctx.template_dynamics is not None else ctx.local_dynamics
+            store[key_h] = float(nxt)
+            return
+        for target_id in self._dyn_scope_entities(task, ctx):
+            cur = self.rt.get_dynamic_value(target_id, key_h, ability_name=ctx.ability_name, local_ctx=ctx)
+            nxt = cur + delta
+            if "Min" in task:
+                nxt = max(self._eval_num(task["Min"], ctx, nxt), nxt)
+            if "Max" in task:
+                nxt = min(self._eval_num(task["Max"], ctx, nxt), nxt)
+            self._write_dyn_to_target(task, ctx, target_id, key_h, nxt)
 
     def _op_set_dynamic_value_by_property(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         me = self.rt.modifier_engine
@@ -209,14 +253,7 @@ class DynamicOpsMixin:
         val = 0.0
         if mod is not None:
             vtype = str(task.get("ValueType", "Layer"))
-            if vtype == "Layer":
-                val = float(mod.layer)
-            elif vtype == "LifeTime":
-                val = float(mod.life_time or 0.0)
-            elif vtype == "CurrentShield":
-                val = float(getattr(mod, "shield_value", 0.0) or 0.0)
-            elif vtype == "MaxShield":
-                val = float(getattr(mod, "shield_max", 0.0) or 0.0)
+            val = mod.read_value(vtype)
         mult = self._eval_num(task.get("Multiplier"), ctx, 1.0)
         key_h = dotnet_hash(_str_val(task.get("DynamicKey")))
         self._write_dyn(task, ctx, key_h, val * mult)
@@ -281,6 +318,24 @@ class DynamicOpsMixin:
                     val = float(runner.get_enemy_state(owner_tid).max_phase)
                 except KeyError:
                     val = 1.0
+        elif vtype == "TargetCharacterID":
+            read_targets = self._resolve_targets(
+                task.get("ReadTargetType") or task.get("TargetType") or {"Alias": "ModifierOwnerEntity"},
+                ctx,
+            )
+            val = 0.0
+            if read_targets:
+                tid = read_targets[0]
+                ent = sim.get_entity(tid)
+                if ent is not None:
+                    aid = int(getattr(ent, "avatar_id", 0) or 0)
+                    if aid <= 0:
+                        spec = self.rt.entity_specs.get(tid)
+                        if spec is not None:
+                            aid = int(spec.unit_id)
+                        else:
+                            aid = int(getattr(ent, "monster_id", 0) or 0)
+                    val = float(aid)
         else:
             val = 0.0
         self._write_dyn(task, ctx, key_h, val)
@@ -658,6 +713,7 @@ class DynamicOpsMixin:
         prop = str(task.get("FODBMMCKAEN") or "")
         key_h = dotnet_hash(_str_val(task.get("FHLJGDGMMHK")))
         val = 0.0
+        found = False
         for ent in self.rt.sim.entities:
             if (
                 not getattr(ent, "is_enemy", False)
@@ -665,11 +721,40 @@ class DynamicOpsMixin:
                 and not getattr(ent, "is_countdown", False)
                 and int(getattr(ent, "avatar_id", 0) or 0) == aid
             ):
+                found = True
                 if prop == "BaseSpeed":
                     val = float(getattr(ent, "base_white_speed", 0.0) or getattr(ent, "base_speed", 0.0))
                 else:
                     val = float(self.rt.modifier_engine.get_entity_property(ent.name, prop))
                 break
+        if not found and aid in (getattr(self.rt, "appended_global_avatar_ids", None) or ()):
+            loader = getattr(self.rt, "loader", None)
+            if loader is not None:
+                promo_rows = loader._read_excel("AvatarPromotionConfig.json") or ()
+                best_row = None
+                best_promo = -1
+                for row in promo_rows:
+                    if not isinstance(row, Mapping) or int(row.get("AvatarID") or 0) != aid:
+                        continue
+                    promo = int(row.get("Promotion") or 0)
+                    if best_row is None or promo > best_promo:
+                        best_row = row
+                        best_promo = promo
+                if best_row is not None:
+                    def _num(v: Any) -> float:
+                        if isinstance(v, Mapping):
+                            return float(v.get("Value", 0.0) or 0.0)
+                        return float(v or 0.0)
+
+                    lv_steps = max(0, int(best_row.get("MaxLevel") or 80) - 1)
+                    if prop == "BaseSpeed":
+                        val = _num(best_row.get("SpeedBase"))
+                    elif prop == "BaseHP":
+                        val = _num(best_row.get("HPBase")) + _num(best_row.get("HPAdd")) * lv_steps
+                    elif prop == "BaseAttack":
+                        val = _num(best_row.get("AttackBase")) + _num(best_row.get("AttackAdd")) * lv_steps
+                    elif prop == "BaseDefence":
+                        val = _num(best_row.get("DefenceBase")) + _num(best_row.get("DefenceAdd")) * lv_steps
         self._write_dyn(task, ctx, key_h, val)
 
     def _op_set_dynamic_value_by_weakness_count(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
@@ -763,3 +848,14 @@ class DynamicOpsMixin:
         key_h = dotnet_hash(_str_val(task.get("FHLJGDGMMHK")))
         val = float(getattr(self.rt, "elation_points", 0.0) or 0.0)
         self._write_dyn(task, ctx, key_h, val)
+
+    def _op_set_dynamic_bool_flag(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        targets = self._resolve_targets(task.get("HILNFHCPEAD") or task.get("TargetType"), ctx)
+        key_str = _format_dynamic_raw_string(self.rt, task.get("FHLJGDGMMHK") or task.get("Key"), ctx)
+        if not targets or not key_str:
+            return
+        key_h = dotnet_hash(key_str)
+        val = 1.0 if bool(task.get("EKFIEAALOFF", True)) else 0.0
+        for tid in targets:
+            if tid:
+                self.rt.set_dynamic_value(tid, key_h, val, ability_name=ctx.ability_name)

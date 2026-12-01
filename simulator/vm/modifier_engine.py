@@ -92,6 +92,40 @@ ELEMENT_RESISTANCE_DELTA_PROPS: Dict[str, str] = {
     "ImaginaryResistanceDelta": "Imaginary",
 }
 
+ELEMENT_PENETRATE_PROPS: Dict[str, str] = {
+    "physical": "PhysicalPenetrate",
+    "fire": "FirePenetrate",
+    "ice": "IcePenetrate",
+    "lightning": "ThunderPenetrate",
+    "thunder": "ThunderPenetrate",
+    "wind": "WindPenetrate",
+    "quantum": "QuantumPenetrate",
+    "imaginary": "ImaginaryPenetrate",
+    "物理": "PhysicalPenetrate",
+    "火": "FirePenetrate",
+    "冰": "IcePenetrate",
+    "雷": "ThunderPenetrate",
+    "风": "WindPenetrate",
+    "量子": "QuantumPenetrate",
+    "虚数": "ImaginaryPenetrate",
+}
+
+
+def get_element_penetrate_prop(element: Optional[str]) -> Optional[str]:
+    """返回元素名对应的官方单属性穿透字段（如 IcePenetrate / ThunderPenetrate）。"""
+    if not element:
+        return None
+    return ELEMENT_PENETRATE_PROPS.get(str(element).strip().lower())
+
+
+def extract_dmg_data_res_pen(dmg_data, element: Optional[str]) -> float:
+    """提取 dmg_data 中的全属性与指定元素抗性穿透之和。"""
+    pen = float(dmg_data.get("Attacker_AllDamageTypePenetrate", 0.0) or 0.0)
+    prop = get_element_penetrate_prop(element)
+    if prop:
+        pen += float(dmg_data.get(f"Attacker_{prop}", 0.0) or 0.0)
+    return pen
+
 MAX_HP_AFFECTING_PROPS = frozenset({"MaxHP", "HPDelta", "HPAddedRatio", "HPConvert"})
 
 
@@ -156,6 +190,20 @@ class VMModifierInstance:
                     return float(self.life_time or 0.0)
         return None
 
+    def read_value(self, value_type: str) -> float:
+        """读取 Modifier 的标准标量字段值（Layer/Count、MaxLayer、LifeTime、CurrentShield、MaxShield）。"""
+        if value_type in ("Layer", "Count"):
+            return float(self.layer)
+        if value_type == "MaxLayer":
+            return float(self.max_layer)
+        if value_type == "LifeTime":
+            return float(self.life_time or 0.0)
+        if value_type == "CurrentShield":
+            return float(self.shield_value or 0.0)
+        if value_type == "MaxShield":
+            return float(self.shield_max or 0.0)
+        return 0.0
+
 
 class ModifierEngine:
     """官方 Modifier 宿主、属性与优先级事件调度引擎。"""
@@ -179,6 +227,7 @@ class ModifierEngine:
         self._last_props: Dict[Tuple[str, str], float] = {}
         self._last_apc_val: Dict[Tuple[int, int], float] = {}
         self._checking_apc: Set[Tuple[int, int]] = set()
+        self._checking_dvc: Set[Tuple[int, int]] = set()
         self._apc_defer_depth: int = 0
         self._dirty_apc_entities: Set[str] = set()
         self._deferred_prev_props_by_uid: Dict[int, Dict[str, float]] = {}
@@ -266,6 +315,22 @@ class ModifierEngine:
             if v > 0.0:
                 mult *= v
         return mult
+
+    def get_element_res_pen(self, entity_id: str, element: Optional[str]) -> float:
+        """聚合实体身上所有活跃 Modifier 的指定属性抗性穿透（如 IcePenetrate / ThunderPenetrate）。"""
+        if not entity_id or entity_id in ("__LEVEL__", "__LIGHT_TEAM__"):
+            return 0.0
+        prop = get_element_penetrate_prop(element)
+        if not prop:
+            return 0.0
+        total = 0.0
+        for m in self.get_modifiers(entity_id):
+            if m._destroyed:
+                continue
+            v = float(m.properties.get(prop, 0.0) or 0.0)
+            if v != 0.0:
+                total += v
+        return total
 
     def notify_entangle_being_attacked(
         self,
@@ -715,7 +780,12 @@ class ModifierEngine:
                 1.0,
             )))
         if eff_max_layer is None:
-            if stacking == "Stack" or (init_count_val is not None and init_count_val > 1) or cfg.get("LayerAddWhenStack") is not None:
+            if (
+                stacking == "Stack"
+                or (init_count_val is not None and init_count_val > 1)
+                or cfg.get("LayerAddWhenStack") is not None
+                or is_layer_add
+            ):
                 eff_max_layer = max(99, init_count_val or 1)
             else:
                 eff_max_layer = 1
@@ -830,6 +900,8 @@ class ModifierEngine:
             )
             if eff_count < 0:
                 mod.layer = max(0, mod.layer + eff_count)
+            elif eff_count == 0 and (is_layer_add or cfg.get("LayerAddWhenStack") is not None):
+                mod.layer = min(eff_max_layer, mod.layer)
             elif (
                 (cfg_count is not None and count is None and stacking in ("Replace", "ReplaceByCaster", "Refresh"))
                 or (count is not None and is_replace_count)
@@ -859,7 +931,10 @@ class ModifierEngine:
             self._next_uid += 1
             order = self._next_order
             self._next_order += 1
-            init_layer = min(eff_max_layer, max(1, init_count_val if init_count_val is not None else 1))
+            if is_layer_add and count is not None:
+                init_layer = min(eff_max_layer, max(0, count))
+            else:
+                init_layer = min(eff_max_layer, max(1, init_count_val if init_count_val is not None else 1))
             mod = VMModifierInstance(
                 uid=uid,
                 name=mod_name,
@@ -1911,6 +1986,7 @@ class ModifierEngine:
             mods_to_scan = list(self._dvc_mods.values())
         else:
             mods_to_scan = [modifier]
+        changed = abs(float(new_val) - float(old_val)) > 1e-9
         for mod in mods_to_scan:
             if mod is None or mod._destroyed:
                 continue
@@ -1937,19 +2013,27 @@ class ModifierEngine:
                         continue
                     if scope != "ContextCaster" and mod.owner_id != owner_id:
                         continue
-                for idx_rng, rng in enumerate(dvc.get("Ranges", [])):
-                    lo = eval_dynamic_float(rng.get("Min"), lambda h: self._resolve_mod_hash(mod, h), -1e18)
-                    hi = eval_dynamic_float(rng.get("Max"), lambda h: self._resolve_mod_hash(mod, h), 1e18)
-                    state_key = ("dvc", idx_dvc, idx_rng)
-                    was_in = mod.range_states.get(state_key, (lo <= old_val <= hi))
-                    now_in = (lo <= new_val <= hi)
-                    mod.range_states[state_key] = now_in
-                    if now_in and not was_in:
-                        self.rt.execute_tasks(rng.get("OnEnterRange", []), mod_ctx)
-                    if now_in:
-                        self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
-                    if not now_in and was_in:
-                        self.rt.execute_tasks(rng.get("OnExitRange", []), mod_ctx)
+                dvc_key = (mod.uid, idx_dvc)
+                if dvc_key in self._checking_dvc:
+                    continue
+                self._checking_dvc.add(dvc_key)
+                try:
+                    for idx_rng, rng in enumerate(dvc.get("Ranges", [])):
+                        lo = eval_dynamic_float(rng.get("Min"), lambda h: self._resolve_mod_hash(mod, h), -1e18)
+                        hi = eval_dynamic_float(rng.get("Max"), lambda h: self._resolve_mod_hash(mod, h), 1e18)
+                        state_key = ("dvc", idx_dvc, idx_rng)
+                        was_in = mod.range_states.get(state_key, (lo <= old_val <= hi))
+                        now_in = (lo <= new_val <= hi)
+                        mod.range_states[state_key] = now_in
+                        if now_in and not was_in:
+                            self.rt.execute_tasks(rng.get("OnEnterRange", []), mod_ctx)
+                            self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
+                        elif now_in and was_in and changed:
+                            self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
+                        elif not now_in and was_in:
+                            self.rt.execute_tasks(rng.get("OnExitRange", []), mod_ctx)
+                finally:
+                    self._checking_dvc.discard(dvc_key)
 
     def check_elation_point_changes(self, old_val: float, new_val: float, delta: float) -> None:
         """触发订阅了 OnElationPointChange 的 Modifier 监听（如 BattleEvent 20049 蓄能同步）。"""

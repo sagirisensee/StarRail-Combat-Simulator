@@ -235,7 +235,10 @@ def extract_log_metadata(
                             sctx.enemy_hp_mirror_ghosts.discard(uid)
                         elif val >= 9e11 and sctx.enemy_speed.get(uid, -1.0) == 0.0:
                             sctx.enemy_inactive_benched_euids.add(uid)
-                    if ptype == "CurrentSP":
+                    if ptype == "MaxHP":
+                        player_tracker.on_enemy_max_hp_change(uid)
+                    elif ptype == "CurrentSP":
+                        player_tracker._last_enemy_max_hp_uid = 0
                         if val > 0.0:
                             in_enemy_action_ad_window = True
                             enemy_turn_ad_reset_seen = False
@@ -243,6 +246,13 @@ def extract_log_metadata(
                         enemy_tracker.on_enemy_sp_change(uid, val, sctx.cur_av)
                     elif ptype == "CurrentHP":
                         prev = sctx.last_enemy_hp.get(uid)
+                        player_tracker.on_enemy_hp_change_for_neutral(
+                            sctx.cur_av,
+                            uid,
+                            val,
+                            prev,
+                            in_enemy_turn=(enemy_tracker.cur_enemy_uid is not None),
+                        )
                         if val <= 0.0:
                             sctx.enemy_direct_hit_euids.discard(uid)
                         player_tracker.update_tie_highest_hp(uid, val, prev, sctx.last_enemy_hp)
@@ -261,6 +271,8 @@ def extract_log_metadata(
                         ):
                             player_tracker.record_enemy_retarget_pick(sctx.cur_av, enemy_tracker.cur_enemy_uid, uid)
                         sctx.last_enemy_hp[uid] = val
+                    else:
+                        player_tracker._last_enemy_max_hp_uid = 0
                 elif team_tag == "Player" and uid:
                     roster_tracker.on_player_stat_change(uid, ptype, val, char_db)
                     player_tracker.on_player_stat_change_ult(uid, ptype, val, char_db)
@@ -317,6 +329,7 @@ def extract_log_metadata(
     player_tracker.flush_pending_player_atk()
     player_tracker.flush_bp_draw_carry()
     player_tracker.flush_active_elation_insert()
+    player_tracker.flush_pending_neutral_enemy_hp()
     _flush_turn()
     player_tracker.flush_pending_q_break()
 
@@ -419,4 +432,5 @@ def extract_log_metadata(
         player_shield_avs=tuple(player_shield_avs_list),
         neutral_turn_avs=tuple(neutral_turn_avs_list),
         shake_aoe_avs=tuple(shake_aoe_avs_list),
+        neutral_enemy_hp_hits=player_tracker.neutral_enemy_hp_hits,
     )

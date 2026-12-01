@@ -87,8 +87,9 @@ def _mount_level_affix_abilities(
 def _collect_avatar_global_buff_abilities(
     rt: Any,
     entities: Sequence[Any],
+    extra_maze_buff_ids: Sequence[int] = (),
 ) -> List[Tuple[str, Tuple[float, ...]]]:
-    """从官方 AvatarGlobalBuffConfig / AvatarMazeBuff 收集 AppendAvatarToBattle=True 的编队全局技能。"""
+    """从官方 AvatarGlobalBuffConfig / AvatarMazeBuff 收集并记录 AppendAvatarToBattle=True 的编队全局技能。"""
     loader = getattr(rt, "loader", None)
     if loader is None:
         return []
@@ -101,22 +102,29 @@ def _collect_avatar_global_buff_abilities(
         and float(getattr(e, "current_hp", 0.0)) > 0.0
         and int(getattr(e, "avatar_id", 0) or 0) > 0
     }
-    if not avatar_ids:
+    extra_mb_ids = {int(mid) for mid in (extra_maze_buff_ids or ()) if int(mid) > 0}
+    if not avatar_ids and not extra_mb_ids:
         return []
     try:
         global_rows = loader._read_excel("AvatarGlobalBuffConfig.json")
     except Exception:
         return []
+    appended_ids = set(getattr(rt, "appended_global_avatar_ids", None) or ())
     wanted_mb_ids: List[int] = []
     for row in global_rows or ():
         if not isinstance(row, Mapping):
             continue
         if not bool(row.get("AppendAvatarToBattle", False)):
             continue
-        if int(row.get("AvatarID") or 0) in avatar_ids:
-            mb_id = int(row.get("MazeBuffID") or 0)
+        aid = int(row.get("AvatarID") or 0)
+        mb_id = int(row.get("MazeBuffID") or 0)
+        if aid in avatar_ids or (mb_id > 0 and mb_id in extra_mb_ids):
+            if aid > 0:
+                appended_ids.add(aid)
+        if aid in avatar_ids:
             if mb_id > 0 and mb_id not in wanted_mb_ids:
                 wanted_mb_ids.append(mb_id)
+    setattr(rt, "appended_global_avatar_ids", appended_ids)
     if not wanted_mb_ids:
         return []
     try:
@@ -213,7 +221,11 @@ class DataDrivenStageDirector:
         rt = getattr(self.sim, "vm_runtime", None)
         if rt is None:
             return
-        affixes.extend(_collect_avatar_global_buff_abilities(rt, list(self.sim.entities)))
+        affixes.extend(
+            _collect_avatar_global_buff_abilities(
+                rt, list(self.sim.entities), extra_maze_buff_ids=extra_maze_buff_ids
+            )
+        )
         if not affixes:
             return
         before_all_uids = set(rt.modifier_engine.by_uid.keys())
@@ -1225,9 +1237,13 @@ class DataDrivenStageDirector:
                         sched.drain_at_boundary()
                         self.sync_spawned_entities()
                 self._flush_ready_battle_events()
-                if rt is not None:
-                    # 官方日志实证（220255 L1336、221208 L1461）：新波次入场会触发一次 turn_owner=null 的 OnTurnBegin，
-                    # 用于重置各角色每回合限制标记（如知更鸟 MAvatar_RobinS_00_Passive_HyperCharge_TurnFlag）。
+                if (
+                    rt is not None
+                    and self.runner.built_stage.source_spec.stage_infinite_group_id is None
+                ):
+                    # 非虚构无限波次（如忘却/异相多波次，见 220255 L1336、221208 L1461、131019 L1151）：
+                    # 新波次入场会触发一次 turn_owner=null 的 OnTurnBegin，用于重置每回合限制标记；
+                    # 虚构叙事（stage_infinite_group_id != None）在当前回合内无缝刷波（见 060208 L1743、232910 L1340），不触发 OnTurnBegin。
                     rt.modifier_engine.dispatch_event("OnListenTurnBegin", param_entity_id="__LEVEL__")
 
     def drain_opening_actions(self) -> None:
@@ -1376,13 +1392,8 @@ def build_data_driven_stage(
                         m_eb.dynamic_values[1486738352] = float(entry_toughness)
                         m_eb.dynamic_values[-1763421411] = float(entry_toughness)
                         break
-        has_elation_ally = any(
-            str(getattr(e, "path", "") or "").upper() in ("ELATION", "欢愉")
-            for e in allies_pre
-        )
         if (
             getattr(runner.built_stage, "stage_type", "") != "FateRin"
-            and has_elation_ally
             and rt.loader.get_ability("StageAbility_Elation") is not None
         ):
             rt.trigger_ability(caster_id="__LEVEL__", ability_name="StageAbility_Elation", target_ids=("__LEVEL__",))
@@ -1394,7 +1405,11 @@ def build_data_driven_stage(
             )
 
         affixes: List[Tuple[str, Tuple[float, ...]]] = list(stage_affixes)
-        affixes.extend(_collect_avatar_global_buff_abilities(rt, allies_pre))
+        affixes.extend(
+            _collect_avatar_global_buff_abilities(
+                rt, allies_pre, extra_maze_buff_ids=extra_maze_buff_ids
+            )
+        )
         if extra_maze_buff_ids and stage_loader is not None and hasattr(stage_loader, "resolve_maze_buff_abilities"):
             affixes.extend(stage_loader.resolve_maze_buff_abilities(extra_maze_buff_ids))
         _mount_level_affix_abilities(rt, affixes)

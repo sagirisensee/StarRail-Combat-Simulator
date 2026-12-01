@@ -171,14 +171,21 @@ class ModifierOpsMixin:
                     elif (
                         caster_ent is not None
                         and tgt_ent is not None
-                        and not getattr(caster_ent, "is_enemy", False)
                         and getattr(tgt_ent, "is_enemy", False)
                     ):
                         sm = getattr(sim, "status_mgr", None)
-                        atk_ehr = (
-                            sm.calculate_stat(eff_caster, getattr(caster_ent, "base_effect_hit_rate", 0.0), StatType.EHR)
-                            if sm is not None
+                        base_ehr = (
+                            float(
+                                getattr(caster_ent, "base_effect_hit_rate", 0.0)
+                                or getattr(caster_ent, "status_probability", 0.0)
+                            )
+                            if getattr(caster_ent, "is_enemy", False)
                             else float(getattr(caster_ent, "base_effect_hit_rate", 0.0))
+                        )
+                        atk_ehr = (
+                            sm.calculate_stat(eff_caster, base_ehr, StatType.EHR)
+                            if sm is not None
+                            else base_ehr
                         )
                         eff_res = (
                             sm.calculate_stat(tid, getattr(tgt_ent, "base_effect_res", 0.0), StatType.EFFECT_RES)
@@ -611,6 +618,9 @@ class ModifierOpsMixin:
             old_ep = float(ent.energy)
             if "SetValue" in task:
                 raw_target = self._eval_num(task.get("SetValue"), ctx, float(ent.energy))
+            elif "SetMaxSPRatio" in task:
+                ratio = self._eval_num(task.get("SetMaxSPRatio"), ctx, 0.0)
+                raw_target = max_ep * ratio if max_ep > 0.0 else float(ent.energy)
             else:
                 delta = self._eval_num(task.get("FixedAddValue") or task.get("AddValue"), ctx, 0.0)
                 if "AddMaxSPRatio" in task:

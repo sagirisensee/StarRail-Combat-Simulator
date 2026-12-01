@@ -278,6 +278,7 @@ class DamageCalculator:
         _vm_red = getattr(_sim_red, "vm_runtime", None) if _sim_red is not None else None
         _in_deathrattle_bypass = bool(
             getattr(req.target, "_in_deathrattle_limbo", False)
+            and getattr(req.target, "_deathrattle_stripped", False)
             and not getattr(_vm_red, "_in_after_attack", False)
         )
         if not is_target_enemy or req.target_is_broken or _in_deathrattle_bypass:

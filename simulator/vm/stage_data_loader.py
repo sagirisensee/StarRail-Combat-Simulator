@@ -1421,13 +1421,24 @@ class StageDataLoader:
         """将任意 MazeBuff ID 列表解析为 (InBattleBindingKey, ParamList) 列表。"""
         if not buff_ids:
             return ()
-        mb_rows = self._try_read_excel_json("MazeBuff.json")
-        if not mb_rows:
+        mb_rows = self._try_read_excel_json("MazeBuff.json") or ()
+        amb_rows = self._try_read_excel_json("AvatarMazeBuff.json") or ()
+        if not mb_rows and not amb_rows:
             return ()
-        mb_by_id = {int(r.get("ID") or 0): r for r in mb_rows}
+        mb_by_id = {int(r.get("ID") or 0): r for r in mb_rows if isinstance(r, Mapping)}
+        amb_by_id: dict[int, Mapping[str, Any]] = {}
+        for r in amb_rows:
+            if not isinstance(r, Mapping):
+                continue
+            rid = int(r.get("ID") or 0)
+            if not rid:
+                continue
+            prev = amb_by_id.get(rid)
+            if prev is None or int(r.get("Lv") or 0) == 1:
+                amb_by_id[rid] = r
         out: list[tuple[str, tuple[float, ...]]] = []
         for tid in buff_ids:
-            row = mb_by_id.get(int(tid))
+            row = mb_by_id.get(int(tid)) or amb_by_id.get(int(tid))
             if not row:
                 continue
             ab_key = str(row.get("InBattleBindingKey") or "")

@@ -397,26 +397,97 @@ class TurnOpsMixin:
                 )
             elif getattr(ent, "is_memosprite", False):
                 kit = getattr(ent, "kit", None)
+                is_auto_cast = bool(task.get("AutoCast"))
+                custom_tags = tuple(_str_val(ct) for ct in (task.get("CustomTags") or ()) if _str_val(ct))
+                is_ctrl_s2 = task.get("SkillType") == "ControlSkill02"
+                has_s2 = bool(kit is not None and hasattr(kit, "_has_servant_skill02") and kit._has_servant_skill02())
+                base_kind = ActionKind.SKILL if (is_ctrl_s2 and has_s2) else ActionKind.MEMOSPRITE_SKILL
                 defn = None
                 if kit is not None:
                     try:
-                        defn = kit.definition(ActionKind.MEMOSPRITE_SKILL)
+                        defn = kit.definition(base_kind)
                     except Exception:
                         defn = None
                 sv_skill_id = int(getattr(defn, "skill_id", 0) or 0)
                 sv_skill_name = str(getattr(defn, "name", "") or f"{tid}_InsertAction")
+                ins_name = custom_tags[0] if custom_tags else sv_skill_name
+                pre_check = task.get("PreCheck")
+                if isinstance(pre_check, Mapping) and (
+                    pre_check.get("Type") == "AbilityOwnerInsertUnusedCount"
+                    or pre_check.get("$type") in ("AbilityOwnerInsertUnusedCount", "IKDAKCBKFAB")
+                ):
+                    cnt_spec = pre_check.get("HOCMHABKLGJ") if "HOCMHABKLGJ" in pre_check else pre_check.get("Count")
+                    max_unused = int(round(self._eval_num(cnt_spec, ctx, 1.0)))
+                    if sim.scheduler.count_pending_actions(tid, ins_name) >= max_unused:
+                        continue
+                active_pred = task.get("ActivePredicate")
+                on_insert_abort = task.get("OnInsertAbort")
+                pred_ctx = ctx.clone()
+
+                def _run_memosprite_insert(
+                    m_id: str = tid,
+                    m_ent: Entity = ent,
+                    _base_kind: ActionKind = base_kind,
+                    _is_auto: bool = is_auto_cast,
+                    _is_ctrl_s2: bool = is_ctrl_s2,
+                    _has_s2: bool = has_s2,
+                    _auto_sid: int = sv_skill_id,
+                    _tags: Tuple[str, ...] = custom_tags,
+                    _active_pred: Any = active_pred,
+                    _on_abort: Any = on_insert_abort,
+                    _pred_ctx: ExecutionContext = pred_ctx,
+                ) -> None:
+                    if isinstance(_active_pred, Mapping) and not self.eval_predicate(_active_pred, _pred_ctx):
+                        if _on_abort:
+                            self.execute_tasks(_on_abort, _pred_ctx.clone(caster_id=m_id))
+                        return
+                    if m_ent.current_hp <= 0.0 and not getattr(m_ent, "is_infinite_hp", False):
+                        return
+                    me = rt.modifier_engine
+                    if me.has_behavior_flag(m_id, "DisableAction") or me.has_behavior_flag(m_id, "STAT_CTRL"):
+                        if _on_abort:
+                            self.execute_tasks(_on_abort, _pred_ctx.clone(caster_id=m_id))
+                        return
+                    me.dispatch_event("OnBeforeInsertActionPrepare", owner_id=m_id, param_entity_id=m_id, param_strings=_tags)
+                    me.dispatch_event("OnInsertActionStart", owner_id=m_id, param_entity_id=m_id, param_strings=_tags)
+                    me.dispatch_event("OnListenInsertActionStart", param_entity_id=m_id, param_strings=_tags)
+                    prev_ins = getattr(rt, "_in_insert_action", False)
+                    rt._in_insert_action = True
+                    try:
+                        if not _is_auto and (_is_ctrl_s2 or _has_s2):
+                            decide_fn = getattr(sim, "decide_insert_action", None)
+                            if not callable(decide_fn):
+                                decide_fn = getattr(sim, "insert_action_decision_provider", None)
+                            dec = decide_fn(m_id) if callable(decide_fn) else None
+                            exec_kind = dec[0] if (dec is not None and dec[0] is not None) else _base_kind
+                            exec_tgts = dec[1] if (dec is not None and dec[1] is not None) else ()
+                        else:
+                            exec_kind = _base_kind
+                            exec_tgts = ()
+                            if _is_auto and hasattr(sim, "_invoke_auto_chained_skill"):
+                                sim._invoke_auto_chained_skill(m_id, _auto_sid)
+                        sim._execute_action(
+                            m_ent,
+                            action_override=exec_kind,
+                            target_ids=exec_tgts,
+                            is_natural_turn_action=False,
+                            advance_policy=False,
+                        )
+                    finally:
+                        rt._in_insert_action = prev_ins
+                    me.dispatch_event("OnInsertActionFinish", owner_id=m_id, param_entity_id=m_id, param_strings=_tags)
+                    me.dispatch_event("OnListenInsertActionFinish", param_entity_id=m_id, param_strings=_tags)
+
                 sim.scheduler.enqueue(
                     tid,
-                    lambda m_ent=ent: sim._execute_action(
-                        m_ent,
-                        action_override=ActionKind.MEMOSPRITE_SKILL,
-                        target_ids=(),
-                        is_natural_turn_action=False,
-                        advance_policy=False,
+                    _run_memosprite_insert,
+                    name=ins_name,
+                    category=(
+                        ActionScheduleCategory.AUTO_SKILL
+                        if is_auto_cast
+                        else ActionScheduleCategory.IMMEDIATE_EXTRA_TURN
                     ),
-                    name=sv_skill_name,
-                    category=ActionScheduleCategory.IMMEDIATE_EXTRA_TURN,
-                    action_kind=ActionKind.MEMOSPRITE_SKILL,
+                    action_kind=base_kind,
                     skill_id=sv_skill_id,
                 )
             elif getattr(ent, "is_dummy", False):
@@ -1191,7 +1262,12 @@ class TurnOpsMixin:
         max_sp_val = float(char_cfg.get("MaxSP", 0.0) or bec_override_max_sp or 0.0) if char_cfg else bec_override_max_sp
         is_enemy_team = str(task.get("Team", bec_row.get("Team", ""))) == "TeamDark"
         prop_from = self._resolve_targets(task.get("PropertyFromTarget"), ctx) if task.get("PropertyFromTarget") else []
-        eff_level = 0 if prop_from == ["__LEVEL__"] else 80
+        if prop_from == ["__LEVEL__"]:
+            eff_level = 0
+        elif bool(bec_row.get("HardLevel", False)) and curve is not None:
+            eff_level = int(curve.level)
+        else:
+            eff_level = 80
 
         be_ent = sim.get_entity(be_name)
         if be_ent is None:
@@ -1216,8 +1292,7 @@ class TurnOpsMixin:
                 be_ent.distance_remaining = 1e12
             sim.add_entity(be_ent, trigger_battle_start=False)
         else:
-            if prop_from == ["__LEVEL__"]:
-                be_ent.level = 0
+            be_ent.level = eff_level
             be_ent.is_enemy = is_enemy_team
             be_ent.base_speed = max(1.0, spd)
             be_ent.current_hp = 1000.0

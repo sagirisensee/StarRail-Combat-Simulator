@@ -24,6 +24,40 @@ _AVATAR_DAMAGE_TYPE_CACHE: Optional[Dict[int, str]] = None
 _AVATAR_SKILL_JSON_PATH_CACHE: Optional[Dict[int, str]] = None
 _CHAR_SKILL_TARGET_INFO_CACHE: Dict[str, Dict[str, Tuple[str, str]]] = {}
 _AVATAR_BOUNCE_INSERT_UIDS_CACHE: Optional[Set[int]] = None
+_SERVANT_BOUNCE_SKILL_IDS_CACHE: Optional[Set[int]] = None
+
+
+def _has_random_single_retarget(ldr: Any, node: Any, seen_tpls: Set[str]) -> bool:
+    """递归检查 Ability / TaskListTemplate 节点是否包含随机单体 Retarget (弹射)。"""
+    if isinstance(node, dict):
+        nt = node.get("$type")
+        if nt == "RPG.GameCore.TargetShuffle":
+            return True
+        if nt == "RPG.GameCore.IncludeTaskListTemplate":
+            tpl_name = str(node.get("Name") or "")
+            if tpl_name and tpl_name not in seen_tpls:
+                seen_tpls.add(tpl_name)
+                tpl = ldr.get_global_template(tpl_name)
+                if tpl and _has_random_single_retarget(ldr, tpl, seen_tpls):
+                    return True
+        if nt in ("RPG.GameCore.Retarget", "GLOABNLLLEL") and bool(node.get("ByRandom")):
+            mn = node.get("MaxNumber")
+            if isinstance(mn, dict):
+                if not mn.get("IsDynamic"):
+                    fv = mn.get("FixedValue")
+                    val = float(fv.get("Value", 0.0)) if isinstance(fv, dict) else float(fv or 0.0)
+                    if val == 1.0:
+                        return True
+            elif mn == 1:
+                return True
+        for v in node.values():
+            if _has_random_single_retarget(ldr, v, seen_tpls):
+                return True
+    elif isinstance(node, list):
+        for v in node:
+            if _has_random_single_retarget(ldr, v, seen_tpls):
+                return True
+    return False
 
 
 def _get_avatar_bounce_insert_uids() -> Set[int]:
@@ -37,37 +71,6 @@ def _get_avatar_bounce_insert_uids() -> Set[int]:
 
         ldr = GameDataLoader()
         ldr.ensure_ability_index()
-
-        def _has_random_single_retarget(node: Any, seen_tpls: Set[str]) -> bool:
-            if isinstance(node, dict):
-                nt = node.get("$type")
-                if nt == "RPG.GameCore.TargetShuffle":
-                    return True
-                if nt == "RPG.GameCore.IncludeTaskListTemplate":
-                    tpl_name = str(node.get("Name") or "")
-                    if tpl_name and tpl_name not in seen_tpls:
-                        seen_tpls.add(tpl_name)
-                        tpl = ldr.get_global_template(tpl_name)
-                        if tpl and _has_random_single_retarget(tpl, seen_tpls):
-                            return True
-                if nt in ("RPG.GameCore.Retarget", "GLOABNLLLEL") and bool(node.get("ByRandom")):
-                    mn = node.get("MaxNumber")
-                    if isinstance(mn, dict):
-                        if not mn.get("IsDynamic"):
-                            fv = mn.get("FixedValue")
-                            val = float(fv.get("Value", 0.0)) if isinstance(fv, dict) else float(fv or 0.0)
-                            if val == 1.0:
-                                return True
-                    elif mn == 1:
-                        return True
-                for v in node.values():
-                    if _has_random_single_retarget(v, seen_tpls):
-                        return True
-            elif isinstance(node, list):
-                for v in node:
-                    if _has_random_single_retarget(v, seen_tpls):
-                        return True
-            return False
 
         excel_dir = os.path.join(ROOT_DIR, "data", "TurnBasedGameData", "ExcelOutput")
         for fname in ("AvatarConfig.json", "AvatarConfigEnhanced.json", "AvatarConfigLD.json"):
@@ -96,12 +99,96 @@ def _get_avatar_bounce_insert_uids() -> Set[int]:
                     if "Insert" not in ab_s:
                         continue
                     ab = ldr.get_ability(ab_s)
-                    if ab and _has_random_single_retarget(ab, set()):
+                    if ab and _has_random_single_retarget(ldr, ab, set()):
                         out.add(aid)
                         break
     except Exception:
         pass
     _AVATAR_BOUNCE_INSERT_UIDS_CACHE = out
+    return out
+
+
+def _get_servant_bounce_skill_ids() -> Set[int]:
+    """从官方 AvatarServantConfig / AvatarServantSkillConfig 检测含随机单体弹射的主动忆灵技 SkillID。"""
+    global _SERVANT_BOUNCE_SKILL_IDS_CACHE
+    if _SERVANT_BOUNCE_SKILL_IDS_CACHE is not None:
+        return _SERVANT_BOUNCE_SKILL_IDS_CACHE
+    out: Set[int] = set()
+    try:
+        from simulator.vm.loader import GameDataLoader
+
+        ldr = GameDataLoader()
+        ldr.ensure_ability_index()
+        excel_dir = os.path.join(ROOT_DIR, "data", "TurnBasedGameData", "ExcelOutput")
+        sv_path = os.path.join(excel_dir, "AvatarServantConfig.json")
+        sk_path = os.path.join(excel_dir, "AvatarServantSkillConfig.json")
+        if not (os.path.exists(sv_path) and os.path.exists(sk_path)):
+            _SERVANT_BOUNCE_SKILL_IDS_CACHE = out
+            return out
+        with open(sv_path, "r", encoding="utf-8") as f:
+            sv_rows = json.load(f)
+        with open(sk_path, "r", encoding="utf-8") as f:
+            sk_rows = json.load(f)
+        sid_to_tkey: Dict[int, str] = {}
+        if isinstance(sk_rows, list):
+            for row in sk_rows:
+                if not isinstance(row, dict):
+                    continue
+                sid = int(row.get("SkillID") or 0)
+                tkey = str(row.get("SkillTriggerKey") or "")
+                if sid and tkey and sid not in sid_to_tkey:
+                    sid_to_tkey[sid] = tkey
+        if isinstance(sv_rows, list):
+            for sv in sv_rows:
+                if not isinstance(sv, dict):
+                    continue
+                jp = str(sv.get("Config") or "")
+                if not jp:
+                    continue
+                cfg = ldr._read_json(jp)
+                if not isinstance(cfg, dict):
+                    continue
+                passive_keys: Set[str] = set()
+                ab_by_key: Dict[str, List[str]] = {}
+                for sk in cfg.get("SkillList") or ():
+                    if not isinstance(sk, dict):
+                        continue
+                    kname = str(sk.get("Name") or "")
+                    if not kname:
+                        continue
+                    if str(sk.get("UseType") or "") == "Passive":
+                        passive_keys.add(kname)
+                    eab = str(sk.get("EntryAbility") or "")
+                    if eab:
+                        ab_by_key.setdefault(kname, []).append(eab)
+                for item in cfg.get("SkillAbilityList") or ():
+                    if not isinstance(item, dict):
+                        continue
+                    kname = str(item.get("Skill") or "")
+                    if not kname:
+                        continue
+                    for ab_s in item.get("AbilityList") or ():
+                        if ab_s:
+                            ab_by_key.setdefault(kname, []).append(str(ab_s))
+                bounce_keys: Set[str] = set()
+                for kname, ab_names in ab_by_key.items():
+                    if kname in passive_keys:
+                        continue
+                    for ab_s in ab_names:
+                        ab = ldr.get_ability(ab_s)
+                        if ab and _has_random_single_retarget(ldr, ab, set()):
+                            bounce_keys.add(kname)
+                            break
+                if not bounce_keys:
+                    continue
+                for raw_sid in sv.get("SkillIDList") or ():
+                    sid = int(raw_sid or 0)
+                    tkey = sid_to_tkey.get(sid, "")
+                    if sid and tkey and tkey not in passive_keys and tkey in bounce_keys:
+                        out.add(sid)
+    except Exception:
+        pass
+    _SERVANT_BOUNCE_SKILL_IDS_CACHE = out
     return out
 
 
@@ -423,6 +510,7 @@ class LogMetadata:
     player_shield_avs: Tuple[float, ...] = ()
     neutral_turn_avs: Tuple[float, ...] = ()
     shake_aoe_avs: Tuple[float, ...] = ()
+    neutral_enemy_hp_hits: List[Tuple[float, int]] = field(default_factory=list)
 
 
 @dataclass

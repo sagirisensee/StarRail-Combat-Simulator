@@ -42,6 +42,19 @@ def resolve_non_crits(log_path: Optional[str] = None) -> Set[Tuple[int, int]]:
     return set()
 
 
+def _required_ult_energy(ent: Any) -> float:
+    """获取实体施放终结技所需门槛能量（兼容 SpecialSPNeed/SPNeed 动态要求）。"""
+    if ent is None:
+        return 0.0
+    kit = getattr(ent, "kit", None)
+    if kit is not None and hasattr(kit, "ultimate_energy_required"):
+        try:
+            return float(kit.ultimate_energy_required(ent))
+        except Exception:
+            pass
+    return float(getattr(ent, "max_energy", 0.0) or 0.0)
+
+
 def attach_exact_crit_oracle(
     sim: Any,
     log_path: Optional[str] = None,
@@ -113,7 +126,7 @@ def run_replay(
     def mark_ult_blocked(d: Decision) -> None:
         ent = sim.get_entity(d.actor)
         have = float(getattr(ent, "energy", 0.0)) if ent else 0.0
-        need = float(getattr(ent, "max_energy", 0.0)) if ent else 0.0
+        need = _required_ult_energy(ent) if ent else 0.0
         note("ult_blocked", f"{d.actor} 终结技【{d.name}】未能按脚本施放 (能量 {have:.0f}/{need:.0f})")
 
     def force_cast_ult(d: Decision) -> None:
@@ -121,9 +134,10 @@ def run_replay(
         if ent is None:
             note("ult_failed", f"{d.actor} 终结技【{d.name}】施放失败 (实体不存在)")
             return
-        deficit = float(ent.max_energy) - float(ent.energy)
+        req_e = _required_ult_energy(ent)
+        deficit = req_e - float(ent.energy)
         if deficit > 1e-4:
-            ent.energy = float(ent.max_energy)
+            ent.energy = req_e
             result.grants.append(Grant(av=float(getattr(sim, "current_av", 0.0)), actor=d.actor, kind="energy", amount=deficit))
         if sim.cast_ultimate(d.actor):
             result.ult_matched += 1
@@ -151,7 +165,7 @@ def run_replay(
                 ptr += 1
                 continue
             ent = sim.get_entity(d.actor)
-            if ent is not None and float(getattr(ent, "energy", 0.0)) >= float(getattr(ent, "max_energy", 0.0)) - 1e-4:
+            if ent is not None and (req_e := _required_ult_energy(ent)) > 0.0 and float(getattr(ent, "energy", 0.0)) >= req_e - 1e-4:
                 if sim.cast_ultimate(d.actor):
                     result.ult_matched += 1
                     ptr += 1
@@ -428,9 +442,11 @@ def run_trajectory_replay(
             if abs(now_av - u_item.av) <= 0.5 and not _u_actor_full:
                 return True
         else:
+            _u_req = _required_ult_energy(_u_actor_ent) if _u_actor_ent is not None else 1e9
             _u_actor_full = (
                 _u_actor_ent is not None
-                and float(getattr(_u_actor_ent, "energy", 0.0)) >= float(getattr(_u_actor_ent, "max_energy", 1e9)) - 1e-6
+                and _u_req > 0.0
+                and float(getattr(_u_actor_ent, "energy", 0.0)) >= _u_req - 1e-6
             )
         if (
             u_owner
@@ -532,9 +548,10 @@ def run_trajectory_replay(
         if ent is None:
             result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, None))
             return
-        deficit = float(ent.max_energy) - float(ent.energy)
+        req_e = _required_ult_energy(ent)
+        deficit = req_e - float(ent.energy)
         if deficit > 1e-4:
-            ent.energy = float(ent.max_energy)
+            ent.energy = req_e
             result.ult_energy_granted += deficit
             diag_cb = getattr(sim, "timeline_diag_cb", None)
             if callable(diag_cb):
@@ -556,7 +573,7 @@ def run_trajectory_replay(
                         break
                 else:
                     _cand_ent = sim.get_entity(_head_u.actor)
-                    if _cand_ent is None or float(_cand_ent.energy) < float(_cand_ent.max_energy) - 1e-6:
+                    if _cand_ent is None or float(_cand_ent.energy) < _required_ult_energy(_cand_ent) - 1e-6:
                         break
             _idx, item = ult_queue.popleft()
             fired_master.add(_idx)
@@ -643,7 +660,7 @@ def run_trajectory_replay(
         diag_cb = getattr(sim, "timeline_diag_cb", None)
         if callable(diag_cb):
             e_cur = float(getattr(u_ent_d, "energy", 0.0)) if u_ent_d is not None else -1.0
-            e_max = float(getattr(u_ent_d, "max_energy", 0.0)) if u_ent_d is not None else -1.0
+            e_max = _required_ult_energy(u_ent_d) if u_ent_d is not None else -1.0
             diag_cb(
                 "SUB_END",
                 f"turn={getattr(cur_t, 'name', None)} head={u_item.actor}@{u_item.av:.4f} "
@@ -658,7 +675,7 @@ def run_trajectory_replay(
             _vm_rt_sub = getattr(sim, "vm_runtime", None)
             if _vm_rt_sub is not None and _vm_rt_sub.can_cast_common_skill(u_item.actor, u_item.skill_id):
                 _fire_due_ults(allow_cur_enemy=True)
-        elif u_ent_d is not None and float(u_ent_d.energy) >= float(u_ent_d.max_energy) - 1e-6:
+        elif u_ent_d is not None and float(u_ent_d.energy) >= _required_ult_energy(u_ent_d) - 1e-6:
             _fire_due_ults(allow_cur_enemy=True)
 
     def _on_drain_boundary() -> None:
@@ -694,7 +711,7 @@ def run_trajectory_replay(
             if _ult_blocked(u_idx, item, now_av):
                 break
             ent = sim.get_entity(item.actor)
-            if ent is None or float(ent.energy) < float(ent.max_energy) - 1e-6:
+            if ent is None or float(ent.energy) < _required_ult_energy(ent) - 1e-6:
                 break
             if sim.scheduler.has_pending_ultimate(item.actor):
                 break
@@ -705,15 +722,58 @@ def run_trajectory_replay(
             result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, now_av))
 
     actor_queues = defaultdict(deque)
+    servant_insert_queues = defaultdict(deque)
     for idx, i in enumerate(timeline):
         if i.kind in ("basic", "skill"):
             actor_queues[i.actor].append((idx, i))
+        elif i.kind == "spirit":
+            servant_insert_queues[i.actor].append((idx, i))
+
+    def _resolve_head_targets(head: TimelineItem) -> Optional[Tuple[str, ...]]:
+        uid_override_map = getattr(sim, "enemy_uid_map", None)
+        h_uids = getattr(head, "target_uids", None)
+        if uid_override_map and h_uids:
+            mapped_list = []
+            for u in h_uids:
+                if u not in uid_override_map:
+                    continue
+                ename = uid_override_map[u]
+                ent = sim.get_entity(ename)
+                mapped_list.append(ent.name if ent is not None else ename)
+            if mapped_list:
+                return tuple(mapped_list)
+        raw_tids = getattr(head, "target_ids", None)
+        if raw_tids:
+            mapped_raw = [
+                ent.name
+                for tid in raw_tids
+                if (ent := sim.get_entity(tid)) is not None
+            ]
+            if len(mapped_raw) == len(raw_tids):
+                return tuple(mapped_raw)
+        return None
 
     def _pop_actor_decision(actor_name: str, *, require_due: bool = False) -> Tuple[Optional[ActionKind], Optional[Tuple[str, ...]]]:
         q = actor_queues.get(actor_name)
-        if not q:
-            return None, None
         now_av = float(getattr(sim, "current_av", 0.0))
+        if not q:
+            sq = servant_insert_queues.get(actor_name)
+            if not sq:
+                return None, None
+            if require_due and abs(float(sq[0][1].av) - now_av) > 0.25:
+                return None, None
+            _idx, head = sq.popleft()
+            dec_kind = ActionKind.MEMOSPRITE_SKILL
+            ent_sv = sim.get_entity(actor_name)
+            if ent_sv is not None and getattr(ent_sv, "kit", None) is not None:
+                if hasattr(ent_sv.kit, "_has_servant_skill02") and ent_sv.kit._has_servant_skill02():
+                    try:
+                        s2_def = ent_sv.kit.definition(ActionKind.SKILL)
+                        if s2_def is not None and int(getattr(s2_def, "skill_id", 0) or 0) == int(head.skill_id):
+                            dec_kind = ActionKind.SKILL
+                    except Exception:
+                        pass
+            return dec_kind, _resolve_head_targets(head)
         if require_due and abs(float(q[0][1].av) - now_av) > 0.25:
             return None, None
         _idx, head = q.popleft()
@@ -740,44 +800,29 @@ def run_trajectory_replay(
                     if callable(diag_cb):
                         diag_cb("SP", f"FORCED {head.actor} +{deficit} team_sp={sp.current_sp} extra_bp={extra_bp}")
         dec_kind = ActionKind.SKILL if head.kind == "skill" else ActionKind.BASIC
-        dec_tgts: Optional[Tuple[str, ...]] = None
-        uid_override_map = getattr(sim, "enemy_uid_map", None)
-        h_uids = getattr(head, "target_uids", None)
-        if uid_override_map and h_uids:
-            mapped_list = []
-            for u in h_uids:
-                if u not in uid_override_map:
-                    continue
-                ename = uid_override_map[u]
-                ent = sim.get_entity(ename)
-                mapped_list.append(ent.name if ent is not None else ename)
-            if mapped_list:
-                dec_tgts = tuple(mapped_list)
-        if dec_tgts is None:
-            raw_tids = getattr(head, "target_ids", None)
-            if raw_tids:
-                mapped_raw = [
-                    ent.name
-                    for tid in raw_tids
-                    if (ent := sim.get_entity(tid)) is not None
-                ]
-                if len(mapped_raw) == len(raw_tids):
-                    dec_tgts = tuple(mapped_raw)
+        dec_tgts = _resolve_head_targets(head)
         replay.turn_matched += 1
         return dec_kind, dec_tgts
 
     def _on_auto_chained_skill(actor_name: str, sid: int) -> None:
-        q = actor_queues.get(actor_name)
-        if not q:
-            return
         now_av = float(getattr(sim, "current_av", 0.0))
+        q = actor_queues.get(actor_name)
+        if q:
+            if (
+                abs(float(q[0][1].av) - now_av) <= 0.25
+                and (int(q[0][1].skill_id) == int(sid) or int(sid) == 0)
+            ):
+                _idx, _ = q.popleft()
+                fired_master.add(_idx)
+                replay.turn_matched += 1
+            return
+        sq = servant_insert_queues.get(actor_name)
         if (
-            abs(float(q[0][1].av) - now_av) <= 0.25
-            and (int(q[0][1].skill_id) == int(sid) or int(sid) == 0)
+            sq
+            and abs(float(sq[0][1].av) - now_av) <= 0.25
+            and (int(sq[0][1].skill_id) == int(sid) or int(sid) == 0)
         ):
-            _idx, _ = q.popleft()
-            fired_master.add(_idx)
-            replay.turn_matched += 1
+            sq.popleft()
 
     sim.intervention_hook = CallbackInterventionHook(
         on_sub_action_end=_on_sub_action_end,
@@ -976,7 +1021,9 @@ def run_trajectory_replay(
             continue
         ent = sim.get_entity(item.actor)
         if ent is not None:
-            ent.energy = float(ent.max_energy)
+            req_e = _required_ult_energy(ent)
+            if float(ent.energy) < req_e - 1e-4:
+                ent.energy = req_e
             ok = sim.cast_ultimate(item.actor, target_ids=getattr(item, "target_ids", None))
             if director is not None:
                 director.after_step()

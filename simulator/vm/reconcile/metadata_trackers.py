@@ -16,6 +16,8 @@ from simulator.vm.reconcile.models import (
     _get_avatar_skill_effects,
     _get_avatar_skill_target_info,
     _get_avatar_skill_trigger_keys,
+    _get_servant_bounce_skill_ids,
+    _get_servant_skill_effects,
     _resolve_uid_name,
 )
 
@@ -687,6 +689,9 @@ class PlayerTargetTracker:
         self.last_stance_zero_euid: Optional[int] = None
         self.pending_q_break: Optional[Tuple[float, int, int]] = None
         self.quantum_entangle_resists_raw: Set[Tuple[float, int]] = set()
+        self.neutral_enemy_hp_hits: List[Tuple[float, int]] = []
+        self._pending_neutral_enemy_hp: Optional[Tuple[float, int]] = None
+        self._last_enemy_max_hp_uid: int = 0
 
     def _clear_pending_ally_ult(self) -> None:
         self.pending_ally_ult_caster = None
@@ -719,10 +724,20 @@ class PlayerTargetTracker:
                             return 0
                     return k
 
+                cur_sk_eff = (
+                    _get_servant_skill_effects().get(self.pending_player_skill_id, "")
+                    if self.pending_player_is_servant
+                    else _get_avatar_skill_effects().get(self.pending_player_skill_id, "")
+                )
+
                 def _matches_aoe_wave(idx: int) -> int:
                     k = _matches_aoe_wave_strict(idx, 4.0)
                     if k >= 2:
                         return k
+                    if idx == 0 and cur_sk_eff != "Bounce":
+                        k_open = _matches_aoe_wave_strict(0, 150.0)
+                        if k_open >= 2:
+                            return k_open
                     # Frame hitches (~10-40ms) can split one simultaneous multi-target wave;
                     # accept <= 50ms only when corroborated by an adjacent strict AoE wave
                     # with identical target order and matching per-target damage scale.
@@ -776,8 +791,6 @@ class PlayerTargetTracker:
                         else:
                             break
                     return waves >= 2 and pos >= re - 1
-
-                cur_sk_eff = _get_avatar_skill_effects().get(self.pending_player_skill_id, "")
 
                 def _matches_pri_wave_time(idx: int, pri_cur: List[int]) -> bool:
                     n_c = len(pri_cur)
@@ -1032,6 +1045,8 @@ class PlayerTargetTracker:
     def on_turn_begin_after_owner(self, turn_owner: Optional[Mapping[str, Any]] = None) -> None:
         self.flush_bp_draw_carry()
         self.flush_active_elation_insert()
+        self.flush_pending_neutral_enemy_hp()
+        self._last_enemy_max_hp_uid = 0
         self._commit_wave_entry_inserts()
         self._bp_draw_caster_uid = 0
         self._seen_turn_begin = True
@@ -1093,6 +1108,31 @@ class PlayerTargetTracker:
             if prev is None or val <= prev + 1e-3:
                 self._neutral_last_hit_player_uid = uid
 
+    def flush_pending_neutral_enemy_hp(self) -> None:
+        if self._pending_neutral_enemy_hp is not None:
+            self.neutral_enemy_hp_hits.append(self._pending_neutral_enemy_hp)
+            self._pending_neutral_enemy_hp = None
+
+    def on_enemy_max_hp_change(self, uid: int) -> None:
+        self._last_enemy_max_hp_uid = uid
+
+    def on_enemy_hp_change_for_neutral(
+        self,
+        cur_av: float,
+        uid: int,
+        val: float,
+        prev: Optional[float],
+        *,
+        in_enemy_turn: bool,
+    ) -> None:
+        self.flush_pending_neutral_enemy_hp()
+        if uid == self._last_enemy_max_hp_uid:
+            self._last_enemy_max_hp_uid = 0
+            return
+        self._last_enemy_max_hp_uid = 0
+        if not in_enemy_turn and prev is not None and (val < prev - 1.0 or (prev > 1e-3 and val <= 1e-3)):
+            self._pending_neutral_enemy_hp = (round(cur_av, 2), uid)
+
     def on_enemy_hp_neutral(
         self,
         val: float,
@@ -1111,6 +1151,8 @@ class PlayerTargetTracker:
     def on_player_use_skill(self, cur_av: float, uid: int, cname: str, sk_type: str, sk_id: int) -> None:
         self.flush_bp_draw_carry()
         self.flush_active_elation_insert()
+        self.flush_pending_neutral_enemy_hp()
+        self._last_enemy_max_hp_uid = 0
         self._turn_start_ally_sp_owner = 0
         self._in_neutral_turn = False
         self._neutral_last_hit_player_uid = 0
@@ -1151,6 +1193,7 @@ class PlayerTargetTracker:
         *,
         sctx: Optional[StreamContext] = None,
     ) -> None:
+        self._pending_neutral_enemy_hp = None
         dtype = str(data.get("type") or "")
         hit_had_stance = self._pending_hit_had_stance
         if dtype != "Break":
@@ -1237,7 +1280,13 @@ class PlayerTargetTracker:
                     and confirmed_euid not in self.pending_player_primary_euids
                 ):
                     self.pending_player_primary_euids.append(confirmed_euid)
-                if dtype in ("Elation", "Follow-Up") and atk_ent.get("team") == "Player":
+                if (
+                    atk_ent.get("team") == "Player"
+                    and (
+                        dtype in ("Elation", "Follow-Up")
+                        or (dtype == "Servant" and self.pending_player_skill_id in _get_servant_bounce_skill_ids())
+                    )
+                ):
                     alive_set: FrozenSet[int] = frozenset(
                         {u for u, hp in (last_enemy_hp or {}).items() if hp > 0.0 and u not in ghosts} | {confirmed_euid}
                     )
@@ -1374,12 +1423,11 @@ class PlayerTargetTracker:
             or hp_locked_hit
         ):
             self.pending_player_hit_euids.append(uid)
-            if hp_drop or hp_locked_hit:
-                if uid not in self.pending_hit_hp_euids:
-                    self.pending_hit_hp_euids.append(uid)
-                self.last_player_hit_euid = uid
-                if hp_drop and len(self.pending_hit_hp_euids) == 1 and uid not in self.pending_player_hit_dmgs:
-                    self.pending_player_hit_dmgs[uid] = prev - val
+            if uid not in self.pending_hit_hp_euids:
+                self.pending_hit_hp_euids.append(uid)
+            self.last_player_hit_euid = uid
+            if hp_drop and len(self.pending_hit_hp_euids) == 1 and uid not in self.pending_player_hit_dmgs:
+                self.pending_player_hit_dmgs[uid] = prev - val
             return True
         if self.pending_player_atk is None and (prev is None or hp_drop or hp_locked_hit):
             self._pre_turn_hit_euid = uid

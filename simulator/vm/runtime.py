@@ -29,6 +29,7 @@ from ..lifecycle import AbilityFrameSpec, AfterAttackPayload, ExecutionLifecycle
 from ..protocols import KitHandler, LightConeHandler, RelicSetHandler
 from ..status import StatType
 from .executor import TaskExecutor
+from .expr import dotnet_hash
 from .loader import CompiledCharacterSpec, GameDataLoader
 from .modifier_engine import ModifierEngine, VMModifierInstance
 from .target_alias import ExecutionContext
@@ -900,7 +901,10 @@ class VMRuntime:
         elif killer_ent is not None and getattr(killer_ent, "is_enemy", False):
             self.modifier_engine.dispatch_event("OnTriggerDeath", owner_id=killer_id, param_entity_id=dead_id)
         else:
-            if killer_ent is not None:
+            if killer_ent is not None and (
+                float(getattr(killer_ent, "current_hp", 0.0)) > 0.0
+                or getattr(killer_ent, "is_infinite_hp", False)
+            ):
                 self.modifier_engine.dispatch_event("OnTriggerDeath", owner_id=killer_id, param_entity_id=dead_id)
             owner_prov = getattr(self.sim, "on_trigger_death_owner_provider", None)
             picked_owner = owner_prov(killer_id, dead_id) if callable(owner_prov) else None
@@ -1211,6 +1215,23 @@ class ConfigAbilityKitAdapter(KitHandler):
                 return mapped
         return default_key
 
+    def _has_servant_skill02(self) -> bool:
+        """检查当前忆灵是否配置或映射了 Skill02 / ControlSkill02。"""
+        if not self.is_servant:
+            return False
+        if "Skill02" in self._skill_abilities:
+            return True
+        rt = self._runtime or (
+            getattr(self.port.sim, "vm_runtime", None)
+            if (self.port and getattr(self.port, "sim", None))
+            else None
+        )
+        if rt is not None:
+            mapped = rt.control_skill_mapping.get((self.owner_id, "ControlSkill02"))
+            if mapped and mapped in self._skill_abilities and (self.owner_id, mapped) not in rt.common_skills:
+                return True
+        return False
+
     def _resolve_skill_row(self, sk_key: str) -> Optional[Dict[str, Any]]:
         if self.is_servant:
             self._loader._ensure_servants()
@@ -1289,8 +1310,76 @@ class ConfigAbilityKitAdapter(KitHandler):
                         sp_val = int(round(val))
         return ResourceCost(sp=sp_val)
 
+    def ultimate_energy_cost(self, entity: Any) -> float:
+        """返回角色施放终结技实际消耗的能量（优先读取 Skill03/ControlSkill03 的 SPNeed）。"""
+        max_ep = float(getattr(entity, "max_energy", 120.0) or 0.0)
+        if self.is_servant or max_ep <= 0.0:
+            return max_ep
+        sk_key = self._resolve_control_skill_key("ControlSkill03", "Skill03")
+        row = self._resolve_skill_row(sk_key)
+        if row is not None and isinstance(row.get("SPNeed"), dict):
+            val = float(row["SPNeed"].get("Value", 0.0) or 0.0)
+            if val > 0.0:
+                return min(max_ep, val)
+        return max_ep
+
+    def ultimate_energy_required(self, entity: Any) -> float:
+        """返回施放终结技所需的门槛能量（取 SPNeed 与动态 SpecialSPNeed 的较大值）。"""
+        cost = self.ultimate_energy_cost(entity)
+        if self.is_servant or cost <= 0.0:
+            return cost
+        rt = self._runtime or (
+            getattr(self.port.sim, "vm_runtime", None)
+            if (self.port and getattr(self.port, "sim", None))
+            else None
+        )
+        if rt is not None:
+            dyn_need = float(rt.get_dynamic_value(self.owner_id, dotnet_hash("SpecialSPNeed")) or 0.0)
+            if dyn_need > 0.0:
+                return max(cost, dyn_need)
+        return cost
+
+    def can_cast_ultimate(self, entity: Any) -> bool:
+        req = self.ultimate_energy_required(entity)
+        return req > 0.0 and float(getattr(entity, "energy", 0.0)) >= (req - 1e-4)
+
+    def consume_ultimate_cost(self, entity: Any) -> bool:
+        if not self.can_cast_ultimate(entity):
+            return False
+        cost = self.ultimate_energy_cost(entity)
+        max_ep = float(getattr(entity, "max_energy", 0.0) or 0.0)
+        old_ep = float(getattr(entity, "energy", 0.0))
+        if self.spec.uses_special_sp and 0.0 < cost < max_ep - 1e-6:
+            entity.energy = max(0.0, old_ep - cost)
+            rt = self._runtime or (
+                getattr(self.port.sim, "vm_runtime", None)
+                if (self.port and getattr(self.port, "sim", None))
+                else None
+            )
+            if rt is not None:
+                rt.modifier_engine.record_property_delta(
+                    self.owner_id,
+                    "CurrentSpecialSP",
+                    raw_delta=float(entity.energy) - old_ep,
+                    clamped_add=0.0,
+                    was_clamped=False,
+                )
+                if rt.modifier_engine._apc_defer_depth > 0:
+                    rt.modifier_engine._dirty_apc_entities.add(self.owner_id)
+                else:
+                    rt.modifier_engine.check_property_changes(self.owner_id)
+            return True
+        entity.energy = 0.0
+        return True
+
     def definition(self, kind: ActionKind) -> AbilityDefinition:
         if self.is_servant:
+            if kind == ActionKind.SKILL and self._has_servant_skill02():
+                sk_key = self._resolve_control_skill_key("ControlSkill02", "Skill02")
+                sk_id = self._resolve_skill_id(sk_key, 2)
+                cost = self._resolve_sp_cost(sk_key, 0)
+                t_mode = self._resolve_target_mode(sk_key, TargetMode.SINGLE_ALLY)
+                return AbilityDefinition(kind=kind, name="忆灵技", target_mode=t_mode, cost=cost, is_auto=False, skill_id=sk_id)
             if kind in (ActionKind.SKILL, ActionKind.MEMOSPRITE_SKILL):
                 sk_key = self._resolve_control_skill_key("ControlSkill01", "Skill01")
                 sk_id = self._resolve_skill_id(sk_key, 7 if sk_key == "Skill11" else 1)
@@ -1355,7 +1444,10 @@ class ConfigAbilityKitAdapter(KitHandler):
     def execute(self, ctx: ActionContext) -> None:
         rt = self._ensure_registered()
         if self.is_servant:
-            if ctx.kind in (ActionKind.SKILL, ActionKind.MEMOSPRITE_SKILL):
+            if ctx.kind == ActionKind.SKILL and self._has_servant_skill02():
+                sk_key = self._resolve_control_skill_key("ControlSkill02", "Skill02")
+                sk_type = "Servant"
+            elif ctx.kind in (ActionKind.SKILL, ActionKind.MEMOSPRITE_SKILL):
                 sk_key = self._resolve_control_skill_key("ControlSkill01", "Skill01")
                 sk_type = "Servant"
             else:
@@ -1432,18 +1524,53 @@ class ConfigAbilityKitAdapter(KitHandler):
                 eff_targets = (chosen_ent.name,) if chosen_ent is not None else ()
         elif t_type == "FriendSelect" and ctx.target_ids:
             eff_targets = ctx.target_ids[:1]
+            diag_cb_fs = getattr(rt.sim, "timeline_diag_cb", None)
+            if callable(diag_cb_fs):
+                diag_cb_fs("FSEL", f"{self.owner_id} sk={sk_key} targets={eff_targets}")
         elif t_type == "FriendSelect" and not ctx.target_ids:
             avoid_self = bool(t_info.get("AvoidSelf", False))
             forbid_sv = str(t_info.get("AllowFriendServant", "")) == "Forbidden"
-            picked = [
-                e.name for e in rt.sim.entities
-                if not getattr(e, "is_enemy", False)
-                and not getattr(e, "is_countdown", False)
-                and float(getattr(e, "current_hp", 0.0)) > 0.0
-                and (not avoid_self or e.name != self.owner_id)
-                and (not forbid_sv or not getattr(e, "is_memosprite", False))
-            ]
-            eff_targets = (picked[0],) if picked else ((self.owner_id,) if not avoid_self else ())
+            picked: List[str] = []
+            t_filter = t_info.get("TargetFilter")
+            if isinstance(t_filter, dict):
+                entry_ab_fs = self._skill_entries.get(sk_key, "")
+                filt_ab = entry_ab_fs or (ab_list[0] if ab_list else "")
+                raw_picked = rt.executor._resolve_targets(
+                    t_filter,
+                    ExecutionContext(runtime=rt, caster_id=self.owner_id, ability_name=filt_ab),
+                )
+                for tid_fs in raw_picked:
+                    cand_ent = rt.sim.get_entity(tid_fs)
+                    if (
+                        cand_ent is not None
+                        and not getattr(cand_ent, "is_countdown", False)
+                        and (float(getattr(cand_ent, "current_hp", 0.0)) > 0.0 or getattr(cand_ent, "is_infinite_hp", False))
+                        and (not avoid_self or cand_ent.name != self.owner_id)
+                        and (not forbid_sv or not getattr(cand_ent, "is_memosprite", False))
+                    ):
+                        picked.append(cand_ent.name)
+            if not picked:
+                picked = [
+                    e.name for e in rt.sim.entities
+                    if not getattr(e, "is_enemy", False)
+                    and not getattr(e, "is_countdown", False)
+                    and float(getattr(e, "current_hp", 0.0)) > 0.0
+                    and (not avoid_self or e.name != self.owner_id)
+                    and (not forbid_sv or not getattr(e, "is_memosprite", False))
+                ]
+            if len(picked) > 1:
+                fs_prov = getattr(rt.sim, "friend_select_provider", None)
+                if callable(fs_prov):
+                    sk_id_fs = self._resolve_skill_id(sk_key, 2 if sk_key == "Skill02" else 1)
+                    chosen_fs = fs_prov(self.owner_id, sk_id_fs, list(picked))
+                    eff_targets = (chosen_fs,) if chosen_fs in picked else (picked[0],)
+                else:
+                    eff_targets = (picked[0],)
+            else:
+                eff_targets = (picked[0],) if picked else ((self.owner_id,) if not avoid_self else ())
+            diag_cb_fs = getattr(rt.sim, "timeline_diag_cb", None)
+            if callable(diag_cb_fs):
+                diag_cb_fs("FSEL", f"{self.owner_id} sk={sk_key} targets={eff_targets}")
         elif t_type == "AllEnemy":
             eff_targets = tuple(
                 e.name

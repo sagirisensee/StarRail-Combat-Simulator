@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import bisect
 import collections
+from datetime import datetime
 import json
 import pathlib
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple
 
 from simulator.actions import ActionKind
 from simulator.golden.models import (
@@ -120,6 +121,34 @@ def _get_friend_select_skill_ids(*, ultra_only: bool = False) -> FrozenSet[int]:
                     sids.add(sid)
                 if tkey in ultra_triggers:
                     ultra_sids.add(sid)
+        loader._ensure_servants()
+        loader._ensure_servant_skills()
+        if loader._servants and loader._servant_skills:
+            for _svid, sv in loader._servants.items():
+                sv_json_path = sv.get("Config")
+                if not sv_json_path:
+                    continue
+                try:
+                    sv_cfg = loader._read_json(sv_json_path)
+                except OSError:
+                    continue
+                sv_triggers: Set[str] = set()
+                for sk in (sv_cfg.get("SkillList") or ()):
+                    if (
+                        isinstance(sk, dict)
+                        and isinstance(sk.get("TargetInfo"), dict)
+                        and sk["TargetInfo"].get("TargetType") == "FriendSelect"
+                    ):
+                        tname = str(sk.get("Name") or "")
+                        if tname:
+                            sv_triggers.add(tname)
+                if not sv_triggers:
+                    continue
+                for raw_sid in (sv.get("SkillIDList") or ()):
+                    sid = int(raw_sid)
+                    row = loader._servant_skills.get((sid, 1))
+                    if row and str(row.get("SkillTriggerKey") or "") in sv_triggers:
+                        sids.add(sid)
     except Exception:
         pass
     if not ultra_sids:
@@ -136,6 +165,16 @@ def _get_friend_select_ultra_skill_ids() -> FrozenSet[int]:
     return _get_friend_select_skill_ids(ultra_only=True)
 
 
+def _parse_event_time_ms(ev: Mapping[str, Any]) -> Optional[float]:
+    ts = ev.get("time")
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts).timestamp() * 1000.0
+    except ValueError:
+        return None
+
+
 def _infer_friend_select_target_uid(
     events: List[Dict[str, Any]],
     skill_idx: int,
@@ -145,12 +184,26 @@ def _infer_friend_select_target_uid(
     self_delay_uid: Optional[int] = None
     sp_fallback_uid: Optional[int] = None
     post_stats: List[Tuple[int, str, float]] = []
-    for j in range(skill_idx + 1, min(skill_idx + 40, len(events))):
-        ev2 = events[j]
-        if ev2.get("event") in ("OnUseSkill", "OnTurnBegin"):
+    scan_limit = min(skill_idx + 40, len(events))
+    end_idx = scan_limit
+    for j in range(skill_idx + 1, scan_limit):
+        if events[j].get("event") in ("OnUseSkill", "OnTurnBegin"):
+            end_idx = j
             break
+    t_cur_ms = _parse_event_time_ms(events[skill_idx])
+    t_next_ms = (
+        _parse_event_time_ms(events[end_idx])
+        if (end_idx < len(events) and events[end_idx].get("event") == "OnUseSkill")
+        else None
+    )
+    for j in range(skill_idx + 1, end_idx):
+        ev2 = events[j]
         if ev2.get("event") != "OnStatChange":
             continue
+        if t_cur_ms is not None and t_next_ms is not None:
+            t_ev_ms = _parse_event_time_ms(ev2)
+            if t_ev_ms is not None and 0.0 <= (t_next_ms - t_ev_ms) <= 50.0 and (t_ev_ms - t_cur_ms) >= 200.0:
+                continue
         d2 = ev2.get("data", {})
         ent = d2.get("entity", {})
         prop = d2.get("property", {})
@@ -165,6 +218,20 @@ def _infer_friend_select_target_uid(
             # 施法者自身的正数 ActionDelay 重置标志着回合结束 AV 推进阶段开始，其后为全员 AV 同步而非技能拉条目标
             if u == caster_uid and val > 0.0:
                 break
+            if val > 0.0:
+                has_enemy_delay = False
+                for k in range(j + 1, min(j + 12, len(events))):
+                    ev_k = events[k]
+                    if ev_k.get("event") != "OnStatChange":
+                        break
+                    d_k = ev_k.get("data", {})
+                    if (d_k.get("property") or {}).get("type") != "ActionDelay":
+                        break
+                    if (d_k.get("entity") or {}).get("team") == "Enemy":
+                        has_enemy_delay = True
+                        break
+                if has_enemy_delay:
+                    break
             if u != caster_uid:
                 return u
             if self_delay_uid is None:
@@ -209,12 +276,15 @@ def _infer_friend_select_target_uid(
                 pos_events.append((u_int, ptype, round(val - (prev_val or 0.0), 6)))
         if pos_events:
             by_delta: Dict[Tuple[str, float], Set[int]] = collections.defaultdict(set)
+            unique_uids: Set[int] = set()
             for u_int, ptype, delta in pos_events:
                 by_delta[(ptype, delta)].add(u_int)
+                unique_uids.add(u_int)
             for u_int, ptype, delta in pos_events:
                 if len(by_delta[(ptype, delta)]) == 1:
                     return u_int
-            return pos_events[0][0]
+            if len(unique_uids) == 1:
+                return next(iter(unique_uids))
 
     return self_delay_uid if self_delay_uid is not None else sp_fallback_uid
 
@@ -634,10 +704,35 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
     return player_skill_targets
 
 
+def _extract_servant_friend_select_targets(path: str) -> Dict[int, collections.deque]:
+    """从日志提取 FriendSelect 忆灵技目标队列 (按 skill_config_id FIFO 排队)。"""
+    out: Dict[int, collections.deque] = collections.defaultdict(collections.deque)
+    friend_select_skills = _get_friend_select_skill_ids()
+    if not friend_select_skills:
+        return out
+    with open(path, encoding="utf-8") as f:
+        events = [json.loads(line) for line in f if line.strip()]
+    for i, e in enumerate(events):
+        if e.get("event") != "OnUseSkill":
+            continue
+        d = e.get("data", {})
+        av = d.get("avatar", {})
+        s = d.get("skill", {})
+        if av.get("team") == "Player" and s.get("type") == "Servant":
+            sid = int(s.get("skill_config_id") or 0)
+            if sid in friend_select_skills:
+                inferred_uid = _infer_friend_select_target_uid(events, i, av.get("uid"))
+                hit_uids = (inferred_uid,) if inferred_uid is not None else ()
+                named_targets = tuple(KNOWN_AVATAR_NAMES[u] for u in hit_uids if u in KNOWN_AVATAR_NAMES)
+                out[sid].append((named_targets, hit_uids))
+    return out
+
+
 def extract_timeline(path: str) -> List[TimelineItem]:
     """从官方日志提取完整施放时间线 (本体决策 + 忆灵技, 含 AV, 按 AV 排序)。"""
     seq = parse_golden_jsonl(path)
     target_plan = extract_player_target_plan(path)
+    servant_fs_targets = _extract_servant_friend_select_targets(path)
     # 通用检测：识别实机中插在敌方两动之间的抢断终结技
     between_sub_ults: Set[Tuple[float, int]] = set()
     try:
@@ -678,7 +773,16 @@ def extract_timeline(path: str) -> List[TimelineItem]:
     for turn_seq, t in enumerate(seq.turns):
         for s in t.skills:
             if s.config_id in SPIRIT_TRAJECTORY_SKILLS:
-                items.append(TimelineItem(float(t.av), "spirit", SPIRIT_TRAJECTORY_SKILLS[s.config_id], s.config_id, s.name, turn_owner=t.owner, turn_seq=turn_seq))
+                s_t_ids = None
+                s_t_uids = None
+                fs_q = servant_fs_targets.get(int(s.config_id)) if s.config_id else None
+                if fs_q:
+                    p_targets, p_uids = fs_q.popleft()
+                    if p_targets:
+                        s_t_ids = p_targets
+                    if p_uids:
+                        s_t_uids = p_uids
+                items.append(TimelineItem(float(t.av), "spirit", SPIRIT_TRAJECTORY_SKILLS[s.config_id], s.config_id, s.name, target_ids=s_t_ids, turn_owner=t.owner, turn_seq=turn_seq, target_uids=s_t_uids))
             elif s.actor in KNOWN_AVATAR_NAMES.values():
                 kind = _DECISION_KIND_BY_TYPE.get(s.skill_type)
                 if kind:

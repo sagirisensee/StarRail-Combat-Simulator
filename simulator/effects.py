@@ -179,17 +179,29 @@ class EffectResolver:
         """击败敌方时结算击杀回能并发布 EnemyDefeatedEvent。"""
         if not getattr(target, "is_enemy", False) or getattr(attacker, "is_enemy", False):
             return
-        killer_name = attacker.name
+        actual_killer_name = attacker.name
+        energy_recipient = attacker.name
         if getattr(attacker, "is_memosprite", False) and getattr(attacker, "master_name", None):
-            killer_name = attacker.master_name
+            energy_recipient = attacker.master_name
         vm_rt = getattr(self.simulator, "vm_runtime", None)
+        if vm_rt is not None and vm_rt.modifier_engine.has_behavior_flag(target.name, "Deathrattle"):
+            summoner_id = getattr(target, "summoner_name", None)
+            if not summoner_id or not vm_rt.modifier_engine.has_behavior_flag(summoner_id, "Break"):
+                setattr(target, "_deferred_defeat_killer", actual_killer_name)
+                scheduler = getattr(self.simulator, "scheduler", None)
+                if scheduler is not None:
+                    scheduler.commit_reserved_wave()
+                return
         vm_handles_kill_sp = bool(
             vm_rt is not None
-            and vm_rt.modifier_engine.has_modifier(killer_name, "Local_SPAdd")
+            and (
+                vm_rt.modifier_engine.has_modifier(actual_killer_name, "Local_SPAdd")
+                or vm_rt.modifier_engine.has_modifier(energy_recipient, "Local_SPAdd")
+            )
         )
         if not vm_handles_kill_sp and hasattr(self.simulator, "port") and hasattr(self.simulator.port, "gain_hit_energy"):
             self.simulator.port.gain_hit_energy(
-                killer_name,
+                energy_recipient,
                 10.0,
                 cause=f"击败【{target.name}】击杀回能 (基础 10.0, 受 ERR 放大)",
             )
@@ -198,7 +210,7 @@ class EffectResolver:
             EnemyDefeatedEvent(
                 av=round(av, 2),
                 cycle=cycle,
-                attacker_name=killer_name,
+                attacker_name=actual_killer_name,
                 target_name=target.name,
             ),
         )
@@ -542,6 +554,7 @@ class EffectResolver:
                         extra_break_boost = 0.0
                         if vm_rt is not None:
                             if effect.attacker.name in vm_rt.entity_specs:
+                                from .vm.modifier_engine import extract_dmg_data_res_pen
                                 dmg_data = vm_rt.collect_hit_modifiers(
                                     effect.attacker.name,
                                     (target.name,),
@@ -549,7 +562,10 @@ class EffectResolver:
                                     element=effect.element,
                                 )
                                 def_ignore += -float(dmg_data.get("Defender_DefenceAddedRatio", 0.0))
-                                res_pen += float(dmg_data.get("Attacker_AllDamageTypePenetrate", 0.0))
+                                res_pen += extract_dmg_data_res_pen(dmg_data, effect.element)
+                                res_pen += vm_rt.modifier_engine.get_element_res_pen(
+                                    effect.attacker.name, effect.element
+                                )
                                 res_pen -= float(dmg_data.get("Defender_AllDamageTypeResistance", 0.0))
                                 vuln += float(dmg_data.get("Defender_AllDamageTypeTakenRatio", 0.0))
                                 vuln += float(dmg_data.get("Defender_BreakDamageTakenRatio", 0.0))
@@ -735,14 +751,24 @@ class EffectResolver:
                 and not getattr(effect.request, "vm_hit_hooks_applied", False)
                 and not getattr(effect.request, "is_true_damage", False)
             ):
+                from .vm.modifier_engine import extract_dmg_data_res_pen
                 is_dot = effect.request.damage_type == DamageType.DOT
                 atk_type = "Dot" if is_dot else "ElementDamage"
-                dmg_data = vm_rt.collect_hit_modifiers(req_attacker.name, (target.name,), attack_type=atk_type)
+                req_elem = effect.request.element
+                dmg_data = vm_rt.collect_hit_modifiers(
+                    req_attacker.name,
+                    (target.name,),
+                    attack_type=atk_type,
+                    element=req_elem,
+                )
                 if not is_dot:
                     effect.request.extra_dmg_boost += float(dmg_data.get("Attacker_AllDamageTypeAddedRatio", 0.0))
                     effect.request.extra_crit_dmg += float(dmg_data.get("Attacker_CriticalDamageBase", 0.0))
                 effect.request.extra_def_ignore += -float(dmg_data.get("Defender_DefenceAddedRatio", 0.0))
-                effect.request.extra_res_pen += float(dmg_data.get("Attacker_AllDamageTypePenetrate", 0.0))
+                effect.request.extra_res_pen += extract_dmg_data_res_pen(dmg_data, req_elem)
+                effect.request.extra_res_pen += vm_rt.modifier_engine.get_element_res_pen(
+                    req_attacker.name, req_elem
+                )
                 effect.request.extra_vuln += float(dmg_data.get("Defender_AllDamageTypeTakenRatio", 0.0))
                 effect.request.vm_hit_hooks_applied = True
 

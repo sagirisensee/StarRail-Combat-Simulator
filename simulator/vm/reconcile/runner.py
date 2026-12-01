@@ -880,7 +880,13 @@ def reconcile_log(
                 if calibrated:
                     report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
 
-    if plugin_fn is None and resolve_memosprites and ambiguous_slots:
+    committed_keys: Set[Tuple[float, int, str]] = set()
+
+    def _run_resolve_ambiguous(*, allow_skip_earlier: bool = False) -> bool:
+        nonlocal report, ambiguous_slots, non_crits
+        if not (plugin_fn is None and resolve_memosprites and ambiguous_slots):
+            return False
+
         def _later_key(rep: ReconcileReport, focus_av: float) -> Tuple[float, float, float]:
             later_bad = [td for td in rep.turn_diffs if td.av > focus_av + 0.05 and td.err >= threshold]
             if later_bad:
@@ -915,8 +921,9 @@ def reconcile_log(
                 return trial_err
             return None
 
-        resolved_keys: Set[Tuple[float, int, str]] = set()
-        for _round in range(8):
+        any_committed = False
+        tried_for_focus: Set[Tuple[float, Tuple[float, int, str]]] = set()
+        for _round in range(12):
             bad_turns = [
                 td
                 for td in report.turn_diffs
@@ -926,11 +933,15 @@ def reconcile_log(
                 break
             first_bad = None
             preceding = []
-            for cand_td in bad_turns:
+            cand_bad_list = bad_turns if allow_skip_earlier else bad_turns[:1]
+            for cand_td in cand_bad_list:
+                cand_focus = round(cand_td.av, 2)
                 cand_prec = [
                     slot
                     for slot in ambiguous_slots
-                    if slot.av <= cand_td.av + 0.05 and slot.key not in resolved_keys
+                    if slot.av <= cand_td.av + 0.05
+                    and slot.key not in committed_keys
+                    and (cand_focus, slot.key) not in tried_for_focus
                 ]
                 if cand_prec:
                     first_bad = cand_td
@@ -938,10 +949,11 @@ def reconcile_log(
                     break
             if first_bad is None or not preceding:
                 break
+            focus_av_k = round(first_bad.av, 2)
             probe_b = min(float(av_budget), first_bad.av + 0.25) if av_budget is not None else (first_bad.av + 0.25)
             improved_any = False
             for slot in reversed(preceding[-5:]):
-                resolved_keys.add(slot.key)
+                tried_for_focus.add((focus_av_k, slot.key))
                 best_choice = slot.default_choice
                 best_err = first_bad.err
                 best_report = report
@@ -961,20 +973,29 @@ def reconcile_log(
                         if best_err < threshold:
                             break
                 if best_choice != slot.default_choice:
+                    committed_keys.add(slot.key)
                     overrides[slot.key] = best_choice
-                    report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
+                    report, ambiguous_slots, new_crits = _exec_pass(track_hp=False)
+                    crit_records.clear()
+                    crit_records.extend(new_crits)
+                    any_committed = True
                     improved_any = True
                     break
             if not improved_any:
                 break
 
-        if overrides:
+        if any_committed:
             for _nc_round in range(2):
                 newly_detected = _detect_non_crits_from_trace(g, crit_records) - non_crits
                 if not newly_detected:
                     break
                 non_crits = set(non_crits) | newly_detected
-                report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
+                report, ambiguous_slots, new_crits = _exec_pass(track_hp=False)
+                crit_records.clear()
+                crit_records.extend(new_crits)
+        return any_committed
+
+    _run_resolve_ambiguous(allow_skip_earlier=False)
 
     # Layer-4 通用 DoT RNG 求解与 non_crits 联合收敛（优先于通用 CHANCE 求解，避免 DoT 分支错配触发冗余 CHANCE 试探）
     def _has_budget_dot_err(rep: ReconcileReport) -> bool:
@@ -1043,10 +1064,14 @@ def reconcile_log(
     _run_resolve_dots(round_base=40)
 
     # Layer-4 非 DoT 概率负面状态（CHANCE / MOD_CHANCE）抵抗自动求解：仅针对可抵抗的玩家->敌方 AddModifier
-    ch_any_changed = False
-    if resolve_chances and plugin_fn is None and rng_trace:
+    resolved_ch_keys: Set[RngSlotKey] = set()
+
+    def _run_resolve_chances() -> bool:
+        nonlocal report, ambiguous_slots
+        if not (resolve_chances and plugin_fn is None and rng_trace):
+            return False
         global _FORK_PROBE_CTX
-        resolved_ch_keys: Set[RngSlotKey] = set()
+        ch_any_changed = False
         tried_patches: Set[Tuple[RngSlotKey, ...]] = set()
         tried_bad_avs: Set[float] = set()
         ch_err_floor = max(threshold, 1e-4)
@@ -1254,7 +1279,9 @@ def reconcile_log(
                     min_patch_av = min(float(k[0]) for k in best_patch.keys())
                     tried_bad_avs = {a for a in tried_bad_avs if a < min_patch_av - 0.05}
                     prev_nc_len = len(non_crits)
-                    report, ambiguous_slots, crit_records = _exec_pass(track_hp=False)
+                    report, ambiguous_slots, new_ch_crits = _exec_pass(track_hp=False)
+                    crit_records.clear()
+                    crit_records.extend(new_ch_crits)
                     _converge_non_crits(50 + _ch_round * 4, 4, track_hp=False)
                     nc_changed = len(non_crits) != prev_nc_len
                     post_td = next((td for td in report.turn_diffs if abs(td.av - first_bad.av) < 0.05), None)
@@ -1284,9 +1311,23 @@ def reconcile_log(
                 probe_pool.close()
                 probe_pool.join()
             _FORK_PROBE_CTX = None
+        return ch_any_changed
 
-    if ch_any_changed:
+    if _run_resolve_chances():
         _run_resolve_dots(round_base=100)
+
+    for _post_round in range(4):
+        has_budget_err = any(
+            td.err >= threshold and (av_budget is None or td.av <= float(av_budget) + 1e-6)
+            for td in report.turn_diffs
+        )
+        if not (has_budget_err and plugin_fn is None and resolve_memosprites and ambiguous_slots):
+            break
+        if not _run_resolve_ambiguous(allow_skip_earlier=True):
+            break
+        _run_resolve_dots(round_base=80 + _post_round * 10)
+        if _run_resolve_chances():
+            _run_resolve_dots(round_base=85 + _post_round * 10)
 
     report.non_crits = set(non_crits)
     report.non_crit_details = list(non_crit_details)

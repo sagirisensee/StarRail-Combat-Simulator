@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Optional
 
 from ..expr import dotnet_hash
@@ -35,6 +36,36 @@ def _str_val(v: Any) -> str:
     if isinstance(v, dict) or isinstance(v, Mapping):
         return str(v.get("Value", ""))
     return str(v)
+
+
+def _format_dynamic_raw_string(rt: Any, raw_spec: Any, ctx: ExecutionContext) -> str:
+    if isinstance(raw_spec, Mapping):
+        raw = str(raw_spec.get("RawString") or raw_spec.get("Value") or "")
+    else:
+        raw = str(raw_spec or "")
+    if "{" not in raw:
+        return raw
+    owner_id = ctx.modifier_owner_id or ctx.caster_id
+
+    def _repl(match: re.Match[str]) -> str:
+        var_name = match.group(1).strip()
+        if var_name in ctx.custom_strings:
+            return str(ctx.custom_strings[var_name])
+        if ctx.modifier_instance is not None and var_name in ctx.modifier_instance.custom_strings:
+            return str(ctx.modifier_instance.custom_strings[var_name])
+        val = float(
+            rt.resolve_hash(
+                owner_id,
+                dotnet_hash(var_name),
+                ability_name=ctx.ability_name,
+                local_ctx=ctx,
+            )
+        )
+        if abs(val - round(val)) < 1e-6:
+            return str(int(round(val)))
+        return f"{val:g}"
+
+    return re.sub(r"\{([^{}]+)\}", _repl, raw)
 
 
 def _is_alive(sim: Any, eid: str) -> bool:
@@ -125,12 +156,8 @@ class PredicateOpsMixin:
                         break
             if mod is None:
                 return False
-            vtype = pred.get("ValueType", "Layer")
-            lhs = 0.0
-            if vtype == "Layer":
-                lhs = float(mod.layer)
-            elif vtype == "LifeTime":
-                lhs = float(mod.life_time or 0.0)
+            vtype = str(pred.get("ValueType", "Layer"))
+            lhs = mod.read_value(vtype)
             rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
             return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
 
@@ -855,6 +882,16 @@ class PredicateOpsMixin:
             )
             return val == expected
 
+        if t == "AGAGMFCPBED":
+            targets = self._resolve_targets(pred.get("HILNFHCPEAD") or pred.get("TargetType"), ctx)
+            key_str = _format_dynamic_raw_string(rt, pred.get("FHLJGDGMMHK") or pred.get("Key"), ctx)
+            if not targets or not key_str:
+                return False
+            key_h = dotnet_hash(key_str)
+            expected = bool(pred.get("EKFIEAALOFF", True))
+            val = any(bool(rt.entity_dynamics.get(tid, {}).get(key_h, 0.0)) for tid in targets)
+            return val == expected
+
         if t in ("NDFKINKPKHF", "RPG.GameCore.ByCompareSomatoType"):
             return False
 
@@ -1166,10 +1203,12 @@ class PredicateOpsMixin:
 
         if t == "EMGMPMKEKOD":
             aid = int(round(self._eval_num(pred.get("ACCJKGEKHKP"), ctx, 0.0)))
-            return any(
+            if any(
                 (not spec.is_servant) and int(spec.unit_id) == aid
                 for spec in rt.entity_specs.values()
-            )
+            ):
+                return True
+            return aid in (getattr(rt, "appended_global_avatar_ids", None) or ())
 
         if t == "EPJLDNFONEE":
             reasons = {str(r) for r in (pred.get("LJKFAPCKIHF") or ())}
@@ -1685,6 +1724,20 @@ class PredicateOpsMixin:
             "RPG.GameCore.ByCheckCharacterFly",
         ):
             return False
+
+        if t == "RPG.GameCore.ByIsHitAllCallBackStack":
+            return bool(getattr(rt, "_current_hit_all_callback_stack", False))
+
+        if t == "RPG.GameCore.ByIsEnableNegativeHP":
+            targets = (
+                self._resolve_targets(pred.get("TargetType"), ctx)
+                if pred.get("TargetType") is not None
+                else [ctx.modifier_owner_id or ctx.caster_id]
+            )
+            return any(
+                bool(getattr(sim.get_entity(tid), "_negative_hp_enabled", False))
+                for tid in targets
+            )
 
         director = getattr(sim, "_stage_director", None)
         runner = getattr(director, "runner", None) if director is not None else None

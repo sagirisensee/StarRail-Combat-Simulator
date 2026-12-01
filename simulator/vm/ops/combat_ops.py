@@ -13,6 +13,7 @@ from ...events import DamageAppliedEvent, HPLostEvent
 from ...lifecycle import emit_sim_event, enter_deathrattle_limbo
 from ...status import StatType
 from ..expr import dotnet_hash
+from ..modifier_engine import extract_dmg_data_res_pen
 from ..target_alias import ExecutionContext
 from .predicates import _str_val
 
@@ -83,7 +84,7 @@ def _extract_damage_modifiers(
     """从 dmg_data 提取额外乘区修正并折算单段倍率/固定伤害。"""
     extra_dmg_boost = float(dmg_data.get("Attacker_AllDamageTypeAddedRatio", 0.0))
     extra_def_ignore = -float(dmg_data.get("Defender_DefenceAddedRatio", 0.0))
-    extra_res_pen = float(dmg_data.get("Attacker_AllDamageTypePenetrate", 0.0))
+    extra_res_pen = extract_dmg_data_res_pen(dmg_data, spec.element)
     extra_vuln = float(dmg_data.get("Defender_AllDamageTypeTakenRatio", 0.0))
     extra_crit_dmg = float(dmg_data.get("Attacker_CriticalDamageBase", 0.0))
     base_mult_ratio = float(dmg_data.get("Attacker_BaseDamageMultiRatio", 0.0))
@@ -841,8 +842,9 @@ class CombatOpsMixin:
                 tgt_hit_data.get("Defender_DefenceAddedRatio", 0.0)
             )
             extra_res_pen = (
-                float(hit_dmg_data.get("Attacker_AllDamageTypePenetrate", 0.0))
-                + float(tgt_hit_data.get("Attacker_AllDamageTypePenetrate", 0.0))
+                extract_dmg_data_res_pen(hit_dmg_data, spec.element)
+                + extract_dmg_data_res_pen(tgt_hit_data, spec.element)
+                + me.get_element_res_pen(atk_ent.name, spec.element)
                 - tgt_res_mod
             )
             extra_vuln = float(hit_dmg_data.get("Defender_AllDamageTypeTakenRatio", 0.0)) + float(
@@ -1044,6 +1046,10 @@ class CombatOpsMixin:
                     "OnAfterBeingHitAll",
                     owner_id=tid,
                     param_entity_id=spec.eff_attacker_id,
+                    damage_data={
+                        "FinalDamage": float(raw_dmg),
+                        "Result_FinalDamageBase": float(raw_dmg),
+                    },
                     current_attack_type=spec.atk_type,
                 )
                 me.dispatch_event(
@@ -1148,7 +1154,9 @@ class CombatOpsMixin:
         spec: _DamageSpec,
         prep: _PreparedAttackData,
         ctx: ExecutionContext,
-    ) -> Tuple[float, Dict[str, Any]]:
+        *,
+        was_in_hit_all_stack: bool = False,
+    ) -> Tuple[float, Dict[str, Any], List[Tuple[str, float, Dict[str, Any]]]]:
         """执行逐目标常规伤害命中循环、受击回能及段内亡语/limbo 状态采集。"""
         rt = self.rt
         sim = rt.sim
@@ -1165,6 +1173,7 @@ class CombatOpsMixin:
         eff_flat = prep.eff_flat
 
         captured = [0.0]
+        per_target_hits: List[Tuple[str, float, Dict[str, Any]]] = []
         self._damage_capture_stack.append(captured)
         sim.resolver.begin_aoe()
         try:
@@ -1293,6 +1302,14 @@ class CombatOpsMixin:
                             damage_data=hit_dmg_data,
                             current_attack_type=spec.atk_type,
                         )
+                        me.dispatch_event(
+                            "OnListenBeforeHit",
+                            param_entity_id=spec.eff_attacker_id,
+                            param_entity2_id=tid,
+                            attack_target_ids=tuple(spec.targets),
+                            damage_data=hit_dmg_data,
+                            current_attack_type=spec.atk_type,
+                        )
                     if not spec.is_nested_sub and not spec.is_additional_dmg:
                         me.dispatch_event(
                             "OnBeforeBeingHit",
@@ -1408,6 +1425,12 @@ class CombatOpsMixin:
                             hit_dmg_data.get("Attacker_ElationDamageExtraAddedRatio", 0.0) or 0.0
                         )
                     self._last_damage_is_crit = False
+                    before_tid_cap = captured[0]
+                    elem_res_pen = (
+                        0.0
+                        if spec.is_true_dmg
+                        else me.get_element_res_pen(prop_src_id, spec.element)
+                    )
                     sim.port.attack(
                         spec.eff_attacker_id,
                         tid,
@@ -1420,7 +1443,7 @@ class CombatOpsMixin:
                         force_crit=(False if spec.is_dot_dmg else None),
                         extra_dmg_boost=hit_extra_dmg_boost,
                         extra_def_ignore=hit_extra_def_ignore + tgt_extra_def_ignore,
-                        extra_res_pen=hit_extra_res_pen + tgt_extra_res_pen,
+                        extra_res_pen=hit_extra_res_pen + tgt_extra_res_pen + elem_res_pen,
                         extra_vuln=hit_extra_vuln + tgt_extra_vuln,
                         extra_crit_dmg=hit_extra_crit_dmg,
                         vm_hit_hooks_applied=not spec.is_true_dmg,
@@ -1447,6 +1470,7 @@ class CombatOpsMixin:
                                 sim.port.gain_hit_energy(energy_tid, base_amount=sp_hit)
                     sim.resolver.resolve_all()
                     hit_dmg_data["IsCrit"] = bool(getattr(self, "_last_damage_is_crit", False))
+                    per_target_hits.append((tid, captured[0] - before_tid_cap, hit_dmg_data))
                 finally:
                     rt._active_damage_attacker_id = prev_active_atk
                     rt._active_damage_attack_type = prev_active_dmg_type
@@ -1494,6 +1518,35 @@ class CombatOpsMixin:
                             damage_data=hit_dmg_data,
                             current_attack_type=spec.atk_type,
                         )
+                hit_cap = per_target_hits[-1][1]
+                per_dd = dict(dmg_data)
+                per_dd.update(hit_dmg_data)
+                per_dd["Result_FinalDamageBase"] = hit_cap
+                per_dd["FinalDamage"] = hit_cap
+                me.dispatch_event(
+                    "OnAfterBeingHitAll",
+                    owner_id=tid,
+                    param_entity_id=spec.eff_attacker_id,
+                    attack_target_ids=tuple(spec.targets),
+                    damage_data=per_dd,
+                    current_attack_type=spec.atk_type,
+                )
+                if not spec.is_true_dmg:
+                    prev_stack_flag = bool(getattr(rt, "_current_hit_all_callback_stack", False))
+                    rt._current_hit_all_callback_stack = was_in_hit_all_stack
+                    rt._in_after_hit_all_depth = int(getattr(rt, "_in_after_hit_all_depth", 0) or 0) + 1
+                    try:
+                        me.dispatch_event(
+                            "OnAfterHitAll",
+                            owner_id=spec.eff_attacker_id,
+                            param_entity_id=tid,
+                            attack_target_ids=tuple(spec.targets),
+                            damage_data=per_dd,
+                            current_attack_type=spec.atk_type,
+                        )
+                    finally:
+                        rt._in_after_hit_all_depth = max(0, int(getattr(rt, "_in_after_hit_all_depth", 1) or 1) - 1)
+                        rt._current_hit_all_callback_stack = prev_stack_flag
                 if len(real_targets) > 1 or applied_def_red:
                     if was_strictly_alive and tgt_ent is not None and getattr(tgt_ent, "current_hp", 0.0) <= 0.0:
                         any_died_mid_aoe = True
@@ -1587,7 +1640,7 @@ class CombatOpsMixin:
         finally:
             sim.resolver.end_aoe()
             self._damage_capture_stack.pop()
-        return captured[0], dmg_data
+        return captured[0], dmg_data, per_target_hits
 
     def _finalize_attack_lifecycle(
         self,
@@ -1596,6 +1649,9 @@ class CombatOpsMixin:
         dmg_data: Dict[str, Any],
         total_captured: float,
         ctx: ExecutionContext,
+        *,
+        per_target_hits: Optional[List[Tuple[str, float, Dict[str, Any]]]] = None,
+        was_in_hit_all_stack: bool = False,
     ) -> None:
         """回填最终总伤，派发 AfterHitAll / AfterAttack 钩子并收口延迟死亡队列。"""
         rt = self.rt
@@ -1606,20 +1662,28 @@ class CombatOpsMixin:
         dmg_data["FinalDamage"] = total_captured
 
         if not spec.is_true_dmg:
-            me.dispatch_event(
-                "OnAfterHitAll",
-                owner_id=spec.eff_attacker_id,
-                attack_target_ids=tuple(spec.targets),
-                damage_data=dmg_data,
-                current_attack_type=spec.atk_type,
-            )
-            me.dispatch_event(
-                "OnListenAfterHitAll",
-                param_entity_id=spec.eff_attacker_id,
-                attack_target_ids=tuple(spec.targets),
-                damage_data=dmg_data,
-                current_attack_type=spec.atk_type,
-            )
+            prev_stack_flag = bool(getattr(rt, "_current_hit_all_callback_stack", False))
+            rt._current_hit_all_callback_stack = was_in_hit_all_stack
+            rt._in_after_hit_all_depth = int(getattr(rt, "_in_after_hit_all_depth", 0) or 0) + 1
+            try:
+                if not per_target_hits:
+                    me.dispatch_event(
+                        "OnAfterHitAll",
+                        owner_id=spec.eff_attacker_id,
+                        attack_target_ids=tuple(spec.targets),
+                        damage_data=dmg_data,
+                        current_attack_type=spec.atk_type,
+                    )
+                me.dispatch_event(
+                    "OnListenAfterHitAll",
+                    param_entity_id=spec.eff_attacker_id,
+                    attack_target_ids=tuple(spec.targets),
+                    damage_data=dmg_data,
+                    current_attack_type=spec.atk_type,
+                )
+            finally:
+                rt._in_after_hit_all_depth = max(0, int(getattr(rt, "_in_after_hit_all_depth", 1) or 1) - 1)
+                rt._current_hit_all_callback_stack = prev_stack_flag
 
         if not spec.is_nested_sub and not spec.is_additional_dmg:
             eff_sk_type = ctx.current_skill_type or spec.atk_type
@@ -1641,8 +1705,19 @@ class CombatOpsMixin:
         prep = self._prepare_attack_hooks(spec, ctx)
         if self._try_execute_base_damage_fastpath(spec, prep, ctx):
             return
-        total_captured, final_dmg_data = self._resolve_standard_target_hits(spec, prep, ctx)
-        self._finalize_attack_lifecycle(spec, prep, final_dmg_data, total_captured, ctx)
+        was_in_hit_all_stack = int(getattr(self.rt, "_in_after_hit_all_depth", 0) or 0) > 0
+        total_captured, final_dmg_data, per_target_hits = self._resolve_standard_target_hits(
+            spec, prep, ctx, was_in_hit_all_stack=was_in_hit_all_stack
+        )
+        self._finalize_attack_lifecycle(
+            spec,
+            prep,
+            final_dmg_data,
+            total_captured,
+            ctx,
+            per_target_hits=per_target_hits,
+            was_in_hit_all_stack=was_in_hit_all_stack,
+        )
 
     def _execute_lose_hp(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt

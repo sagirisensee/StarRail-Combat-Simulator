@@ -710,6 +710,21 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
             cur = list(cur)
         elif mod == "GetActualOwner":
             cur = _dedup_preserve([_actual_owner_of(eid) for eid in cur])
+        elif mod == "RemovePartReplaceWithOwner":
+            nxt = []
+            for eid in cur:
+                ent = sim.get_entity(eid)
+                if ent is not None and getattr(ent, "is_body_part", False):
+                    owner = (
+                        getattr(ent, "body_part_owner", None)
+                        or getattr(ent, "master_name", None)
+                        or getattr(ent, "summoner_name", None)
+                    )
+                    if owner and sim.get_entity(owner) is not None:
+                        nxt.append(owner)
+                else:
+                    nxt.append(eid)
+            cur = _dedup_preserve(nxt)
         elif mod == "GetDummyCharacter":
             # 若存在配套 dummy/partner 实体则补充，否则空集
             cur = [eid for eid in cur if getattr(sim.get_entity(eid), "is_dummy", False)]

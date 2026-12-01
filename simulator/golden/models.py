@@ -35,17 +35,43 @@ SERVANT_NAMES: Dict[int, str] = {
 
 
 def _load_spirit_trajectory_skills() -> Dict[int, str]:
-    """从官方 ExcelOutput/AvatarServantSkillConfig.json 自动加载全部主动忆灵技 SkillID -> 忆灵名映射。"""
-    path = os.path.join(
+    """从官方 ExcelOutput/AvatarServantSkillConfig.json 自动加载全部非被动主动忆灵技 SkillID -> 忆灵名映射。"""
+    data_root = os.path.join(
         os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
         "data",
         "TurnBasedGameData",
-        "ExcelOutput",
-        "AvatarServantSkillConfig.json",
     )
+    path = os.path.join(data_root, "ExcelOutput", "AvatarServantSkillConfig.json")
+    sv_cfg_path = os.path.join(data_root, "ExcelOutput", "AvatarServantConfig.json")
     out: Dict[int, str] = {}
     if os.path.exists(path):
         try:
+            passive_triggers: Set[Tuple[int, str]] = set()
+            if os.path.exists(sv_cfg_path):
+                with open(sv_cfg_path, encoding="utf-8") as sf:
+                    sv_rows = json.load(sf)
+                if isinstance(sv_rows, list):
+                    for sv in sv_rows:
+                        if not isinstance(sv, dict):
+                            continue
+                        sv_id = int(sv.get("ServantID") or 0)
+                        jp = str(sv.get("Config") or "")
+                        if not sv_id or not jp:
+                            continue
+                        cfg_full = os.path.join(data_root, jp)
+                        if not os.path.exists(cfg_full):
+                            continue
+                        with open(cfg_full, encoding="utf-8") as cf:
+                            sv_cfg = json.load(cf)
+                        if not isinstance(sv_cfg, dict):
+                            continue
+                        for sk in sv_cfg.get("SkillList") or ():
+                            if (
+                                isinstance(sk, dict)
+                                and str(sk.get("UseType") or "") == "Passive"
+                                and sk.get("Name")
+                            ):
+                                passive_triggers.add((sv_id, str(sk["Name"])))
             with open(path, encoding="utf-8") as f:
                 rows = json.load(f)
             if isinstance(rows, list):
@@ -56,6 +82,9 @@ def _load_spirit_trajectory_skills() -> Dict[int, str]:
                     if sid <= 0 or sid in out:
                         continue
                     servant_id = sid // 100
+                    tkey = str(row.get("SkillTriggerKey") or "")
+                    if (servant_id, tkey) in passive_triggers:
+                        continue
                     out[sid] = SERVANT_NAMES.get(servant_id, f"Servant_{servant_id}")
         except Exception:
             pass

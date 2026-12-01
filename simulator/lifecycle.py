@@ -210,6 +210,7 @@ def enter_deathrattle_limbo(ent: Any) -> None:
     """将实体置入亡语悬停态，等待其临终反噬/亡语插队动作完成再正式退场。"""
     if ent is not None:
         setattr(ent, "_in_deathrattle_limbo", True)
+        setattr(ent, "_deathrattle_stripped", False)
 
 
 def clear_deathrattle_limbo(ent: Any, *, clear_deferred_die: bool = True) -> Tuple[bool, bool]:
@@ -222,6 +223,7 @@ def clear_deathrattle_limbo(ent: Any, *, clear_deferred_die: bool = True) -> Tup
         setattr(ent, "_in_deathrattle_limbo", False)
     if clear_deferred_die and was_deferred_die:
         setattr(ent, "_deferred_listen_die", False)
+    setattr(ent, "_deathrattle_stripped", False)
     setattr(ent, "_die_immediately_after_deathrattle", False)
     setattr(ent, "_pending_deathrattle_actions", 0)
     return was_limbo, was_deferred_die
@@ -467,11 +469,17 @@ class ExecutionLifecycle:
         if dead_ent is not None:
             pre_flags = frozenset(f for m in me.get_modifiers(dead_tid) for f in m.behavior_flags)
             setattr(dead_ent, "_pre_deathrattle_behavior_flags", pre_flags)
-        if dead_ent is not None and getattr(dead_ent, "_in_deathrattle_limbo", False):
+        is_limbo = bool(dead_ent is not None and getattr(dead_ent, "_in_deathrattle_limbo", False))
+        if is_limbo:
             me.strip_for_deathrattle(dead_tid)
+            setattr(dead_ent, "_deathrattle_stripped", True)
         self.active_deathrattle_entities.add(dead_tid)
         try:
             me.dispatch_event("OnDeathrattle", owner_id=dead_tid, param_entity_id=killer_id)
+            if is_limbo:
+                dr_killer = str(getattr(dead_ent, "_deferred_defeat_killer", "") or killer_id or "")
+                if dr_killer:
+                    me.dispatch_event("OnTriggerDeathrattle", owner_id=dr_killer, param_entity_id=dead_tid)
         finally:
             self.active_deathrattle_entities.discard(dead_tid)
         self.finalize_inline_deathrattle(dead_tid)
@@ -736,10 +744,46 @@ class ExecutionLifecycle:
         entity_id = str(getattr(ent, "name", "") or "")
         killer_id = str(getattr(ent, "_deferred_listen_die_killer", "") or "")
         setattr(ent, "_deferred_listen_die_killer", "")
+        def_killer = str(getattr(ent, "_deferred_defeat_killer", "") or "")
+        setattr(ent, "_deferred_defeat_killer", "")
         _, was_deferred_die = clear_deathrattle_limbo(ent)
         ent.current_hp = 0.0
         if getattr(ent, "is_memosprite", False) and hasattr(sim, "port"):
             sim.port.despawn_spirit(entity_id, reason="death")
+        if def_killer and getattr(ent, "is_enemy", False):
+            me = self.rt.modifier_engine
+            killer_ent = sim._find_entity(def_killer) if hasattr(sim, "_find_entity") else None
+            energy_recipient = def_killer
+            if killer_ent is not None and getattr(killer_ent, "is_memosprite", False) and getattr(killer_ent, "master_name", None):
+                energy_recipient = str(killer_ent.master_name)
+            recipient_ent = sim._find_entity(energy_recipient) if hasattr(sim, "_find_entity") else None
+            killer_alive = bool(
+                killer_ent is not None
+                and (float(getattr(killer_ent, "current_hp", 0.0)) > 0.0 or getattr(killer_ent, "is_infinite_hp", False))
+            )
+            vm_handles_kill_sp = me.has_modifier(def_killer, "Local_SPAdd") or me.has_modifier(energy_recipient, "Local_SPAdd")
+            if (
+                not vm_handles_kill_sp
+                and killer_alive
+                and recipient_ent is not None
+                and (float(getattr(recipient_ent, "current_hp", 0.0)) > 0.0 or getattr(recipient_ent, "is_infinite_hp", False))
+                and hasattr(sim, "port")
+                and hasattr(sim.port, "gain_hit_energy")
+            ):
+                sim.port.gain_hit_energy(
+                    energy_recipient,
+                    10.0,
+                    cause=f"击败【{ent.name}】击杀回能 (基础 10.0, 受 ERR 放大)",
+                )
+            emit_sim_event(
+                sim,
+                EnemyDefeatedEvent(
+                    av=round(float(getattr(sim, "current_av", 0.0)), 2),
+                    cycle=int(getattr(sim, "current_cycle", 0)),
+                    attacker_name=def_killer,
+                    target_name=entity_id,
+                ),
+            )
         if was_deferred_die:
             self._dispatch_listen_die_once(entity_id, killer_id)
         self.rt.modifier_engine.destroy_all_for_entity(entity_id)

@@ -1245,6 +1245,7 @@ class TaskExecutor(
         "DIHCJLDIMNA": DynamicOpsMixin._op_set_dynamic_value_by_elation_point,
         "LMJFLOFPDLL": DynamicOpsMixin._op_read_plurality_hp_max_layer,
         "NIEELAKBEKI": DynamicOpsMixin._op_read_lineup_avatar_property,
+        "DFDELJOIGBJ": DynamicOpsMixin._op_set_dynamic_bool_flag,
         "GBCBJOBGHNO": _op_noop,
         "NAELLPLNFKM": _op_noop,
         "RPG.GameCore.AddBattleExtraPropertyAddition": ModifierOpsMixin._op_add_battle_extra_property_addition,

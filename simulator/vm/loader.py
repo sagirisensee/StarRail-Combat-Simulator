@@ -52,6 +52,7 @@ STAGE_PRUNABLE_ANIM_CAMERA_AUDIO_TYPES: Set[str] = {
     "RPG.GameCore.SetSimulationSpeedEnable",
     "RPG.GameCore.SetTeamRootOffset",
     "RPG.GameCore.ShowAttackTime",
+    "RPG.GameCore.TeamAction",  # 敌方集火/指挥连线 UI 指示（无战斗数值副作用）
     "RPG.GameCore.ShowBattleAlert",
     "RPG.GameCore.ShowBattleEventButton",
     "RPG.GameCore.ShowBossInfoBar",
@@ -72,6 +73,7 @@ STAGE_PRUNABLE_ANIM_CAMERA_AUDIO_TYPES: Set[str] = {
     "RPG.GameCore.SwitchChallengeBossInfoPanelState",
     "RPG.GameCore.HideMonsterSkillInViewMode",
     "OPBLGCPAKKI",  # 怪物根节点/Origin位置视觉绑定（纯表现）
+    "BJILOCGMKOO",  # 怪物演出动画/姿态复位（Monster_W5_JK_00_PowerOut 与 TriggerAnimState Idle 成对，纯表现）
 }
 
 STAGE_PRUNABLE_META_SCORING_TYPES: Set[str] = {
@@ -104,6 +106,7 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "RPG.GameCore.SetActionBarItemAnimatorTrigger",
     "RPG.GameCore.GlobalTimeSlow",
     "RPG.GameCore.SetComfortZoneWidthOverride",
+    "RPG.GameCore.SetCustomLocationConfig",
     "RPG.GameCore.SetEntityArtRotation",
     "RPG.GameCore.RetargetPerSequence",
     "RPG.GameCore.TriggerSound",
@@ -313,6 +316,10 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "BHJLLBNDCLL",  # OrbitAgent 视觉轨道绑定（纯表现）
     "MABKFJCEPFH",  # OrbitAgent 视觉轨道开关（纯表现）
     "KLJDOJPBEJC",  # MirrorTransitionCurve 镜头曲线（纯表现）
+    "LMHLABELCDJ",  # 昔涟特殊形态/忆灵 UI 与角色展示状态切换（纯表现）
+    "LAPKGFCDPCD",  # 昔涟/忆灵镜头场景切换，与 FCCIDFIMONC 成对（纯表现）
+    "LDJMFMBBDFK",  # 昔涟镜面特效组绑定（Cyrene_TeamDark_Mirror*，纯表现）
+    "LHOKPKHEBIK",  # 昔涟镜面特效 3D 位移/缩放配置（纯表现）
 }
 
 # 经实证确认的纯表现/客户端无逻辑副作用节点，加载期裁剪以压缩 AST 体积

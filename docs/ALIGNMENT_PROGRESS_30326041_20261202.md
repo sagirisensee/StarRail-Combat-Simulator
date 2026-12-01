@@ -1,0 +1,89 @@
+# 关卡 30326041 实机对账与 VM 进展归档（2026-12-02）
+
+- **Updated**: 2026-12-02 02:05 (Asia/Tokyo)
+- **Branch**: `dev`
+- **Base Commit**: `9dfa8c5`
+- **Focus Stage**: `30326041`（`battle_logs/battle_20261130_060208.jsonl`，`--extra-maze-buffs 3031366,151104`，配队 `['知更鸟•晴歌', '昔涟', '长夜月', '风堇']`）
+- **Pending Queue**: `30326042`（[battle_20261130_060850.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_060850.jsonl)）、`30326043`（[battle_20261130_061628.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_061628.jsonl)）——严格遵循 [AGENTS.md](file:///D:/Downloads/StarRail-Combat-Simulator/AGENTS.md) 单关聚焦铁律，待 `30326041` 全量 `< 0.0001%` 收口后再依次推进。
+
+---
+
+## 1. 已落地的 VM 内核、回放与对账修改（24 个文件）
+
+1. **属性抗穿、乘区与攻击/击破防bypass 补齐**：
+   - [modifier_engine.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/modifier_engine.py)、[combat_ops.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/ops/combat_ops.py)、[effects.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/effects.py)：补齐元素抗性穿透（`extract_dmg_data_res_pen` / `get_element_res_pen`）与 `BaseDamageMultiRatio`（`get_base_damage_multi_ratio`），并在 `_resolve_standard_target_hits` 与 `_finalize_attack_lifecycle` 统一 `OnAttackerPrepareAttackData` / `OnAfterAttack` 生命周期収口；
+   - [damage.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/damage.py)：`_in_deathrattle_bypass` 增加 `getattr(req.target, "_deathrattle_stripped", False)` 判断，防止未剥除保护态的亡语悬停误跳过韧性减伤。
+
+2. **击杀回能与亡语悬停结算时序**：
+   - [effects.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/effects.py)、[lifecycle.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/lifecycle.py)、[stage_ops.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/ops/stage_ops.py)：区分击杀判定者 `actual_killer_name` 与忆灵击杀回能归属者 `energy_recipient = master_name`；带 `Deathrattle` 标志且召唤者未破韧的敌怪通过 `_deferred_defeat_killer` 延后至 `_finalize_limbo_entity` 正式退场时结算击杀回能；`_op_force_kill` 限定仅持有 `MMonster_W4_Griffin_00_Debuff_Avatar_Status` 时预派发 `OnTriggerDeath`。
+
+3. **VM Modifier 叠加、算子、谓词与目标解析增强**：
+   - [modifier_engine.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/modifier_engine.py)：`add_modifier` 在未传显式 `MaxLayer` 且包含 `LayerAddWhenStack`（`is_layer_add`）时将 `eff_max_layer` 推断为无限叠层上限（`999`），修复 `MServant_CyreneServant_00_Energy` 卡死在 `1` 层、无法 `1 -> 2 -> 3` 触发 `1141501` 的问题；`check_dynamic_value_changes` 补齐 `OnDynamicValueChange` 局部 Modifier 范围监听；
+   - [dynamic_ops.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/ops/dynamic_ops.py)、[modifier_ops.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/ops/modifier_ops.py)、[predicates.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/ops/predicates.py)、[executor.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/executor.py)：完善 `SummonMonster` 与动态作用域写回（`_dyn_scope_entity` / `_write_dyn`）、`_op_read_lineup_avatar_property`、`_op_set_dynamic_bool_flag`（`DFDELJOIGBJ`）、`_op_modify_special_sp` 支持 `SetMaxSPRatio`、敌方 `status_probability` 基础效果命中读取、`ByIsHitAllCallBackStack` / `ByIsEnableNegativeHP` / `AGAGMFCPBED` 谓词及动态字符串占位格式化（`_format_dynamic_raw_string`）；
+   - [turn_ops.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/ops/turn_ops.py)、[runtime.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/runtime.py)：支持 `SpecialSPNeed` 动态终结技门槛解析、忆灵 `ControlSkill02` / `AutoCast` / `CustomTags` 与 `FriendSelect` 目标选择，并在 `ConfigAbilityKitAdapter.execute` 增加 `[FSEL]` 运行时诊断回调；
+   - [target_alias.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/target_alias.py)：实现 `.RemovePartReplaceWithOwner` 部位替换修饰符；
+   - [loader.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/loader.py)：将已核实的纯表现节点（`RPG.GameCore.TeamAction`、`SetCustomLocationConfig` 及 `BJILOCGMKOO` / `LMHLABELCDJ` / `LAPKGFCDPCD` / `LDJMFMBBDFK` / `LHOKPKHEBIK`）纳入裁剪白名单。
+
+4. **关卡 Buff 加载与虚构波次行为**：
+   - [stage_data_loader.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/stage_data_loader.py)、[stage_director.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/stage_director.py)：`resolve_maze_buff_abilities` 兼容读取 `AvatarMazeBuff.json`；`_collect_avatar_global_buff_abilities` 记录 `appended_global_avatar_ids`；无限波次关卡（`stage_infinite_group_id is not None`，即虚构叙事）刷波时不额外派发 `OnListenTurnBegin`。
+
+5. **Golden 回放与自动对账框架（RNG / 元数据 / 联合求解）**：
+   - [simulator/golden/models.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/golden/models.py)、[simulator/golden/replay.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/golden/replay.py)：`_load_spirit_trajectory_skills` 过滤 `UseType == "Passive"` 被动技能入口并移除冗余的 `hidden_servant_sids` 屏蔽；接入 `_required_ult_energy` 与忆灵自动连携/友方点名队列同步；
+   - [simulator/golden/parser.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/golden/parser.py)：`_infer_friend_select_target_uid` 新增 `_parse_event_time_ms` 过滤贴近下一技能 `OnBeforeSkillUse` pre-hook 的属性变化（`0.0 <= dt_next <= 50.0` ms 且 `dt_cur >= 200.0` ms），防止友方点名被后续动作前摇误覆盖；
+   - [simulator/vm/reconcile/models.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/reconcile/models.py)、[metadata.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/reconcile/metadata.py)、[metadata_trackers.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/reconcile/metadata_trackers.py)、[auto_rng.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/reconcile/auto_rng.py)：抽取 `_has_random_single_retarget` 并新增 `_get_servant_bounce_skill_ids()`，扩展 `PlayerAttackTracker` 处理 `dtype == "Servant"` 的随机弹射抽取（含首波 `150ms` 破韧停顿容差），并在 `auto_rng.py` 接入行动延迟概率提供器（`_action_delay_chance_provider`）；
+   - [simulator/vm/reconcile/runner.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/reconcile/runner.py)：重构 `_run_resolve_ambiguous(*, allow_skip_earlier=...)` 与 `_run_resolve_chances()`，首轮按 `Ambiguous(allow_skip_earlier=False) -> DoT -> CHANCE` 求解后增加 4 轮 `_post_round` 联合迭代（`Ambiguous(allow_skip_earlier=True) -> DoT -> CHANCE`）。
+
+---
+
+## 2. 当前实测与回归验证快照
+
+- **快速单测回归**（`python -m pytest -q`）：**`102 passed, 24 deselected in 10.94s`**（调试期未执行全量慢速套）。
+- **VM 静态覆盖率审计**（`python -m simulator.vm.audit_vm_coverage`）：
+  - 已注册 Task `205` | Predicate `177` | 可裁剪表现节点 `273`；
+  - `5StarLightCone`：`100.0%` | `RelicSet`：`100.0%` | `5StarAvatar`：`98.9%` | `BattleEvent`：`98.2%` | `Monster`：`97.9%`（各域缺失 Predicate 均 `0`）。
+- **关卡 `30326041` 阶段性截断验证**：
+  ```powershell
+  python scripts/diff_log_turn.py battle_logs/battle_20261130_060208.jsonl --extra-maze-buffs 3031366,151104 --av 125.27 --av-budget 127.0 --timeline --summary
+  ```
+  - `av=0.00 ~ 110.32`：全部 8 个前序回合 **`[OK]`**（单动误差 `<= 0.000002%`）；
+  - `av=125.27`：`GT = 26589942.78` vs `SIM = 26535850.24`，整体误差由 `6.077428%` 降至 **`0.203432%`**（总差 `-54092.60`）；
+  - `德谬歌` `1141501`（`CyreneServant_Skill01_Rank01`）：`Servant = 588798.50`、`Break = 7514.76`、`True = 143115.18` 均为 **`1.000000x`**；`[META_ATK_RT]` (`hits=11 kept=6 skips=['aoe@0:5']`) 与 `[META_RT]` 精准还原全部 6 段随机弹射（总差 `0.00`）；
+  - `forced` 由 `33` 降至 **`18`**（均为 `av >= 127.0` 预算外动作）；`[FSEL]` 正常打印 `1141502` 第 1 次选 `长夜月`，第 2 次（真实在 `av=137.90`）因 `--av-budget 127.0` 截断而回退默认值，导致截断预览中 `av=137.90` 显示 `0.894260x`。
+
+---
+
+## 3. 已定位未改根因：av=125.27 剩余 0.203432%（SIM[62:92]）
+
+在 `av=125.27` 窗口中，`SIM[0:62]` 与 `SIM[92:]` 已完全吻合（`[108:112]` 仅为 `Break/True` 结构拆行且合计差 `0.00`），全部偏差集中于 `SIM[62:92]` 两动：
+
+1. **乘区比值数学验证（知更鸟•晴歌 `HyperValue` 差值）**：
+   - 官方配置 `AvatarSkillConfig.json`（`SkillID=151204`）与 `AvatarSkillTreeConfig.json`（`PointID=1512101`）定义：`HyperValueMax = 50`，`MAvatar_RobinS_00_Fever_DefIgnore` 无视防御 `0.15 + 0.005 * HyperValue`，`MAvatar_RobinS_00_SkillTree_Point01_CritDmg` 暴伤 `0.40 + 0.015 * HyperValue`。
+   - **`小伊卡` #2（`1140901`，`GT/SIM[62:82]`，日志 `L3351`）**：
+     - 实测比值：`Servant = 610066.92 / 602626.12 = 1.0123473`，`风堇:Additional = 56796.85 / 56104.12 = 1.0123472`（全队伍共享同一偏差倍率）；
+     - 纸面验证 **SIM `HyperValue = 46.5` vs GT `48.5`（少 `2.0`）**：
+       - 无视防御乘区比（`0.3825 -> 0.3925`）：`(1000 / 1637.875) / (1000 / 1648.375) = 1.0064107`；
+       - 暴伤乘区比（`+0.03` 暴伤）：`5.1158 / 5.0858 = 1.0058988`；
+       - 乘积 `1.0064107 * 1.0058988 = 1.0123473`（与实测一致到 7 位小数）。
+   - **`长夜` #2（`1141307`，`GT/SIM[82:92]`，日志 `L3415`）**：
+     - 实测比值：`1020817.84 / 1017786.70 = 1.0029782`，`1276022.30 / 1272233.37 = 1.0029782`；
+     - 纸面验证 **SIM `HyperValue = 49.5` vs GT `50.0` 上限（少 `0.5`）**（GT `L3441-3442` 实录 `1409` `CriticalDamage` 紧接跳至 `1.05176 -> 2.20176`，即 `+1.15 = 0.40 + 0.015 * 50.0`）：
+       - 无视防御乘区比（总无视防御 `0.6975 -> 0.7000`）：`1317.625 / 1315.0 = 1.0019962`（后一动 SIM 已跳至 `def=0.7605`）；
+       - 暴伤乘区比（`+0.0075` 暴伤）：`7.6604 / 7.6529 = 1.0009800`；
+       - 乘积 `1.0019962 * 1.0009800 = 1.0029782`（与实测一致到 7 位小数）。
+
+2. **时序错位根因**：
+   - 在实机日志中，`L3070`（`1141502` 施放于 `长夜月` 拉条 `长夜`）后，首先触发 `L3079 OnTurnBegin(turn_owner=null)` —— 对应模拟器派发 `OnListenTurnBegin` 并清除 `MAvatar_RobinS_00_Passive_HyperCharge_TurnFlag`；随后 `L3089`（`141303` #2，标注为 `"环境/插队"`）在 **新回合内** 执行，因此其中的治疗钩子可正常触发 `TplHyperCharge_AddValue`。
+   - 在当前 [replay.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/golden/replay.py) 中，`_fire_due_ults()` 于 `sim.advance_to_next_turn()` 之前运行且未阻断将跨过 `OnTurnBegin(turn_owner=null)` 边界的 `"环境/插队"` 终结技，致使 `141303` #2 先于 `长夜` `OnTurnBegin` 触发，`风堇` / `小伊卡` 身上仍保留前一动 `1141301` 的 `TurnFlag` 而漏加 `HyperValue`。
+
+---
+
+## 4. 下次会话续接清单
+
+1. **修复 `av=125.27` 终结技边界顺序并归零**：
+   - 检查并修复 [replay.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/golden/replay.py) 中 `"环境/插队"` 终结技（如 `141303` #2）与后续 `OnTurnBegin(turn_owner=null)` / 忆灵进回合的先后顺序，同步追踪 `L3079` 至 `L3442` 间每次 `HyperValue` 变动来源；
+   - 使用 `--av 125.27 --av-budget 127.0 --timeline --summary` 复验 `av=125.27` 误差 `< 0.0001%`。
+2. **放宽 `--av-budget` 推进整场 `30326041` 收口与回归**：
+   - 逐步扩大 `--av-budget` 至 `142.0` 及整场结束，清理剩余分歧，直到全指标达成（`total_err < 1e-6`, `max_turn_err < 1e-6`, `forced_or_failed == 0`, `enemy_hit_mismatches == []`）；
+   - 新增 `simulator/vm/test_vm_30326041_alignment.py` 与对应单元回归，之后统一运行全量 `python -m pytest -m "slow or not slow" -v` 与 `python -m simulator.vm.audit_vm_coverage`。
+3. **顺序推进剩余两份虚构日志**：
+   - `30326041` 彻底归零且回归通过后，再依次对账 `30326042`（[battle_20261130_060850.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_060850.jsonl)）与 `30326043`（[battle_20261130_061628.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_061628.jsonl)）。
