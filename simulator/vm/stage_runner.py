@@ -161,7 +161,7 @@ class StageRunner:
         loader = getattr(self.factory, "stage_loader", None)
         if loader is not None and tpl_id:
             trow = loader.monster_templates.get(tpl_id, {})
-            json_cfg = trow.get("JsonConfig", "")
+            json_cfg = loader.resolve_monster_json_config_path(trow)
             if json_cfg:
                 char_cfg = loader._load_char_config(json_cfg)
                 dyn_floats = char_cfg.get("DynamicValues", {}).get("Floats", {})
@@ -172,7 +172,7 @@ class StageRunner:
                     for s in loader.monster_skills.values():
                         cache.setdefault(s.get("SkillID", 0) // 100, {})[s.get("SkillTriggerKey")] = s
                     loader._skills_by_prefix_cache = cache
-                skills_by_key = cache.get(mid // 100, {})
+                skills_by_key = cache.get(mid) or cache.get(mid // 100, {})
                 for h_str, rinfo in dyn_floats.items():
                     try:
                         h = int(h_str)
@@ -707,11 +707,11 @@ class StageRunner:
                     else min(len(self.state.enemies), caster_idx + 1)
                 )
                 self.state.enemies.insert(insert_idx, mrs)
-            elif loc_type == "First":
+            elif loc_type in ("First", "KeepOnFirst"):
                 mrs = self._register_enemy(ent, bp)
                 self.state.enemies.pop()
                 self.state.enemies.insert(0, mrs)
-            elif loc_type == "Last":
+            elif loc_type in ("Last", "KeepOnLast"):
                 self._register_enemy(ent, bp)
             else:
                 self._register_enemy(ent, bp)

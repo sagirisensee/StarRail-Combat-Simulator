@@ -3,7 +3,7 @@
 
 import os
 import unittest
-from typing import Optional, Tuple
+from typing import Optional
 
 import pytest
 
@@ -15,7 +15,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 
 
 class TestVMStage420564To84Alignment(unittest.TestCase):
-    """验证末日幻影 420564 / 420574 / 420584 在官方 ConfigAbility VM + 纯机械日志提取（零手写插件）下的全量对齐与三方命中零错配。"""
+    """验证末日幻影 420564 / 420574 / 420584 在官方 ConfigAbility VM + 纯 V2 日志单遍回放下的全量对齐与三方命中零错配。"""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -27,7 +27,6 @@ class TestVMStage420564To84Alignment(unittest.TestCase):
         tag: str,
         filename: str,
         *,
-        extra_maze_buff_ids: Tuple[int, ...],
         av_budget: Optional[float] = None,
         turn_limit: float = 1e-6,
     ) -> None:
@@ -37,10 +36,8 @@ class TestVMStage420564To84Alignment(unittest.TestCase):
             db=self.db,
             loader=self.loader,
             force_data_driven=True,
-            use_existing_plugin=False,
             av_budget=av_budget,
             threshold=turn_limit,
-            extra_maze_buff_ids=extra_maze_buff_ids,
         )
 
         self.assertEqual(rep.turn_matched, rep.turn_total)
@@ -71,27 +68,15 @@ class TestVMStage420564To84Alignment(unittest.TestCase):
 
     @pytest.mark.slow
     def test_vm_420584_20261124_090259(self) -> None:
-        self._run_vm_case(
-            "420584_090259",
-            "battle_20261124_090259.jsonl",
-            extra_maze_buff_ids=(3111092,),
-        )
+        self._run_vm_case("420584_090259", "battle_20261124_090259.jsonl")
 
     @pytest.mark.slow
     def test_vm_420574_20261124_085908(self) -> None:
-        self._run_vm_case(
-            "420574_085908",
-            "battle_20261124_085908.jsonl",
-            extra_maze_buff_ids=(3111065,),
-        )
+        self._run_vm_case("420574_085908", "battle_20261124_085908.jsonl")
 
     @pytest.mark.slow
     def test_vm_420564_20261124_085116(self) -> None:
-        self._run_vm_case(
-            "420564_085116",
-            "battle_20261124_085116.jsonl",
-            extra_maze_buff_ids=(3111096, 3034013),
-        )
+        self._run_vm_case("420564_085116", "battle_20261124_085116.jsonl")
 
 
 if __name__ == "__main__":

@@ -142,6 +142,7 @@ class ModifierOpsMixin:
             else:
                 eff_caster = ctx.caster_id
             hit_ok = True
+            used_chance_prov = False
             if chance_val is not None:
                 if chance_val <= 0.0:
                     hit_ok = False
@@ -201,6 +202,7 @@ class ModifierOpsMixin:
                             t_res = t_prov(eff_caster, tid, chance_tag, eff_prob) if callable(t_prov) else None
                             if t_res is not None:
                                 hit_ok = bool(t_res)
+                                used_chance_prov = True
                             elif success_tasks or fail_tasks:
                                 hit_ok = bool(eff_prob >= 0.5)
                             else:
@@ -240,6 +242,10 @@ class ModifierOpsMixin:
                     is_layer_add=has_layer_add,
                 )
                 succeeded = mod_res is not None
+            if succeeded and not used_chance_prov:
+                v2_cb = getattr(sim, "v2_mod_applied_cb", None)
+                if callable(v2_cb):
+                    v2_cb(eff_caster, tid, mname)
             if succeeded and success_tasks:
                 self.execute_tasks(success_tasks, ctx.clone(param_entity_id=tid))
             elif not succeeded and fail_tasks:
@@ -262,6 +268,11 @@ class ModifierOpsMixin:
                 rt._include_phase_limbo = prev_phase_limbo
         mname = _str_val(task.get("ModifierName"))
         only_caster = bool(task.get("OnlyRemoveCasterAdded", False))
+        if mname == "ParamModifier" and ctx.callback_modifier_instance is not None:
+            m_cb = ctx.callback_modifier_instance
+            if ("TargetType" not in task or m_cb.owner_id in targets) and (not only_caster or m_cb.caster_id == ctx.caster_id):
+                me.destroy_modifier(m_cb)
+            return
         for tid in targets:
             me.remove_modifier(tid, mname, caster_id=ctx.caster_id, only_remove_caster_added=only_caster)
 
@@ -507,6 +518,19 @@ class ModifierOpsMixin:
                     f"after main={main_id} subs={valid_subs} "
                     f"{me.format_dirty_hp_diag([main_id, *valid_subs])}",
                 )
+
+    def _op_clear_hp_shared_group(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        mains = self._resolve_targets(task.get("MainTarget"), ctx)
+        if not mains:
+            return
+        main_set = set(mains)
+        to_remove = [
+            sid
+            for sid, mid in self.rt.hp_shared_groups.items()
+            if mid in main_set or sid in main_set
+        ]
+        for sid in to_remove:
+            self.rt.hp_shared_groups.pop(sid, None)
 
     def _op_set_hp(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         from ...effects import sync_hp_shared_subtargets
@@ -821,10 +845,13 @@ class ModifierOpsMixin:
 
     def _op_reset_action_delay(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
+        me = self.rt.modifier_engine
         targets = self._filter_action_delay_unlocked(self._resolve_targets(task.get("TargetType"), ctx), ctx)
         skip_turn = bool(task.get("SkipTargetTurn", False))
         cur_turn = getattr(sim, "_current_turn_entity", None)
         for tid in targets:
+            if me.has_behavior_flag(tid, "MuteResetActionDelay"):
+                continue
             old_dist, old_av = self._snapshot_delay_state(tid)
             sim.port.set_distance(tid, 10000.0)
             self._emit_delay_diag(tid, old_dist, old_av, "reset", ctx)
@@ -967,12 +994,22 @@ class ModifierOpsMixin:
                 keys = set()
                 setattr(ent, "_action_state_false_keys", keys)
             if not active:
+                if not keys and float(getattr(ent, "distance_remaining", 10000.0)) < 1e11:
+                    setattr(ent, "_saved_distance_before_action_state_false", float(ent.distance_remaining))
                 keys.add(uname)
                 ent.distance_remaining = 1e12
+                ready_q = getattr(sim, "_ready_queue", None)
+                if isinstance(ready_q, list) and tid in ready_q:
+                    ready_q.remove(tid)
+                nat_due = getattr(sim, "_natural_due_names", None)
+                if isinstance(nat_due, set):
+                    nat_due.discard(tid)
             else:
                 keys.discard(uname)
-                if not keys and ent.distance_remaining >= 1e11:
-                    ent.distance_remaining = 10000.0
+                if not keys and float(getattr(ent, "distance_remaining", 0.0)) >= 1e11:
+                    saved = getattr(ent, "_saved_distance_before_action_state_false", None)
+                    ent.distance_remaining = float(saved) if saved is not None else 10000.0
+                    setattr(ent, "_saved_distance_before_action_state_false", None)
 
     def _op_set_control_skill_mapping(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sk_key = str(task.get("SkillTriggerKey") or "")
@@ -1403,7 +1440,11 @@ class ModifierOpsMixin:
                     if ((m.config.get("UIConfig") or {}).get("ModifierUIPriority") == "DealDamageBlackSwan")
                     else 0
                 )
-            for mod in mods:
+            seen_uids: Set[int] = {m.uid for m in mods}
+            idx_m = 0
+            while idx_m < len(mods):
+                mod = mods[idx_m]
+                idx_m += 1
                 if mod._destroyed:
                     continue
                 if enum_idx == 4:
@@ -1445,6 +1486,14 @@ class ModifierOpsMixin:
                             mod.dynamic_values[key_hash] = prev_val
                         else:
                             mod.dynamic_values.pop(key_hash, None)
+                for nm in me.get_modifiers(tid):
+                    if (
+                        not nm._destroyed
+                        and nm.uid not in seen_uids
+                        and "DynamicInjectLoop" in nm.behavior_flags
+                    ):
+                        seen_uids.add(nm.uid)
+                        mods.append(nm)
 
     def _op_attach_skill_type_disable(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         types = [str(x) for x in (task.get("Types") or ()) if x]

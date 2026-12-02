@@ -34,6 +34,7 @@ class PlayerAttackRecord:
     hit_dmgs: Dict[int, float]
     sp_euids: List[int]
     hit_dmgs_min: Dict[int, float] = field(default_factory=dict)
+    v2_selected_euid: Optional[int] = None
 
 
 def base_enemy_name(uid: int, enemy_uid_map: Mapping[int, str]) -> str:
@@ -289,9 +290,16 @@ def resolve_player_and_servant_targets(
         )
         p_sp_euids = [u for u in rec.sp_euids if u not in non_formation_euids] if non_formation_euids else rec.sp_euids
 
+        v2_sel = (
+            rec.v2_selected_euid
+            if (rec.v2_selected_euid is not None and rec.v2_selected_euid not in non_formation_euids)
+            else None
+        )
         if rec.is_servant:
             sk_eff = servant_skill_effects.get(rec.skill_id, "")
-            if sk_eff == "SingleAttack":
+            if v2_sel is not None:
+                servant_targets_raw.setdefault(p_atk, []).append(v2_sel)
+            elif sk_eff == "SingleAttack":
                 servant_targets_raw.setdefault(p_atk, []).append(
                     _servant_primary_euid(p_dmg_confirmed if p_dmg_confirmed else p_hit_euids)
                 )
@@ -313,10 +321,15 @@ def resolve_player_and_servant_targets(
                 servant_euid = _servant_primary_euid(p_dmg_confirmed if p_dmg_confirmed else p_hit_euids)
                 if servant_euid is not None:
                     servant_targets_raw.setdefault(p_atk, []).append(servant_euid)
-        elif p_dmg_confirmed or p_hit_euids:
+        elif p_dmg_confirmed or p_hit_euids or v2_sel is not None:
             av_eff = avatar_skill_effects.get(rec.skill_id, "")
             if rec.skill_type not in ("Ultra", "ElationDamage"):
-                if av_eff in ("SingleAttack", "") and (
+                if v2_sel is not None:
+                    if av_eff in ("SingleAttack", "Blast", "") or (
+                        av_eff == "Bounce" and _get_avatar_skill_target_info(rec.skill_id)[0] == "EnemySelect"
+                    ):
+                        player_enemy_targets_raw.setdefault(p_atk, []).append(v2_sel)
+                elif av_eff in ("SingleAttack", "") and (
                     (rec.primary_dmg_hits >= 1 and (av_eff == "SingleAttack" or rec.primary_dmg_hits == 1))
                     or (
                         (p_atk[1].startswith("UID_") or p_atk[1].startswith("BattleEvent_"))
@@ -861,3 +874,97 @@ def infer_entry_technique_stance(
                         break
 
     return entry_element, entry_toughness, entry_actor_uid
+
+
+_ENTER_BATTLE_ELEM_MAP: Dict[str, str] = {
+    "Physical": "Physical",
+    "Fire": "Fire",
+    "Ice": "Ice",
+    "Thunder": "Lightning",
+    "Lightning": "Lightning",
+    "Wind": "Wind",
+    "Quantum": "Quantum",
+    "Imaginary": "Imaginary",
+}
+
+
+def resolve_v2_maze_buffs_and_entry(
+    maze_buff_ids: Sequence[int],
+    team_uids: Sequence[int],
+    v2_wave0_max_stance: Mapping[int, float],
+    v2_pre_battle_stance: Mapping[int, float],
+) -> Tuple[Tuple[int, ...], Optional[str], float, Optional[int]]:
+    """从 V2 OnBattleBegin.maze_buff_ids 与开局韧性快照直接解析额外 MazeBuff 与入战秘技要素。"""
+    auto_extra: List[int] = []
+    seen_extra: Set[int] = set()
+    entry_element: Optional[str] = None
+    entry_toughness: float = 10.0
+    entry_actor_uid: Optional[int] = None
+
+    if maze_buff_ids:
+        try:
+            from simulator.vm.loader import GameDataLoader
+
+            ldr = GameDataLoader()
+            mb_rows = ldr._read_excel("MazeBuff.json") or ()
+            amb_rows = ldr._read_excel("AvatarMazeBuff.json") or ()
+            ag_rows = ldr._read_excel("AvatarGlobalBuffConfig.json") or ()
+        except Exception:
+            mb_rows, amb_rows, ag_rows = (), (), ()
+
+        mb_by_id = {int(r.get("ID") or 0): r for r in mb_rows if isinstance(r, Mapping)}
+        amb_by_id: Dict[int, Mapping[str, Any]] = {}
+        for r in amb_rows:
+            if not isinstance(r, Mapping):
+                continue
+            rid = int(r.get("ID") or 0)
+            if rid and (rid not in amb_by_id or int(r.get("Lv") or 0) == 1):
+                amb_by_id[rid] = r
+        global_append_mb_ids = {
+            int(r.get("MazeBuffID") or 0)
+            for r in ag_rows
+            if isinstance(r, Mapping) and bool(r.get("AppendAvatarToBattle", False))
+        }
+
+        for raw_bid in maze_buff_ids:
+            bid = int(raw_bid or 0)
+            if bid <= 0:
+                continue
+            mb_row = mb_by_id.get(bid)
+            if mb_row is not None:
+                bkey = str(mb_row.get("InBattleBindingKey") or "")
+                btype = str(mb_row.get("InBattleBindingType") or "")
+                mtype = str(mb_row.get("MazeBuffType") or "")
+                prefix = "StageAbility_MazeCommon_EnterBattle_"
+                if bkey.startswith(prefix):
+                    elem = _ENTER_BATTLE_ELEM_MAP.get(bkey[len(prefix):])
+                    if elem and entry_element is None:
+                        entry_element = elem
+                elif (
+                    mtype == "Level"
+                    and btype in ("StageAbilityBeforeCharacterBorn", "StageAbilityAfterCharacterBorn")
+                    and not bkey.startswith("StageAbility_MazeCommon_")
+                    and bid not in seen_extra
+                ):
+                    seen_extra.add(bid)
+                    auto_extra.append(bid)
+            if bid in global_append_mb_ids and bid in amb_by_id and bid not in seen_extra:
+                seen_extra.add(bid)
+                auto_extra.append(bid)
+
+    deltas: List[float] = []
+    for euid, obs_st in v2_pre_battle_stance.items():
+        max_st = float(v2_wave0_max_stance.get(euid, 0.0) or 0.0)
+        if max_st > float(obs_st) > 0.0:
+            deltas.append(round(max_st - float(obs_st), 2))
+    if deltas:
+        deltas.sort()
+        entry_toughness = deltas[len(deltas) // 2]
+
+    if entry_element and team_uids:
+        av_elems = _get_avatar_damage_types()
+        matching = [int(u) for u in team_uids if av_elems.get(int(u)) == entry_element]
+        if len(matching) == 1:
+            entry_actor_uid = matching[0]
+
+    return tuple(auto_extra), entry_element, entry_toughness, entry_actor_uid

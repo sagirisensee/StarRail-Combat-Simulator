@@ -30,15 +30,7 @@ class TestVM1052096Alignment(unittest.TestCase):
             db=self.db,
             loader=self.loader,
             force_data_driven=True,
-            use_existing_plugin=False,
             threshold=1e-6,
-            initial_energies={
-                1217: 108.68882052414119,
-                1005: 120.0,
-                1410: 0.0,
-                1307: 84.19999999762513,
-            },
-            technique_users=[],
         )
 
         self.assertEqual(rep.turn_matched, rep.turn_total)

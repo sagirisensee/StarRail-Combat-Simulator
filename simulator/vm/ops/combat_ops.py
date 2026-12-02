@@ -513,10 +513,10 @@ class CombatOpsMixin:
         custom_name = _str_val(atk_prop.get("CustomName"))
         atk_type = str(atk_prop.get("AttackType", ctx.current_attack_type or "Normal"))
         is_break_dmg_formula = formula_type == "ByBreakDamage"
-        is_elation_dmg = (formula_type == "ByElationDamage") or (atk_type == "ElationDamage")
+        is_elation_dmg = (formula_type == "ByElationDamage") or ("ElationDamagePercentage" in atk_prop)
         if is_break_dmg_formula and "BreakDamagePercentage" in atk_prop:
             pct = self._eval_num(atk_prop.get("BreakDamagePercentage"), ctx, 0.0)
-        elif formula_type == "ByElationDamage" and "ElationDamagePercentage" in atk_prop:
+        elif is_elation_dmg and "ElationDamagePercentage" in atk_prop:
             pct = self._eval_num(atk_prop.get("ElationDamagePercentage"), ctx, 0.0)
         else:
             pct = self._eval_num(atk_prop.get("DamagePercentage"), ctx, 0.0)

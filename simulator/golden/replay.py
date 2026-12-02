@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import importlib
 import os
-import re
 from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -28,20 +26,6 @@ from simulator.golden.models import (
 from simulator.golden.parser import SequenceRecorder, extract_enemy_target_plan
 
 
-def resolve_non_crits(log_path: Optional[str] = None) -> Set[Tuple[int, int]]:
-    """从对应实机日志插件 simulator/plugins/log_<tag>.py 加载 NON_CRITS 台账。"""
-    if log_path is not None:
-        m = re.search(r"battle_(\d{8}_\d{6})", str(log_path))
-        if m:
-            try:
-                mod = importlib.import_module(f"simulator.plugins.log_{m.group(1)}")
-                if hasattr(mod, "NON_CRITS"):
-                    return set(getattr(mod, "NON_CRITS"))
-            except Exception:
-                pass
-    return set()
-
-
 def _required_ult_energy(ent: Any) -> float:
     """获取实体施放终结技所需门槛能量（兼容 SpecialSPNeed/SPNeed 动态要求）。"""
     if ent is None:
@@ -60,9 +44,9 @@ def attach_exact_crit_oracle(
     log_path: Optional[str] = None,
     non_crits: Optional[Set[Tuple[int, int]]] = None,
 ) -> None:
-    """挂载精准暴击真值映射器：优先使用插件传入的未暴击台账 non_crits，未传入时按兼容解析器回退。"""
+    """挂载精准暴击真值映射器：依据传入的未暴击台账 non_crits（默认全暴击集合为空）判决命中暴击。"""
     if non_crits is None:
-        non_crits = resolve_non_crits(log_path)
+        non_crits = set()
 
     state = {"act_idx": -1, "hit_idx": 0}
 
@@ -650,19 +634,19 @@ def run_trajectory_replay(
             _dispatch_ult_item(item, now_av, post=True)
 
     def _pre_turn_end_hook(actor_ent: Any) -> None:
-        _vm_rt_pre = getattr(sim, "vm_runtime", None)
-        _skip_reset = bool(getattr(actor_ent, "_vm_skip_reset_dist_on_turn_end", False)) or (
-            _vm_rt_pre is not None
-            and _vm_rt_pre.modifier_engine.has_behavior_flag(actor_ent.name, "MuteResetActionDelay")
-        )
+        _skip_reset = bool(getattr(actor_ent, "_vm_skip_reset_dist_on_turn_end", False))
         if float(getattr(actor_ent, "current_hp", 0.0)) > 0.0 and not _skip_reset:
             _pending_d = getattr(sim, "_pending_turn_reset_distance", None)
             _base_d = 10000.0 if _pending_d is None else float(_pending_d)
+            _suppressed = bool(getattr(actor_ent, "_action_state_false_keys", None))
+            _saved_pre = getattr(actor_ent, "distance_remaining", _base_d)
             actor_ent.distance_remaining = _base_d
             _on_turn_action_completed(actor_ent, pre_turn_end=True)
             _delta_d = float(getattr(actor_ent, "distance_remaining", _base_d)) - _base_d
             if abs(_delta_d) > 1e-6:
                 sim._pending_turn_reset_distance = max(0.0, _base_d + _delta_d)
+            if _suppressed:
+                actor_ent.distance_remaining = _saved_pre
             return
         _on_turn_action_completed(actor_ent, pre_turn_end=True)
 
@@ -847,12 +831,23 @@ def run_trajectory_replay(
         ):
             sq.popleft()
 
+    def _decide_insert_action_with_fallback(actor_name: str) -> Tuple[Optional[ActionKind], Optional[Tuple[str, ...]]]:
+        dec = _pop_actor_decision(actor_name, require_due=True)
+        if dec is not None and dec[0] is not None:
+            return dec
+        prov = getattr(sim, "insert_action_decision_provider", None)
+        if callable(prov):
+            p_dec = prov(actor_name)
+            if p_dec is not None and p_dec[0] is not None:
+                return p_dec
+        return None, None
+
     sim.intervention_hook = CallbackInterventionHook(
         on_sub_action_end=_on_sub_action_end,
         on_pre_turn_end=_pre_turn_end_hook,
         on_turn_action_completed=_on_turn_action_completed,
         on_auto_chained_skill=_on_auto_chained_skill,
-        decide_insert_action=lambda actor_name: _pop_actor_decision(actor_name, require_due=True),
+        decide_insert_action=_decide_insert_action_with_fallback,
         on_drain_boundary=_on_drain_boundary,
     )
     if director is not None and hasattr(director, "drain_opening_actions"):
@@ -946,6 +941,10 @@ def run_trajectory_replay(
                 dir_av: Optional[float] = None
                 if director is not None and hasattr(director, "peek_next_interrupt_av"):
                     dir_av = director.peek_next_interrupt_av(now0, landing_av)
+                if dir_av is not None and dir_av > av_budget + 1e-4:
+                    dir_av = None
+                if ult_av is not None and ult_av > av_budget + 1e-4:
+                    ult_av = None
                 if ult_av is None and dir_av is None:
                     break
                 if dir_av is not None and (ult_av is None or dir_av <= ult_av + 1e-6):
@@ -980,6 +979,12 @@ def run_trajectory_replay(
             )
         ):
             _fire_due_ults()
+        if (
+            getattr(sim, "_current_turn_entity", None) is None
+            and not (getattr(sim, "scheduler", None) is not None and sim.scheduler.has_pending())
+            and float(sim.peek_landing_av()) > float(av_budget) + 1e-4
+        ):
+            break
         actor_ent = sim.advance_to_next_turn()
         if director is not None:
             director.after_step()

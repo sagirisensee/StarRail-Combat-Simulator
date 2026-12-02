@@ -571,6 +571,18 @@ class StageDataLoader:
             source_table=source,
         )
 
+    def resolve_monster_json_config_path(self, trow: Mapping[str, Any]) -> str:
+        """解析怪物 JsonConfig 路径；若模板 JsonConfig 文件缺失则回退到 TemplateGroupID 同源模板。"""
+        json_path = str(trow.get("JsonConfig") or "")
+        if json_path and (self.tbgd_root / json_path).exists():
+            return json_path
+        group_id = int(trow.get("TemplateGroupID") or 0)
+        if group_id and group_id in self.monster_templates:
+            fallback = str(self.monster_templates[group_id].get("JsonConfig") or "")
+            if fallback and (self.tbgd_root / fallback).exists():
+                return fallback
+        return json_path
+
     def _load_char_config(self, rel_path: str) -> dict[str, Any]:
         if not rel_path:
             return {}
@@ -909,7 +921,7 @@ class StageDataLoader:
 
         skills: dict[int, CompiledMonsterSkillSpec] = {}
         # Inspect Character Config JSON for SkillList (TargetInfo), PhaseList and AbilityList
-        json_config_path = str(trow.get("JsonConfig", ""))
+        json_config_path = self.resolve_monster_json_config_path(trow)
         char_cfg = self._load_char_config(json_config_path)
         char_cfg_with_path = dict(char_cfg)
         char_cfg_with_path["JsonConfig"] = json_config_path

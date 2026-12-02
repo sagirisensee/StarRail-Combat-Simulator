@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import heapq
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..events import DamageAppliedEvent, WeaknessBreakEvent
 from .expr import dotnet_hash, eval_dynamic_float
@@ -28,6 +28,128 @@ from .ops import (
 from .ops.predicates import _compare_values, _str_val
 from .stage_prunable_types import is_safe_prunable_type
 from .target_alias import ExecutionContext, resolve_target_type
+
+
+def _collect_task_modifier_names(node: Any) -> Tuple[str, ...]:
+    """从 Task AST 节点中递归提取 AddModifier 的静态 ModifierName（保序去重）。"""
+    found: List[str] = []
+    seen: Set[str] = set()
+
+    def _walk(cur: Any) -> None:
+        if isinstance(cur, (list, tuple)):
+            for item in cur:
+                _walk(item)
+            return
+        if not isinstance(cur, Mapping):
+            return
+        if cur.get("$type") == "RPG.GameCore.AddModifier":
+            mname = _str_val(cur.get("ModifierName"))
+            if mname and mname not in seen:
+                seen.add(mname)
+                found.append(mname)
+        for key in (
+            "TaskList",
+            "SuccessTaskList",
+            "FailedTaskList",
+            "OnHit",
+            "OnProjectileHit",
+            "ProjectileOnHitList",
+            "CaseTaskList",
+        ):
+            sub = cur.get(key)
+            if sub:
+                _walk(sub)
+
+    _walk(node)
+    return tuple(found)
+
+
+def _pred_has_random_chance(pred: Any) -> bool:
+    if not isinstance(pred, (dict, Mapping)):
+        return False
+    pt = pred.get("$type", "")
+    if pt == "RPG.GameCore.ByRandomChance":
+        return True
+    if pt in ("RPG.GameCore.ByAnd", "RPG.GameCore.ByAny"):
+        return any(_pred_has_random_chance(p) for p in (pred.get("PredicateList") or ()))
+    return False
+
+
+def _find_random_chance_written_dyn_hashes(node: Any) -> List[int]:
+    hashes: List[int] = []
+    seen: Set[int] = set()
+
+    def _walk(cur: Any) -> None:
+        if isinstance(cur, (list, tuple)):
+            for it in cur:
+                _walk(it)
+            return
+        if not isinstance(cur, (dict, Mapping)):
+            return
+        if cur.get("$type") == "RPG.GameCore.PredicateTaskList" and _pred_has_random_chance(cur.get("Predicate")):
+            for sub in (cur.get("SuccessTaskList") or ()):
+                if isinstance(sub, (dict, Mapping)) and sub.get("$type") in (
+                    "RPG.GameCore.SetDynamicValue",
+                    "RPG.GameCore.SetDynamicValueByAddValue",
+                ):
+                    dk = _str_val(sub.get("DynamicKey"))
+                    if dk:
+                        kh = dotnet_hash(dk)
+                        if kh not in seen:
+                            seen.add(kh)
+                            hashes.append(kh)
+        for key in (
+            "TaskList",
+            "SuccessTaskList",
+            "FailedTaskList",
+            "DefaultTaskList",
+        ):
+            sub = cur.get(key)
+            if sub:
+                _walk(sub)
+        for key in ("CaseTaskList", "CaseList"):
+            sub = cur.get(key)
+            if isinstance(sub, (list, tuple)):
+                _walk(sub)
+
+    _walk(node)
+    return hashes
+
+
+def _find_layer_add_mods_for_hash(tasks: Sequence[Any], key_hash: int) -> Tuple[str, ...]:
+    found: List[str] = []
+    seen: Set[str] = set()
+
+    def _walk(cur: Any) -> None:
+        if isinstance(cur, (list, tuple)):
+            for it in cur:
+                _walk(it)
+            return
+        if not isinstance(cur, (dict, Mapping)):
+            return
+        if cur.get("$type") == "RPG.GameCore.AddModifier":
+            laws = cur.get("LayerAddWhenStack")
+            if isinstance(laws, (dict, Mapping)):
+                dyn_hashes = ((laws.get("PostfixExpr") or {}).get("DynamicHashes") or ())
+                if key_hash in dyn_hashes:
+                    mname = _str_val(cur.get("ModifierName"))
+                    if mname and mname not in seen:
+                        seen.add(mname)
+                        found.append(mname)
+        for key in (
+            "TaskList",
+            "SuccessTaskList",
+            "FailedTaskList",
+            "CaseTaskList",
+            "CaseList",
+            "DefaultTaskList",
+        ):
+            sub = cur.get(key)
+            if sub:
+                _walk(sub)
+
+    _walk(tasks)
+    return tuple(found)
 
 
 # 未实现 / 暂忽略的机械层运行时占位符：仅在 TaskExecutor 执行阶段按需跳过，
@@ -465,7 +587,15 @@ class TaskExecutor(
                 if picked_ad is not None:
                     cond = bool(picked_ad)
         if cond is None:
-            cond = self.eval_predicate(pred, ctx)
+            if isinstance(pred, Mapping) and pred.get("$type") == "RPG.GameCore.ByRandomChance":
+                prev_chance_hint = getattr(self.rt.sim, "_pending_chance_hint_mods", None)
+                self.rt.sim._pending_chance_hint_mods = _collect_task_modifier_names(succ_l)
+                try:
+                    cond = self.eval_predicate(pred, ctx)
+                finally:
+                    self.rt.sim._pending_chance_hint_mods = prev_chance_hint
+            else:
+                cond = self.eval_predicate(pred, ctx)
         taken = succ_l if cond else fail_l
         skipped = fail_l if cond else succ_l
         skip_cb = getattr(self.rt.sim, "random_config_pity_skip_cb", None)
@@ -1127,12 +1257,17 @@ class TaskExecutor(
             weights = [self._eval_num(o, ctx, 0.0) for o in odds_list[:len(tlist)]] if odds_list else []
             target_id = ctx.param_entity_id or ctx.modifier_owner_id or ""
             best_idx = 0
-            prov = getattr(self.rt.sim, "random_config_provider", None)
-            picked = prov(ctx.caster_id, ctx.ability_name, tlist, weights) if callable(prov) else None
-            if picked is None:
-                t_prov = getattr(self.rt.sim, "random_config_target_provider", None)
-                if callable(t_prov):
-                    picked = t_prov(ctx.caster_id, target_id, ctx.ability_name, len(tlist), weights)
+            prev_rc_hint = getattr(self.rt.sim, "_pending_randcfg_branch_mods", None)
+            self.rt.sim._pending_randcfg_branch_mods = tuple(_collect_task_modifier_names(b) for b in tlist)
+            try:
+                prov = getattr(self.rt.sim, "random_config_provider", None)
+                picked = prov(ctx.caster_id, ctx.ability_name, tlist, weights) if callable(prov) else None
+                if picked is None:
+                    t_prov = getattr(self.rt.sim, "random_config_target_provider", None)
+                    if callable(t_prov):
+                        picked = t_prov(ctx.caster_id, target_id, ctx.ability_name, len(tlist), weights)
+            finally:
+                self.rt.sim._pending_randcfg_branch_mods = prev_rc_hint
             src = "default"
             if picked is not None and 0 <= int(picked) < len(tlist):
                 best_idx = int(picked)
@@ -1311,6 +1446,7 @@ class TaskExecutor(
         "RPG.GameCore.ModifyShieldMax": ModifierOpsMixin._op_modify_shield,
         "RPG.GameCore.ModifyShield": ModifierOpsMixin._op_modify_shield,
         "RPG.GameCore.DefineHPSharedGroup": ModifierOpsMixin._op_define_hp_shared_group,
+        "RPG.GameCore.ClearHPSharedGroup": ModifierOpsMixin._op_clear_hp_shared_group,
         "RPG.GameCore.SetHP": ModifierOpsMixin._op_set_hp,
         "RPG.GameCore.ModifyHealData": ModifierOpsMixin._op_modify_heal_data,
         "RPG.GameCore.ModifyDamageData": ModifierOpsMixin._op_modify_damage_data,
@@ -1436,8 +1572,29 @@ class TaskExecutor(
     }
 
     def execute_tasks(self, tasks: Sequence[Mapping[str, Any]], ctx: ExecutionContext) -> None:
-        for task in tasks:
+        n_tasks = len(tasks)
+        for i, task in enumerate(tasks):
             if isinstance(task, dict) or isinstance(task, Mapping):
+                if (
+                    n_tasks >= 2
+                    and i + 1 < n_tasks
+                    and task.get("$type") in ("RPG.GameCore.LoopExecuteTaskList", "RPG.GameCore.PredicateTaskList")
+                    and callable(getattr(self.rt.sim, "random_chance_target_provider", None))
+                ):
+                    matched_hint: Optional[Tuple[Tuple[str, ...], int, ExecutionContext]] = None
+                    for kh in _find_random_chance_written_dyn_hashes(task):
+                        mods = _find_layer_add_mods_for_hash(tasks[i + 1 :], kh)
+                        if mods:
+                            matched_hint = (mods, kh, ctx)
+                            break
+                    if matched_hint is not None:
+                        prev_hint = getattr(self.rt.sim, "_pending_layer_bonus_hint", None)
+                        self.rt.sim._pending_layer_bonus_hint = matched_hint
+                        try:
+                            self.execute_task(task, ctx)
+                        finally:
+                            self.rt.sim._pending_layer_bonus_hint = prev_hint
+                        continue
                 self.execute_task(task, ctx)
 
     def execute_task(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:

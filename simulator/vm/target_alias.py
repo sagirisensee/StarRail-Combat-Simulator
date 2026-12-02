@@ -573,6 +573,15 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
             cur = _alive_allies(include_unselectable=False, include_countdown=False)
         else:
             cur = _alive_enemies(include_unselectable=False, include_countdown=False)
+    elif base == "AllEnemyIgnoreServant":
+        if _caster_is_enemy():
+            cur = _alive_avatars(include_unselectable=False)
+        else:
+            cur = [
+                eid
+                for eid in _alive_enemies(include_unselectable=False, include_countdown=False)
+                if not getattr(sim.get_entity(eid), "is_memosprite", False)
+            ]
     elif base == "AllDarkTeamWithAllDarkTeamUnselectable":
         cur = _alive_enemies(include_unselectable=True, include_countdown=False)
     elif base == "AllEnemyWithUnSelectable":
@@ -580,6 +589,15 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
             cur = _alive_allies(include_unselectable=True, include_countdown=False)
         else:
             cur = _alive_enemies(include_unselectable=True, include_countdown=False)
+    elif base == "AllEnemyWithUnSelectableIgnoreServant":
+        if _caster_is_enemy():
+            cur = _alive_avatars(include_unselectable=True)
+        else:
+            cur = [
+                eid
+                for eid in _alive_enemies(include_unselectable=True, include_countdown=False)
+                if not getattr(sim.get_entity(eid), "is_memosprite", False)
+            ]
     elif base == "ServantEntityList":
         cur = [
             e.name
@@ -736,6 +754,11 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                     summoner = getattr(ent, "master_name", None) or getattr(ent, "summoner_name", None)
                     if summoner and sim.get_entity(summoner) is not None:
                         nxt.append(summoner)
+            cur = _dedup_preserve(nxt)
+        elif mod == "WithServant":
+            nxt = list(cur)
+            for eid in cur:
+                nxt.extend(_servants_of(eid))
             cur = _dedup_preserve(nxt)
         elif mod == "GetSkillAllTarget":
             raw_tgts = ctx.skill_target_ids or ctx.param_skill_targets or ctx.ability_target_ids

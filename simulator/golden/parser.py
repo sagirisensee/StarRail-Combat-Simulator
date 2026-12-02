@@ -295,6 +295,8 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
     enemy_names: Dict[int, str] = {}
     sprout_cnt = 0
     current: Optional[TurnRecord] = None
+    battle_started = False
+    schema_version = 1
 
     def open_turn(av: float, owner: str) -> TurnRecord:
         nonlocal current
@@ -311,7 +313,21 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
             ev = entry.get("event")
             data = entry.get("data") or {}
 
-            if ev == "OnInitializeEnemy":
+            if ev == "OnSetBattleLineup":
+                schema_version = max(schema_version, 2)
+                seq.schema_version = schema_version
+            elif ev == "OnBattleBegin":
+                battle_started = True
+                schema_version = max(schema_version, int(data.get("schema_version") or 1))
+                seq.schema_version = schema_version
+                for w0 in data.get("wave0_enemies") or ():
+                    if not isinstance(w0, dict):
+                        continue
+                    wuid = w0.get("uid")
+                    wname = w0.get("name")
+                    if wuid is not None and wname and int(wuid) not in enemy_names:
+                        enemy_names[int(wuid)] = str(wname)
+            elif ev == "OnInitializeEnemy":
                 e = data.get("enemy") or {}
                 uid = e.get("uid")
                 if uid is not None:
@@ -329,29 +345,50 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
                     owner = "环境/插队"
                 open_turn(float(data.get("action_value", 0.0)), owner)
             elif ev == "OnUseSkill":
+                skill = data.get("skill") or {}
+                sk_type = str(skill.get("type") or "Unknown")
+                sk_id = int(skill.get("skill_config_id") or 0)
+                if sk_type in ("Maze", "MazeNormal") or sk_id <= 0 or (schema_version >= 2 and not battle_started):
+                    continue
+                avatar = data.get("avatar") or {}
+                if avatar.get("team") == "Enemy":
+                    continue
                 if current is None:
                     open_turn(0.0, "环境/插队")
-                avatar = data.get("avatar") or {}
-                skill = data.get("skill") or {}
                 actor = _golden_actor_display(avatar.get("uid"), avatar.get("team", ""), enemy_names)
                 current.skills.append(SkillCast(
                     actor=actor,
                     name=skill.get("name", ""),
-                    skill_type=skill.get("type", "Unknown"),
-                    config_id=skill.get("skill_config_id"),
+                    skill_type=sk_type,
+                    config_id=sk_id,
                 ))
             elif ev == "OnDamage":
+                if schema_version >= 2 and not battle_started:
+                    continue
+                attacker = data.get("attacker") or {}
+                atk_team = attacker.get("team", "")
+                atk_detail = data.get("attacker_detail") or {}
+                if atk_team != "Player":
+                    continue
+                if atk_detail.get("entity_type") in ("BattleEvent", "LevelEntity"):
+                    continue
                 if current is None:
                     open_turn(0.0, "环境/插队")
-                attacker = data.get("attacker") or {}
-                actor = _golden_actor_display(attacker.get("uid"), attacker.get("team", ""), enemy_names)
+                actor = _golden_actor_display(attacker.get("uid"), atk_team, enemy_names)
                 dmg_type = data.get("type", "")
-                if attacker.get("team") == "Player" and dmg_type == "Servant":
+                if atk_team == "Player" and (dmg_type == "Servant" or bool(atk_detail.get("is_servant"))):
                     actor = f"{actor} (忆灵)"
+                tgt = data.get("target") or {}
+                tgt_uid_raw = tgt.get("uid")
                 current.damages.append(DamageHit(
                     attacker=actor,
                     damage_type=dmg_type,
                     damage=float(data.get("damage", 0.0)),
+                    is_crit=data.get("is_crit"),
+                    target_uid=int(tgt_uid_raw) if tgt_uid_raw is not None else None,
+                    target_name=tgt.get("name"),
+                    ability_name=data.get("ability_name"),
+                    formula_type=data.get("formula_type"),
                 ))
             elif ev == "OnBattleEnd":
                 seq.final_av = float(data.get("action_value", 0.0))
@@ -603,6 +640,8 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
         events = [json.loads(line) for line in f if line.strip()]
 
     stage_id = 0
+    schema_version = 1
+    battle_started = False
     initial_enemy_uids: List[int] = []
     seen_init_uids: Set[int] = set()
     saw_first_init_enemy = False
@@ -611,15 +650,36 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
         ev = e.get("event")
         data = e.get("data") or {}
         if ev == "OnBattleBegin":
+            battle_started = True
+            schema_version = int(data.get("schema_version") or 1)
             stage_id = int(data.get("stage_id") or 0)
+            for w0 in data.get("wave0_enemies") or ():
+                if not isinstance(w0, dict):
+                    continue
+                wuid = int(w0.get("uid") or 0)
+                if wuid and wuid not in seen_init_uids:
+                    seen_init_uids.add(wuid)
+                    initial_enemy_uids.append(wuid)
         elif ev == "OnInitializeEnemy":
-            saw_first_init_enemy = True
             en = data.get("enemy") or {}
             uid = int(en.get("uid") or 0)
             name = str(en.get("name") or "")
-            if uid and name:
-                spawn_events_raw.append((uid, name))
-        elif ev == "OnStatChange" and not saw_first_init_enemy:
+            if not battle_started:
+                if uid and uid not in seen_init_uids:
+                    seen_init_uids.add(uid)
+                    initial_enemy_uids.append(uid)
+            else:
+                saw_first_init_enemy = True
+                if uid and name:
+                    spawn_events_raw.append((uid, name))
+        elif ev == "OnStatChange" and not battle_started and not saw_first_init_enemy:
+            ent = data.get("entity") or {}
+            if ent.get("team") == "Enemy":
+                uid = int(ent.get("uid") or 0)
+                if uid and uid not in seen_init_uids:
+                    seen_init_uids.add(uid)
+                    initial_enemy_uids.append(uid)
+        elif ev == "OnStatChange" and schema_version == 1 and not saw_first_init_enemy:
             ent = data.get("entity") or {}
             if ent.get("team") == "Enemy":
                 uid = int(ent.get("uid") or 0)
@@ -627,78 +687,81 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
                     seen_init_uids.add(uid)
                     initial_enemy_uids.append(uid)
 
-    uid_map: Dict[int, str] = {}
-    wave0_names: List[str] = []
-    summon_names: Set[str] = set()
-    if stage_id > 0:
-        try:
-            from simulator.vm.stage_data_loader import StageDataLoader
+    from simulator.vm.reconcile.metadata_post import build_enemy_uid_map
 
-            stage_spec = StageDataLoader().load_stage(stage_id)
-            if stage_spec.waves:
-                wave0_names = [m.name for m in stage_spec.waves[0].monsters]
-            summon_names = {m.name for m in stage_spec.summon_monsters.values()}
-        except Exception:
-            pass
-
-    if wave0_names and initial_enemy_uids:
-        name_totals: Dict[str, int] = {}
-        for nm in wave0_names:
-            name_totals[nm] = name_totals.get(nm, 0) + 1
-        seen_init_cnt: Dict[str, int] = {}
-        for euid, nm in zip(sorted(initial_enemy_uids), wave0_names):
-            if name_totals[nm] > 1:
-                seen_init_cnt[nm] = seen_init_cnt.get(nm, 0) + 1
-                uid_map[euid] = f"{nm}_{seen_init_cnt[nm]}"
-            else:
-                uid_map[euid] = nm
-
-    raw_totals: Dict[str, int] = {}
-    for _, ename in spawn_events_raw:
-        raw_totals[ename] = raw_totals.get(ename, 0) + 1
-    spawn_seq: Dict[str, int] = {}
-    for euid, ename in spawn_events_raw:
-        if ename in summon_names or raw_totals[ename] > 1:
-            spawn_seq[ename] = spawn_seq.get(ename, 0) + 1
-            uid_map[euid] = f"{ename}_{spawn_seq[ename]}"
-        else:
-            uid_map[euid] = ename
+    uid_map, _, _ = build_enemy_uid_map(stage_id, initial_enemy_uids, spawn_events_raw)
 
     def uid_to_name(uid):
         return uid_map.get(uid)
 
+    def _ref_player_uid(ref: Mapping[str, Any]) -> int:
+        if bool(ref.get("is_servant")) and ref.get("summoner_uid"):
+            return int(ref["summoner_uid"])
+        return int(ref.get("uid") or 0)
+
+    friend_select_skills = _get_friend_select_skill_ids()
     player_skill_targets = []
+    seen_battle_begin = False
     for i, e in enumerate(events):
-        if e.get("event") == "OnUseSkill":
+        ev_name = e.get("event")
+        if ev_name == "OnBattleBegin":
+            seen_battle_begin = True
+            continue
+        if ev_name == "OnUseSkill":
             d = e.get("data", {})
             av = d.get("avatar", {})
             s = d.get("skill", {})
             stype = s.get("type")
+            sid = int(s.get("skill_config_id") or 0)
+            if sid <= 0 or stype in ("Maze", "MazeNormal") or (schema_version >= 2 and not seen_battle_begin):
+                continue
             if av.get("team") == "Player" and stype in ("Normal", "BPSkill", "Ultra"):
-                sid = s.get("skill_config_id")
                 if sid in SPIRIT_TRAJECTORY_SKILLS:
                     continue
-                hit_uids = []
-                friend_select_skills = _get_friend_select_skill_ids()
+                hit_uids: List[int] = []
+                v2_sel = d.get("selected_target")
+                v2_tgts = d.get("targets") or ()
+                v2_subs = d.get("sub_targets") or ()
                 if sid in friend_select_skills:
-                    inferred_uid = _infer_friend_select_target_uid(events, i, av.get("uid"))
-                    if inferred_uid is not None:
-                        hit_uids.append(inferred_uid)
+                    sel_uid: Optional[int] = None
+                    if isinstance(v2_sel, dict) and v2_sel.get("team") == "Player":
+                        cand = _ref_player_uid(v2_sel)
+                        if cand > 0:
+                            sel_uid = cand
+                    elif isinstance(v2_tgts, list):
+                        for t_item in v2_tgts:
+                            if isinstance(t_item, dict) and t_item.get("team") == "Player":
+                                cand = _ref_player_uid(t_item)
+                                if cand > 0:
+                                    sel_uid = cand
+                                    break
+                    if sel_uid is None:
+                        sel_uid = _infer_friend_select_target_uid(events, i, av.get("uid"))
+                    if sel_uid is not None:
+                        hit_uids.append(sel_uid)
                     named_targets = tuple(KNOWN_AVATAR_NAMES[u] for u in hit_uids if u in KNOWN_AVATAR_NAMES)
                     player_skill_targets.append((sid, named_targets, tuple(hit_uids)))
                     continue
-                for j in range(i + 1, min(i + 100, len(events))):
-                    ev2 = events[j]
-                    if ev2.get("event") in ("OnUseSkill", "OnTurnBegin"):
-                        break
-                    if ev2.get("event") == "OnStatChange":
-                        d2 = ev2.get("data", {})
-                        ent = d2.get("entity", {})
-                        prop = d2.get("property", {})
-                        if ent.get("team") == "Enemy" and prop.get("type") == "CurrentHP":
-                            u = ent.get("uid")
-                            if u not in hit_uids:
-                                hit_uids.append(u)
+                if isinstance(v2_sel, dict) or v2_tgts or v2_subs:
+                    for ref in ([v2_sel] if isinstance(v2_sel, dict) else []) + list(v2_tgts) + list(v2_subs):
+                        if not isinstance(ref, dict) or ref.get("team") != "Enemy":
+                            continue
+                        u = int(ref.get("uid") or 0)
+                        if u > 0 and u not in hit_uids:
+                            hit_uids.append(u)
+                else:
+                    for j in range(i + 1, min(i + 100, len(events))):
+                        ev2 = events[j]
+                        if ev2.get("event") in ("OnUseSkill", "OnTurnBegin"):
+                            break
+                        if ev2.get("event") == "OnStatChange":
+                            d2 = ev2.get("data", {})
+                            ent = d2.get("entity", {})
+                            prop = d2.get("property", {})
+                            if ent.get("team") == "Enemy" and prop.get("type") == "CurrentHP":
+                                u = ent.get("uid")
+                                if u not in hit_uids:
+                                    hit_uids.append(u)
                 named_targets = tuple(uid_to_name(u) for u in hit_uids if uid_to_name(u) is not None)
                 player_skill_targets.append((sid, named_targets, tuple(hit_uids)))
     return player_skill_targets
@@ -721,8 +784,22 @@ def _extract_servant_friend_select_targets(path: str) -> Dict[int, collections.d
         if av.get("team") == "Player" and s.get("type") == "Servant":
             sid = int(s.get("skill_config_id") or 0)
             if sid in friend_select_skills:
-                inferred_uid = _infer_friend_select_target_uid(events, i, av.get("uid"))
-                hit_uids = (inferred_uid,) if inferred_uid is not None else ()
+                sel_uid: Optional[int] = None
+                v2_sel = d.get("selected_target")
+                if isinstance(v2_sel, dict) and v2_sel.get("team") == "Player":
+                    cand = int(v2_sel.get("summoner_uid") or v2_sel.get("uid") or 0) if v2_sel.get("is_servant") else int(v2_sel.get("uid") or 0)
+                    if cand > 0:
+                        sel_uid = cand
+                elif isinstance(d.get("targets"), list):
+                    for t_item in d["targets"]:
+                        if isinstance(t_item, dict) and t_item.get("team") == "Player":
+                            cand = int(t_item.get("summoner_uid") or t_item.get("uid") or 0) if t_item.get("is_servant") else int(t_item.get("uid") or 0)
+                            if cand > 0:
+                                sel_uid = cand
+                                break
+                if sel_uid is None:
+                    sel_uid = _infer_friend_select_target_uid(events, i, av.get("uid"))
+                hit_uids = (sel_uid,) if sel_uid is not None else ()
                 named_targets = tuple(KNOWN_AVATAR_NAMES[u] for u in hit_uids if u in KNOWN_AVATAR_NAMES)
                 out[sid].append((named_targets, hit_uids))
     return out

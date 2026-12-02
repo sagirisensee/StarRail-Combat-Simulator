@@ -466,6 +466,10 @@ class VMRuntime:
         if callable(diag_cb):
             src_s = f" ab={source}" if source else ""
             diag_cb("EP", f"mode={mode} val={float(value):g} {old_val:g}->{new_val:g}{src_s}")
+        if (new_val > 0.0 or abs(actual_delta) > 1e-9) and not self.modifier_engine.get_modifiers("__LEVEL__", "MLevel_Elation_Common"):
+            director = getattr(self.sim, "_stage_director", None)
+            if director is not None and hasattr(director, "mount_stage_ability_elation_if_needed"):
+                director.mount_stage_ability_elation_if_needed(phase="runtime", reason="elation_point")
         self.modifier_engine.check_elation_point_changes(old_val, new_val, actual_delta)
 
     def get_elation_points_for_query(self, owner_id: str, query_type: Optional[str] = None) -> float:

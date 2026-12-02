@@ -822,23 +822,39 @@ class TurnSimulator:
                     break
                 ctrl_type = vm_rt._pending_use_skill_one_more[active_entity.name].pop(0)
                 one_more_kind = ctrl_map.get(ctrl_type, ActionKind.BASIC)
+                sub_tgts_override: Optional[Tuple[str, ...]] = None
+                if getattr(active_entity, "is_battle_event", False):
+                    decide_fn = getattr(self, "decide_insert_action", None)
+                    if not callable(decide_fn):
+                        decide_fn = getattr(self, "insert_action_decision_provider", None)
+                    if callable(decide_fn):
+                        dec = decide_fn(active_entity.name)
+                        if dec is None or dec[0] is None:
+                            vm_rt._pending_use_skill_one_more[active_entity.name].clear()
+                            break
+                        one_more_kind = dec[0]
+                        if dec[1] is not None:
+                            sub_tgts_override = dec[1]
                 sub_defn = active_entity.kit.definition(one_more_kind)
                 if sub_defn.cost.sp != 0:
                     self.resolver.enqueue(ModifySPEffect(active_entity.name, -sub_defn.cost.sp, f"施放{sub_defn.name}"))
-                sub_tgts = (
-                    tuple(
-                        e.name for e in self.entities
-                        if getattr(e, "is_enemy", False)
-                        and not getattr(e, "is_countdown", False)
-                        and not getattr(e, "is_unselectable", False)
-                        and float(getattr(e, "current_hp", 0.0)) > 0.0
+                if sub_tgts_override is not None:
+                    sub_tgts = sub_tgts_override
+                else:
+                    sub_tgts = (
+                        tuple(
+                            e.name for e in self.entities
+                            if getattr(e, "is_enemy", False)
+                            and not getattr(e, "is_countdown", False)
+                            and not getattr(e, "is_unselectable", False)
+                            and float(getattr(e, "current_hp", 0.0)) > 0.0
+                        )
+                        if sub_defn.target_mode == TargetMode.ALL_ENEMIES
+                        else tuple(
+                            t for t in (target_ids or ())
+                            if (te := self.get_entity(t)) is not None and float(getattr(te, "current_hp", 0.0)) > 0.0
+                        )
                     )
-                    if sub_defn.target_mode == TargetMode.ALL_ENEMIES
-                    else tuple(
-                        t for t in (target_ids or ())
-                        if (te := self.get_entity(t)) is not None and float(getattr(te, "current_hp", 0.0)) > 0.0
-                    )
-                )
 
                 def _after_chain_exec(sub_sid: int) -> None:
                     self._invoke_auto_chained_skill(active_entity.name, sub_sid)
@@ -1084,24 +1100,21 @@ class TurnSimulator:
         _jump_natural = bool(getattr(active_entity, "_vm_immediate_jump", False))
         if _jump_natural:
             active_entity._vm_immediate_jump = False
-        _vm_rt_end = getattr(self, "vm_runtime", None)
         if getattr(active_entity, "_vm_skip_reset_dist_on_turn_end", False):
             active_entity._vm_skip_reset_dist_on_turn_end = False
             self._pending_turn_reset_distance = None
             if active_entity.distance_remaining <= 0.0:
                 self.notify_entity_ready(active_entity.name, allow_jump_natural=_jump_natural)
-        elif not (
-            _vm_rt_end is not None
-            and _vm_rt_end.modifier_engine.has_behavior_flag(active_entity.name, "MuteResetActionDelay")
-        ):
+        else:
             _pending_dist = getattr(self, "_pending_turn_reset_distance", None)
             reset_dist = 10000.0 if _pending_dist is None else _pending_dist
             self._pending_turn_reset_distance = None
-            active_entity.reset_distance(reset_dist)
-            if active_entity.distance_remaining <= 0.0:
-                self.notify_entity_ready(active_entity.name, allow_jump_natural=_jump_natural)
-        else:
-            self._pending_turn_reset_distance = None
+            if getattr(active_entity, "_action_state_false_keys", None):
+                setattr(active_entity, "_saved_distance_before_action_state_false", float(reset_dist))
+            else:
+                active_entity.reset_distance(reset_dist)
+                if active_entity.distance_remaining <= 0.0:
+                    self.notify_entity_ready(active_entity.name, allow_jump_natural=_jump_natural)
         self._current_turn_entity = None
         self._turn_primary_action_done = False
         self._turn_owner_sp_consumed = 0

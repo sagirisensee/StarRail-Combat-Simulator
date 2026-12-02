@@ -3,7 +3,7 @@
 
 import os
 import unittest
-from typing import Optional, Sequence
+from typing import Optional
 
 import pytest
 
@@ -13,11 +13,9 @@ from simulator.vm.reconcile.runner import reconcile_log
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-_NOV_ROBIN_PROFILE = "知更鸟•晴歌_爱如此刻永恒"
-
 
 class TestVMStage30126121Alignment(unittest.TestCase):
-    """验证关卡 30126121 在官方 ConfigAbility VM + 纯机械日志提取（零手写插件）下的全量对齐与三方命中零错配。"""
+    """验证关卡 30126121 在官方 ConfigAbility VM + 纯 V2 日志单遍回放下的全量对齐与三方命中零错配。"""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -28,7 +26,6 @@ class TestVMStage30126121Alignment(unittest.TestCase):
         self,
         tag: str,
         filename: str,
-        names: Sequence[str],
         *,
         av_budget: Optional[float] = None,
         turn_limit: float = 1e-6,
@@ -38,9 +35,7 @@ class TestVMStage30126121Alignment(unittest.TestCase):
             log_path,
             db=self.db,
             loader=self.loader,
-            team_override=names,
             force_data_driven=True,
-            use_existing_plugin=False,
             av_budget=av_budget,
             threshold=turn_limit,
         )
@@ -67,11 +62,7 @@ class TestVMStage30126121Alignment(unittest.TestCase):
 
     @pytest.mark.slow
     def test_vm_20261122_023506(self) -> None:
-        self._run_vm_case(
-            "023506",
-            "battle_20261122_023506.jsonl",
-            ["风堇", _NOV_ROBIN_PROFILE, "缇宝", "长夜月"],
-        )
+        self._run_vm_case("023506", "battle_20261122_023506.jsonl")
 
 
 if __name__ == "__main__":

@@ -555,15 +555,6 @@ class PredicateOpsMixin:
                                 int(tg.get("Value", 0) or 0),
                             ) == target_tag:
                                 return True
-                        if target_tag == (8, 1) and str(sk.get("SkillType", "")) == "Elation":
-                            ent = sim.get_entity(tid)
-                            if (
-                                ent is not None
-                                and getattr(ent, "is_battle_event", False)
-                                and str(getattr(ent, "_battle_event_sub_type", "")) == "Elation"
-                            ):
-                                continue
-                            return True
             return False
 
         if t == "RPG.GameCore.ByIsMazeSkillAffectCurrentWave":
@@ -661,6 +652,20 @@ class PredicateOpsMixin:
             cur_st = str(getattr(getattr(runner, "built_stage", None), "stage_type", "")) if runner is not None else ""
             want_st = str(pred.get("StageType") or pred.get("CurrentStageType") or "")
             return bool(cur_st and want_st and cur_st == want_st)
+
+        if t == "RPG.GameCore.ByCompareStageID":
+            runner = _get_stage_runner(sim)
+            built = getattr(runner, "built_stage", None) if runner is not None else None
+            src_spec = getattr(built, "source_spec", None)
+            cur_sid = int(
+                getattr(built, "stage_id", 0)
+                or getattr(src_spec, "stage_id", 0)
+                or getattr(sim, "stage_id", 0)
+                or 0
+            )
+            target_sid = self._eval_num(pred.get("StageID"), ctx, 0.0)
+            cmp_type = str(pred.get("CompareType") or "Equal")
+            return _compare_values(float(cur_sid), float(target_sid), cmp_type)
 
         if t == "RPG.GameCore.ByCompareMonsterID":
             targets = self._resolve_targets(pred.get("TargetType"), ctx)

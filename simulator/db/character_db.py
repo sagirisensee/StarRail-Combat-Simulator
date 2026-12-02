@@ -510,6 +510,11 @@ class CharacterDB:
         """列出配齐光锥和 6 件遗器的角色。"""
         return [p for p in self._profiles_by_id.values() if p.is_fully_geared()]
 
+    def list_profiles_for_id(self, avatar_id: int) -> List[CharacterProfile]:
+        """列出指定 avatar_id 的全部档案（含历史配装变体）。"""
+        aid = int(avatar_id)
+        return [p for p in self._profiles_by_name.values() if int(p.avatar_id) == aid]
+
     def to_combat_entity(self, avatar_id_or_name_or_profile: Union[int, str, CharacterProfile], policy: str = "EAA") -> Any:
         """一键转换为战斗模拟器中的行动与伤害实体 (Entity)。"""
         if isinstance(avatar_id_or_name_or_profile, CharacterProfile):

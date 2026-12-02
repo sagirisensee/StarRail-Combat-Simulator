@@ -61,6 +61,7 @@ class DataDrivenEnemyKit(EnemyKit):
         self._ai_selected_targets: Dict[str, Tuple[str, ...]] = {}
         mrs = self.runner.get_enemy_state(owner_id)
         self.has_one_more: bool = self._detect_one_more_per_turn(mrs)
+        self._vm_manages_one_more: bool = False
         self._fast_action_provider_synced: bool = False
         self._pending_fast_action_target: Optional[str] = None
         self._monster_dyn_initialized: bool = False
@@ -310,7 +311,7 @@ class DataDrivenEnemyKit(EnemyKit):
         mrs = self.runner.get_enemy_state(self.owner_id)
         tpl_id = mrs.blueprint.monster_template_id
         trow = self.runner.factory.stage_loader.monster_templates.get(tpl_id, {})
-        json_path = trow.get("JsonConfig", "")
+        json_path = self.runner.factory.stage_loader.resolve_monster_json_config_path(trow)
         if not json_path:
             return None
         char_cfg = self.runner.factory.stage_loader._load_char_config(json_path)
@@ -398,7 +399,7 @@ class DataDrivenEnemyKit(EnemyKit):
                 rt.set_dynamic_value(self.owner_id, int(h_key), float(c_val))
         tpl_id = mrs.blueprint.monster_template_id
         trow = self.runner.factory.stage_loader.monster_templates.get(tpl_id, {})
-        json_path = trow.get("JsonConfig", "")
+        json_path = self.runner.factory.stage_loader.resolve_monster_json_config_path(trow)
         if not json_path:
             return
         char_cfg = self.runner.factory.stage_loader._load_char_config(json_path)
@@ -548,10 +549,12 @@ class DataDrivenEnemyKit(EnemyKit):
                 )
                 target_ids = (other_enemies[0].name,)
         elif tinfo in ("SkillTargetEntityList", "EnemySelect", ""):
-            if (not has_dmg) and ai_picked_alive:
+            cand_allies = [e for e in living_allies if e.name in ai_picked_alive] if ai_picked_alive else []
+            if (not has_dmg) and ai_picked_alive and not cand_allies:
                 target_ids = (ai_picked_alive[0],)
-            elif has_dmg and living_allies:
-                cand_allies = [e for e in living_allies if e.name in ai_picked_alive] if ai_picked_alive else []
+            elif (has_dmg and living_allies) or (
+                (not has_dmg) and (cand_allies or (tinfo == "EnemySelect" and living_allies))
+            ):
                 picked = (
                     [cand_allies[0]]
                     if cand_allies
@@ -560,11 +563,14 @@ class DataDrivenEnemyKit(EnemyKit):
                 target_provider = getattr(sim, "target_provider", None)
                 if callable(target_provider):
                     prev_is_blast = getattr(sim, "_current_enemy_skill_is_blast", False)
+                    prev_sim_has_dmg = getattr(sim, "_current_enemy_skill_has_damage", True)
                     sim._current_enemy_skill_is_blast = bool(getattr(sk, "is_blast", False))
+                    sim._current_enemy_skill_has_damage = bool(has_dmg)
                     try:
                         chosen = target_provider(attacker, cand_allies or living_allies, 0)
                     finally:
                         sim._current_enemy_skill_is_blast = prev_is_blast
+                        sim._current_enemy_skill_has_damage = prev_sim_has_dmg
                     if chosen is not None and (not cand_allies or chosen in cand_allies):
                         picked = [chosen]
                 diag_cb_t = getattr(sim, "timeline_diag_cb", None)
@@ -716,8 +722,10 @@ class DataDrivenEnemyKit(EnemyKit):
             vm_flag = rt.get_dynamic_value(self.owner_id, dotnet_hash("AIFlag"))
             if vm_flag > 0:
                 self.ai_executor.ai_flag = int(round(vm_flag))
-            if rt.modifier_engine.has_modifier(self.owner_id, "OneMorePerTurn"):
-                self.has_one_more = True
+            has_vm_om = rt.modifier_engine.has_modifier(self.owner_id, "OneMorePerTurn")
+            if has_vm_om or self.owner_id in getattr(rt.modifier_engine, "_one_more_per_turn_owners", ()):
+                self._vm_manages_one_more = True
+                self.has_one_more = has_vm_om
 
         # 官方 OneMorePerTurn 驱动机制:
         # 1. 怪物每回合基础 1 动；
@@ -1005,7 +1013,7 @@ class DataDrivenEnemyKit(EnemyKit):
                 if rt is None:
                     self._execute_ability_tasks(entry_ab)
                 game_loader = getattr(self.runner.factory, "game_loader", None)
-                if game_loader:
+                if game_loader and not getattr(self, "_vm_manages_one_more", False):
                     ab_cands = [entry_ab]
                     if "_Phase01" in entry_ab:
                         ab_cands.append(entry_ab.replace("_Phase01", "_Phase02"))
@@ -1084,6 +1092,17 @@ class DataDrivenEnemyKit(EnemyKit):
             if resolved and sk.skill_trigger_key in ("Skill01", "Skill03"):
                 self._marked_target = resolved[0]
 
+            if rt is not None and (
+                getattr(self, "_vm_manages_one_more", False)
+                or self.owner_id in getattr(rt.modifier_engine, "_one_more_per_turn_owners", ())
+            ):
+                self._vm_manages_one_more = True
+                if not rt.modifier_engine.has_modifier(self.owner_id, "OneMorePerTurn"):
+                    session.can_one_more = False
+                    session.next_turn_one_more = False
+                else:
+                    session.next_turn_one_more = True
+
             has_om_after = rt is not None and rt.modifier_engine.has_modifier(self.owner_id, "OneMore")
             has_next_sub_action = bool(
                 attacker is not None
@@ -1100,8 +1119,15 @@ class DataDrivenEnemyKit(EnemyKit):
     def finish_turn_session(self, session: _EnemyTurnSession) -> EnemyActionResult:
         sim = session.sim
         attacker = session.attacker
-        self.has_one_more = session.next_turn_one_more
         rt = getattr(sim, "vm_runtime", None)
+        if rt is not None and (
+            getattr(self, "_vm_manages_one_more", False)
+            or self.owner_id in getattr(rt.modifier_engine, "_one_more_per_turn_owners", ())
+        ):
+            self._vm_manages_one_more = True
+            self.has_one_more = rt.modifier_engine.has_modifier(self.owner_id, "OneMorePerTurn")
+        else:
+            self.has_one_more = session.next_turn_one_more
         if rt is not None and attacker is not None and attacker.current_hp > 0.0:
             rt.end_being_attacked()
         self.runner.on_turn_end(self.owner_id, current_av=sim.current_av)

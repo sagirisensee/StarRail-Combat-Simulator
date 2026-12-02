@@ -233,6 +233,7 @@ class ModifierEngine:
         self._deferred_prev_props_by_uid: Dict[int, Dict[str, float]] = {}
         self._active_listener_events: Set[Tuple[int, str]] = set()
         self._pending_prop_deltas: Dict[str, Dict[str, Tuple[float, float, bool]]] = {}
+        self._one_more_per_turn_owners: Set[str] = set()
 
     def _get_cfg_callbacks(
         self, cfg: Dict[str, Any]
@@ -975,6 +976,8 @@ class ModifierEngine:
         prev_defer_entry = self._deferred_prev_props_by_uid.get(mod.uid)
         self._deferred_prev_props_by_uid[mod.uid] = prev_props
         self._invalidate_stat_cache(owner_id)
+        if mod_name == "OneMorePerTurn" and owner_id:
+            self._one_more_per_turn_owners.add(owner_id)
         try:
             # 执行静态 Properties（若配置有直接写 Property 字段）
             self._apply_static_modifier_props(mod)
@@ -1275,6 +1278,8 @@ class ModifierEngine:
         if mod._destroyed:
             return
         mod._destroyed = True
+        if mod.name == "OneMorePerTurn" and mod.owner_id:
+            self._one_more_per_turn_owners.add(mod.owner_id)
         if "ElationEchoPoint" in mod.behavior_flags or "ElationEchoPoint" in mod.properties:
             diag_cb = getattr(self.rt.sim, "timeline_diag_cb", None)
             if callable(diag_cb):

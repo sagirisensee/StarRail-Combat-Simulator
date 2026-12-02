@@ -43,7 +43,6 @@ from simulator.golden.parser import (
 )
 from simulator.golden.replay import (
     attach_exact_crit_oracle,
-    resolve_non_crits,
     run_replay,
     run_trajectory_replay,
 )
@@ -79,7 +78,6 @@ __all__ = [
     "render_replay_markdown",
     "render_enemy_activity_markdown",
     "render_trajectory_markdown",
-    "resolve_non_crits",
     "attach_exact_crit_oracle",
     "run_replay",
     "run_trajectory_replay",

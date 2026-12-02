@@ -1213,7 +1213,7 @@ class TurnOpsMixin:
                 f"id={event_id} name={be_name} sub={event_sub_type or 'Common'} caster={ctx.caster_id} ab={ctx.ability_name}",
             )
 
-        if event_sub_type in ("DummyCharacter", "Elation"):
+        if event_sub_type in ("DummyCharacter", "Elation", "SelectAvatar"):
             self._create_dummy_character_battle_event(
                 event_id=event_id,
                 be_name=be_name,
@@ -1496,6 +1496,9 @@ class TurnOpsMixin:
         prop_from = self._resolve_targets(task.get("PropertyFromTarget"), ctx) if task.get("PropertyFromTarget") else []
         eff_level = 0 if prop_from == ["__LEVEL__"] else stage_level
 
+        have_action_delay = bool(char_cfg.get("HaveActionDelay", True)) if char_cfg else True
+        max_sp_val = float(char_cfg.get("MaxSP", 0.0) or overrides.get("MaxSP", 0.0) or 0.0) if char_cfg else float(overrides.get("MaxSP", 0.0) or 0.0)
+
         be_ent = sim.get_entity(be_name)
         init_ov_spd = eff_spd if ("BaseSpeed" in overrides) else 0.0
         if be_ent is None:
@@ -1508,6 +1511,7 @@ class TurnOpsMixin:
                 base_crit_dmg=0.5,
                 max_hp=eff_hp,
                 current_hp=eff_hp,
+                max_energy=max_sp_val,
                 element=elem,
                 is_enemy=is_enemy_team,
                 is_memosprite=False,
@@ -1516,9 +1520,12 @@ class TurnOpsMixin:
                 avatar_id=event_id,
             )
             be_ent._initial_override_base_speed = init_ov_spd  # type: ignore[attr-defined]
+            be_ent.have_action_delay = have_action_delay  # type: ignore[attr-defined]
             be_ent.is_battle_event = True  # type: ignore[attr-defined]
             be_ent._battle_event_sub_type = event_sub_type  # type: ignore[attr-defined]
             be_ent.is_dummy = (event_sub_type == "DummyCharacter")  # type: ignore[attr-defined]
+            if not have_action_delay:
+                be_ent.distance_remaining = 1e12
             sim.add_entity(be_ent, trigger_battle_start=False)
         else:
             be_ent.level = eff_level
@@ -1528,8 +1535,10 @@ class TurnOpsMixin:
             be_ent.base_atk = eff_atk
             be_ent.max_hp = eff_hp
             be_ent.current_hp = eff_hp
+            be_ent.max_energy = max_sp_val
             be_ent.element = elem
-            be_ent.distance_remaining = 10000.0
+            be_ent.have_action_delay = have_action_delay  # type: ignore[attr-defined]
+            be_ent.distance_remaining = 10000.0 if have_action_delay else 1e12
             be_ent.master_name = ctx.caster_id
             be_ent.is_battle_event = True  # type: ignore[attr-defined]
             be_ent._battle_event_sub_type = event_sub_type  # type: ignore[attr-defined]
@@ -1559,9 +1568,10 @@ class TurnOpsMixin:
                     if entry_ab not in passive_entries:
                         passive_entries.append(entry_ab)
                 else:
+                    sid_off = {"Skill01": 1, "Skill02": 2, "Skill03": 3}.get(sk_name, len(skill_meta_by_key) + 1)
                     meta = skill_meta_by_key.setdefault(
                         sk_name,
-                        {"skill_id": event_id * 100 + 1, "attack_type": "Normal"},
+                        {"skill_id": event_id * 100 + sid_off, "attack_type": "Normal"},
                     )
                     meta["entry_ab"] = entry_ab
                     meta["skill_type"] = sk_type
@@ -1603,17 +1613,31 @@ class TurnOpsMixin:
                 self.owner_id = owner_id
                 self.port = sim.port
 
-            def _active_key(self) -> str:
-                mapped = rt.control_skill_mapping.get((self.owner_id, "ControlSkill01"))
+            def _active_key(self, kind: Any = None) -> str:
+                ctrl_for_kind = {
+                    ActionKind.BASIC: "ControlSkill01",
+                    ActionKind.SKILL: "ControlSkill02",
+                    ActionKind.ULTIMATE: "ControlSkill03",
+                }.get(kind, "ControlSkill01")
+                mapped = rt.control_skill_mapping.get((self.owner_id, ctrl_for_kind))
                 if mapped and mapped in skill_meta_by_key:
                     return mapped
+                if kind == ActionKind.ULTIMATE and "Skill03" in skill_meta_by_key:
+                    return "Skill03"
+                if kind == ActionKind.SKILL and "Skill02" in skill_meta_by_key:
+                    return "Skill02"
+                if kind == ActionKind.BASIC and "Skill01" in skill_meta_by_key:
+                    return "Skill01"
                 return default_skill_key
 
             def definition(self, kind: Any) -> Any:
-                key = self._active_key()
+                key = self._active_key(kind)
                 meta = skill_meta_by_key.get(key) or {}
                 atk_type = str(meta.get("attack_type", "Normal"))
-                act_kind = ActionKind.SKILL if atk_type == "BPSkill" else ActionKind.BASIC
+                if isinstance(kind, ActionKind) and key in ("Skill02", "Skill03"):
+                    act_kind = kind
+                else:
+                    act_kind = ActionKind.SKILL if atk_type == "BPSkill" else ActionKind.BASIC
                 return AbilityDefinition(
                     kind=act_kind,
                     target_mode=TargetMode.SINGLE_ENEMY,
@@ -1629,7 +1653,7 @@ class TurnOpsMixin:
                 return self.definition(ActionKind.BASIC).kind
 
             def execute(self, act_ctx: Any) -> None:
-                key = self._active_key()
+                key = self._active_key(getattr(act_ctx, "kind", None))
                 meta = skill_meta_by_key.get(key) or {}
                 entry_ab = str(meta.get("entry_ab", ""))
                 if not entry_ab:

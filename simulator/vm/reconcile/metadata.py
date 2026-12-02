@@ -6,15 +6,17 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime
-from typing import Any, Dict, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from simulator.db.character_db import CharacterDB
+from simulator.golden.models import SERVANT_NAMES
 from simulator.vm.reconcile.metadata_post import (
     build_enemy_uid_map,
     infer_entry_technique_stance,
     reconstruct_shielded_aha_damages,
     resolve_player_and_servant_targets,
     resolve_team_roster,
+    resolve_v2_maze_buffs_and_entry,
 )
 from simulator.vm.reconcile.metadata_trackers import (
     AhaTurnTracker,
@@ -38,6 +40,77 @@ def _parse_log_time_ms(ts: Any) -> Optional[float]:
         return datetime.fromisoformat(ts).timestamp() * 1000.0
     except ValueError:
         return None
+
+
+def _match_v2_team_profile(snap: Mapping[str, Any], char_db: CharacterDB) -> str:
+    """从 V2 OnBattleBegin.team 快照（光锥/星魂/静态面板词条）匹配 CharacterDB 档案名。"""
+    pnm = str(snap.get("profile_name") or "").strip()
+    if pnm:
+        return pnm
+    su = int(snap.get("uid") or 0)
+    if su <= 0:
+        return str(snap.get("name") or "")
+    cands = char_db.list_profiles_for_id(su)
+    if not cands:
+        return _resolve_uid_name(su, char_db)
+    if len(cands) == 1:
+        return cands[0].name
+
+    canonical = char_db.get(su)
+    canonical_name = canonical.name if canonical is not None else ""
+    obs_lc_id = int(snap["light_cone_id"]) if snap.get("light_cone_id") is not None else None
+    obs_lc_rank = int(snap["light_cone_rank"]) if snap.get("light_cone_rank") is not None else None
+    obs_rank = int(snap["rank"]) if snap.get("rank") is not None else None
+    extra = snap.get("extra_stats") if isinstance(snap.get("extra_stats"), Mapping) else {}
+
+    def _score_profile(prof: Any) -> float:
+        score = 0.0
+        lc = getattr(prof, "light_cone", None)
+        p_lc_id = int(getattr(lc, "item_id", 0) or 0)
+        p_lc_rank = int(getattr(lc, "superimposition", 0) or 0)
+        p_rank = int(getattr(prof, "eidolon", 0) or 0)
+        if obs_lc_id is not None:
+            score += 1000.0 if p_lc_id == obs_lc_id else -1000.0
+        if obs_lc_rank is not None:
+            score += 100.0 if p_lc_rank == obs_lc_rank else -100.0
+        if obs_rank is not None:
+            score += 100.0 if p_rank == obs_rank else -100.0
+
+        panel = getattr(prof, "panel", None)
+        bds = (getattr(panel, "breakdowns", None) or {}) if panel is not None else {}
+
+        def _bd_attr(key: str, field: str) -> Optional[float]:
+            bd = bds.get(key)
+            if bd is None:
+                return None
+            val = bd.get(field) if isinstance(bd, Mapping) else getattr(bd, field, None)
+            return float(val) if val is not None else None
+
+        comparisons: List[Tuple[str, Optional[float], float]] = [
+            ("BaseHP", _bd_attr("hp", "base_white"), 1.0),
+            ("BaseAttack", _bd_attr("atk", "base_white"), 1.0),
+            ("BaseDefence", _bd_attr("def", "base_white"), 1.0),
+            ("BaseSpeed", _bd_attr("spd", "base_white"), 1.0),
+            ("HPDelta", _bd_attr("hp", "flat_bonus"), 1.0),
+            ("AttackDelta", _bd_attr("atk", "flat_bonus"), 1.0),
+            ("DefenceDelta", _bd_attr("def", "flat_bonus"), 1.0),
+            ("SpeedDelta", _bd_attr("spd", "flat_bonus"), 1.0),
+            ("SPRatioBase", (float(getattr(panel, "err", 1.0)) - 1.0) if panel is not None else None, 1.0),
+            ("CriticalChanceBase", float(getattr(panel, "crit_rate", 0.0)) if panel is not None else None, 0.1),
+            ("CriticalDamageBase", float(getattr(panel, "crit_dmg", 0.0)) if panel is not None else None, 0.1),
+        ]
+        for stat_key, expected, weight in comparisons:
+            if expected is None or stat_key not in extra or extra[stat_key] is None:
+                continue
+            obs = float(extra[stat_key])
+            denom = max(abs(expected), abs(obs), 1.0)
+            score -= weight * abs(obs - expected) / denom
+
+        if prof.name == canonical_name:
+            score += 1e-6
+        return score
+
+    return max(cands, key=_score_profile).name
 
 
 def extract_log_metadata(
@@ -69,6 +142,12 @@ def extract_log_metadata(
     neutral_turn_avs_list: list = []
     shake_aoe_avs_list: list = []
     enemy_death_order_list: list = []
+    battle_started: bool = False
+    v2_resists_raw: List[Tuple[float, Any, Any]] = []
+    v2_mod_events_raw: List[Tuple[float, Any, Any, str, int, bool, Tuple[str, ...]]] = []
+    v2_mod_timeline_raw: List[Tuple[int, float, str, Any, Any, str, int, bool, Tuple[str, ...]]] = []
+    v2_rng_choices_raw: List[Dict[str, Any]] = []
+    v2_aha_dmgs_raw: List[Tuple[float, Any, float]] = []
 
     def _commit_pending_bomb_shake() -> None:
         nonlocal pending_bomb_shake
@@ -126,13 +205,20 @@ def extract_log_metadata(
                 aoe_dmg_player_uids.clear()
                 aoe_dmg_last_ms = None
 
-            if ev == "OnBattleBegin":
+            if ev == "OnSetBattleLineup":
+                roster_tracker.on_set_battle_lineup(data)
+            elif ev == "OnBattleBegin":
+                battle_started = True
                 roster_tracker.on_battle_begin(data)
             elif ev == "OnUpdateWave":
                 player_tracker.on_update_wave()
             elif ev == "OnInitializeEnemy":
-                roster_tracker.on_initialize_enemy(data, sctx)
+                if not battle_started:
+                    roster_tracker.on_wave0_initialize_enemy(data, sctx)
+                else:
+                    roster_tracker.on_initialize_enemy(data, sctx)
             elif ev == "OnTurnBegin":
+                battle_started = True
                 roster_tracker.on_turn_begin_before_flush()
                 _commit_pending_bomb_shake()
                 active_bomb_uid = 0
@@ -149,20 +235,80 @@ def extract_log_metadata(
                 player_tracker.on_turn_begin_after_owner(data.get("turn_owner"))
                 roster_tracker.on_turn_begin_after_flush(data.get("turn_owner"))
                 player_tracker.flush_pending_player_atk()
+            elif ev == "OnModifierResist":
+                v2_resists_raw.append((round(sctx.cur_av, 2), data.get("attacker"), data.get("target")))
+                v2_mod_timeline_raw.append(
+                    (
+                        int(data.get("seq") or obj.get("index") or len(v2_mod_timeline_raw)),
+                        round(sctx.cur_av, 2),
+                        "RESIST",
+                        data.get("attacker"),
+                        data.get("target"),
+                        "",
+                        0,
+                        False,
+                        tuple(str(f) for f in (data.get("flags") or ()) if f),
+                    )
+                )
+            elif ev in ("OnModifierAdd", "OnModifierStack"):
+                m_name_raw = str(data.get("modifier_name") or "")
+                m_layer_raw = int(data.get("layer") or 0)
+                m_is_stack = ev == "OnModifierStack"
+                m_flags_raw = tuple(str(f) for f in (data.get("behavior_flags") or ()) if f)
+                v2_mod_events_raw.append(
+                    (
+                        round(sctx.cur_av, 2),
+                        data.get("caster"),
+                        data.get("owner"),
+                        m_name_raw,
+                        m_layer_raw,
+                        m_is_stack,
+                        m_flags_raw,
+                    )
+                )
+                v2_mod_timeline_raw.append(
+                    (
+                        int(data.get("seq") or obj.get("index") or len(v2_mod_timeline_raw)),
+                        round(sctx.cur_av, 2),
+                        "ADD",
+                        data.get("caster"),
+                        data.get("owner"),
+                        m_name_raw,
+                        m_layer_raw,
+                        m_is_stack,
+                        m_flags_raw,
+                    )
+                )
+            elif ev == "OnRngChoice":
+                v2_rng_choices_raw.append(dict(data))
             elif ev == "OnUseSkill":
+                av_ent = data.get("avatar") or {}
+                skill = data.get("skill") or {}
+                sk_type = str(skill.get("type") or "")
+                if not battle_started:
+                    if av_ent.get("team") == "Player" and sk_type == "Maze":
+                        uid = int(av_ent.get("uid") or 0)
+                        if uid > 0 and uid not in roster_tracker.v2_maze_skill_uids:
+                            roster_tracker.v2_maze_skill_uids.append(uid)
+                    continue
                 player_tracker.flush_pending_q_break()
                 player_tracker.flush_pending_player_atk()
                 if sctx.cur_turn_owner_team is None:
                     if aha_tracker.cur_none_ally_chips:
                         _flush_turn()
                     aha_tracker.cur_none_had_skill = True
-                av_ent = data.get("avatar") or {}
-                if av_ent.get("team") == "Player":
+                if av_ent.get("team") == "Enemy":
+                    if roster_tracker.schema_version >= 2:
+                        enemy_tracker.on_v2_enemy_use_skill(
+                            int(av_ent.get("uid") or 0),
+                            data,
+                            sctx.cur_av,
+                            char_db,
+                        )
+                elif av_ent.get("team") == "Player":
                     in_enemy_action_ad_window = False
                     enemy_tracker.pause_if_active(sctx.cur_av)
                     uid = int(av_ent.get("uid") or 0)
-                    skill = data.get("skill") or {}
-                    sk_type = str(skill.get("type") or "")
                     sk_id = int(skill.get("skill_config_id") or 0)
                     if pending_bomb_shake is not None and pending_bomb_shake[1] == uid and sk_type in ("Ultra", "Normal", "BPSkill"):
                         pending_bomb_shake = None
@@ -173,11 +319,54 @@ def extract_log_metadata(
                         if (uid == 0 and sk_id >= 1000000)
                         else _resolve_uid_name(uid, char_db)
                     )
-                    player_tracker.on_player_use_skill(sctx.cur_av, uid, cname, sk_type, sk_id)
+                    player_tracker.on_player_use_skill(
+                        sctx.cur_av,
+                        uid,
+                        cname,
+                        sk_type,
+                        sk_id,
+                        v2_selected_target=data.get("selected_target"),
+                        v2_targets=data.get("targets"),
+                        char_db=char_db,
+                    )
             elif ev == "OnDamage":
-                roster_tracker.on_damage_for_init_hp(data)
-                player_tracker.on_damage(data, sctx.cur_av, _parse_log_time_ms(obj.get("time")), sctx.last_enemy_hp, sctx=sctx)
+                if not battle_started:
+                    continue
+                player_tracker.on_any_damage_for_random_config(data, sctx.cur_av)
+                atk_ent = data.get("attacker") or {}
+                atk_detail = data.get("attacker_detail") or {}
+                atk_team = atk_ent.get("team")
+                if (
+                    roster_tracker.schema_version >= 2
+                    and atk_detail.get("entity_type") == "BattleEvent"
+                ):
+                    tgt_ent = data.get("target") or {}
+                    if tgt_ent.get("team") == "Enemy":
+                        v2_aha_dmgs_raw.append(
+                            (round(sctx.cur_av, 2), tgt_ent, float(data.get("damage") or 0.0))
+                        )
+                    continue
+                if atk_team == "Enemy":
+                    if roster_tracker.schema_version >= 2:
+                        enemy_tracker.on_v2_enemy_damage(data, sctx.cur_av, char_db)
+                elif atk_team != "Neutral":
+                    roster_tracker.on_damage_for_init_hp(data)
+                    player_tracker.on_damage(data, sctx.cur_av, _parse_log_time_ms(obj.get("time")), sctx.last_enemy_hp, sctx=sctx)
             elif ev == "OnStatChange":
+                if not battle_started:
+                    ent = data.get("entity") or {}
+                    prop = data.get("property") or {}
+                    uid = int(ent.get("uid") or 0)
+                    ptype = prop.get("type")
+                    val = float(prop.get("value", 0.0))
+                    if ent.get("team") == "Enemy" and uid > 0:
+                        if ptype == "CurrentStance":
+                            roster_tracker.v2_pre_battle_stance[uid] = val
+                        elif ptype == "CurrentHP":
+                            sctx.last_enemy_hp[uid] = val
+                        elif ptype == "MaxHP" and val > 0.0:
+                            roster_tracker.init_enemy_max_hp[uid] = val
+                    continue
                 ent = data.get("entity") or {}
                 team_tag = ent.get("team")
                 uid = int(ent.get("uid") or 0)
@@ -333,6 +522,7 @@ def extract_log_metadata(
     player_tracker.flush_bp_draw_carry()
     player_tracker.flush_active_elation_insert()
     player_tracker.flush_pending_neutral_enemy_hp()
+    player_tracker.flush_pending_gluttony_shoot()
     _flush_turn()
     player_tracker.flush_pending_q_break()
 
@@ -349,14 +539,38 @@ def extract_log_metadata(
         enemy_uid_map,
         stage_spec,
     )
-    team_uids, team_names = resolve_team_roster(
-        char_db,
-        roster_tracker.seen_uids,
-        roster_tracker.inferred_slot_uids,
-        roster_tracker.aoe_heal_slot_uids,
-        roster_tracker.robin_s_init_ad,
-        team_override,
-    )
+    if roster_tracker.schema_version >= 2 and roster_tracker.v2_lineup_uids and not team_override:
+        snap_profiles: Dict[int, str] = {}
+        for snap in roster_tracker.v2_team_snapshots:
+            su = int(snap.get("uid") or 0)
+            if su > 0:
+                pnm = _match_v2_team_profile(snap, char_db)
+                if pnm:
+                    snap_profiles[su] = pnm
+        team_uids = list(roster_tracker.v2_lineup_uids)
+        team_names = [snap_profiles.get(u) or _resolve_uid_name(u, char_db) for u in team_uids]
+    else:
+        team_uids, team_names = resolve_team_roster(
+            char_db,
+            roster_tracker.seen_uids,
+            roster_tracker.inferred_slot_uids,
+            roster_tracker.aoe_heal_slot_uids,
+            roster_tracker.robin_s_init_ad,
+            team_override,
+        )
+    auto_extra_maze_buff_ids: Tuple[int, ...] = ()
+    v2_entry_elem: Optional[str] = None
+    v2_entry_toughness: float = 10.0
+    v2_entry_actor_uid: Optional[int] = None
+    if roster_tracker.schema_version >= 2:
+        auto_extra_maze_buff_ids, v2_entry_elem, v2_entry_toughness, v2_entry_actor_uid = (
+            resolve_v2_maze_buffs_and_entry(
+                roster_tracker.v2_maze_buff_ids,
+                team_uids,
+                roster_tracker.v2_wave0_max_stance,
+                roster_tracker.v2_pre_battle_stance,
+            )
+        )
     from simulator.vm.loader import GameDataLoader
 
     enh_skill_map = GameDataLoader().get_enhanced_skill_ids()
@@ -382,6 +596,163 @@ def extract_log_metadata(
         pre_skill_dmg_attacker_uid=roster_tracker.pre_skill_dmg_attacker_uid,
         pre_skill_dmg_type=roster_tracker.pre_skill_dmg_type,
     )
+    if v2_entry_elem is not None:
+        entry_element = v2_entry_elem
+        if roster_tracker.v2_pre_battle_stance:
+            has_delta = any(
+                float(roster_tracker.v2_wave0_max_stance.get(eu, 0.0) or 0.0) > float(st) > 0.0
+                for eu, st in roster_tracker.v2_pre_battle_stance.items()
+            )
+            if has_delta:
+                entry_toughness = v2_entry_toughness
+    if v2_entry_actor_uid is not None:
+        entry_actor_uid = v2_entry_actor_uid
+    if roster_tracker.v2_has_explicit_entry_element:
+        entry_element = roster_tracker.v2_explicit_entry_element
+    if roster_tracker.v2_explicit_entry_toughness is not None:
+        entry_toughness = roster_tracker.v2_explicit_entry_toughness
+    if roster_tracker.v2_explicit_entry_actor_uid is not None:
+        entry_actor_uid = roster_tracker.v2_explicit_entry_actor_uid
+
+    v2_has_explicit_technique_users = roster_tracker.v2_explicit_technique_uids is not None
+    technique_users_from_log: Tuple[str, ...] = ()
+    if v2_has_explicit_technique_users:
+        assert roster_tracker.v2_explicit_technique_uids is not None
+        tech_names: List[str] = []
+        for u in roster_tracker.v2_explicit_technique_uids:
+            nm = _resolve_uid_name(u, char_db)
+            if nm and nm not in tech_names:
+                tech_names.append(nm)
+        technique_users_from_log = tuple(tech_names)
+    elif roster_tracker.schema_version >= 2:
+        mb_set = set(roster_tracker.v2_maze_buff_ids)
+        skill_uid_set = set(roster_tracker.v2_maze_skill_uids)
+        tech_names = []
+        for u in team_uids:
+            if u in skill_uid_set or (u * 100 + 1) in mb_set:
+                nm = _resolve_uid_name(u, char_db)
+                if nm and nm not in tech_names:
+                    tech_names.append(nm)
+        technique_users_from_log = tuple(tech_names)
+
+    def _resolve_resist_name(ent: Any) -> str:
+        if not isinstance(ent, Mapping):
+            return ""
+        if str(ent.get("entity_type") or "") == "Snapshot":
+            return ""
+        team_tag = ent.get("team")
+        u = int(ent.get("uid") or 0)
+        if team_tag == "Enemy":
+            return enemy_uid_map.get(u, str(ent.get("name") or ""))
+        if team_tag == "Player":
+            if bool(ent.get("is_servant")) or u >= 10000:
+                return SERVANT_NAMES.get(u, str(ent.get("name") or ""))
+            return _resolve_uid_name(u, char_db)
+        return str(ent.get("name") or "")
+
+    v2_modifier_resists: Tuple[Tuple[float, str, str], ...] = tuple(
+        (r_av, _resolve_resist_name(r_atk), _resolve_resist_name(r_tgt))
+        for r_av, r_atk, r_tgt in v2_resists_raw
+        if _resolve_resist_name(r_tgt)
+    )
+    mod_events_list: List[Tuple[float, str, str, str, int, bool, Tuple[str, ...]]] = []
+    for m_av, m_caster, m_owner, mod_name, m_layer, is_stack, bflags in v2_mod_events_raw:
+        if not mod_name:
+            continue
+        m_owner_name = _resolve_resist_name(m_owner)
+        if not m_owner_name:
+            continue
+        if (
+            not is_stack
+            and mod_events_list
+            and mod_events_list[-1][5] is True
+            and (
+                mod_events_list[-1][0],
+                mod_events_list[-1][2],
+                mod_events_list[-1][3],
+                mod_events_list[-1][4],
+            ) == (m_av, m_owner_name, mod_name, m_layer)
+        ):
+            continue
+        mod_events_list.append(
+            (
+                m_av,
+                _resolve_resist_name(m_caster),
+                m_owner_name,
+                mod_name,
+                m_layer,
+                is_stack,
+                bflags,
+            )
+        )
+    v2_modifier_events: Tuple[Tuple[float, str, str, str, int, bool, Tuple[str, ...]], ...] = tuple(mod_events_list)
+    v2_has_modifier_stream = bool(v2_modifier_events)
+    timeline_list: List[Tuple[int, float, str, str, str, str, int, Tuple[str, ...]]] = []
+    last_add_key: Optional[Tuple[float, str, str, int]] = None
+    last_add_is_stack = False
+    for t_seq, t_av, t_kind, t_caster, t_owner, t_mod_name, t_layer, t_is_stack, t_flags in v2_mod_timeline_raw:
+        if t_kind == "ADD" and not t_mod_name:
+            continue
+        t_owner_name = _resolve_resist_name(t_owner)
+        if not t_owner_name:
+            continue
+        t_caster_name = _resolve_resist_name(t_caster)
+        if t_kind == "ADD":
+            cur_add_key = (t_av, t_owner_name, t_mod_name, t_layer)
+            if (not t_is_stack) and last_add_is_stack and last_add_key == cur_add_key:
+                continue
+            last_add_key = cur_add_key
+            last_add_is_stack = t_is_stack
+        else:
+            last_add_key = None
+            last_add_is_stack = False
+        timeline_list.append(
+            (
+                t_seq,
+                t_av,
+                t_kind,
+                t_caster_name,
+                t_owner_name,
+                t_mod_name,
+                t_layer,
+                t_flags,
+            )
+        )
+    v2_modifier_timeline: Tuple[Tuple[int, float, str, str, str, str, int, Tuple[str, ...]], ...] = tuple(timeline_list)
+    seen_ww_events = set(enemy_tracker.windwalk_events)
+    for m_av, _m_caster, m_owner, mod_name, _m_layer, _is_stack, _bflags in v2_mod_events_raw:
+        if (
+            mod_name == "MCommon_FastAction"
+            and isinstance(m_owner, Mapping)
+            and m_owner.get("team") == "Enemy"
+        ):
+            eu = int(m_owner.get("uid") or 0)
+            if eu > 0:
+                enemy_tracker.windwalk_enemy_uids.add(eu)
+                ww_key = (m_av, eu)
+                if ww_key not in seen_ww_events:
+                    seen_ww_events.add(ww_key)
+                    enemy_tracker.windwalk_events.append(ww_key)
+    v2_pre_tech_initial_energies: Dict[int, float] = {}
+    for snap in roster_tracker.v2_team_snapshots:
+        su = int(snap.get("uid") or 0)
+        if su <= 0:
+            continue
+        if "pre_tech_initial_sp" in snap and snap["pre_tech_initial_sp"] is not None:
+            v2_pre_tech_initial_energies[su] = float(snap["pre_tech_initial_sp"])
+        elif (
+            roster_tracker.schema_version >= 2
+            and roster_tracker.max_cycles == 0
+            and not technique_users_from_log
+            and not roster_tracker.v2_maze_skill_uids
+            and snap.get("initial_sp") is not None
+        ):
+            v2_pre_tech_initial_energies[su] = float(snap["initial_sp"])
+    v2_aha_damages: Dict[float, List[Tuple[str, float]]] = {}
+    for a_av, a_tgt, a_dmg in v2_aha_dmgs_raw:
+        tname = _resolve_resist_name(a_tgt)
+        if tname:
+            v2_aha_damages.setdefault(a_av, []).append((tname, a_dmg))
     team_leader_name = (
         _resolve_uid_name(entry_actor_uid, char_db)
         if (entry_actor_uid and entry_actor_uid in team_uids)
@@ -398,6 +769,10 @@ def extract_log_metadata(
         for q_av, eu in player_tracker.quantum_entangle_resists_raw
         if eu in enemy_uid_map
     }
+    battle_event_actions: Tuple[Tuple[float, int, int, Optional[str]], ...] = tuple(
+        (b_av, b_id, b_sid, enemy_uid_map.get(b_euid) if b_euid is not None else None)
+        for b_av, b_id, b_sid, b_euid in player_tracker.battle_event_actions_raw
+    )
 
     return LogMetadata(
         log_path=os.path.abspath(log_path),
@@ -440,4 +815,21 @@ def extract_log_metadata(
         shake_aoe_avs=tuple(shake_aoe_avs_list),
         neutral_enemy_hp_hits=player_tracker.neutral_enemy_hp_hits,
         enemy_death_order=enemy_death_order_list,
+        schema_version=roster_tracker.schema_version,
+        maze_buff_ids=tuple(roster_tracker.v2_maze_buff_ids),
+        auto_extra_maze_buff_ids=auto_extra_maze_buff_ids,
+        technique_users_from_log=technique_users_from_log,
+        v2_team_snapshots=tuple(roster_tracker.v2_team_snapshots),
+        v2_modifier_resists=v2_modifier_resists,
+        v2_has_modifier_stream=v2_has_modifier_stream,
+        v2_modifier_events=v2_modifier_events,
+        v2_modifier_timeline=v2_modifier_timeline,
+        v2_rng_choices=tuple(v2_rng_choices_raw),
+        v2_pre_tech_initial_energies=v2_pre_tech_initial_energies,
+        v2_aha_damages=v2_aha_damages,
+        v2_has_explicit_technique_users=v2_has_explicit_technique_users,
+        v2_entry_element=roster_tracker.v2_explicit_entry_element,
+        v2_entry_toughness=roster_tracker.v2_explicit_entry_toughness,
+        v2_entry_actor_uid=roster_tracker.v2_explicit_entry_actor_uid,
+        battle_event_actions=battle_event_actions,
     )

@@ -2,6 +2,7 @@
 """通用 VM 对账生成器 (reconcile_generator.py) 单元测试。"""
 
 import ast
+import json
 import os
 import tempfile
 import unittest
@@ -68,7 +69,6 @@ class TestReconcileGenerator(unittest.TestCase):
         log_path = os.path.join(ROOT_DIR, "battle_logs", "battle_20261114_184651.jsonl")
         rep = reconcile_log(
             log_path,
-            use_existing_plugin=False,
             av_budget=155.0,
         )
         inferred = {(h.av, h.kind, h.targets) for h in rep.inferred_memosprite_hits}
@@ -77,6 +77,245 @@ class TestReconcileGenerator(unittest.TestCase):
         for av_ok in (48.05, 96.09, 144.14):
             td = next(t for t in rep.turn_diffs if abs(t.av - av_ok) < 0.05)
             self.assertLess(td.err, 0.0001)
+
+    def test_v2_real_modifier_snapshot_and_stack_add_dedup(self) -> None:
+        records = [
+            {
+                "index": 1,
+                "time": "2026-12-03 00:56:16.000",
+                "event": "OnSetBattleLineup",
+                "data": {"avatars": [{"id": 1005, "name": "卡芙卡", "slot": 0}], "maze_buff_ids": []},
+            },
+            {
+                "index": 2,
+                "time": "2026-12-03 00:56:16.100",
+                "event": "OnInitializeEnemy",
+                "data": {
+                    "enemy": {
+                        "id": 5035012,
+                        "name": "贪欢的神颅",
+                        "uid": 100012,
+                        "base_stats": {"properties": {"MaxHP": 100000.0, "MaxStance": 120.0}},
+                    },
+                    "monster_id": 5035012,
+                    "slot": 0,
+                    "wave": 1,
+                },
+            },
+            {"index": 3, "time": "2026-12-03 00:56:16.110", "event": "OnUpdateWave", "data": {"wave": 1}},
+            {
+                "index": 4,
+                "time": "2026-12-03 00:56:16.200",
+                "event": "OnBattleBegin",
+                "data": {
+                    "schema_version": 2,
+                    "stage_id": 1052096,
+                    "max_waves": 1,
+                    "max_cycles": 0,
+                    "maze_buff_ids": [],
+                    "team": [{"slot": 0, "uid": 1005, "name": "卡芙卡", "profile_name": "卡芙卡"}],
+                },
+            },
+            {
+                "index": 5,
+                "time": "2026-12-03 00:56:17.000",
+                "event": "OnTurnBegin",
+                "data": {"action_value": 12.34, "turn_owner": {"team": "Player", "uid": 1005}},
+            },
+            {
+                "index": 6,
+                "time": "2026-12-03 00:56:17.010",
+                "event": "OnModifierAdd",
+                "data": {
+                    "caster": {"entity_type": "Snapshot", "runtime_id": 100021, "team": "Player", "uid": 100021, "name": "卡芙卡快照"},
+                    "owner": {"entity_type": "Monster", "name": "贪欢的神颅", "team": "Enemy", "uid": 100012},
+                    "modifier_name": "MAvatar_Advanced_BlackSwan_00_DOT",
+                    "layer": 1,
+                    "behavior_flags": ["STAT_DOT"],
+                },
+            },
+            {
+                "index": 7,
+                "time": "2026-12-03 00:56:17.020",
+                "event": "OnModifierResist",
+                "data": {
+                    "attacker": {"entity_type": "Snapshot", "runtime_id": 100021, "team": "Player", "uid": 100021, "name": "卡芙卡快照"},
+                    "target": {"entity_type": "Monster", "name": "贪欢的神颅", "team": "Enemy", "uid": 100012},
+                },
+            },
+            {
+                "index": 8,
+                "time": "2026-12-03 00:56:17.030",
+                "event": "OnModifierStack",
+                "data": {
+                    "caster": {"entity_type": "Snapshot", "runtime_id": 100021, "team": "Player", "uid": 100021},
+                    "owner": {"entity_type": "Monster", "name": "贪欢的神颅", "team": "Enemy", "uid": 100012},
+                    "modifier_name": "MAvatar_Advanced_BlackSwan_00_DOT",
+                    "layer": 2,
+                    "behavior_flags": ["STAT_DOT"],
+                },
+            },
+            {
+                "index": 9,
+                "time": "2026-12-03 00:56:17.031",
+                "event": "OnModifierAdd",
+                "data": {
+                    "caster": {"entity_type": "Snapshot", "runtime_id": 100021, "team": "Player", "uid": 100021},
+                    "owner": {"entity_type": "Monster", "name": "贪欢的神颅", "team": "Enemy", "uid": 100012},
+                    "modifier_name": "MAvatar_Advanced_BlackSwan_00_DOT",
+                    "layer": 2,
+                    "behavior_flags": ["STAT_DOT"],
+                },
+            },
+            {
+                "index": 10,
+                "time": "2026-12-03 00:56:17.040",
+                "event": "OnModifierAdd",
+                "data": {
+                    "caster": {"entity_type": "Snapshot", "runtime_id": 100021, "team": "Player", "uid": 100021},
+                    "owner": {"entity_type": "Monster", "name": "贪欢的神颅", "team": "Enemy", "uid": 100012},
+                    "modifier_name": "MAvatar_Advanced_BlackSwan_00_DOT",
+                    "layer": 3,
+                    "behavior_flags": ["STAT_DOT"],
+                },
+            },
+            {"index": 11, "time": "2026-12-03 00:56:18.000", "event": "OnBattleEnd", "data": {}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "battle_20261203_000001.jsonl")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                for rec in records:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            meta = extract_log_metadata(log_path)
+
+        enemy_name = meta.enemy_uid_map[100012]
+        self.assertEqual(meta.v2_modifier_resists, ((12.34, "", enemy_name),))
+        self.assertEqual(len(meta.v2_modifier_events), 3)
+        self.assertTrue(all(ev[1] == "" for ev in meta.v2_modifier_events))
+        self.assertEqual(
+            [(ev[3], ev[4], ev[5]) for ev in meta.v2_modifier_events],
+            [
+                ("MAvatar_Advanced_BlackSwan_00_DOT", 1, False),
+                ("MAvatar_Advanced_BlackSwan_00_DOT", 2, True),
+                ("MAvatar_Advanced_BlackSwan_00_DOT", 3, False),
+            ],
+        )
+
+    def test_v2_profile_inference_and_overworld_initial_sp(self) -> None:
+        variant_records = [
+            {
+                "index": 1,
+                "time": "2026-12-03 00:00:00.000",
+                "event": "OnSetBattleLineup",
+                "data": {
+                    "avatars": [
+                        {"id": 1512, "name": "知更鸟•晴歌"},
+                        {"id": 1403, "name": "缇宝"},
+                        {"id": 1501, "name": "火花"},
+                        {"id": 1217, "name": "藿藿"},
+                    ],
+                    "maze_buff_ids": [],
+                    "seq": 1,
+                },
+            },
+            {
+                "index": 2,
+                "time": "2026-12-03 00:00:00.100",
+                "event": "OnBattleBegin",
+                "data": {
+                    "schema_version": 2,
+                    "stage_id": 1052096,
+                    "max_waves": 1,
+                    "max_cycles": 0,
+                    "maze_buff_ids": [],
+                    "seq": 2,
+                    "team": [
+                        {
+                            "slot": 0,
+                            "uid": 1512,
+                            "name": "知更鸟•晴歌",
+                            "light_cone_id": 23052,
+                            "light_cone_rank": 1,
+                            "rank": 0,
+                            "initial_sp": 70.0,
+                        },
+                        {
+                            "slot": 1,
+                            "uid": 1403,
+                            "name": "缇宝",
+                            "light_cone_id": 23038,
+                            "light_cone_rank": 5,
+                            "rank": 6,
+                            "initial_sp": 120.0,
+                            "extra_stats": {
+                                "BaseHP": 2317.896,
+                                "HPDelta": 743.703795,
+                                "DefenceDelta": 55.039019,
+                                "SpeedDelta": 2.0,
+                            },
+                        },
+                        {
+                            "slot": 2,
+                            "uid": 1501,
+                            "name": "火花",
+                            "light_cone_id": 23053,
+                            "light_cone_rank": 1,
+                            "rank": 2,
+                            "initial_sp": 0.0,
+                            "extra_stats": {
+                                "SPRatioBase": 0.244394015,
+                                "SpeedDelta": 50.932,
+                            },
+                        },
+                        {
+                            "slot": 3,
+                            "uid": 1217,
+                            "name": "藿藿",
+                            "light_cone_id": 21021,
+                            "light_cone_rank": 5,
+                            "rank": 1,
+                            "initial_sp": 108.6888,
+                        },
+                    ],
+                },
+            },
+            {"index": 3, "time": "2026-12-03 00:00:01.000", "event": "OnBattleEnd", "data": {}},
+        ]
+        canonical_records = [dict(variant_records[0]), json.loads(json.dumps(variant_records[1])), dict(variant_records[2])]
+        canonical_records[1]["data"]["team"][0].update({"light_cone_id": 24005, "light_cone_rank": 5})
+        canonical_records[1]["data"]["team"][1]["extra_stats"] = {
+            "BaseHP": 2317.896,
+            "HPDelta": 786.041345,
+            "DefenceDelta": 35.987019,
+            "SpeedDelta": 4.6,
+        }
+        canonical_records[1]["data"]["team"][2]["extra_stats"] = {
+            "SPRatioBase": 0.0,
+            "SpeedDelta": 44.704,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p_var = os.path.join(tmp, "battle_20261203_000002.jsonl")
+            p_can = os.path.join(tmp, "battle_20261203_000003.jsonl")
+            for p, recs in ((p_var, variant_records), (p_can, canonical_records)):
+                with open(p, "w", encoding="utf-8") as fh:
+                    for rec in recs:
+                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            meta_var = extract_log_metadata(p_var)
+            meta_can = extract_log_metadata(p_can)
+
+        self.assertEqual(
+            meta_var.team_names,
+            ["知更鸟•晴歌_爱如此刻永恒", "缇宝_旧", "火花_魔术师翁瓦克", "藿藿"],
+        )
+        self.assertEqual(
+            meta_can.team_names,
+            ["知更鸟•晴歌", "缇宝", "火花", "藿藿"],
+        )
+        self.assertEqual(meta_var.technique_users_from_log, ())
+        self.assertEqual(
+            meta_var.v2_pre_tech_initial_energies,
+            {1512: 70.0, 1403: 120.0, 1501: 0.0, 1217: 108.6888},
+        )
 
 
 class TestMetadataPostProcessors(unittest.TestCase):

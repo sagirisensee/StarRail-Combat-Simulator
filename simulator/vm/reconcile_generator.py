@@ -37,11 +37,9 @@ from simulator.vm.reconcile import (
     _is_memosprite,
     _resolve_uid_name,
     _run_single_pass,
-    _try_load_existing_plugin,
     attach_auto_rng_plugin,
     build_stage_for_id,
     emit_alignment_test,
-    emit_plugin,
     extract_log_metadata,
     format_report,
     reconcile_log,
@@ -63,7 +61,6 @@ __all__ = [
     "reconcile_log",
     "format_report",
     "emit_alignment_test",
-    "emit_plugin",
     "main",
 ]
 
@@ -73,33 +70,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("log_path", help="battle_logs/battle_*.jsonl 路径")
     parser.add_argument("--team", nargs="+", default=None, help="手动指定队伍站位顺序（默认自动识别）")
     parser.add_argument("--data-driven", action="store_true", help="强制走通用 build_data_driven_stage(stage_id)")
-    parser.add_argument("--no-plugin", action="store_true", help="忽略已有 log_<tag>.py，强制走自动提取受击目标")
-    parser.add_argument("--no-resolve-memosprites", action="store_true", help="关闭多忆灵差额二次试跑确认")
     parser.add_argument("--av-budget", type=float, default=None, help="截断复现的最大 AV")
     parser.add_argument("--threshold", type=float, default=0.0001, help="单动误差高亮阈值（默认 0.0001 = 0.01%%）")
     parser.add_argument("--verbose", action="store_true", help="输出所有回合的逐动对比")
     parser.add_argument("--emit-test", nargs="?", const="", default=None, help="生成 unittest 对账脚本（可选指定输出路径）")
-    parser.add_argument("--emit-plugin", nargs="?", const="", default=None, help="自动生成对应的 simulator/plugins/log_<tag>.py 插件脚本")
     args = parser.parse_args(argv)
-
-    meta = extract_log_metadata(args.log_path, team_override=args.team)
 
     rep = reconcile_log(
         args.log_path,
         team_override=args.team,
         force_data_driven=args.data_driven,
-        use_existing_plugin=not args.no_plugin,
-        resolve_memosprites=not args.no_resolve_memosprites,
         av_budget=args.av_budget,
         threshold=args.threshold,
     )
-    if args.emit_plugin is not None:
-        p_out = emit_plugin(
-            meta,
-            output_path=args.emit_plugin or None,
-            non_crits=getattr(rep, "non_crits", None),
-        )
-        print(f"[Generated plugin] {p_out}")
     print(format_report(rep, threshold=args.threshold, verbose=args.verbose))
     if args.emit_test is not None:
         out = emit_alignment_test(

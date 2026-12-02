@@ -727,7 +727,7 @@ class DataDrivenStageDirector:
         tmpl = sl.monster_templates.get(
             int(getattr(mrs.blueprint, "monster_template_id", 0)), {}
         )
-        cfg_path = str(tmpl.get("JsonConfig") or "")
+        cfg_path = sl.resolve_monster_json_config_path(tmpl)
         if cfg_path:
             char_cfg = sl._load_char_config(cfg_path)
             for sk_item in char_cfg.get("SkillList", ()) or ():
@@ -1376,6 +1376,34 @@ class DataDrivenStageDirector:
         ):
             self.bootstrap_state.elation_mounted = True
         return mounted
+
+    def mount_stage_ability_elation_if_needed(
+        self,
+        *,
+        phase: str = "runtime",
+        reason: str = "elation_point",
+    ) -> bool:
+        """运行期检测到欢愉点变动时，按需懒挂载 StageAbility_Elation。"""
+        rt = getattr(self.sim, "vm_runtime", None)
+        if rt is None or getattr(rt, "loader", None) is None:
+            return False
+        if rt.modifier_engine.get_modifiers("__LEVEL__", "MLevel_Elation_Common"):
+            self.bootstrap_state.elation_mounted = True
+            return False
+        if rt.loader.get_ability("StageAbility_Elation") is None:
+            return False
+        rt.trigger_ability(
+            caster_id="__LEVEL__",
+            ability_name="StageAbility_Elation",
+            target_ids=("__LEVEL__",),
+        )
+        added = rt.modifier_engine.get_modifiers("__LEVEL__", "MLevel_Elation_Common")
+        if added and getattr(rt, "_battle_entered", False):
+            rt.modifier_engine.dispatch_event_to_modifiers(added, "OnEnterBattle")
+        self.bootstrap_state.elation_mounted = True
+        self.bootstrap_state.elation_mount_phase = phase
+        self.bootstrap_state.elation_trigger_reason = reason
+        return bool(added)
 
     def run_pre_tech_bootstrap(
         self,

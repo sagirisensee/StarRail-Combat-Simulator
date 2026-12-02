@@ -136,6 +136,11 @@ class DamageHit:
     attacker: str
     damage_type: str
     damage: float
+    is_crit: Optional[bool] = None
+    target_uid: Optional[int] = None
+    target_name: Optional[str] = None
+    ability_name: Optional[str] = None
+    formula_type: Optional[str] = None
 
 
 @dataclass
@@ -158,6 +163,7 @@ class BattleSequence:
     total_damage: float = 0.0
     final_av: float = 0.0
     enemy_names: Dict[int, str] = field(default_factory=dict)
+    schema_version: int = 1
 
     def damage_by_attacker(self) -> Dict[str, float]:
         out: Dict[str, float] = {}

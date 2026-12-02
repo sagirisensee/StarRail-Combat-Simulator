@@ -3,7 +3,7 @@
 
 import os
 import unittest
-from typing import Optional, Sequence
+from typing import Optional
 
 import pytest
 
@@ -20,7 +20,7 @@ _OCT_30510021_LOADOUTS = {
 
 
 class TestVMStage30510021Alignment(unittest.TestCase):
-    """验证关卡 30510021（异象仲裁）在官方 ConfigAbility VM + 纯机械日志提取（零手抄插件）下的对齐（< 0.01%）。"""
+    """验证关卡 30510021（异象仲裁）在官方 ConfigAbility VM + 纯 V2 日志单遍回放下的全量对齐（< 0.0001%）。"""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -31,11 +31,9 @@ class TestVMStage30510021Alignment(unittest.TestCase):
         self,
         tag: str,
         filename: str,
-        names: Sequence[str],
         *,
         av_budget: Optional[float] = None,
         turn_limit: float = 1e-6,
-        extra_maze_buff_ids: Sequence[int] = (),
         use_oct_loadouts: bool = True,
     ) -> None:
         log_path = os.path.join(ROOT_DIR, "battle_logs", filename)
@@ -43,13 +41,10 @@ class TestVMStage30510021Alignment(unittest.TestCase):
             log_path,
             db=self.db,
             loader=self.loader,
-            team_override=names,
             loadouts=_OCT_30510021_LOADOUTS if use_oct_loadouts else None,
             force_data_driven=True,
-            use_existing_plugin=False,
             av_budget=av_budget,
             threshold=turn_limit,
-            extra_maze_buff_ids=extra_maze_buff_ids,
         )
 
         self.assertEqual(rep.turn_matched, rep.turn_total)
@@ -76,35 +71,21 @@ class TestVMStage30510021Alignment(unittest.TestCase):
 
     @pytest.mark.slow
     def test_vm_log_20261025_131019_alignment(self) -> None:
-        self._run_vm_case(
-            "20261025_131019",
-            "battle_20261025_131019.jsonl",
-            ["风堇", "缇宝_旧", "长夜月", "知更鸟•晴歌"],
-        )
+        self._run_vm_case("20261025_131019", "battle_20261025_131019.jsonl")
 
     @pytest.mark.slow
     def test_vm_log_20261026_062503_alignment(self) -> None:
-        self._run_vm_case(
-            "20261026_062503",
-            "battle_20261026_062503.jsonl",
-            ["风堇", "缇宝_旧", "长夜月", "知更鸟•晴歌"],
-        )
+        self._run_vm_case("20261026_062503", "battle_20261026_062503.jsonl")
 
     @pytest.mark.slow
     def test_vm_log_20261101_171232_alignment(self) -> None:
-        self._run_vm_case(
-            "20261101_171232",
-            "battle_20261101_171232.jsonl",
-            ["风堇", "长夜月", "知更鸟•晴歌", "缇宝_旧"],
-        )
+        self._run_vm_case("20261101_171232", "battle_20261101_171232.jsonl")
 
     @pytest.mark.slow
     def test_vm_log_20261027_012050_elation_alignment(self) -> None:
         self._run_vm_case(
             "20261027_012050",
             "battle_20261027_012050.jsonl",
-            ["银狼LV.999", "火花", "爻光", "真珠"],
-            extra_maze_buff_ids=(3033082,),
             use_oct_loadouts=False,
         )
 

@@ -3,7 +3,7 @@
 
 import os
 import unittest
-from typing import Optional, Sequence
+from typing import Optional
 
 import pytest
 
@@ -14,9 +14,6 @@ from simulator.vm.reconcile.runner import reconcile_log
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # 11 月实机录屏中知更鸟•晴歌佩戴光锥「爱如此刻永恒」(23052) 对应档案
-_NOV_ROBIN_PROFILE = "知更鸟•晴歌_爱如此刻永恒"
-
-
 class TestVMStage30126122Alignment(unittest.TestCase):
     """验证关卡 30126122 在官方 ConfigAbility VM + 纯机械日志提取（零手抄插件）下的轨迹、总伤与逐动对齐。"""
 
@@ -29,7 +26,6 @@ class TestVMStage30126122Alignment(unittest.TestCase):
         self,
         tag: str,
         filename: str,
-        names: Sequence[str],
         *,
         av_budget: Optional[float] = None,
         max_tl_av: Optional[float] = None,
@@ -40,9 +36,7 @@ class TestVMStage30126122Alignment(unittest.TestCase):
             log_path,
             db=self.db,
             loader=self.loader,
-            team_override=names,
             force_data_driven=True,
-            use_existing_plugin=False,
             av_budget=av_budget,
             max_tl_av=max_tl_av,
             threshold=turn_limit,
@@ -70,11 +64,11 @@ class TestVMStage30126122Alignment(unittest.TestCase):
 
     @pytest.mark.slow
     def test_vm_20261114_155925(self) -> None:
-        self._run_vm_case("155925", "battle_20261114_155925.jsonl", ["风堇", "长夜月"])
+        self._run_vm_case("155925", "battle_20261114_155925.jsonl")
 
     @pytest.mark.slow
     def test_vm_20261115_041608(self) -> None:
-        self._run_vm_case("041608", "battle_20261115_041608.jsonl", ["风堇", "缇宝", "长夜月", _NOV_ROBIN_PROFILE])
+        self._run_vm_case("041608", "battle_20261115_041608.jsonl")
 
 
 if __name__ == "__main__":

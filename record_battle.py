@@ -4,14 +4,19 @@
 供模拟器进行 100% 精确的真值回放与对账 (Golden Trace & Replay Diff)。
 """
 
+from __future__ import annotations
+
+import argparse
+import functools
+import json
 import os
 import sys
 import time
-import json
 from datetime import datetime
+from typing import Any
+
 import socketio
 
-import functools
 print = functools.partial(print, flush=True)
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -21,62 +26,206 @@ VERITAS_URL = "http://127.0.0.1:1305"
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "battle_logs")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
+MAX_PRE_BATTLE_BUFFER = 5000
+CONTROL_EVENTS = {"Connected", "Heartbeat", "Error"}
+NOISY_CONSOLE_EVENTS = {
+    "OnStatChange",
+    "OnEntitySnapshot",
+    "OnModifierAdd",
+    "OnModifierStack",
+    "OnModifierRemove",
+}
+VERBOSE = False
+
 sio = socketio.Client()
 
-current_file = None
+current_file: str | None = None
 current_fp = None
 event_count = 0
 in_battle = False
+pre_battle_buffer: list[tuple[str, str, Any]] = []
 
 
-def log_event(event_name: str, data: any):
-    global current_fp, event_count, current_file, in_battle
+def _now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def _write_jsonl_entry(event_name: str, now_str: str, data: Any) -> None:
+    global event_count
+    if not current_fp:
+        return
     event_count += 1
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-
     entry = {
         "index": event_count,
         "time": now_str,
         "event": event_name,
-        "data": data
+        "data": data,
     }
+    current_fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    current_fp.flush()
 
-    # 如果有激活的战斗日志文件，写入 JSONL
+
+def _close_current_file(reason: str = "") -> None:
+    global current_fp, current_file, in_battle
     if current_fp:
-        current_fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        current_fp.flush()
+        try:
+            current_fp.flush()
+            current_fp.close()
+        finally:
+            saved_path = current_file
+            saved_count = event_count
+            current_fp = None
+            current_file = None
+            in_battle = False
+        if reason:
+            print(f"✅ {reason}: {saved_path} (共 {saved_count} 条事件)")
+    else:
+        in_battle = False
 
-    # 终端美化打印
+
+def _fmt_entity(ent: Any, detail: Any = None) -> str:
+    if isinstance(detail, dict):
+        team = detail.get("team", "?")
+        uid = detail.get("uid", "?")
+        etype = detail.get("entity_type")
+        name = detail.get("name")
+        prefix = f"{team}:{uid}"
+        if etype and etype not in ("Avatar", "Monster"):
+            prefix = f"{prefix}[{etype}]"
+        if name:
+            return f"{name}({prefix})"
+        return prefix
+    if isinstance(ent, dict):
+        team = ent.get("team", "?")
+        uid = ent.get("uid", "?")
+        return f"{team}:{uid}"
+    return "?"
+
+
+def _print_event(event_name: str, now_str: str, data: Any) -> None:
+    if not VERBOSE and event_name in NOISY_CONSOLE_EVENTS:
+        return
+
+    d = data if isinstance(data, dict) else {}
+
     if event_name == "OnBattleBegin":
-        print(f"\n[{now_str}] ⚔️ 【战斗开始 (OnBattleBegin)】")
+        stage_id = d.get("stage_id", "?")
+        max_waves = d.get("max_waves", "?")
+        max_cycles = d.get("max_cycles", "?")
+        print(
+            f"\n[{now_str}] ⚔️ 【战斗开始 (OnBattleBegin)】: "
+            f"Stage={stage_id}, Waves={max_waves}, Cycles={max_cycles}"
+        )
     elif event_name == "OnSetBattleLineup":
-        avatars = data.get("avatars", []) if isinstance(data, dict) else []
-        names = [a.get("name", str(a.get("id"))) for a in avatars]
-        print(f"[{now_str}] 👥 【出战阵容】: {', '.join(names)}")
+        avatars = d.get("avatars", [])
+        if isinstance(avatars, list):
+            names = [
+                f"{a.get('name', '?')}({a.get('id', '?')})"
+                for a in avatars
+                if isinstance(a, dict)
+            ]
+        else:
+            names = []
+        print(f"[{now_str}] 👥 【出战阵容】: {', '.join(names) if names else '-'}")
+    elif event_name == "OnInitializeEnemy":
+        enemy = d.get("enemy") if isinstance(d.get("enemy"), dict) else {}
+        eid = enemy.get("id", "?")
+        euid = enemy.get("uid", "?")
+        ename = enemy.get("name", "?")
+        wave = d.get("wave", "?")
+        slot = d.get("slot", "?")
+        print(
+            f"[{now_str}] 👾 【敌方初始化】: {ename} (ID={eid}, UID={euid}, Wave={wave}, Slot={slot})"
+        )
     elif event_name == "OnTurnBegin":
-        turn_num = data.get("turn_count", "?") if isinstance(data, dict) else "?"
-        actor = data.get("character_name") or data.get("actor_name") or data.get("id") or "?"
-        print(f"[{now_str}] ⏳ 【回合开始 (Turn #{turn_num})】: 行动者 -> {actor}")
+        av = d.get("action_value", 0.0)
+        owner = _fmt_entity(d.get("turn_owner"), d.get("owner_detail"))
+        try:
+            av_str = f"{float(av):.2f}"
+        except (TypeError, ValueError):
+            av_str = str(av)
+        print(f"[{now_str}] ⏳ 【回合开始 (AV={av_str})】: 行动者 -> {owner}")
+    elif event_name == "OnTurnEnd":
+        av = d.get("action_value")
+        if av is None and isinstance(d.get("turn_info"), dict):
+            av = d["turn_info"].get("action_value", 0.0)
+        owner = _fmt_entity(d.get("turn_owner"), d.get("owner_detail"))
+        turn_info = d.get("turn_info") if isinstance(d.get("turn_info"), dict) else {}
+        tot_dmg = turn_info.get("total_damage", 0.0)
+        try:
+            av_str = f"{float(av or 0.0):.2f}"
+            dmg_str = f"{float(tot_dmg or 0.0):,.0f}"
+        except (TypeError, ValueError):
+            av_str = str(av)
+            dmg_str = str(tot_dmg)
+        print(f"[{now_str}] ⏹️  【回合结束 (AV={av_str})】: {owner} | 回合总伤={dmg_str}")
     elif event_name == "OnUseSkill":
-        skill_id = data.get("skill_id", "?") if isinstance(data, dict) else "?"
-        caster = data.get("caster_name") or data.get("id") or "?"
-        print(f"[{now_str}] 🎯 【施放技能】: {caster} 释放技能 ID {skill_id}")
+        caster = _fmt_entity(d.get("avatar"), d.get("caster"))
+        skill = d.get("skill") if isinstance(d.get("skill"), dict) else {}
+        skill_id = skill.get("skill_config_id", "?")
+        skill_name = skill.get("name") or "-"
+        skill_type = skill.get("type", "-")
+        print(
+            f"[{now_str}] 🎯 【施放技能】: {caster} -> [{skill_type}] {skill_name} (ID={skill_id})"
+        )
     elif event_name == "OnDamage":
-        attacker = data.get("attacker_name") or data.get("attacker_id") or "?"
-        target = data.get("target_name") or data.get("target_id") or "?"
-        dmg = data.get("damage", 0)
-        is_crit = data.get("is_crit", False)
-        crit_str = "💥 [暴击]" if is_crit else "  [命中]"
-        print(f"[{now_str}] {crit_str} {attacker} ➔ {target}: {dmg:,.0f} 伤害 (类型: {data.get('damage_type', '-')})")
+        attacker = _fmt_entity(d.get("attacker"), d.get("attacker_detail"))
+        target = _fmt_entity(d.get("target"))
+        dmg = d.get("damage", 0.0)
+        shield_abs = d.get("shield_absorbed", 0.0) or 0.0
+        dmg_type = d.get("type", "-")
+        is_crit = d.get("is_crit")
+        if is_crit is True:
+            crit_str = "💥 [暴击]"
+        elif is_crit is False:
+            crit_str = "  [非暴]"
+        else:
+            crit_str = "  [命中]"
+        try:
+            dmg_str = f"{float(dmg):,.0f}"
+            shield_note = f", 盾吸={float(shield_abs):,.0f}" if float(shield_abs) > 0 else ""
+        except (TypeError, ValueError):
+            dmg_str = str(dmg)
+            shield_note = ""
+        print(
+            f"[{now_str}] {crit_str} {attacker} ➔ {target}: {dmg_str} 伤害 "
+            f"(类型: {dmg_type}{shield_note})"
+        )
     elif event_name == "OnStatChange":
-        entity = data.get("name") or data.get("id") or "?"
-        stat = data.get("stat_type", "?")
-        val = data.get("value", 0)
+        entity = _fmt_entity(d.get("entity"), d.get("entity_detail"))
+        prop = d.get("property") if isinstance(d.get("property"), dict) else {}
+        stat = prop.get("type", "?")
+        val = prop.get("value", 0)
         print(f"[{now_str}] 📊 【属性变动】: {entity} {stat} -> {val}")
+    elif event_name == "OnUpdateTeamFormation":
+        team = d.get("team", "?")
+        entities = d.get("entities", [])
+        uids = [e.get("uid") for e in entities if isinstance(e, dict)] if isinstance(entities, list) else []
+        print(f"[{now_str}] 🧩 【阵型更新 ({team})】: {uids}")
+    elif event_name == "OnResetActionValue":
+        av = d.get("action_value", 0.0)
+        wave = d.get("wave", "?")
+        print(f"[{now_str}] 🔄 【行动值重置】: AV={av}, Wave={wave}")
+    elif event_name in ("OnModifierAdd", "OnModifierStack"):
+        owner = _fmt_entity(d.get("owner"))
+        mod_name = d.get("modifier_name", "?")
+        layer = d.get("layer", "?")
+        count = d.get("count", "?")
+        life = d.get("life", "?")
+        print(
+            f"[{now_str}] 🏷️  [{event_name}]: {owner} <- {mod_name} "
+            f"(layer={layer}, count={count}, life={life})"
+        )
+    elif event_name == "OnModifierRemove":
+        owner = _fmt_entity(d.get("owner"))
+        mod_name = d.get("modifier_name", "?")
+        death_source = d.get("death_source", "?")
+        print(f"[{now_str}] 🗑️  [OnModifierRemove]: {owner} -x {mod_name} ({death_source})")
     elif event_name == "OnBattleEnd":
         print(f"[{now_str}] 🏁 【战斗结束 (OnBattleEnd)】\n")
     else:
-        print(f"[{now_str}] ℹ️  [{event_name}]: {json.dumps(data, ensure_ascii=False)[:120]}")
+        preview = json.dumps(data, ensure_ascii=False)[:120]
+        print(f"[{now_str}] ℹ️  [{event_name}]: {preview}")
 
 
 @sio.event
@@ -89,11 +238,9 @@ def connect():
 
 @sio.event
 def disconnect():
-    global current_fp
     print("\n🔴 与 Veritas 服务端断开连接，等待重新连接...")
-    if current_fp:
-        current_fp.close()
-        current_fp = None
+    _close_current_file("连接断开前已保存战斗日志")
+    pre_battle_buffer.clear()
 
 
 @sio.on("Connected")
@@ -102,76 +249,85 @@ def on_connected(data):
     print(f"📦 Veritas 握手成功，插件版本: {version}")
 
 
-@sio.on("OnBattleBegin")
-def on_battle_begin(data):
-    global current_fp, current_file, event_count, in_battle
-    in_battle = True
-    event_count = 0
-    filename = f"battle_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
-    current_file = os.path.join(OUTPUT_DIR, filename)
-    current_fp = open(current_file, "w", encoding="utf-8")
-    print(f"\n📂 已创建战斗日志录制文件: {current_file}")
-    log_event("OnBattleBegin", data)
+@sio.on("Error")
+def on_error(data):
+    msg = data.get("msg", data) if isinstance(data, dict) else data
+    print(f"[{_now_str()}] ⚠️  [Veritas Error]: {msg}")
 
 
-@sio.on("OnSetBattleLineup")
-def on_lineup(data):
-    log_event("OnSetBattleLineup", data)
+@sio.on("*")
+def on_any_event(event_name: str, *args):
+    global current_fp, current_file, event_count, in_battle, pre_battle_buffer
 
+    data = args[0] if len(args) == 1 else (list(args) if args else None)
+    now_str = _now_str()
 
-@sio.on("OnTurnBegin")
-def on_turn_begin(data):
-    log_event("OnTurnBegin", data)
+    if event_name in CONTROL_EVENTS:
+        if event_name != "Heartbeat":
+            _print_event(event_name, now_str, data)
+        return
 
+    if event_name == "OnSetBattleLineup":
+        if current_fp:
+            _close_current_file("检测到新战斗入场，已收尾上一场未结束日志")
+        pre_battle_buffer = [("OnSetBattleLineup", now_str, data)]
+        _print_event(event_name, now_str, data)
+        return
 
-@sio.on("OnUseSkill")
-def on_use_skill(data):
-    log_event("OnUseSkill", data)
+    if event_name == "OnBattleBegin":
+        if current_fp:
+            _close_current_file("检测到新一轮 OnBattleBegin，已收尾上一场日志")
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        filename = f"battle_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
+        current_file = os.path.join(OUTPUT_DIR, filename)
+        current_fp = open(current_file, "w", encoding="utf-8")
+        in_battle = True
+        event_count = 0
+        print(f"\n📂 已创建战斗日志录制文件: {current_file}")
 
+        if pre_battle_buffer:
+            buffered = pre_battle_buffer
+            pre_battle_buffer = []
+            for buf_event, buf_time, buf_data in buffered:
+                _write_jsonl_entry(buf_event, buf_time, buf_data)
+            print(f"📥 已回填开局前置事件: {len(buffered)} 条 (含阵容与 Wave 0 敌方初始化)")
 
-@sio.on("OnDamage")
-def on_damage(data):
-    log_event("OnDamage", data)
+        _write_jsonl_entry("OnBattleBegin", now_str, data)
+        _print_event("OnBattleBegin", now_str, data)
+        return
 
+    if event_name == "OnBattleEnd":
+        _print_event("OnBattleEnd", now_str, data)
+        if current_fp:
+            _write_jsonl_entry("OnBattleEnd", now_str, data)
+            _close_current_file("战斗录制完成，已完整保存至")
+        pre_battle_buffer.clear()
+        return
 
-@sio.on("OnStatChange")
-def on_stat_change(data):
-    log_event("OnStatChange", data)
-
-
-@sio.on("OnUpdateWave")
-def on_wave(data):
-    log_event("OnUpdateWave", data)
-
-
-@sio.on("OnUpdateCycle")
-def on_cycle(data):
-    log_event("OnUpdateCycle", data)
-
-
-@sio.on("OnInitializeEnemy")
-def on_enemy_init(data):
-    log_event("OnInitializeEnemy", data)
-
-
-@sio.on("OnEntityDefeated")
-def on_entity_defeated(data):
-    log_event("OnEntityDefeated", data)
-
-
-@sio.on("OnBattleEnd")
-def on_battle_end(data):
-    global current_fp, current_file, in_battle
-    log_event("OnBattleEnd", data)
-    in_battle = False
     if current_fp:
-        current_fp.close()
-        print(f"✅ 战斗录制完成，已完整保存至: {current_file} (共 {event_count} 条事件)")
-        current_fp = None
+        _write_jsonl_entry(event_name, now_str, data)
+        _print_event(event_name, now_str, data)
+    elif pre_battle_buffer:
+        if len(pre_battle_buffer) < MAX_PRE_BATTLE_BUFFER:
+            pre_battle_buffer.append((event_name, now_str, data))
+        _print_event(event_name, now_str, data)
 
 
 def main():
+    global VERBOSE
+    parser = argparse.ArgumentParser(description="Veritas 战斗日志实时录制器")
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="在终端打印全部高频事件 (OnStatChange / OnModifierAdd / OnModifierStack / OnModifierRemove)",
+    )
+    args = parser.parse_args()
+    VERBOSE = args.verbose
+
     print("📡 正在等待连接 Veritas 游戏服务端 (127.0.0.1:1305)...")
+    if not VERBOSE:
+        print("🔇 终端已启用精简模式 (高频属性/Modifier事件仅写盘不刷屏，加 -v/--verbose 可全量显示)")
     first_wait = True
     while True:
         try:
@@ -184,14 +340,13 @@ def main():
         except KeyboardInterrupt:
             print("\n🛑 用户手动停止录制。")
             break
-        except Exception as e:
+        except Exception:
             if first_wait:
                 print("⏳ 未检测到游戏或 Veritas 服务端，正在后台持续重试等待游戏启动...")
                 first_wait = False
             time.sleep(2)
         finally:
-            if current_fp:
-                current_fp.close()
+            _close_current_file("录制器退出，已保存日志")
 
 
 if __name__ == "__main__":

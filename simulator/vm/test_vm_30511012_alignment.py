@@ -31,9 +31,7 @@ class TestVMStage30511012Alignment(unittest.TestCase):
     def _run_alignment(
         self,
         log_filename: str,
-        team_names: list[str],
         *,
-        extra_maze_buff_ids: tuple[int, ...] = (),
         total_limit: float = 5e-6,
         turn_limit: float = 2e-5,
         dot_limit: float = 2e-5,
@@ -46,11 +44,8 @@ class TestVMStage30511012Alignment(unittest.TestCase):
             log_path,
             db=self.db,
             loader=self.loader,
-            team_override=team_names,
             force_data_driven=True,
-            use_existing_plugin=False,
             threshold=turn_limit,
-            extra_maze_buff_ids=extra_maze_buff_ids,
         )
         self.assertEqual(rep.turn_matched, rep.turn_total)
         self.assertEqual(rep.ult_matched, rep.ult_total)
@@ -77,11 +72,7 @@ class TestVMStage30511012Alignment(unittest.TestCase):
 
     @pytest.mark.slow
     def test_30511012_dahlia_fugue_firefly_lingsha(self) -> None:
-        self._run_alignment(
-            "battle_20261128_033442.jsonl",
-            ["大丽花", "忘归人", "流萤", "灵砂"],
-            extra_maze_buff_ids=(3034013,),
-        )
+        self._run_alignment("battle_20261128_033442.jsonl")
 
 
 if __name__ == "__main__":

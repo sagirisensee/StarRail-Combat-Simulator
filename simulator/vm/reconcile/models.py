@@ -420,6 +420,8 @@ class EnemyHitRecord:
     sp_gain_counts: Dict[str, int] = field(default_factory=dict)
     first_memo_owner: Optional[str] = None
     sub_records: List["EnemyHitRecord"] = field(default_factory=list, repr=False)
+    v2_hit_targets: List[str] = field(default_factory=list)
+    v2_selected_target: Optional[str] = None
 
 
 @dataclass
@@ -513,6 +515,23 @@ class LogMetadata:
     shake_aoe_avs: Tuple[float, ...] = ()
     neutral_enemy_hp_hits: List[Tuple[float, int]] = field(default_factory=list)
     enemy_death_order: List[Tuple[float, int]] = field(default_factory=list)
+    schema_version: int = 1
+    maze_buff_ids: Tuple[int, ...] = ()
+    auto_extra_maze_buff_ids: Tuple[int, ...] = ()
+    technique_users_from_log: Tuple[str, ...] = ()
+    v2_team_snapshots: Tuple[Mapping[str, Any], ...] = ()
+    v2_modifier_resists: Tuple[Tuple[float, str, str], ...] = ()
+    v2_has_modifier_stream: bool = False
+    v2_modifier_events: Tuple[Tuple[float, str, str, str, int, bool, Tuple[str, ...]], ...] = ()
+    v2_modifier_timeline: Tuple[Tuple[int, float, str, str, str, str, int, Tuple[str, ...]], ...] = ()
+    v2_rng_choices: Tuple[Mapping[str, Any], ...] = ()
+    v2_pre_tech_initial_energies: Dict[int, float] = field(default_factory=dict)
+    v2_aha_damages: Dict[float, List[Tuple[str, float]]] = field(default_factory=dict)
+    v2_has_explicit_technique_users: bool = False
+    v2_entry_element: Optional[str] = None
+    v2_entry_toughness: Optional[float] = None
+    v2_entry_actor_uid: Optional[int] = None
+    battle_event_actions: Tuple[Tuple[float, int, int, Optional[str]], ...] = ()
 
 
 @dataclass
@@ -554,7 +573,6 @@ class ReconcileReport:
     enemy_hit_mismatches: List[EnemyHitMismatch] = field(default_factory=list)
     ult_energy_granted: float = 0.0
     non_crit_details: List[str] = field(default_factory=list)
-    dot_rng_details: List[str] = field(default_factory=list)
     forced_spirit_details: List[str] = field(default_factory=list)
 
 

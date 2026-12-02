@@ -74,6 +74,16 @@ STAGE_PRUNABLE_ANIM_CAMERA_AUDIO_TYPES: Set[str] = {
     "RPG.GameCore.HideMonsterSkillInViewMode",
     "OPBLGCPAKKI",  # 怪物根节点/Origin位置视觉绑定（纯表现）
     "BJILOCGMKOO",  # 怪物演出动画/姿态复位（Monster_W5_JK_00_PowerOut 与 TriggerAnimState Idle 成对，纯表现）
+    "OAKAGIALIDL",  # 怪物机制 UI 标题/描述弹窗提示（如 贪嗜的原欲，纯表现）
+    "RPG.GameCore.ChangeSkillUIDisplay",  # BattleEvent 技能按钮图标/标签 UI 切换（纯表现）
+    "RPG.GameCore.ChangeAnimEventConfig",  # 动画事件配置覆盖（纯表现）
+    "RPG.GameCore.SetBaseHitStateSpeed",  # 受击动画播放速率（纯表现）
+    "RPG.GameCore.SetBattleUIPauseEnvironmentInfo",  # 战斗暂停面板环境说明文本（纯表现）
+    "RPG.GameCore.SetOverrideColliderCamera",  # 碰撞体视角镜头覆盖（纯表现）
+    "EONGCCMIMIJ",  # 3D 骨骼节点旋转绑定（如 Main/Root_M/Face_JNT，纯表现）
+    "EKGKJDKMOHD",  # 战斗通用提示条弹窗（BattleCommonlHint.prefab，纯表现）
+    "IFHFADIDGGD",  # 贪欢的神颅二阶段轮盘 UI 表现节点（PAPLHBDJLMM / EKGDOELGLFK，纯表现）
+    "KBFMLFJCDEI",  # 贪欢的神颅二阶段预估掉血 UI 预览节点（PPFJEOOPFMM / FBDCAKFILLA，纯 UI 表现）
 }
 
 STAGE_PRUNABLE_META_SCORING_TYPES: Set[str] = {
@@ -354,7 +364,7 @@ def prune_task_list(tasks: Any) -> List[Dict[str, Any]]:
         if t in PRUNABLE_PRESENTATION_TYPES or t.endswith("ClientOnly"):
             continue
         cloned = dict(item)
-        for key in ("TaskList", "SuccessTaskList", "FailedTaskList", "FailTaskList", "CallbackConfig", "OnProjectileHit", "OnHit", "DefaultTaskList"):
+        for key in ("TaskList", "SuccessTaskList", "FailedTaskList", "FailTaskList", "CallbackConfig", "OnProjectileHit", "OnHit", "DefaultTaskList", "OnBattleEventCreate"):
             if key in cloned and isinstance(cloned[key], list):
                 cloned[key] = prune_task_list(cloned[key])
         for ckey in ("CaseList", "CaseTaskList"):

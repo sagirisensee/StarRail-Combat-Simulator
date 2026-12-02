@@ -78,14 +78,96 @@ class RosterAndSpawnTracker:
         self._cur_turn_owner_team: Optional[str] = None
         self._cur_turn_owner_uid: int = 0
         self._turn_ad_recorded_uids: Set[int] = set()
+        self.schema_version: int = 1
+        self.max_cycles: int = -1
+        self.v2_lineup_uids: List[int] = []
+        self.v2_maze_buff_ids: List[int] = []
+        self.v2_maze_skill_uids: List[int] = []
+        self.v2_team_snapshots: List[Mapping[str, Any]] = []
+        self.v2_wave0_enemies: List[Mapping[str, Any]] = []
+        self.v2_wave0_max_stance: Dict[int, float] = {}
+        self.v2_pre_battle_stance: Dict[int, float] = {}
+        self.v2_explicit_technique_uids: Optional[List[int]] = None
+        self.v2_has_explicit_entry_element: bool = False
+        self.v2_explicit_entry_element: Optional[str] = None
+        self.v2_explicit_entry_toughness: Optional[float] = None
+        self.v2_explicit_entry_actor_uid: Optional[int] = None
 
     def _record_seen_uid(self, uid: int) -> None:
         if uid and uid not in self.seen_uid_set:
             self.seen_uid_set.add(uid)
             self.seen_uids.append(uid)
 
+    def _merge_maze_buff_ids(self, buff_ids: Any) -> None:
+        for raw_id in buff_ids or ():
+            bid = int(raw_id or 0)
+            if bid > 0 and bid not in self.v2_maze_buff_ids:
+                self.v2_maze_buff_ids.append(bid)
+
+    def on_set_battle_lineup(self, data: Mapping[str, Any]) -> None:
+        avatars = [a for a in (data.get("avatars") or ()) if isinstance(a, Mapping)]
+        if avatars:
+            self.v2_lineup_uids = []
+            for a in avatars:
+                uid = int(a.get("id") or 0)
+                if uid > 0 and uid not in self.v2_lineup_uids:
+                    self.v2_lineup_uids.append(uid)
+                    self._record_seen_uid(uid)
+        self._merge_maze_buff_ids(data.get("maze_buff_ids"))
+
+    def on_wave0_initialize_enemy(self, data: Mapping[str, Any], sctx: StreamContext) -> None:
+        enemy = data.get("enemy") or {}
+        euid = int(enemy.get("uid") or 0)
+        props = (enemy.get("base_stats") or {}).get("properties") or {}
+        if euid:
+            if euid not in self.seen_init_enemy_uids:
+                self.seen_init_enemy_uids.add(euid)
+                self.initial_enemy_uids.append(euid)
+            if "CurrentHP" in props:
+                sctx.last_enemy_hp[euid] = float(props["CurrentHP"])
+                if euid not in self.init_enemy_first_hp:
+                    self.init_enemy_first_hp[euid] = float(props["CurrentHP"])
+            if "MaxStance" in props and float(props["MaxStance"]) > 0.0:
+                self.v2_wave0_max_stance[euid] = float(props["MaxStance"])
+
     def on_battle_begin(self, data: Mapping[str, Any]) -> None:
         self.stage_id = int(data.get("stage_id") or 0)
+        self.schema_version = max(self.schema_version, int(data.get("schema_version") or 1))
+        if data.get("max_cycles") is not None:
+            self.max_cycles = int(data["max_cycles"])
+        self._merge_maze_buff_ids(data.get("maze_buff_ids"))
+        team = [dict(t) for t in (data.get("team") or ()) if isinstance(t, Mapping)]
+        if team:
+            team.sort(key=lambda t: int(t.get("slot") or 0))
+            self.v2_team_snapshots = team
+            lineup_uids: List[int] = []
+            for t in team:
+                uid = int(t.get("uid") or 0)
+                if uid > 0 and uid not in lineup_uids:
+                    lineup_uids.append(uid)
+                    self._record_seen_uid(uid)
+            if lineup_uids:
+                self.v2_lineup_uids = lineup_uids
+        wave0 = [dict(w) for w in (data.get("wave0_enemies") or ()) if isinstance(w, Mapping)]
+        if wave0:
+            self.v2_wave0_enemies = wave0
+            for w in wave0:
+                euid = int(w.get("uid") or 0)
+                if euid and euid not in self.seen_init_enemy_uids:
+                    self.seen_init_enemy_uids.add(euid)
+                    self.initial_enemy_uids.append(euid)
+                props = ((w.get("base_stats") or {}).get("properties") or {})
+                if euid and "MaxStance" in props and float(props["MaxStance"]) > 0.0:
+                    self.v2_wave0_max_stance.setdefault(euid, float(props["MaxStance"]))
+        if "technique_users" in data and isinstance(data["technique_users"], list):
+            self.v2_explicit_technique_uids = [int(x) for x in data["technique_users"] if int(x or 0) > 0]
+        if "entry_element" in data:
+            self.v2_has_explicit_entry_element = True
+            self.v2_explicit_entry_element = str(data["entry_element"]) if data["entry_element"] else None
+        if "entry_toughness" in data and data["entry_toughness"] is not None:
+            self.v2_explicit_entry_toughness = float(data["entry_toughness"])
+        if "entry_actor_uid" in data and data["entry_actor_uid"] is not None:
+            self.v2_explicit_entry_actor_uid = int(data["entry_actor_uid"])
 
     def on_initialize_enemy(self, data: Mapping[str, Any], sctx: StreamContext) -> None:
         self.saw_first_init_enemy = True
@@ -263,7 +345,7 @@ class EnemyTurnTracker:
         self.cur_sub_sp_gains: Dict[str, int] = {}
         self.cur_sub_first_memo: Optional[str] = None
         self.cur_sub_pending_sp_owner: Optional[str] = None
-        self.cur_sub_action_details: List[Tuple[List[str], Dict[str, int], Optional[str]]] = []
+        self.cur_sub_action_details: List[Tuple[List[str], Dict[str, int], Optional[str], List[str], Optional[str]]] = []
         self.cur_small_heal_uids: Set[int] = set()
         self.cur_sp_gain_counts: Dict[str, int] = {}
         self.cur_first_memo_owner: Optional[str] = None
@@ -272,6 +354,11 @@ class EnemyTurnTracker:
         self.paused_enemy_ctx: Optional[Dict[str, Any]] = None
         self.slow_hits: Set[Tuple[float, str]] = set()
         self.enemy_hits: List[EnemyHitRecord] = []
+        self.cur_v2_hit_targets: List[str] = []
+        self.cur_v2_selected_target: Optional[str] = None
+        self.cur_sub_v2_targets: List[str] = []
+        self.cur_sub_v2_selected: Optional[str] = None
+        self.has_v2_enemy_events: bool = False
 
     def clear_paused(self) -> None:
         self.paused_enemy_ctx = None
@@ -295,6 +382,24 @@ class EnemyTurnTracker:
         self.cur_first_memo_owner = None
         self.pending_first_sp_owner = None
         self.last_enemy_hit_sp = 0.0
+        self.cur_v2_hit_targets = []
+        self.cur_v2_selected_target = None
+        self.cur_sub_v2_targets = []
+        self.cur_sub_v2_selected = None
+        self.has_v2_enemy_events = False
+
+    @staticmethod
+    def _resolve_v2_player_target_name(ref: Any, char_db: CharacterDB) -> Optional[str]:
+        if not isinstance(ref, Mapping) or ref.get("team") != "Player":
+            return None
+        if bool(ref.get("is_servant")):
+            from simulator.golden.models import SERVANT_NAMES
+
+            sv_id = int(ref.get("servant_id") or 0)
+            nm = str(ref.get("name") or SERVANT_NAMES.get(sv_id) or "")
+            return nm or None
+        uid = int(ref.get("uid") or 0)
+        return _resolve_uid_name(uid, char_db) if uid > 0 else None
 
     def _record_confirmed_hit(self, name: str, dmg_delta: float) -> None:
         if self.pending_first_sp_owner is not None:
@@ -313,7 +418,7 @@ class EnemyTurnTracker:
         self.cur_hit_dmgs[name] = self.cur_hit_dmgs.get(name, 0.0) + dmg_delta
 
     def flush_sub_action(self) -> None:
-        if self.cur_sub_hits or self.cur_sub_sp_gains:
+        if self.cur_sub_hits or self.cur_sub_sp_gains or self.cur_sub_v2_targets or self.cur_sub_v2_selected is not None:
             if self.cur_sub_pending_sp_owner is not None and not self.cur_sub_hits and self.cur_sub_first_memo is None:
                 self.cur_sub_first_memo = self.cur_sub_pending_sp_owner
             if self.cur_sub_hits:
@@ -322,12 +427,16 @@ class EnemyTurnTracker:
                 list(self.cur_sub_hits),
                 dict(self.cur_sub_sp_gains),
                 self.cur_sub_first_memo,
+                list(self.cur_sub_v2_targets),
+                self.cur_sub_v2_selected,
             ))
         self.cur_sub_hits = []
         self.cur_sub_sp_gains = {}
         self.cur_sub_first_memo = None
         self.cur_sub_pending_sp_owner = None
         self.cur_small_hp_drops = {}
+        self.cur_sub_v2_targets = []
+        self.cur_sub_v2_selected = None
 
     def flush_turn(self, cur_av: float) -> bool:
         """若存在活跃敌方回合则结算并记录 EnemyHitRecord；返回是否为敌方回合。"""
@@ -357,7 +466,7 @@ class EnemyTurnTracker:
             sub_recs: List[EnemyHitRecord] = []
             if len(self.cur_sub_action_details) >= 2:
                 had_pheal = len(self.cur_small_heal_uids) >= 2
-                for sub_hits, sub_sp, sub_fm in self.cur_sub_action_details:
+                for sub_hits, sub_sp, sub_fm, sub_v2_tgts, sub_v2_sel in self.cur_sub_action_details:
                     sub_order: List[str] = []
                     sub_seen: Set[str] = set()
                     sub_counts: Dict[str, int] = {}
@@ -376,6 +485,8 @@ class EnemyTurnTracker:
                             had_passive_heal=had_pheal,
                             sp_gain_counts=dict(sub_sp),
                             first_memo_owner=sub_fm,
+                            v2_hit_targets=list(sub_v2_tgts),
+                            v2_selected_target=sub_v2_sel,
                         )
                     )
             self.enemy_hits.append(
@@ -389,6 +500,8 @@ class EnemyTurnTracker:
                     sp_gain_counts=dict(self.cur_sp_gain_counts),
                     first_memo_owner=self.cur_first_memo_owner,
                     sub_records=sub_recs,
+                    v2_hit_targets=list(self.cur_v2_hit_targets),
+                    v2_selected_target=self.cur_v2_selected_target,
                 )
             )
         self.reset_turn_state()
@@ -398,7 +511,7 @@ class EnemyTurnTracker:
         if self.cur_enemy_uid is not None:
             paused_sub_actions = list(self.cur_sub_actions)
             paused_sub_details = list(self.cur_sub_action_details)
-            if self.cur_sub_hits or self.cur_sub_sp_gains:
+            if self.cur_sub_hits or self.cur_sub_sp_gains or self.cur_sub_v2_targets or self.cur_sub_v2_selected is not None:
                 sub_fm = (
                     self.cur_sub_pending_sp_owner
                     if (self.cur_sub_pending_sp_owner is not None and not self.cur_sub_hits and self.cur_sub_first_memo is None)
@@ -406,7 +519,13 @@ class EnemyTurnTracker:
                 )
                 if self.cur_sub_hits:
                     paused_sub_actions.append(list(self.cur_sub_hits))
-                paused_sub_details.append((list(self.cur_sub_hits), dict(self.cur_sub_sp_gains), sub_fm))
+                paused_sub_details.append((
+                    list(self.cur_sub_hits),
+                    dict(self.cur_sub_sp_gains),
+                    sub_fm,
+                    list(self.cur_sub_v2_targets),
+                    self.cur_sub_v2_selected,
+                ))
             snap: Dict[str, Any] = {
                 "av": round(cur_av, 2),
                 "euid": self.cur_enemy_uid,
@@ -421,37 +540,19 @@ class EnemyTurnTracker:
                 "sp_gains": dict(self.cur_sp_gain_counts),
                 "first_memo": self.cur_first_memo_owner,
                 "last_sp": self.last_enemy_hit_sp,
+                "v2_hit_targets": list(self.cur_v2_hit_targets),
+                "v2_selected_target": self.cur_v2_selected_target,
+                "has_v2_enemy_events": self.has_v2_enemy_events,
             }
             self.flush_turn(cur_av)
             snap["rec_idx"] = len(self.enemy_hits) - 1
             self.paused_enemy_ctx = snap
 
-    def on_turn_begin_owner(self, owner: Any, cur_av: float) -> Optional[str]:
-        if isinstance(owner, dict):
-            team = owner.get("team")
-            if team == "Enemy":
-                euid = int(owner.get("uid") or 0)
-                self.cur_enemy_uid = euid
-                if (
-                    self.prev_enemy_turn is not None
-                    and abs(self.prev_enemy_turn[0] - cur_av) < 0.05
-                    and self.prev_enemy_turn[1] == euid
-                ):
-                    self.windwalk_enemy_uids.add(euid)
-                    self.windwalk_events.append((round(cur_av, 2), euid))
-                self.prev_enemy_turn = (cur_av, euid)
-            else:
-                self.prev_enemy_turn = None
-            return team
-        self.prev_enemy_turn = None
-        return None
-
-    def on_enemy_sp_change(self, uid: int, val: float, cur_av: float) -> None:
+    def _maybe_resume_paused(self, uid: int, cur_av: float) -> None:
         if (
             self.cur_enemy_uid is None
             and self.paused_enemy_ctx is not None
             and self.paused_enemy_ctx["euid"] == uid
-            and val <= 1e-6
             and abs(round(cur_av, 2) - self.paused_enemy_ctx["av"]) < 0.05
             and self.paused_enemy_ctx["rec_idx"] == len(self.enemy_hits) - 1
         ):
@@ -474,7 +575,103 @@ class EnemyTurnTracker:
             self.cur_sp_gain_counts = dict(ctx["sp_gains"])
             self.cur_first_memo_owner = ctx["first_memo"]
             self.last_enemy_hit_sp = float(ctx["last_sp"])
+            self.cur_v2_hit_targets = list(ctx.get("v2_hit_targets") or [])
+            self.cur_v2_selected_target = ctx.get("v2_selected_target")
+            self.cur_sub_v2_targets = []
+            self.cur_sub_v2_selected = None
+            self.has_v2_enemy_events = bool(ctx.get("has_v2_enemy_events", False))
             self.paused_enemy_ctx = None
+
+    def on_turn_begin_owner(self, owner: Any, cur_av: float) -> Optional[str]:
+        if isinstance(owner, dict):
+            team = owner.get("team")
+            if team == "Enemy":
+                euid = int(owner.get("uid") or 0)
+                self.cur_enemy_uid = euid
+                if (
+                    self.prev_enemy_turn is not None
+                    and abs(self.prev_enemy_turn[0] - cur_av) < 0.05
+                    and self.prev_enemy_turn[1] == euid
+                ):
+                    self.windwalk_enemy_uids.add(euid)
+                    self.windwalk_events.append((round(cur_av, 2), euid))
+                self.prev_enemy_turn = (cur_av, euid)
+            else:
+                self.prev_enemy_turn = None
+            return team
+        self.prev_enemy_turn = None
+        return None
+
+    def on_v2_enemy_use_skill(
+        self,
+        euid: int,
+        data: Mapping[str, Any],
+        cur_av: float,
+        char_db: CharacterDB,
+    ) -> None:
+        if euid <= 0:
+            return
+        self._maybe_resume_paused(euid, cur_av)
+        if self.cur_enemy_uid != euid:
+            return
+        v2_sel = data.get("selected_target")
+        v2_tgts = data.get("targets") or ()
+        if v2_sel is None and not v2_tgts:
+            return
+        if self.cur_sub_hits or self.cur_sub_v2_targets or self.cur_sub_v2_selected is not None:
+            self.flush_sub_action()
+        self.has_v2_enemy_events = True
+        sel_name = self._resolve_v2_player_target_name(v2_sel, char_db)
+        if sel_name:
+            self.cur_sub_v2_selected = sel_name
+            if self.cur_v2_selected_target is None:
+                self.cur_v2_selected_target = sel_name
+
+    def on_v2_enemy_damage(
+        self,
+        data: Mapping[str, Any],
+        cur_av: float,
+        char_db: CharacterDB,
+    ) -> None:
+        atk = data.get("attacker") or {}
+        euid = int(atk.get("uid") or 0)
+        if euid <= 0:
+            return
+        self._maybe_resume_paused(euid, cur_av)
+        if self.cur_enemy_uid != euid:
+            return
+        dmg_type = str(data.get("type") or "")
+        if dmg_type in ("DoT", "Break"):
+            return
+        tgt = data.get("target") or {}
+        tname = self._resolve_v2_player_target_name(tgt, char_db)
+        if not tname:
+            return
+        self.has_v2_enemy_events = True
+        self.cur_v2_hit_targets.append(tname)
+        self.cur_sub_v2_targets.append(tname)
+        if not bool(tgt.get("is_servant")):
+            if tname not in self.cur_hit_set:
+                self.cur_hit_set.add(tname)
+                self.cur_hit_order.append(tname)
+            if tname not in self.cur_sub_hits:
+                self.cur_sub_hits.append(tname)
+            if tname not in self.cur_hit_counts:
+                self.cur_hit_counts[tname] = 1
+        else:
+            suid = int(tgt.get("summoner_uid") or 0)
+            master_name = _resolve_uid_name(suid, char_db) if suid > 0 else None
+            if master_name:
+                if not self.cur_hit_order and self.cur_first_memo_owner is None:
+                    self.cur_first_memo_owner = master_name
+                if not self.cur_sub_hits and self.cur_sub_first_memo is None:
+                    self.cur_sub_first_memo = master_name
+
+    def on_enemy_sp_change(self, uid: int, val: float, cur_av: float) -> None:
+        if val <= 1e-6:
+            self._maybe_resume_paused(uid, cur_av)
+        if self.has_v2_enemy_events:
+            return
         if self.cur_enemy_uid is not None and uid == self.cur_enemy_uid:
             if self.pending_first_sp_owner is not None and not self.cur_hit_order and self.cur_first_memo_owner is None:
                 self.cur_first_memo_owner = self.pending_first_sp_owner
@@ -484,6 +681,8 @@ class EnemyTurnTracker:
         self.last_enemy_hit_sp = val if val > 0.0 else 0.0
 
     def on_player_sp_change(self, val: float, prev_sp: Optional[float], cname: str) -> bool:
+        if self.has_v2_enemy_events:
+            return False
         is_enemy_hit_sp = (
             self.cur_enemy_uid is not None
             and 0.2 < val < 35.0
@@ -523,6 +722,8 @@ class EnemyTurnTracker:
         prev: Optional[float],
         char_db: CharacterDB,
     ) -> None:
+        if self.has_v2_enemy_events:
+            return
         if prev is None:
             if val > 550.0:
                 name = _resolve_uid_name(uid, char_db)
@@ -651,6 +852,8 @@ class PlayerTargetTracker:
         self._neutral_last_hit_player_uid: int = 0
         self._neutral_last_enemy_burst_ts_ms: Optional[float] = None
         self.random_config_draws: List[Tuple[float, int, int]] = []
+        self.battle_event_actions_raw: List[Tuple[float, int, int, Optional[int]]] = []
+        self._pending_gluttony_20042_shoot: Optional[Tuple[float, int]] = None
         self.random_chance_triggers: List[Tuple[float, int]] = []
         self._seen_turn_begin: bool = False
         self._cur_use_skill_uid: int = 0
@@ -683,6 +886,7 @@ class PlayerTargetTracker:
         self.pending_player_is_servant: bool = False
         self.pending_player_skill_id: int = 0
         self.pending_player_skill_type: str = ""
+        self.pending_v2_selected_euid: Optional[int] = None
         self.pending_player_primary_euids: List[int] = []
         self.pending_player_elation_hits: List[Tuple[int, int, Optional[float], FrozenSet[int], float, bool]] = []
         self.pending_player_atk_records: List[PlayerAttackRecord] = []
@@ -940,6 +1144,7 @@ class PlayerTargetTracker:
                     hit_dmgs=dict(self.pending_player_hit_dmgs),
                     sp_euids=list(self.pending_player_sp_euids),
                     hit_dmgs_min=dict(self.pending_player_hit_dmgs_min),
+                    v2_selected_euid=self.pending_v2_selected_euid,
                 )
             )
         self.pending_player_atk = None
@@ -956,6 +1161,7 @@ class PlayerTargetTracker:
         self.pending_player_is_servant = False
         self.pending_player_skill_id = 0
         self.pending_player_skill_type = ""
+        self.pending_v2_selected_euid = None
         self.pending_player_primary_euids = []
         self.pending_player_elation_hits = []
 
@@ -1050,10 +1256,18 @@ class PlayerTargetTracker:
         elif ptype == "CurrentSP" and uid == self._bp_draw_caster_uid and val <= 1e-6:
             self.flush_bp_draw_carry()
 
+    def flush_pending_gluttony_shoot(self) -> None:
+        if self._pending_gluttony_20042_shoot is not None:
+            av_p, euid_p = self._pending_gluttony_20042_shoot
+            self._pending_gluttony_20042_shoot = None
+            if euid_p > 0:
+                self.random_config_draws.append((av_p, euid_p, 1))
+
     def on_turn_begin_after_owner(self, turn_owner: Optional[Mapping[str, Any]] = None) -> None:
         self.flush_bp_draw_carry()
         self.flush_active_elation_insert()
         self.flush_pending_neutral_enemy_hp()
+        self.flush_pending_gluttony_shoot()
         self._last_enemy_max_hp_uid = 0
         self._commit_wave_entry_inserts()
         self._bp_draw_caster_uid = 0
@@ -1155,10 +1369,22 @@ class PlayerTargetTracker:
                 self.random_config_draws.append((round(cur_av, 2), 70001, 1))
             self._neutral_last_enemy_burst_ts_ms = t_ms
 
-    def on_player_use_skill(self, cur_av: float, uid: int, cname: str, sk_type: str, sk_id: int) -> None:
+    def on_player_use_skill(
+        self,
+        cur_av: float,
+        uid: int,
+        cname: str,
+        sk_type: str,
+        sk_id: int,
+        *,
+        v2_selected_target: Any = None,
+        v2_targets: Any = None,
+        char_db: Optional[CharacterDB] = None,
+    ) -> None:
         self.flush_bp_draw_carry()
         self.flush_active_elation_insert()
         self.flush_pending_neutral_enemy_hp()
+        self.flush_pending_gluttony_shoot()
         self._last_enemy_max_hp_uid = 0
         self._turn_start_ally_sp_owner = 0
         self._in_neutral_turn = False
@@ -1166,6 +1392,16 @@ class PlayerTargetTracker:
         self._cur_use_skill_uid = uid
         self._pending_hit_had_stance = False
         self._pre_turn_fua_seen_euids.clear()
+        if uid == 0 and cname.startswith("BattleEvent_") and sk_id >= 1000000:
+            sel_euid: Optional[int] = None
+            if isinstance(v2_selected_target, Mapping) and v2_selected_target.get("team") == "Enemy":
+                cand_u = int(v2_selected_target.get("uid") or 0)
+                if cand_u > 0:
+                    sel_euid = cand_u
+            self.battle_event_actions_raw.append((round(cur_av, 2), sk_id // 100, sk_id, sel_euid))
+            if sk_id == 2004201 and sel_euid:
+                self._pending_gluttony_20042_shoot = (round(cur_av, 2), sel_euid)
+            return
         if sk_type == "BPSkill":
             self._bp_draw_caster_uid = uid
             self._bp_draw_av = round(cur_av, 2)
@@ -1184,12 +1420,66 @@ class PlayerTargetTracker:
             self.pending_ally_ult_sid = sk_id
             self.pending_ally_ult_uid = uid
             self.pending_ally_ult_sp_fallback = None
+            if _get_avatar_skill_target_info(sk_id)[0] == "FriendSelect":
+                sel_player_ref = (
+                    v2_selected_target
+                    if isinstance(v2_selected_target, Mapping) and v2_selected_target.get("team") == "Player"
+                    else next(
+                        (
+                            t
+                            for t in (v2_targets or ())
+                            if isinstance(t, Mapping) and t.get("team") == "Player"
+                        ),
+                        None,
+                    )
+                )
+                if sel_player_ref is not None:
+                    tgt_uid = (
+                        int(sel_player_ref.get("summoner_uid") or sel_player_ref.get("uid") or 0)
+                        if bool(sel_player_ref.get("is_servant"))
+                        else int(sel_player_ref.get("uid") or 0)
+                    )
+                    if tgt_uid > 0:
+                        tgt_name = (
+                            _resolve_uid_name(tgt_uid, char_db)
+                            if char_db is not None
+                            else str(sel_player_ref.get("name") or f"UID_{tgt_uid}")
+                        )
+                        self.ally_ult_targets.setdefault(cname, []).append(tgt_name)
+                        self._clear_pending_ally_ult()
         if sk_type in ("Normal", "BPSkill", "Ultra", "Servant", "ElationDamage"):
             # 忆灵技（Servant）的施法者 UID 是召唤师本体，主目标仍需按官方日志锁定
             self.pending_player_atk = (round(cur_av, 2), cname)
             self.pending_player_is_servant = sk_type == "Servant"
             self.pending_player_skill_id = sk_id
             self.pending_player_skill_type = sk_type
+            v2_euid: Optional[int] = None
+            if isinstance(v2_selected_target, Mapping) and v2_selected_target.get("team") == "Enemy":
+                cand_euid = int(v2_selected_target.get("uid") or 0)
+                if cand_euid > 0:
+                    v2_euid = cand_euid
+            self.pending_v2_selected_euid = v2_euid
+
+    def on_any_damage_for_random_config(
+        self,
+        data: Mapping[str, Any],
+        cur_av: float,
+    ) -> None:
+        """从所有 OnDamage 事件（含 Enemy/BattleEvent）提取 RandomConfig 真值分支。"""
+        atk_ent = data.get("attacker") or {}
+        ab_name_dmg = str(data.get("ability_name") or "")
+        tgt_ent_dmg = data.get("target") or {}
+        if ab_name_dmg == "Monster_W5_Gluttony_00_Skill06_Phase02":
+            a_euid = int(atk_ent.get("uid") or 0)
+            if a_euid > 0:
+                self.random_config_draws.append(
+                    (round(cur_av, 2), a_euid, 0 if tgt_ent_dmg.get("team") == "Player" else 1)
+                )
+        elif ab_name_dmg == "BattleEvent_Monster_W5_Gluttony_00_Part2_SelectShoot":
+            t_euid = int(tgt_ent_dmg.get("uid") or 0)
+            if t_euid > 0:
+                self.random_config_draws.append((round(cur_av, 2), t_euid, 0))
+            self._pending_gluttony_20042_shoot = None
 
     def on_damage(
         self,
@@ -1266,20 +1556,34 @@ class PlayerTargetTracker:
                             sctx.enemy_hp_mirror_ghosts.add(sib)
                     ghosts = frozenset(sctx.enemy_hp_mirror_ghosts)
 
+            v2_tgt = data.get("target") or {}
+            v2_tgt_euid: Optional[int] = None
+            if v2_tgt.get("team") == "Enemy":
+                _tu = int(v2_tgt.get("uid") or 0)
+                if _tu > 0:
+                    v2_tgt_euid = _tu
             non_ghost_euids = [u for u in self.pending_hit_hp_euids if u not in ghosts] if ghosts else self.pending_hit_hp_euids
             confirmed_euid = (
-                self.pending_hit_direct_euid
-                if self.pending_hit_direct_euid is not None
+                v2_tgt_euid
+                if v2_tgt_euid is not None
                 else (
-                    non_ghost_euids[0]
-                    if len(non_ghost_euids) == 1
-                    else (self.pending_hit_hp_euids[0] if len(self.pending_hit_hp_euids) == 1 else None)
+                    self.pending_hit_direct_euid
+                    if self.pending_hit_direct_euid is not None
+                    else (
+                        non_ghost_euids[0]
+                        if len(non_ghost_euids) == 1
+                        else (self.pending_hit_hp_euids[0] if len(self.pending_hit_hp_euids) == 1 else None)
+                    )
                 )
             )
             if confirmed_euid is not None:
                 if sctx is not None:
                     sctx.enemy_hp_mirror_ghosts.discard(confirmed_euid)
-                    if self.pending_hit_direct_euid == confirmed_euid or len(non_ghost_euids) == 1:
+                    if (
+                        v2_tgt_euid == confirmed_euid
+                        or self.pending_hit_direct_euid == confirmed_euid
+                        or len(non_ghost_euids) == 1
+                    ):
                         sctx.enemy_direct_hit_euids.add(confirmed_euid)
                     ghosts = frozenset(sctx.enemy_hp_mirror_ghosts)
                 if (
