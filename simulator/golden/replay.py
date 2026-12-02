@@ -347,6 +347,13 @@ def run_trajectory_replay(
 
     sim.event_bus.subscribe(ActionExecuteEvent, _on_action)
 
+    def _on_sub_action(_actor: str, _kind: Any, sid: int, av: float) -> None:
+        sid_i = int(sid or 0)
+        if sid_i in SPIRIT_TRAJECTORY_SKILLS:
+            organic.append((sid_i, float(av)))
+
+    sim.on_sub_action_execute = _on_sub_action
+
     def _spirit_due(cast: TrajectoryCast) -> bool:
         ent = sim.get_entity(cast.actor)
         if ent is None or not getattr(ent, "is_memosprite", False):
@@ -501,10 +508,20 @@ def run_trajectory_replay(
             sp_head = sq[0]
             if sp_head.order < u_idx and abs(sp_head.av - u_item.av) <= 0.5 and _spirit_due(sp_head):
                 return True
+            sp_turn_seq = getattr(timeline[sp_head.order], "turn_seq", -1)
             if (
                 u_owner == "环境/插队"
                 and u_item.av > 1e-4
-                and getattr(timeline[sp_head.order], "turn_seq", -1) == u_turn_seq
+                and (
+                    sp_turn_seq == u_turn_seq
+                    or (
+                        sp_turn_seq > u_turn_seq
+                        and not any(
+                            getattr(timeline[k], "turn_seq", -1) == u_turn_seq
+                            for k in range(u_idx)
+                        )
+                    )
+                )
                 and abs(sp_head.av - u_item.av) <= 0.5
                 and (cur_turn is None or getattr(cur_turn, "name", "") != sp_head.actor)
                 and _spirit_due(sp_head)
@@ -974,8 +991,9 @@ def run_trajectory_replay(
                         and any(
                             sq
                             and sq[0].actor == actor_ent.name
+                            and abs(sq[0].av - ult_queue[0][1].av) <= 0.5
                             and getattr(timeline[sq[0].order], "turn_seq", -1)
-                            == getattr(ult_queue[0][1], "turn_seq", -2)
+                            >= getattr(ult_queue[0][1], "turn_seq", -2)
                             for sq in spirit_queues.values()
                         )
                     )

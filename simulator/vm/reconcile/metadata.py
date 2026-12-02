@@ -405,6 +405,7 @@ def extract_log_metadata(
         enemy_uid_map=enemy_uid_map,
         ally_ult_targets=player_tracker.ally_ult_targets,
         enemy_retarget_picks=player_tracker.enemy_retarget_picks,
+        servant_retarget_indices=player_tracker.servant_retarget_indices,
         ally_retarget_picks=player_tracker.ally_retarget_picks,
         random_config_draws=player_tracker.random_config_draws,
         player_enemy_targets=player_enemy_targets,

@@ -485,6 +485,7 @@ class LogMetadata:
     enemy_uid_map: Dict[int, str] = field(default_factory=dict)
     ally_ult_targets: Dict[str, List[str]] = field(default_factory=dict)
     enemy_retarget_picks: List[Tuple[float, int, int]] = field(default_factory=list)
+    servant_retarget_indices: Set[int] = field(default_factory=set)
     ally_retarget_picks: List[Tuple[float, int, int]] = field(default_factory=list)
     random_config_draws: List[Tuple[float, int, int]] = field(default_factory=list)
     player_enemy_targets: Dict[Tuple[float, str], List[str]] = field(default_factory=dict)
@@ -553,6 +554,7 @@ class ReconcileReport:
     ult_energy_granted: float = 0.0
     non_crit_details: List[str] = field(default_factory=list)
     dot_rng_details: List[str] = field(default_factory=list)
+    forced_spirit_details: List[str] = field(default_factory=list)
 
 
 def _extract_tag(log_path: str) -> str:

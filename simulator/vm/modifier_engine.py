@@ -841,6 +841,7 @@ class ModifierEngine:
         # 检查 Stacking 碰撞
         existing_list = self.get_modifiers(owner_id, mod_name)
         target_existing: Optional[VMModifierInstance] = None
+        replaced_existing = False
         if stacking == "ReplaceByCaster":
             for m in existing_list:
                 if m.caster_id == caster_id:
@@ -852,6 +853,7 @@ class ModifierEngine:
                 if isinstance(add_cfg, dict) and add_cfg.get("SubModifierList") and "Stacking" not in cfg:
                     # 实机中未显式声明 Stacking 的光环父 Modifier（如 MRelic_127_Sub1）重复挂载会先卸载旧实例（含子光环并按比例缩放 HP / 刷新 APC）再重建
                     self.destroy_modifier(existing_list[0], reason="EXPIRED")
+                    replaced_existing = True
                 else:
                     return existing_list[0]
         elif stacking in ("Replace", "Refresh", "Merge"):
@@ -914,6 +916,8 @@ class ModifierEngine:
             mod.max_layer = eff_max_layer
             if eff_life is not None:
                 mod.life_time = eff_life
+            elif stacking in ("Replace", "ReplaceByCaster") and is_replace_count and "LifeTime" not in cfg:
+                mod.life_time = None
             mod.dynamic_values.update(parsed_dyn)
             if parsed_strs:
                 mod.custom_strings.update(parsed_strs)
@@ -1060,7 +1064,7 @@ class ModifierEngine:
 
                 # 触发全局 OnModifierAdd / OnListenModifierAdd / OnModifierOnStack / OnListenModifierOnStack
                 mod_status_type = self.get_modifier_status_type(mod)
-                if is_new:
+                if is_new and not replaced_existing:
                     self.dispatch_event(
                         "OnModifierAdd",
                         owner_id=owner_id,

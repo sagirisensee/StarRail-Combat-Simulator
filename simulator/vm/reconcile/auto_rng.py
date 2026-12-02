@@ -476,6 +476,30 @@ def attach_auto_rng_plugin(
                         valid = [nm for nm in sorted(hit_av_set) if _blast_cover(nm) == hit_av_set]
                         if len(valid) == 1:
                             cand_name = valid[0]
+                elif (
+                    not sp_outside_hits
+                    and len(hit_av_set) == 1
+                    and cand_name in hit_av_set
+                    and len(slot_avatars) >= 3
+                    and cand_name == slot_avatars[-1]
+                    and slot_avatars[-2] in active_slots
+                    and active_rec.sp_gain_counts.get(cand_name, 0) >= 2
+                ):
+                    # 扩散技能仅命中末位本体角色（其左侧存活队友未被波及）且该角色受击回能 >= 2 次，必为右侧忆灵作主目标
+                    m_cand = next(
+                        (
+                            e for e in living
+                            if _is_memosprite(e)
+                            and cand_name in (
+                                getattr(e, "master_name", None),
+                                getattr(e, "summoner_name", None),
+                                getattr(e, "owner_name", None),
+                            )
+                        ),
+                        None,
+                    )
+                    if m_cand is not None:
+                        return m_cand
             return _find_ally(living, cand_name)
 
         if hit_idx == 0 and not active_rec.had_hp_drop and active_rec.sp_gain_counts:
@@ -631,9 +655,12 @@ def attach_auto_rng_plugin(
             if nm
         }
         cand_by_name = {getattr(ent, "name", ""): ent for ent in candidates}
+        is_caster_servant = bool(getattr(caster, "is_memosprite", False))
         for pass_used in (False, True):
             for idx, (p_av, c_uid, v_uid) in enumerate(meta.enemy_retarget_picks):
                 if (idx in used_retarget_indices) != pass_used:
+                    continue
+                if idx in meta.servant_retarget_indices and not is_caster_servant:
                     continue
                 expected_cname = meta.enemy_uid_map.get(c_uid) or team_uid_map.get(c_uid, "")
                 if abs(av - p_av) < 0.05 and expected_cname in caster_names:

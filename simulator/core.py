@@ -598,6 +598,9 @@ class TurnSimulator:
                 if callable(diag_cb):
                     kname = getattr(kind, "name", str(kind))
                     diag_cb("SUBACT", f"{actor.name} kind={kname} sid={skill_id} name={action_type}")
+                sub_cb = getattr(self, "on_sub_action_execute", None)
+                if callable(sub_cb):
+                    sub_cb(actor.name, kind, skill_id, round(self.current_av, 2))
             if after_execute_event_hook is not None:
                 after_execute_event_hook(skill_id)
             ctx = ActionContext(

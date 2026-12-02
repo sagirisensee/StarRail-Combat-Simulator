@@ -634,7 +634,12 @@ def _run_single_pass(
     gold_tot = float(rep["golden_total_damage"])
     sim_tot = float(rep["sim_total_damage"])
     tot_err = abs(sim_tot - gold_tot) / gold_tot if gold_tot > 0 else 0.0
-    forced_or_failed = sum(1 for r in traj.records if r.mode in ("forced", "failed"))
+    forced_recs = [r for r in traj.records if r.mode in ("forced", "failed")]
+    forced_or_failed = len(forced_recs)
+    forced_spirit_details = [
+        f"[{r.mode}] av={r.official_av:.2f} sid={r.skill_id} name={r.name} fired_av={r.fired_av}"
+        for r in forced_recs
+    ]
 
     # 比对敌方回合实际命中我方本体集合 vs 日志提取受击集合（1 对 1 按 TurnBegin 对齐）
     used_sim_rec: Set[int] = set()
@@ -718,6 +723,7 @@ def _run_single_pass(
         unresolved_ambiguous_slots=len(ambiguous_slots),
         enemy_hit_mismatches=enemy_hit_mismatches,
         ult_energy_granted=float(getattr(traj, "ult_energy_granted", 0.0) or 0.0),
+        forced_spirit_details=forced_spirit_details,
     )
     return report, ambiguous_slots, crit_records
 
@@ -952,7 +958,14 @@ def reconcile_log(
             focus_av_k = round(first_bad.av, 2)
             probe_b = min(float(av_budget), first_bad.av + 0.25) if av_budget is not None else (first_bad.av + 0.25)
             improved_any = False
-            for slot in reversed(preceding[-5:]):
+            cand_slots = [
+                slot
+                for _, slot in sorted(
+                    enumerate(preceding[-8:]),
+                    key=lambda pair: (-round(pair[1].av, 2), pair[0]),
+                )
+            ]
+            for slot in cand_slots:
                 tried_for_focus.add((focus_av_k, slot.key))
                 best_choice = slot.default_choice
                 best_err = first_bad.err
@@ -973,7 +986,8 @@ def reconcile_log(
                         if best_err < threshold:
                             break
                 if best_choice != slot.default_choice:
-                    committed_keys.add(slot.key)
+                    if best_err < threshold:
+                        committed_keys.add(slot.key)
                     overrides[slot.key] = best_choice
                     report, ambiguous_slots, new_crits = _exec_pass(track_hp=False)
                     crit_records.clear()

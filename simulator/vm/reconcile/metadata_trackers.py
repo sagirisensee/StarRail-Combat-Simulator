@@ -637,6 +637,7 @@ class PlayerTargetTracker:
         self.pending_ally_ult_sp_fallback: Optional[str] = None
         self.ally_ult_targets: Dict[str, List[str]] = {}
         self.enemy_retarget_picks: List[Tuple[float, int, int]] = []
+        self.servant_retarget_indices: Set[int] = set()
         self.elation_rt_diags: List[Tuple[float, int, str, str]] = []
         self.ally_retarget_picks: List[Tuple[float, int, int]] = []
         self._turn_start_ally_sp_owner: int = 0
@@ -906,6 +907,8 @@ class PlayerTargetTracker:
                     a_uid, e_uid = hits[i][0], hits[i][1]
                     solo_seen_attackers.add(a_uid)
                     if hits[i][3] and len(hits[i][3]) >= 2:
+                        if self.pending_player_skill_type == "Servant":
+                            self.servant_retarget_indices.add(len(self.enemy_retarget_picks))
                         self.enemy_retarget_picks.append((av_key, a_uid, e_uid))
                         rt_kept += 1
                     else:

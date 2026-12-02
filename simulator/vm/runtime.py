@@ -1526,7 +1526,7 @@ class ConfigAbilityKitAdapter(KitHandler):
             eff_targets = ctx.target_ids[:1]
             diag_cb_fs = getattr(rt.sim, "timeline_diag_cb", None)
             if callable(diag_cb_fs):
-                diag_cb_fs("FSEL", f"{self.owner_id} sk={sk_key} targets={eff_targets}")
+                diag_cb_fs("FSEL", f"{self.owner_id} sk={sk_key} src=ctx targets={eff_targets}")
         elif t_type == "FriendSelect" and not ctx.target_ids:
             avoid_self = bool(t_info.get("AvoidSelf", False))
             forbid_sv = str(t_info.get("AllowFriendServant", "")) == "Forbidden"
@@ -1570,7 +1570,7 @@ class ConfigAbilityKitAdapter(KitHandler):
                 eff_targets = (picked[0],) if picked else ((self.owner_id,) if not avoid_self else ())
             diag_cb_fs = getattr(rt.sim, "timeline_diag_cb", None)
             if callable(diag_cb_fs):
-                diag_cb_fs("FSEL", f"{self.owner_id} sk={sk_key} targets={eff_targets}")
+                diag_cb_fs("FSEL", f"{self.owner_id} sk={sk_key} src=prov targets={eff_targets} picked={picked}")
         elif t_type == "AllEnemy":
             eff_targets = tuple(
                 e.name
