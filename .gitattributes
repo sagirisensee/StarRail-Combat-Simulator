@@ -28,3 +28,4 @@
 *.zip binary
 *.tar.gz binary
 *.pyc binary
+*.dll binary
