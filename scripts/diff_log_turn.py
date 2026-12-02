@@ -116,9 +116,11 @@ def _print_summary(
     init_snap: Optional[Mapping[str, Any]] = None,
     init_diag: bool = False,
 ) -> None:
+    eff_buffs = tuple(dict.fromkeys((*(getattr(meta, "auto_extra_maze_buff_ids", ()) or ()), *(extra_buffs or ()))))
+    v_tag = f" | schema=v{meta.schema_version}" if int(getattr(meta, "schema_version", 1) or 1) >= 2 else ""
     print(
         f"=== {log_path} | stage={meta.stage_id} | team={meta.team_names} | "
-        f"extra_buffs={extra_buffs} | entry={meta.entry_element}:{meta.entry_toughness} leader={meta.team_leader_name} ==="
+        f"extra_buffs={eff_buffs} | entry={meta.entry_element}:{meta.entry_toughness} leader={meta.team_leader_name}{v_tag} ==="
     )
     print(
         f"  turn={r.turn_matched}/{r.turn_total}  ult={r.ult_matched}/{r.ult_total}  "
@@ -159,11 +161,6 @@ def _print_summary(
                 ratio_s = f"{sv / gv:.6f}x" if gv > 0 else ("inf" if sv > 0 else "1.0x")
                 print(f"        {k:<22s} gt={gv:13.2f}  sim={sv:13.2f}  sim/gt={ratio_s}")
     if show_dots:
-        dot_rng_details = getattr(r, "dot_rng_details", ()) or ()
-        if dot_rng_details:
-            print(f"  dot_rng_details ({len(dot_rng_details)}):")
-            for det in dot_rng_details:
-                print(f"    {det}")
         print("  --- DoT summary by AV ---")
         for dd in dot_diffs:
             mark = "OK " if dd.err <= threshold else "ERR"
@@ -191,6 +188,7 @@ def _print_gt_timeline(
     if emit:
         print(f"\n--- GT TIMELINE ({log_path}, av={target_av:.2f} +- {window:.2f}) ---")
     uid_names: Dict[int, str] = {}
+    battle_started = False
     cur_av = 0.0
     cur_skill = ""
     tot_dmg = 0.0
@@ -199,14 +197,32 @@ def _print_gt_timeline(
         rec = json.loads(line)
         ev = rec.get("event")
         d = rec.get("data", {})
-        if ev == "OnInitializeEnemy":
+        if ev == "OnSetBattleLineup":
+            for av_info in d.get("avatars") or ():
+                if isinstance(av_info, dict):
+                    u = int(av_info.get("id", 0) or 0)
+                    if u > 0:
+                        uid_names[u] = str(av_info.get("name", f"UID_{u}"))
+        elif ev == "OnInitializeEnemy":
             en = d.get("enemy", {})
             uid = int(en.get("uid", 0) or 0)
             uid_names[uid] = str(en.get("name", f"UID_{uid}"))
         elif ev == "OnBattleBegin":
+            battle_started = True
             for av_info in d.get("avatars", []):
                 uid_names[int(av_info.get("uid", 0) or 0)] = str(av_info.get("name", ""))
+            for av_info in d.get("team") or ():
+                if isinstance(av_info, dict):
+                    u = int(av_info.get("uid", 0) or 0)
+                    if u > 0:
+                        uid_names[u] = str(av_info.get("name", f"UID_{u}"))
+            for en_info in d.get("wave0_enemies") or ():
+                if isinstance(en_info, dict):
+                    u = int(en_info.get("uid", 0) or 0)
+                    if u > 0:
+                        uid_names[u] = str(en_info.get("name", f"UID_{u}"))
         if ev == "OnTurnBegin":
+            battle_started = True
             cur_av = float(d.get("action_value", cur_av))
         if abs(cur_av - target_av) > window:
             continue
@@ -236,20 +252,67 @@ def _print_gt_timeline(
             stype = sk.get("type", "")
             cur_skill = f"{sname}({sid})"
             if emit:
-                print(f"  L{idx:4d} [SKILL] av={cur_av:6.2f} uid={uid} ({uid_names.get(uid, '')}) skill={sname} ({sid}) [{stype}]")
+                sel = d.get("selected_target")
+                sel_suffix = ""
+                if isinstance(sel, dict) and (sel.get("uid") or sel.get("name")):
+                    s_uid = int(sel.get("uid", 0) or 0)
+                    s_nm = str(sel.get("name") or uid_names.get(s_uid, s_uid))
+                    sel_suffix = f" sel={s_nm}({s_uid})"
+                atk_nm = str(avt.get("name") or uid_names.get(uid, ""))
+                print(f"  L{idx:4d} [SKILL] av={cur_av:6.2f} uid={uid} ({atk_nm}) skill={sname} ({sid}) [{stype}]{sel_suffix}")
+        elif ev == "OnModifierResist":
+            if emit:
+                r_atk = d.get("attacker") or {}
+                r_tgt = d.get("target") or {}
+                atk_nm = str(r_atk.get("name") or uid_names.get(int(r_atk.get("uid", 0) or 0), ""))
+                tgt_nm = str(r_tgt.get("name") or uid_names.get(int(r_tgt.get("uid", 0) or 0), ""))
+                print(f"  L{idx:4d} [RESIS] av={cur_av:6.2f} {atk_nm} -> {tgt_nm}")
+        elif ev in ("OnModifierAdd", "OnModifierStack"):
+            if emit:
+                m_cast = d.get("caster") or {}
+                m_own = d.get("owner") or {}
+                cast_nm = str(m_cast.get("name") or uid_names.get(int(m_cast.get("uid", 0) or 0), "-"))
+                own_nm = str(m_own.get("name") or uid_names.get(int(m_own.get("uid", 0) or 0), "-"))
+                m_name = str(d.get("modifier_name") or "")
+                m_layer = int(d.get("layer", 0) or 0)
+                m_life = int(d.get("life", 0) or 0)
+                bflags = [str(f) for f in (d.get("behavior_flags") or ()) if f]
+                flg_s = f" flags={','.join(bflags)}" if bflags else ""
+                tag_s = "MOD+ " if ev == "OnModifierAdd" else "MOD* "
+                print(f"  L{idx:4d} [{tag_s}] av={cur_av:6.2f} {cast_nm} -> {own_nm} {m_name} layer={m_layer} life={m_life}{flg_s}")
         elif ev == "OnDamage":
             att = d.get("attacker", {})
             uid = int(att.get("uid", 0) or 0)
             dmg = float(d.get("damage", 0.0) or 0.0)
             ov = float(d.get("overkill_damage", 0.0) or 0.0)
             tp = str(d.get("type", ""))
-            if att.get("team") == "Player" and tp != "DoT":
+            atk_name = str(att.get("name") or uid_names.get(uid, uid))
+            tgt = d.get("target") or {}
+            tgt_uid = int(tgt.get("uid", 0) or 0) if isinstance(tgt, dict) else 0
+            tgt_name = str(tgt.get("name") or uid_names.get(tgt_uid, str(tgt_uid))) if isinstance(tgt, dict) else ""
+            if (
+                battle_started
+                and att.get("team") == "Player"
+                and att.get("entity_type") not in ("BattleEvent", "LevelEntity")
+                and tp != "DoT"
+            ):
                 tot_dmg += dmg
                 if gt_hits_out is not None:
-                    tgt_uid = int((d.get("target") or {}).get("uid", 0) or 0)
-                    gt_hits_out.append((idx, cur_av, uid_names.get(uid, str(uid)), tp, dmg, f"{cur_skill} -> {uid_names.get(tgt_uid, str(tgt_uid))}"))
+                    gt_hits_out.append((idx, cur_av, atk_name, tp, dmg, f"{cur_skill} -> {tgt_name}"))
             if emit:
-                print(f"  L{idx:4d} [DMG  ] av={cur_av:6.2f} {uid_names.get(uid, uid)}:{tp:<10s} dmg={dmg:12.2f} overkill={ov:10.2f}")
+                extra_parts: List[str] = []
+                if isinstance(tgt, dict) and (tgt.get("uid") or tgt.get("name")):
+                    extra_parts.append(f"-> {tgt_name}")
+                if "is_crit" in d and d.get("is_crit") is not None:
+                    extra_parts.append(f"crit={'Y' if d.get('is_crit') else 'N'}")
+                ab_name = d.get("ability_name")
+                if ab_name:
+                    extra_parts.append(f"ab={ab_name}")
+                f_type = d.get("formula_type")
+                if f_type:
+                    extra_parts.append(f"[{f_type}]")
+                suffix = (" " + " ".join(extra_parts)) if extra_parts else ""
+                print(f"  L{idx:4d} [DMG  ] av={cur_av:6.2f} {atk_name}:{tp:<10s} dmg={dmg:12.2f} overkill={ov:10.2f}{suffix}")
         elif ev == "OnStatChange":
             prop = d.get("property", {})
             ptype = prop.get("type")
@@ -551,8 +614,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--init-diag", action="store_true", help="打印关卡开场初始化阶段、Elation 挂载原因与 __LEVEL__ 能力参数表")
     parser.add_argument("--summary", action="store_true", help="同时打印 reconcile_log 摘要")
     parser.add_argument("--dot-summary", action="store_true", help="按 AV 打印 DoT 分项对比摘要")
-    parser.add_argument("--no-dot-rng", action="store_true", help="禁用 Layer-4 DoT RNG 自动求解（用于诊断基线偏差）")
-    parser.add_argument("--no-chance-rng", action="store_true", help="禁用 Layer-4 非 DoT CHANCE 抵抗自动求解（加速基线诊断）")
     parser.add_argument("--threshold", type=float, default=1e-6, help="判定误差阈值（默认 1e-6 = 0.0001%%）")
     args = parser.parse_args(argv)
 
@@ -643,8 +704,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             on_sim_ready=_on_sim_ready,
             initial_energies=init_ep_override,
             technique_users=tech_users_override,
-            resolve_dots=not bool(args.no_dot_rng),
-            resolve_chances=not bool(args.no_chance_rng),
         )
         if show_timeline and not args.summary and not args.dot_summary and args.init_diag and init_snap[0] is not None:
             _print_init_diag(init_snap[0], verbose=True)

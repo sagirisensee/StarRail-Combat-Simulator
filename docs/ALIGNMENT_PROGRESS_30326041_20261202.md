@@ -1,10 +1,11 @@
 # 关卡 30326041 实机对账与 VM 进展归档（2026-12-02）
 
 - **Updated**: 2026-12-02 13:28 (Asia/Tokyo)
+- **Status**: `30326041` 已全量对齐归零（`< 0.0001%`）且完成 V1 / V3 / V4 结构收敛，进入 `30326042` 阶段。
 - **Branch**: `dev`
 - **Base Commit**: `de51700`
 - **Focus Stage**: `30326041`（`battle_logs/battle_20261130_060208.jsonl`，`--extra-maze-buffs 3031366,151104`，配队 `['知更鸟•晴歌', '昔涟', '长夜月', '风堇']`）
-- **Pending Queue**: `30326042`（[battle_20261130_060850.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_060850.jsonl)）、`30326043`（[battle_20261130_061628.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_061628.jsonl)）——严格遵循 [AGENTS.md](file:///D:/Downloads/StarRail-Combat-Simulator/AGENTS.md) 单关聚焦铁律，待 `30326041` 全量 `< 0.0001%` 收口后再依次推进。
+- **Pending Queue**: `30326042`（已替换录屏为 V2 [battle_20261203_030952.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261203_030952.jsonl)）、`30326043`（已替换录屏为 V2 [battle_20261203_031656.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261203_031656.jsonl)）——严格遵循 [AGENTS.md](file:///D:/Downloads/StarRail-Combat-Simulator/AGENTS.md) 单关聚焦铁律，待 `30326041` 全量 `< 0.0001%` 收口后再依次推进。
 
 ---
 
@@ -86,11 +87,28 @@
    - 逐步扩大 `--av-budget` 至 `142.0` 及整场结束，清理剩余分歧，直到全指标达成（`total_err < 1e-6`, `max_turn_err < 1e-6`, `forced_or_failed == 0`, `enemy_hit_mismatches == []`）；
    - 新增 `simulator/vm/test_vm_30326041_alignment.py` 与对应单元回归，之后统一运行全量 `python -m pytest -m "slow or not slow" -v` 与 `python -m simulator.vm.audit_vm_coverage`。
 3. **顺序推进剩余两份虚构日志**：
-   - `30326041` 彻底归零且回归通过后，再依次对账 `30326042`（[battle_20261130_060850.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_060850.jsonl)）与 `30326043`（[battle_20261130_061628.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_061628.jsonl)）。
+   - `30326041` 彻底归零且回归通过后，再依次对账 `30326042`（[battle_20261203_030952.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261203_030952.jsonl)）与 `30326043`（[battle_20261203_031656.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261203_031656.jsonl)）。
 
 ---
 
-## 5. 2026-12-02 下午：V1 / V3 / V4 结构收敛与并行 WIP 回归标注
+## 5. `30326041` 全量收口与回归验证（2026-12-02 10:05）
+
+- **整场对账结果**（`battle_logs/battle_20261130_060208.jsonl`, `--extra-maze-buffs 3031366,151104`）：
+  - `turn=21/21`, `ult=21/21`, `sp=0`, `ult_e=0.00`, `mem=0.0`, `pres=0`, `forced=0`, `enemy_hit_mismatches=[]`；
+  - `gt_total=108071122.64`, `sim_total=108071123.42`, `total_err=0.000001%`, `max_turn_err=0.000002%`（24/24 AV 窗口全部 `[OK]`）。
+- **收口阶段关键修复**：
+  1. [replay.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/golden/replay.py) & [core.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/core.py)：完善波次/忆灵 `OnTurnBegin` 边界的 `"环境/插队"` 终结技阻塞，并订阅 `on_sub_action_execute` 消除忆灵子动作 `forced` 误报（`forced=3 -> 0`）。
+  2. [modifier_engine.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/modifier_engine.py)：修复 `Unique/EntityUnique` 重建 `SubModifierList` 父节点时重复派发 `OnModifierAdd`（`replaced_existing` 标记）；修复 `Replace/ReplaceByCaster` 且无 `LifeTime` 配置时清除旧 `mod.life_time`。
+  3. [runner.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/reconcile/runner.py) & [auto_rng.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/reconcile/auto_rng.py) & [metadata_trackers.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/reconcile/metadata_trackers.py)：`_run_resolve_ambiguous` 改按 `(-round(slot.av, 2), idx)` 排序并仅在 `best_err < threshold` 时锁定 `committed_keys`；增加 `servant_retarget_indices` 过滤与 4 人队列边缘扩散主目标确定性推导。
+  4. [stage_director.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/stage_director.py)：恢复 `StageAbility_Elation` 的欢愉命途门控，并同时检查 `allies_pre` 与 `appended_global_avatar_ids`（通过 `get_avatar_config` 读取 `AvatarBaseType == "Elation"`），避免非欢愉队伍在月度忘却（`30126122`/`30126123`）中额外生成 `BattleEvent_70001`。
+- **新增单测与全量回归**：
+  - 新增 [test_vm_30326041_43_alignment.py](file:///D:/Downloads/StarRail-Combat-Simulator/simulator/vm/test_vm_30326041_43_alignment.py)（`test_vm_30326041_20261130_060208`）；
+  - 全量 20/20 慢速实机对齐用例（`30326041`、`30325041-43`、`30126121-23`、`30510021`、`30511012`、`30511021`、`420564-84`、`1052096`）全部 **PASSED**；
+  - `python -m simulator.vm.audit_vm_coverage`：`205` Task / `177` Predicate / `273` 可裁剪节点，缺失 Predicate 与未支持 OpCode 均为 `0`。
+
+---
+
+## 6. 2026-12-02 下午：V1 / V3 / V4 结构收敛与并行 WIP 回归标注
 
 - **回归基准**：V1 / V3 / V4 改动前全量回归基线为 `129 passed, 0 failed`（含 `30326041` 全场对齐）。
 - **本次已落地结构收敛（V1 / V3 / V4）**：
@@ -105,4 +123,4 @@
     2. `test_vm_30326041_20261130_060208`：`av=278.41`（`total_err=0.003002%`，其余 23/24 动全部 `[OK]`），`风堇:Additional`（`Ability23042` `AttackTargetList`）`329451.11` vs GT `332068.34`；
     3. `test_vm_30511021_20261128_031017`：`av=33.76`（`total_err=0.107949%`），`真珠` `SkillMazeInLevel` / `Skill04_Phase02` `AttackTargetList` 重排为 `[1, 3, 0, 4, 2]`，致 `(2,15)` / `(2,17)` 漏判非暴击；
     4. `test_vm_30510021_20261027_012050`：`av=67.00`（`total_err=1.012382%`），`Pearl Skill04_Phase02` / `YaoGuang PassiveSkill` `AttackTargetList` 重排致 `千星戍卫_1` 提前 3 段弹射死亡（`[RTSKIP] idx=145,146,148`）。
-- **后续更新标注**：上述 `simulator/vm/target_alias.py` 对 `AttackTargetList` 的重排改动已在后续 `30326042` WIP 提交中回退；当前阶段对账进度已转至 [docs/ALIGNMENT_PROGRESS_30326042_20261202.md](file:///Users/yunkaichen/Downloads/starrail/docs/ALIGNMENT_PROGRESS_30326042_20261202.md)。
+- **后续更新标注**：上述 `simulator/vm/target_alias.py` 对 `AttackTargetList` 的重排改动已在后续 `30326042` WIP 提交（`6ac6277`）中回退；旧版 V1 录屏及对应 WIP 进度档已移除，后续 `30326042` / `30326043` 将直接基于新版 V2 录屏推进。
