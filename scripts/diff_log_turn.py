@@ -78,6 +78,10 @@ def _print_summary(
             print(f"    av={m.av:.2f} {m.enemy_name} log={m.log_hits} sim={m.sim_hits} skill={m.skill_key}")
     else:
         print("  enemy_hit_mismatches: []")
+    if getattr(r, "forced_spirit_details", None):
+        print(f"  forced_spirit_details ({len(r.forced_spirit_details)}):")
+        for fdet in r.forced_spirit_details:
+            print(f"    {fdet}")
     if getattr(r, "non_crit_details", None):
         print(f"  non_crit_details ({len(r.non_crit_details)}):")
         for det in r.non_crit_details:
