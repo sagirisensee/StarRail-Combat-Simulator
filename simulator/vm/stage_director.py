@@ -1328,18 +1328,18 @@ class DataDrivenStageDirector:
                 )
                 rt = getattr(self.sim, "vm_runtime", None)
                 if rt is not None:
-                    # 官方 AST 规范（如 Tribbie OnWaveMonster 监听）：波次怪物入场时派发 OnWaveMonster，
-                    # 激活跨波次挂起的追击/插入行动（如 OnInsertAbort_Flg 追击），并在召唤辅助实体前优先结算
-                    rt.modifier_engine.dispatch_event("OnWaveMonster")
                     sched = getattr(self.sim, "scheduler", None)
-                    if sched is not None and sched.can_auto_drain():
-                        sched.drain()
-                if rt is not None and getattr(rt, "_battle_entered", False) and next_wave_entities:
-                    # 官方波次切换后全局派发 OnEnterBattle（按 Priority 升序）：
-                    # 仅限首波的机制在官方 ConfigAbility 内自带 ByCompareWaveCount==1 守卫，
-                    # 无该守卫的能力（如银狼LV.999秘技进战、珍珠StatusResistance等）在新波次也会触发。
-                    rt.modifier_engine.dispatch_event("OnEnterBattle")
-                    sched = getattr(self.sim, "scheduler", None)
+                    # 官方 AST 规范：波次怪物入场时在原子帧内先派发 OnWaveMonster（挂载波次 Buff 并入队跨波次追击），
+                    # 再派发 OnEnterBattle（如流萤进波秘技砸地先于跨波次追击结算），避免事件中途提前 drain，最后统一排空并同步实体。
+                    if sched is not None:
+                        with sched.action_frame():
+                            rt.modifier_engine.dispatch_event("OnWaveMonster")
+                            if getattr(rt, "_battle_entered", False) and next_wave_entities:
+                                rt.modifier_engine.dispatch_event("OnEnterBattle")
+                    else:
+                        rt.modifier_engine.dispatch_event("OnWaveMonster")
+                        if getattr(rt, "_battle_entered", False) and next_wave_entities:
+                            rt.modifier_engine.dispatch_event("OnEnterBattle")
                     if sched is not None and sched.has_pending():
                         sched.drain_at_boundary()
                         self.sync_spawned_entities()

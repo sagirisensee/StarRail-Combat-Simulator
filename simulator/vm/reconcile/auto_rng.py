@@ -18,6 +18,63 @@ def _is_memosprite(ent: Any) -> bool:
     return bool(getattr(ent, "is_memosprite", False))
 
 
+def attach_retarget_shuffle_provider(
+    sim: Any,
+    meta: LogMetadata,
+    *,
+    memosprite_overrides: Optional[Dict[Tuple[float, int, str], Tuple[str, ...]]] = None,
+    ambiguous_out: Optional[List[AmbiguousMemospriteSlot]] = None,
+) -> None:
+    """为 ByRandom=True 的全目标 Retarget（如超击破模板）挂载实机死亡序 / 开局入栈序重排先知。"""
+    overrides = memosprite_overrides or {}
+    shuf_seq = [0]
+    recorded_keys: Set[Tuple[float, int, str]] = set()
+
+    def _retarget_shuffle_provider(caster_id: str, candidates: List[str]) -> Optional[List[str]]:
+        cur_av = float(getattr(sim, "current_av", 0.0) or 0.0)
+        cand_set = set(candidates)
+        if meta.enemy_death_order:
+            rank: Dict[str, int] = {}
+            for idx, (d_av, d_uid) in enumerate(meta.enemy_death_order):
+                if abs(d_av - cur_av) <= 0.10:
+                    ename = meta.enemy_uid_map.get(d_uid, "")
+                    if ename in cand_set and ename not in rank:
+                        rank[ename] = idx
+            if len(rank) >= 2:
+                fallback = len(meta.enemy_death_order) + 1
+                return sorted(candidates, key=lambda nm: (rank.get(nm, fallback), candidates.index(nm)))
+        # 开局进战秘技阶段（av=0.00，早于 OnBattleBegin 日志流）无死亡序记录，登记正/逆序歧义槽由下游站位自动确认
+        if cur_av <= 0.05 and len(candidates) >= 2:
+            living_cnt = sum(
+                1
+                for nm in candidates
+                if (e := sim.get_entity(nm)) is not None and float(getattr(e, "current_hp", 0.0) or 0.0) > 0.0
+            )
+            if living_cnt >= 2:
+                seq_i = shuf_seq[0]
+                shuf_seq[0] += 1
+                ov_key = (0.0, seq_i, "retarget_shuffle")
+                if ov_key in overrides:
+                    if overrides[ov_key] == ("reverse",):
+                        return list(reversed(candidates))
+                    return None
+                if ambiguous_out is not None and ov_key not in recorded_keys:
+                    recorded_keys.add(ov_key)
+                    ambiguous_out.append(
+                        AmbiguousMemospriteSlot(
+                            key=ov_key,
+                            av=0.0,
+                            enemy_uid=seq_i,
+                            kind="retarget_shuffle",
+                            candidates=[("forward",), ("reverse",)],
+                            default_choice=("forward",),
+                        )
+                    )
+        return None
+
+    sim.retarget_shuffle_provider = _retarget_shuffle_provider
+
+
 def attach_auto_rng_plugin(
     sim: Any,
     meta: LogMetadata,
@@ -765,6 +822,13 @@ def attach_auto_rng_plugin(
     sim.target_provider = _target_provider
     sim.blast_target_provider = _blast_provider
     sim.enemy_retarget_provider = _enemy_retarget_provider
+    if getattr(sim, "retarget_shuffle_provider", None) is None:
+        attach_retarget_shuffle_provider(
+            sim,
+            meta,
+            memosprite_overrides=overrides,
+            ambiguous_out=ambiguous_out,
+        )
     sim.ally_retarget_provider = _ally_retarget_provider
     sim.summon_id_provider = _summon_id_provider
     if meta.random_config_draws:

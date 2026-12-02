@@ -696,7 +696,7 @@ class PlayerTargetTracker:
         self.pending_q_break: Optional[Tuple[float, int, int]] = None
         self.quantum_entangle_resists_raw: Set[Tuple[float, int]] = set()
         self.neutral_enemy_hp_hits: List[Tuple[float, int]] = []
-        self._pending_neutral_enemy_hp: Optional[Tuple[float, int]] = None
+        self._pending_neutral_enemy_hps: List[Tuple[float, int]] = []
         self._last_enemy_max_hp_uid: int = 0
 
     def _clear_pending_ally_ult(self) -> None:
@@ -846,7 +846,7 @@ class PlayerTargetTracker:
                 solo_seen_attackers: Set[int] = set()
                 i = 0
                 while i < len(hits):
-                    if len(pri) >= 2:
+                    if len(pri) >= 2 and cur_sk_eff != "Bounce":
                         alive_s = hits[i][3]
                         pri_cur = [e for e in pri if e in alive_s] if alive_s else pri
                         n_pri = len(pri_cur)
@@ -1117,9 +1117,9 @@ class PlayerTargetTracker:
                 self._neutral_last_hit_player_uid = uid
 
     def flush_pending_neutral_enemy_hp(self) -> None:
-        if self._pending_neutral_enemy_hp is not None:
-            self.neutral_enemy_hp_hits.append(self._pending_neutral_enemy_hp)
-            self._pending_neutral_enemy_hp = None
+        if self._pending_neutral_enemy_hps:
+            self.neutral_enemy_hp_hits.extend(self._pending_neutral_enemy_hps)
+            self._pending_neutral_enemy_hps.clear()
 
     def on_enemy_max_hp_change(self, uid: int) -> None:
         self._last_enemy_max_hp_uid = uid
@@ -1133,13 +1133,12 @@ class PlayerTargetTracker:
         *,
         in_enemy_turn: bool,
     ) -> None:
-        self.flush_pending_neutral_enemy_hp()
         if uid == self._last_enemy_max_hp_uid:
             self._last_enemy_max_hp_uid = 0
             return
         self._last_enemy_max_hp_uid = 0
         if not in_enemy_turn and prev is not None and (val < prev - 1.0 or (prev > 1e-3 and val <= 1e-3)):
-            self._pending_neutral_enemy_hp = (round(cur_av, 2), uid)
+            self._pending_neutral_enemy_hps.append((round(cur_av, 2), uid))
 
     def on_enemy_hp_neutral(
         self,
@@ -1201,7 +1200,7 @@ class PlayerTargetTracker:
         *,
         sctx: Optional[StreamContext] = None,
     ) -> None:
-        self._pending_neutral_enemy_hp = None
+        self._pending_neutral_enemy_hps.clear()
         dtype = str(data.get("type") or "")
         hit_had_stance = self._pending_hit_had_stance
         if dtype != "Break":
@@ -1288,11 +1287,20 @@ class PlayerTargetTracker:
                     and confirmed_euid not in self.pending_player_primary_euids
                 ):
                     self.pending_player_primary_euids.append(confirmed_euid)
+                is_active_bounce = (
+                    dtype in ("Basic", "Normal", "Skill", "BPSkill", "Ultimate", "Ultra")
+                    and _get_avatar_skill_effects().get(self.pending_player_skill_id, "") == "Bounce"
+                    and (
+                        self.pending_player_primary_dmg_hits >= 2
+                        or _get_avatar_skill_target_info(self.pending_player_skill_id)[0] != "EnemySelect"
+                    )
+                )
                 if (
                     atk_ent.get("team") == "Player"
                     and (
                         dtype in ("Elation", "Follow-Up")
                         or (dtype == "Servant" and self.pending_player_skill_id in _get_servant_bounce_skill_ids())
+                        or is_active_bounce
                     )
                 ):
                     alive_set: FrozenSet[int] = frozenset(

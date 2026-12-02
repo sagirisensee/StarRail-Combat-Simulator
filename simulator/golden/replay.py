@@ -607,6 +607,12 @@ def run_trajectory_replay(
         sim.auto_ult = False
 
     def _on_turn_action_completed(actor_ent: Any, *, pre_turn_end: bool = False) -> None:
+        if pre_turn_end and director is not None and hasattr(director, "runner"):
+            if not any(
+                not getattr(e, "_is_stage_controller", False)
+                for e in director.runner.living_enemies()
+            ):
+                return
         now_av = float(getattr(sim, "current_av", 0.0))
         act_name = getattr(actor_ent, "name", "")
         while (

@@ -2220,6 +2220,7 @@ class ModifierEngine:
                         key=lambda item: (
                             item[0],
                             -1 if item[3].owner_id == "__LEVEL__" else ent_pos.get(item[3].owner_id, 9999),
+                            1 if "SkillMaze" in str(item[3].ability_name or "") else 0,
                             item[1],
                             item[2],
                         )

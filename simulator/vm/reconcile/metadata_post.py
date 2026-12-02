@@ -13,6 +13,7 @@ from simulator.vm.reconcile.models import (
     _get_avatar_skill_effects,
     _get_avatar_skill_stance_pairs,
     _get_avatar_skill_stances,
+    _get_avatar_skill_target_info,
     _get_servant_skill_effects,
     _resolve_uid_name,
 )
@@ -343,6 +344,9 @@ def resolve_player_and_servant_targets(
                         inferred_pri = p_hit_euids[0]
                     if inferred_pri is not None:
                         player_enemy_targets_raw.setdefault(p_atk, []).append(inferred_pri)
+                elif av_eff == "Bounce" and _get_avatar_skill_target_info(rec.skill_id)[0] == "EnemySelect":
+                    pri_euid = p_dmg_confirmed[0] if p_dmg_confirmed else p_hit_euids[0]
+                    player_enemy_targets_raw.setdefault(p_atk, []).append(pri_euid)
 
     player_enemy_targets: Dict[Tuple[float, str], List[str]] = {}
     for k_pt, euids in player_enemy_targets_raw.items():

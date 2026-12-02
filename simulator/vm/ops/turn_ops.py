@@ -383,11 +383,20 @@ class TurnOpsMixin:
                         )
                     )
 
+                sk_cat = (
+                    ActionScheduleCategory.ELATION_SKILL
+                    if (sk_type == "Elation" and prio not in ("StartElationTime", "RestartElationTime"))
+                    else (
+                        ActionScheduleCategory.FOLLOW_UP
+                        if prio in ("Character_ChainSkill", "AvatarInsertAttackSelf", "MonsterBuffOthers")
+                        else ActionScheduleCategory.IMMEDIATE_EXTRA_TURN
+                    )
+                )
                 sim.scheduler.enqueue(
                     tid,
                     _run_insert_skill_index,
                     name=entry_ab,
-                    category=ActionScheduleCategory.IMMEDIATE_EXTRA_TURN,
+                    category=sk_cat,
                     action_kind=ActionKind.TALENT,
                     skill_id=0,
                     publish_execute_event=False,
@@ -608,6 +617,10 @@ class TurnOpsMixin:
                             self.execute_tasks(_on_abort, _pred_ctx.clone(caster_id=a_id))
                         return
                     if a_ent.current_hp <= 0.0 and not getattr(a_ent, "is_infinite_hp", False):
+                        return
+                    if not getattr(a_ent, "is_enemy", False) and not sim.port.enemies(a_id):
+                        if _on_abort:
+                            self.execute_tasks(_on_abort, _pred_ctx.clone(caster_id=a_id))
                         return
                     me = rt.modifier_engine
                     if me.has_behavior_flag(a_id, "DisableAction") or me.has_behavior_flag(a_id, "STAT_CTRL"):

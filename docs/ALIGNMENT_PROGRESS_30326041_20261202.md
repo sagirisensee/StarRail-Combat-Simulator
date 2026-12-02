@@ -105,3 +105,4 @@
     2. `test_vm_30326041_20261130_060208`：`av=278.41`（`total_err=0.003002%`，其余 23/24 动全部 `[OK]`），`风堇:Additional`（`Ability23042` `AttackTargetList`）`329451.11` vs GT `332068.34`；
     3. `test_vm_30511021_20261128_031017`：`av=33.76`（`total_err=0.107949%`），`真珠` `SkillMazeInLevel` / `Skill04_Phase02` `AttackTargetList` 重排为 `[1, 3, 0, 4, 2]`，致 `(2,15)` / `(2,17)` 漏判非暴击；
     4. `test_vm_30510021_20261027_012050`：`av=67.00`（`total_err=1.012382%`），`Pearl Skill04_Phase02` / `YaoGuang PassiveSkill` `AttackTargetList` 重排致 `千星戍卫_1` 提前 3 段弹射死亡（`[RTSKIP] idx=145,146,148`）。
+- **后续更新标注**：上述 `simulator/vm/target_alias.py` 对 `AttackTargetList` 的重排改动已在后续 `30326042` WIP 提交中回退；当前阶段对账进度已转至 [docs/ALIGNMENT_PROGRESS_30326042_20261202.md](file:///Users/yunkaichen/Downloads/starrail/docs/ALIGNMENT_PROGRESS_30326042_20261202.md)。

@@ -438,9 +438,6 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
             cur = [ctx.param_entity_id] if ctx.param_entity_id else []
     elif base in ("AttackTargetList", "ParamEntityAttackTargetList"):
         cur = list(ctx.attack_target_ids or ctx.ability_target_ids)
-        if len(cur) > 1 and all(getattr(sim.get_entity(x), "is_enemy", False) for x in cur):
-            ent_order = {e.name: i for i, e in enumerate(sim.entities)}
-            cur.sort(key=lambda eid: ent_order.get(eid, 9999))
     elif base == "CurrentTurnOwnerEntity":
         t = getattr(sim, "current_turn_entity", None)
         cur = [t.name] if t is not None else []

@@ -68,6 +68,7 @@ def extract_log_metadata(
     player_shield_avs_list: list = []
     neutral_turn_avs_list: list = []
     shake_aoe_avs_list: list = []
+    enemy_death_order_list: list = []
 
     def _commit_pending_bomb_shake() -> None:
         nonlocal pending_bomb_shake
@@ -255,6 +256,8 @@ def extract_log_metadata(
                         )
                         if val <= 0.0:
                             sctx.enemy_direct_hit_euids.discard(uid)
+                        if val <= 1e-3 and (prev is None or prev > 1e-3):
+                            enemy_death_order_list.append((round(sctx.cur_av, 2), uid))
                         player_tracker.update_tie_highest_hp(uid, val, prev, sctx.last_enemy_hp)
                         player_tracker.on_enemy_hp_neutral(val, prev, sctx.cur_av, _parse_log_time_ms(obj.get("time")))
                         if aha_tracker.is_active(sctx.cur_turn_owner_team) and prev is not None:
@@ -436,4 +439,5 @@ def extract_log_metadata(
         neutral_turn_avs=tuple(neutral_turn_avs_list),
         shake_aoe_avs=tuple(shake_aoe_avs_list),
         neutral_enemy_hp_hits=player_tracker.neutral_enemy_hp_hits,
+        enemy_death_order=enemy_death_order_list,
     )

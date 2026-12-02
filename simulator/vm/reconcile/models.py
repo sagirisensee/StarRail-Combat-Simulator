@@ -512,6 +512,7 @@ class LogMetadata:
     neutral_turn_avs: Tuple[float, ...] = ()
     shake_aoe_avs: Tuple[float, ...] = ()
     neutral_enemy_hp_hits: List[Tuple[float, int]] = field(default_factory=list)
+    enemy_death_order: List[Tuple[float, int]] = field(default_factory=list)
 
 
 @dataclass

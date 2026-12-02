@@ -20,7 +20,7 @@ from simulator.golden import (
 )
 from simulator.vm.factory import build_vm_team
 from simulator.vm.loader import GameDataLoader
-from simulator.vm.reconcile.auto_rng import attach_auto_rng_plugin
+from simulator.vm.reconcile.auto_rng import attach_auto_rng_plugin, attach_retarget_shuffle_provider
 from simulator.vm.reconcile.dot_rng import (
     RngSlotKey,
     RngTraceEntry,
@@ -275,17 +275,36 @@ def _calc_crit_adjusted_focus_err(
     non_crits: Set[Any],
     threshold: float,
 ) -> float:
-    """用单轮探针内的暴击/非暴击与 GT 单段比值提前修正焦点回合误差。"""
+    """用单轮探针内的暴击/非暴击与 GT 单段比值提前修正焦点回合逐分类 L1 误差，防止跨分类正负抵消误选局部最优。"""
     if t_td_cand is None:
         return 1.0
-    raw_err = t_td_cand.err
-    if raw_err < threshold or t_td_cand.gt_total <= 0.0 or not t_crits:
+    if t_td_cand.gt_total <= 0.0:
+        return t_td_cand.err
+    breakdown = getattr(t_td_cand, "breakdown", None) or {}
+
+    def _asym_cat_loss(cat_deltas: Mapping[str, float]) -> float:
+        loss = 0.0
+        overshoot_pen = 0.0
+        for cat, (gv, sv) in breakdown.items():
+            diff = (sv + cat_deltas.get(cat, 0.0)) - gv
+            if diff < -max(0.5, gv * 5e-4):
+                loss += abs(diff) * 4.0
+                overshoot_pen = 0.5
+            else:
+                loss += abs(diff)
+        return (loss / t_td_cand.gt_total) + overshoot_pen
+
+    base_l1 = _asym_cat_loss({}) if breakdown else t_td_cand.err
+    raw_err = max(t_td_cand.err, base_l1)
+    if raw_err < threshold or not t_crits:
         return raw_err
     focus_av_k = round(t_td_cand.av, 2)
-    delta = 0.0
+    delta_total = 0.0
+    delta_by_cat: Dict[str, float] = {}
     for key, s_list, g_list, same_len in _group_gt_and_sim_hits(g, t_crits):
         if abs(key[0] - focus_av_k) >= 0.05:
             continue
+        cat_key = f"{key[1]}:{key[2]}"
         for (act_i, hit_i, is_crit, eff_cr, crit_mult, s_dmg), g_dmg in zip(s_list, g_list):
             if g_dmg <= 0.0:
                 if not same_len:
@@ -296,19 +315,27 @@ def _calc_crit_adjusted_focus_err(
             if is_crit and crit_mult > 1.05 and eff_cr < 0.999:
                 ratio = s_dmg / g_dmg
                 if abs(ratio - crit_mult) / crit_mult < 0.06:
-                    delta -= s_dmg - (s_dmg / crit_mult)
+                    d = -(s_dmg - (s_dmg / crit_mult))
+                    delta_total += d
+                    delta_by_cat[cat_key] = delta_by_cat.get(cat_key, 0.0) + d
                     if not same_len:
                         break
                     continue
             elif (act_i, hit_i) in non_crits and not is_crit and s_dmg > 0.0:
                 inv_ratio = g_dmg / s_dmg
                 if eff_cr >= 0.999 or (crit_mult > 1.05 and abs(inv_ratio - crit_mult) / crit_mult < 0.06):
-                    delta += (s_dmg * crit_mult) - s_dmg
+                    d = (s_dmg * crit_mult) - s_dmg
+                    delta_total += d
+                    delta_by_cat[cat_key] = delta_by_cat.get(cat_key, 0.0) + d
             if not same_len:
                 break
-    if abs(delta) <= 1e-6:
+    if not delta_by_cat:
         return raw_err
-    adj_err = abs((t_td_cand.sim_total + delta) - t_td_cand.gt_total) / t_td_cand.gt_total
+    if breakdown:
+        adj_l1 = _asym_cat_loss(delta_by_cat)
+        adj_tot = abs((t_td_cand.sim_total + delta_total) - t_td_cand.gt_total) / t_td_cand.gt_total
+        return min(raw_err, max(adj_tot, adj_l1))
+    adj_err = abs((t_td_cand.sim_total + delta_total) - t_td_cand.gt_total) / t_td_cand.gt_total
     return min(raw_err, adj_err)
 
 
@@ -422,7 +449,17 @@ def _run_single_pass(
         )
     )
 
+    ambiguous_slots: List[AmbiguousMemospriteSlot] = []
+    inferred_hits: List[InferredMemospriteHit] = []
+
     def _pre_battle_rng_hook(sim_inst: Any) -> None:
+        if plugin_fn is None:
+            attach_retarget_shuffle_provider(
+                sim_inst,
+                meta,
+                memosprite_overrides=memosprite_overrides,
+                ambiguous_out=ambiguous_slots,
+            )
         if need_dot_rng_hooks:
             attach_dot_rng_hooks(
                 sim_inst,
@@ -443,11 +480,8 @@ def _run_single_pass(
         team_leader=meta.team_leader_name,
         initial_energies=initial_energies,
         stage_factory=stage_factory,
-        pre_battle_hook=_pre_battle_rng_hook if need_dot_rng_hooks else None,
+        pre_battle_hook=_pre_battle_rng_hook if (plugin_fn is None or need_dot_rng_hooks) else None,
     )
-
-    ambiguous_slots: List[AmbiguousMemospriteSlot] = []
-    inferred_hits: List[InferredMemospriteHit] = []
 
     attach_exact_crit_oracle(sim, log_path=log_path, non_crits=non_crits)
     crit_records = _attach_crit_hit_recorder(sim) if record_crits else []
@@ -1007,6 +1041,8 @@ def reconcile_log(
                     improved_any = True
                     break
             if not improved_any:
+                if allow_skip_earlier:
+                    continue
                 break
 
         if any_committed:
@@ -1020,7 +1056,7 @@ def reconcile_log(
                 crit_records.extend(new_crits)
         return any_committed
 
-    _run_resolve_ambiguous(allow_skip_earlier=False)
+    _run_resolve_ambiguous(allow_skip_earlier=any(s.kind == "retarget_shuffle" for s in ambiguous_slots))
 
     # Layer-4 通用 DoT RNG 求解与 non_crits 联合收敛（优先于通用 CHANCE 求解，避免 DoT 分支错配触发冗余 CHANCE 试探）
     def _has_budget_dot_err(rep: ReconcileReport) -> bool:
@@ -1153,7 +1189,7 @@ def reconcile_log(
                     if tgk not in seen_tg:
                         seen_tg.add(tgk)
                         ordered_tgs.append(tgk)
-                        if len(ordered_tgs) >= 16:
+                        if len(ordered_tgs) >= 32:
                             break
                 for tgk in ordered_tgs:
                     t_grp = [
@@ -1193,22 +1229,23 @@ def reconcile_log(
                             if a_keys not in seen_patches:
                                 seen_patches.add(a_keys)
                                 multi_target_groups.append((a_keys, {x.key: not bool(x.chosen_idx) for x in a_grp}))
-                            # 当同行动存在 3..5 个目标（如扩散/弹射）时，补充 2-目标子集组合以支持部分目标同时抵抗
-                            by_tgt: Dict[str, List[RngTraceEntry]] = {}
-                            for x in a_grp:
-                                by_tgt.setdefault(x.target_id, []).append(x)
-                            if 3 <= len(by_tgt) <= 5:
-                                tgt_lists = list(by_tgt.values())
-                                for i_t in range(len(tgt_lists)):
-                                    for j_t in range(i_t + 1, len(tgt_lists)):
-                                        pair_grp = tgt_lists[i_t] + tgt_lists[j_t]
-                                        pair_keys = tuple(x.key for x in pair_grp)
-                                        if pair_keys not in seen_patches:
-                                            seen_patches.add(pair_keys)
-                                            multi_target_groups.append(
-                                                (pair_keys, {x.key: not bool(x.chosen_idx) for x in pair_grp})
-                                            )
-                for e in reversed(cand_entries[-16:]):
+                            # 仅对当前焦点 AV 的 3 目标扩散行动补充 2-目标子集组合（C(3,2)=3），避免历史行动组合爆炸
+                            if abs(gk[0] - first_bad.av) < 0.05:
+                                by_tgt: Dict[str, List[RngTraceEntry]] = {}
+                                for x in a_grp:
+                                    by_tgt.setdefault(x.target_id, []).append(x)
+                                if len(by_tgt) == 3:
+                                    tgt_lists = list(by_tgt.values())
+                                    for i_t in range(len(tgt_lists)):
+                                        for j_t in range(i_t + 1, len(tgt_lists)):
+                                            pair_grp = tgt_lists[i_t] + tgt_lists[j_t]
+                                            pair_keys = tuple(x.key for x in pair_grp)
+                                            if pair_keys not in seen_patches:
+                                                seen_patches.add(pair_keys)
+                                                multi_target_groups.append(
+                                                    (pair_keys, {x.key: not bool(x.chosen_idx) for x in pair_grp})
+                                                )
+                for e in reversed(cand_entries[-32:]):
                     s_keys = (e.key,)
                     if s_keys not in seen_patches:
                         tg_cnt = sum(
@@ -1224,6 +1261,49 @@ def reconcile_log(
                 focus_av_k = round(first_bad.av, 2)
                 focus_targets = hit_targets_by_av.get(focus_av_k, set())
 
+                # 对称目标消歧：当本回合出现负偏差 (sim < gt) 时，尝试把先前已判为抵抗 (False) 的单目标槽组
+                # 与同 AV、同施法者、同技能的另一对称目标槽组整体互换 ({old_grp: True, alt_grp: False})，不劣化先前已归零回合。
+                swap_groups: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]] = []
+                if first_bad.sim_total < first_bad.gt_total - max(0.5, first_bad.gt_total * 1e-4) and chance_overrides:
+                    # 按 (av, caster_id, ability_name, target_id) 聚合历史 CHANCE/MOD_CHANCE 槽
+                    by_act_tgt: Dict[Tuple[float, str, str, str], List[RngTraceEntry]] = {}
+                    for tr_e in rng_trace:
+                        if tr_e.kind not in ("CHANCE", "MOD_CHANCE") or tr_e.av > first_bad.av + 0.05:
+                            continue
+                        by_act_tgt.setdefault((tr_e.av, tr_e.caster_id, tr_e.ability_name, tr_e.target_id), []).append(tr_e)
+                    seen_old_grp: Set[Tuple[float, str, str, str]] = set()
+                    for old_e in reversed(rng_trace):
+                        if old_e.kind not in ("CHANCE", "MOD_CHANCE") or old_e.av > first_bad.av + 0.05:
+                            continue
+                        if chance_overrides.get(old_e.key) is not False:
+                            continue
+                        if focus_targets and old_e.target_id not in focus_targets:
+                            continue
+                        old_gk = (old_e.av, old_e.caster_id, old_e.ability_name, old_e.target_id)
+                        if old_gk in seen_old_grp:
+                            continue
+                        seen_old_grp.add(old_gk)
+                        old_false_entries = [
+                            x for x in by_act_tgt.get(old_gk, ()) if chance_overrides.get(x.key) is False
+                        ]
+                        if not old_false_entries:
+                            continue
+                        for (a_av, a_caster, a_ab, a_tgt), alt_entries in by_act_tgt.items():
+                            if (
+                                a_av == old_e.av
+                                and a_caster == old_e.caster_id
+                                and a_ab == old_e.ability_name
+                                and a_tgt != old_e.target_id
+                                and all(chance_overrides.get(x.key, True) is True for x in alt_entries)
+                            ):
+                                patch_d: Dict[RngSlotKey, bool] = {x.key: True for x in old_false_entries}
+                                for x in alt_entries:
+                                    patch_d[x.key] = False
+                                sw_keys = tuple(patch_d.keys())
+                                if sw_keys not in seen_patches:
+                                    seen_patches.add(sw_keys)
+                                    swap_groups.append((sw_keys, patch_d))
+
                 def _order_tier(
                     grp_list: List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]]
                 ) -> List[Tuple[Tuple[RngSlotKey, ...], Dict[RngSlotKey, bool]]]:
@@ -1234,7 +1314,8 @@ def reconcile_log(
                     return hi + lo
 
                 trial_groups = (
-                    _order_tier(single_target_groups)
+                    swap_groups
+                    + _order_tier(single_target_groups)
                     + _order_tier(multi_target_groups)
                     + _order_tier(single_slot_groups)
                 )
@@ -1255,7 +1336,7 @@ def reconcile_log(
 
                 best_keys: Optional[Tuple[RngSlotKey, ...]] = None
                 best_patch: Optional[Dict[RngSlotKey, bool]] = None
-                best_err = first_bad.err
+                best_err = _calc_crit_adjusted_focus_err(g, first_bad, crit_records, non_crits, threshold)
                 if can_fork_probe and len(pending_groups) >= 3 and probe_b >= 40.0:
                     if probe_pool is None:
                         _FORK_PROBE_CTX = {

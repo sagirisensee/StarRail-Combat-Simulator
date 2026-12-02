@@ -382,12 +382,13 @@ class EffectResolver:
             ):
                 weaknesses = getattr(target, "weaknesses", [])
                 vm_rt_pre = getattr(self.simulator, "vm_runtime", None)
+                is_broken_pre = bool(getattr(target, "is_broken", False))
                 is_red_active_pre = bool(
-                    getattr(target, "is_broken", False)
+                    is_broken_pre
                     and getattr(target, "red_stance_active", False)
                     and float(getattr(target, "current_red_stance", 0.0) or 0.0) > 0.0
                 )
-                elem_match = bool(effect.ignore_weakness or is_red_active_pre or (effect.element in weaknesses))
+                elem_match = bool(effect.ignore_weakness or is_broken_pre or (effect.element in weaknesses))
                 eff_amount = float(effect.amount)
                 can_reduce = elem_match
                 if not can_reduce and vm_rt_pre is not None and getattr(effect, "attacker", None) is not None:
@@ -416,6 +417,13 @@ class EffectResolver:
                             change_value2=eff_amount,
                         )
                     rem_amount = eff_amount
+                    _vm_rt_brk_init = getattr(self.simulator, "vm_runtime", None)
+                    break_loop_start_order = (
+                        _vm_rt_brk_init.modifier_engine._next_order
+                        if _vm_rt_brk_init is not None
+                        else None
+                    )
+                    did_normal_break_this_hit = False
                     for _brk_iter in range(8):
                         if rem_amount <= 1e-9:
                             break
@@ -532,6 +540,14 @@ class EffectResolver:
                             be = sm.calculate_stat(effect.attacker.name, be, StatType.BREAK_EFFECT)
                             if getattr(effect.attacker, "is_memosprite", False) and hasattr(effect.attacker, "master_name"):
                                 be = max(be, sm.calculate_stat(effect.attacker.master_name, be, StatType.BREAK_EFFECT))
+                        if vm_rt is not None:
+                            bh_span = getattr(vm_rt.modifier_engine, "_active_before_hit_order_span", None)
+                            if bh_span is not None and bh_span[1] > bh_span[0]:
+                                bh_lo, bh_hi = bh_span
+                                for m_bh in vm_rt.modifier_engine.get_modifiers(effect.attacker.name):
+                                    if not m_bh._destroyed and bh_lo <= m_bh._spawn_order < bh_hi:
+                                        be -= float(m_bh.properties.get("BreakDamageAddedRatioBase", 0.0) or 0.0)
+                                        be -= float(m_bh.properties.get("BreakDamageAddedRatio", 0.0) or 0.0)
                         if effect.break_effect > 0.0:
                             be = max(be, effect.break_effect)
 
@@ -543,6 +559,16 @@ class EffectResolver:
                         base_res = getattr(target, "damage_res", {}).get(effect.element, 0.0) if isinstance(getattr(target, "damage_res", None), dict) else 0.0
                         res_pen = sm.calculate_stat(effect.attacker.name, 0.0, StatType.RES_PEN) if sm else 0.0
                         vuln = sm.calculate_stat(target.name, 0.0, StatType.VULNERABILITY) if sm else 0.0
+                        if (
+                            sm is not None
+                            and vm_rt is not None
+                            and break_loop_start_order is not None
+                            and did_normal_break_this_hit
+                            and is_red_stance_break
+                        ):
+                            for m_nb in vm_rt.modifier_engine.get_modifiers(target.name):
+                                if not m_nb._destroyed and m_nb._spawn_order >= break_loop_start_order:
+                                    vuln -= float(m_nb.properties.get("AllDamageTypeTakenRatio", 0.0) or 0.0)
                         base_dr = (
                             float(getattr(target, "_vm_base_damage_reduction", 0.0))
                             if getattr(target, "_vm_damage_reduction_active", False)
@@ -596,6 +622,13 @@ class EffectResolver:
                                 if def_red > 0.0:
                                     red_mult *= max(0.0, 1.0 - def_red)
                                 for m_def in me.get_modifiers(target.name):
+                                    if (
+                                        break_loop_start_order is not None
+                                        and did_normal_break_this_hit
+                                        and is_red_stance_break
+                                        and m_def._spawn_order >= break_loop_start_order
+                                    ):
+                                        continue
                                     m_red = float(m_def.properties.get("AllDamageReduce", 0.0))
                                     if m_red > 0.0:
                                         red_mult *= max(0.0, 1.0 - m_red)
@@ -712,6 +745,8 @@ class EffectResolver:
                         scheduler = getattr(self.simulator, "scheduler", None)
                         if scheduler is not None:
                             scheduler.commit_reserved_wave()
+                        if not is_sub_stance and not is_red_stance_break:
+                            did_normal_break_this_hit = True
                         if (
                             not is_sub_stance
                             and not is_red_stance_break

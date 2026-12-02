@@ -519,9 +519,9 @@ class ExecutionLifecycle:
     ) -> None:
         """统一调度 `OnListenCharacterDie`：若处于受保护帧内则入队延后，否则检查亡语悬停态后派发。"""
         if defer_in_after_attack:
-            should_defer = (self.in_attack_scope or self.in_after_attack) and not self.flushing_listen_die
+            should_defer = (self.in_attack_scope or self.in_after_attack or self.in_dying_batch) and not self.flushing_listen_die
         else:
-            should_defer = self.in_attack_scope and not self.in_after_attack and not self.flushing_listen_die
+            should_defer = (self.in_attack_scope or self.in_dying_batch) and not self.in_after_attack and not self.flushing_listen_die
 
         if should_defer:
             if dead_id and not any(d == dead_id for d, _ in self.pending_listen_die):
@@ -548,6 +548,10 @@ class ExecutionLifecycle:
                 self.process_single_dying_entity(dead_tid, killer_id)
         finally:
             self.in_dying_batch = prev_in_dying
+        if len(dying_batch) >= 2 and len(self.pending_listen_die) >= 2:
+            dying_rank = {tid: idx for idx, (tid, _) in enumerate(dying_batch)}
+            fallback = len(dying_batch)
+            self.pending_listen_die.sort(key=lambda item: dying_rank.get(item[0], fallback))
 
     def flush_listen_die(self) -> None:
         """排空延后登记的 `OnListenCharacterDie` 监听回调。"""
@@ -785,7 +789,7 @@ class ExecutionLifecycle:
                 ),
             )
         if was_deferred_die:
-            self._dispatch_listen_die_once(entity_id, killer_id)
+            self.defer_or_dispatch_listen_die(entity_id, killer_id=killer_id)
         self.rt.modifier_engine.destroy_all_for_entity(entity_id)
         setattr(ent, "_pre_deathrattle_behavior_flags", frozenset())
         self.discard_pending_dead(entity_id)

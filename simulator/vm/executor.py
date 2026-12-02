@@ -1006,6 +1006,12 @@ class TaskExecutor(
                                 if isinstance(pname, str) and pname in out:
                                     out = [pname] + [cid for cid in out if cid != pname]
                 out = out[:cap]
+            elif task.get("ByRandom") and len(out) >= 2:
+                shuf_prov = getattr(sim, "retarget_shuffle_provider", None)
+                if callable(shuf_prov):
+                    reordered = shuf_prov(ctx.caster_id, out)
+                    if isinstance(reordered, list) and len(reordered) == len(out) and set(reordered) == set(out):
+                        out = reordered
             return out
 
         use_ctx = ctx

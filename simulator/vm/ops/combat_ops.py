@@ -1303,7 +1303,9 @@ class CombatOpsMixin:
                 me._apc_defer_depth += 1
                 _apc_deferred = True
                 prev_hit_cutoff = getattr(me, "_active_hit_order_cutoff", None)
+                prev_before_hit_span = getattr(me, "_active_before_hit_order_span", None)
                 me._active_hit_order_cutoff = me._next_order
+                _before_hit_start = me._next_order
                 try:
                     if not spec.is_nested_sub:
                         me.dispatch_event(
@@ -1322,6 +1324,7 @@ class CombatOpsMixin:
                             damage_data=hit_dmg_data,
                             current_attack_type=spec.atk_type,
                         )
+                    me._active_before_hit_order_span = (_before_hit_start, me._next_order)
                     if not spec.is_nested_sub and not spec.is_additional_dmg:
                         me.dispatch_event(
                             "OnBeforeBeingHit",
@@ -1342,6 +1345,7 @@ class CombatOpsMixin:
                         me.notify_entangle_being_attacked(tid, spec.eff_attacker_id, attack_type=spec.atk_type)
                 except Exception:
                     me._active_hit_order_cutoff = prev_hit_cutoff
+                    me._active_before_hit_order_span = prev_before_hit_span
                     me._apc_defer_depth -= 1
                     _apc_deferred = False
                     raise
@@ -1498,6 +1502,7 @@ class CombatOpsMixin:
                         setattr(tgt_ent, "_vm_base_damage_reduction", 0.0)
                     if _apc_deferred:
                         me._active_hit_order_cutoff = prev_hit_cutoff
+                        me._active_before_hit_order_span = prev_before_hit_span
                         me._apc_defer_depth -= 1
                         if me._apc_defer_depth == 0:
                             me._flush_dirty_apc()
