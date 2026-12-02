@@ -1,8 +1,8 @@
 # 关卡 30326041 实机对账与 VM 进展归档（2026-12-02）
 
-- **Updated**: 2026-12-02 02:05 (Asia/Tokyo)
+- **Updated**: 2026-12-02 13:28 (Asia/Tokyo)
 - **Branch**: `dev`
-- **Base Commit**: `9dfa8c5`
+- **Base Commit**: `de51700`
 - **Focus Stage**: `30326041`（`battle_logs/battle_20261130_060208.jsonl`，`--extra-maze-buffs 3031366,151104`，配队 `['知更鸟•晴歌', '昔涟', '长夜月', '风堇']`）
 - **Pending Queue**: `30326042`（[battle_20261130_060850.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_060850.jsonl)）、`30326043`（[battle_20261130_061628.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_061628.jsonl)）——严格遵循 [AGENTS.md](file:///D:/Downloads/StarRail-Combat-Simulator/AGENTS.md) 单关聚焦铁律，待 `30326041` 全量 `< 0.0001%` 收口后再依次推进。
 
@@ -87,3 +87,21 @@
    - 新增 `simulator/vm/test_vm_30326041_alignment.py` 与对应单元回归，之后统一运行全量 `python -m pytest -m "slow or not slow" -v` 与 `python -m simulator.vm.audit_vm_coverage`。
 3. **顺序推进剩余两份虚构日志**：
    - `30326041` 彻底归零且回归通过后，再依次对账 `30326042`（[battle_20261130_060850.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_060850.jsonl)）与 `30326043`（[battle_20261130_061628.jsonl](file:///D:/Downloads/StarRail-Combat-Simulator/battle_logs/battle_20261130_061628.jsonl)）。
+
+---
+
+## 5. 2026-12-02 下午：V1 / V3 / V4 结构收敛与并行 WIP 回归标注
+
+- **回归基准**：V1 / V3 / V4 改动前全量回归基线为 `129 passed, 0 failed`（含 `30326041` 全场对齐）。
+- **本次已落地结构收敛（V1 / V3 / V4）**：
+  - **V1（统一声明式 7 阶段生命周期）**：[stage_director.py](file:///Users/yunkaichen/Downloads/starrail/simulator/vm/stage_director.py) 引入 `StageBootstrapState`、`run_pre_tech_bootstrap`（Phase 1–4）、`run_post_enter_bootstrap`（Phase 5–7）与 `_sync_entity_full_hp`（彻底去除 `ent.max_hp = new_max` 写回与零散 `sim._pre_*` 标志位）。
+  - **V3（`__LEVEL__` 按 Ability 作用域隔离动态值）**：[runtime.py](file:///Users/yunkaichen/Downloads/starrail/simulator/vm/runtime.py) 新增 `set_ability_dynamic_value(..., mirror_entity=False)` 与 `set_dynamic_value(..., scope="")`（`ContextAbility` + `__LEVEL__` 隔离），[dynamic_ops.py](file:///Users/yunkaichen/Downloads/starrail/simulator/vm/ops/dynamic_ops.py)、[stage_ops.py](file:///Users/yunkaichen/Downloads/starrail/simulator/vm/ops/stage_ops.py)、[predicates.py](file:///Users/yunkaichen/Downloads/starrail/simulator/vm/ops/predicates.py) 同步收敛。
+  - **V4（诊断能力增强）**：[turn_ops.py](file:///Users/yunkaichen/Downloads/starrail/simulator/vm/ops/turn_ops.py)（`BE_NEW`）、[combat_ops.py](file:///Users/yunkaichen/Downloads/starrail/simulator/vm/ops/combat_ops.py)（`_diag_last_dmg_ability`）、[diff_log_turn.py](file:///Users/yunkaichen/Downloads/starrail/scripts/diff_log_turn.py)（`--init-diag`、`atk=...`、`ab=...`）。
+  - **契约单测**：[test_stage_runner.py](file:///Users/yunkaichen/Downloads/starrail/simulator/vm/test_stage_runner.py) 新增 3 个 V1 / V3 / V4 契约测试（快测总数 `107`）。
+- **重要标注 — 未回退并行改动及 4 个慢测失败根因**：
+  - 当前快照完整保留同工作区并行任务（任务 2）的在研改动（含 `simulator/vm/target_alias.py:441-443`、`simulator/vm/ops/combat_ops.py:1216-1230`、`simulator/vm/modifier_engine.py:2212-2226`、`simulator/vm/executor.py`、`simulator/core.py`、`simulator/effects.py`、`simulator/vm/reconcile/*`）。
+  - `python3 -m pytest -p no:cacheprovider -m "slow or not slow" -v` 结果为 **`128 passed, 4 failed (449.31s)`**；4 个失败全部由 `simulator/vm/target_alias.py:441-443` 对 `AttackTargetList` / `ParamEntityAttackTargetList` 按 `sim.entities` 索引重排导致（本次按要求**不回退**，待并行任务收口后统一修复，例如保留原攻击顺序或改按站位顺序）：
+    1. `test_vm_30325042_20261122_233304`：`av=45.26`（`err=0.080015%`），`Ability23042` `AttackTargetList` 重排致 `惊梦` 落在 `幼蛰虫_5` 后（`133760.62` vs GT `115925.87`）；
+    2. `test_vm_30326041_20261130_060208`：`av=278.41`（`total_err=0.003002%`，其余 23/24 动全部 `[OK]`），`风堇:Additional`（`Ability23042` `AttackTargetList`）`329451.11` vs GT `332068.34`；
+    3. `test_vm_30511021_20261128_031017`：`av=33.76`（`total_err=0.107949%`），`真珠` `SkillMazeInLevel` / `Skill04_Phase02` `AttackTargetList` 重排为 `[1, 3, 0, 4, 2]`，致 `(2,15)` / `(2,17)` 漏判非暴击；
+    4. `test_vm_30510021_20261027_012050`：`av=67.00`（`total_err=1.012382%`），`Pearl Skill04_Phase02` / `YaoGuang PassiveSkill` `AttackTargetList` 重排致 `千星戍卫_1` 提前 3 段弹射死亡（`[RTSKIP] idx=145,146,148`）。
