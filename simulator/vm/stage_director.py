@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from simulator.core import Entity, TurnSimulator
@@ -38,6 +39,40 @@ def _resolve_stage_invasion_affixes(
     return info, extra
 
 
+@dataclass
+class StageBootstrapState:
+    """关卡 7 阶段启动生命周期状态跟踪（由 DataDrivenStageDirector 统一维护）。"""
+
+    completed_phases: List[str] = field(default_factory=list)
+    pre_tech_active: bool = False
+    entry_element: Optional[str] = None
+    entry_toughness: float = 0.0
+    use_vm_enter_battle_stance: bool = False
+    elation_mounted: bool = False
+    elation_mount_phase: str = ""
+    elation_trigger_reason: str = ""
+    mounted_affix_abilities: List[str] = field(default_factory=list)
+    mounted_battle_event_abilities: List[str] = field(default_factory=list)
+    active_wave0_ability: Optional[str] = None
+    initialized_wave0_enemies: set[str] = field(default_factory=set)
+    char_create_dispatched: set[str] = field(default_factory=set)
+    entered_battle_enemies: set[str] = field(default_factory=set)
+    pre_setup_level_uids: set[int] = field(default_factory=set)
+
+    def mark_phase(self, phase_name: str) -> None:
+        if phase_name not in self.completed_phases:
+            self.completed_phases.append(phase_name)
+
+
+def _sync_entity_full_hp(sim: Any, ent: Any, *, was_full: bool = True) -> None:
+    """在 MaxHP Buff 挂载后仅将满血实体的 current_hp 对齐至上限，不反向修改 base_max_hp。"""
+    if not was_full or not hasattr(sim, "port"):
+        return
+    new_max = float(sim.port.max_hp(ent.name))
+    if new_max > ent.current_hp:
+        ent.current_hp = new_max
+
+
 def _mount_level_affix_abilities(
     rt: Any,
     affixes: Sequence[Tuple[str, Tuple[float, ...]]],
@@ -63,7 +98,9 @@ def _mount_level_affix_abilities(
             if idx < len(maze_buff_param_hashes):
                 h = maze_buff_param_hashes[idx]
                 init_dyn[h] = float(val)
-                rt.set_dynamic_value("__LEVEL__", h, float(val), ability_name=ab_name)
+                rt.set_ability_dynamic_value(
+                    "__LEVEL__", str(ab_name), h, float(val), mirror_entity=False
+                )
         on_add = ab.get("OnAdd") or []
         if on_add:
             ctx = ExecutionContext(
@@ -158,6 +195,7 @@ class DataDrivenStageDirector:
         ai_loader: StageAILoader,
         *,
         ai_by_monster_id: Optional[Mapping[int, CompiledMonsterAISpec]] = None,
+        auto_init: bool = True,
     ) -> None:
         self.sim = sim
         self.runner = runner
@@ -198,73 +236,115 @@ class DataDrivenStageDirector:
         self._triggered_aha_150: bool = False
 
         setattr(self.sim, "_stage_director", self)
+        self.bootstrap_state = StageBootstrapState()
         self._active_wave_ability: Optional[str] = None
+        if auto_init:
+            self.init_stage_abilities()
+
+    def init_stage_abilities(self) -> None:
+        """挂载关卡全局词条、BattleEvent 与当前波次能力（支持预构 Director 后延后激活）。"""
+        if self.bootstrap_state.active_wave0_ability:
+            self._active_wave_ability = self.bootstrap_state.active_wave0_ability
         self._init_stage_affix_abilities()
         self._init_stage_battle_events()
-        self._apply_wave_ability(self.runner.state.wave_index)
+        if not self._active_wave_ability:
+            self._apply_wave_ability(self.runner.state.wave_index)
 
-    def _init_stage_affix_abilities(
-        self, extra_maze_buff_ids: Sequence[int] = ()
-    ) -> None:
-        """挂载官方 ChallengePeakConfig -> MazeBuff 及可选额外 MazeBuff（如贪饕临时增益）。"""
+    def _collect_stage_affixes(
+        self,
+        *,
+        extra_maze_buff_ids: Sequence[int] = (),
+        entities: Optional[Sequence[Any]] = None,
+    ) -> List[Tuple[str, Tuple[float, ...]]]:
+        """按官方固定顺序聚合关卡词条、外援 Invasion Buff、编队全局光环与额外 MazeBuff。"""
         affixes = list(getattr(self.runner.built_stage.source_spec, "stage_affix_abilities", ()))
         stage_loader = getattr(self.runner.factory, "stage_loader", None)
         stage_id = int(getattr(self.runner.built_stage.source_spec, "stage_id", 0) or 0)
         self._stage_invasion_info, inv_affixes = _resolve_stage_invasion_affixes(stage_loader, stage_id)
+        if self._stage_invasion_info is not None:
+            setattr(self.sim, "_stage_invasion_info", self._stage_invasion_info)
         seen_abs = {ab for ab, _ in affixes}
         for inv_ab, inv_params in inv_affixes:
             if inv_ab not in seen_abs:
                 affixes.append((inv_ab, inv_params))
                 seen_abs.add(inv_ab)
+        rt = getattr(self.sim, "vm_runtime", None)
+        target_entities = list(self.sim.entities) if entities is None else list(entities)
+        if rt is not None:
+            affixes.extend(
+                _collect_avatar_global_buff_abilities(
+                    rt, target_entities, extra_maze_buff_ids=extra_maze_buff_ids
+                )
+            )
         if extra_maze_buff_ids and stage_loader is not None and hasattr(stage_loader, "resolve_maze_buff_abilities"):
             affixes.extend(stage_loader.resolve_maze_buff_abilities(extra_maze_buff_ids))
-        rt = getattr(self.sim, "vm_runtime", None)
-        if rt is None:
-            return
-        affixes.extend(
-            _collect_avatar_global_buff_abilities(
-                rt, list(self.sim.entities), extra_maze_buff_ids=extra_maze_buff_ids
-            )
+        return affixes
+
+    def _init_stage_affix_abilities(
+        self,
+        extra_maze_buff_ids: Sequence[int] = (),
+        *,
+        entities: Optional[Sequence[Any]] = None,
+        dispatch_create: bool = True,
+        dispatch_enter_battle: bool = True,
+    ) -> List[Any]:
+        """挂载官方 ChallengePeakConfig -> MazeBuff 及可选额外 MazeBuff（如贪饕临时增益）。"""
+        affixes = self._collect_stage_affixes(
+            extra_maze_buff_ids=extra_maze_buff_ids,
+            entities=entities,
         )
-        if not affixes:
-            return
+        rt = getattr(self.sim, "vm_runtime", None)
+        if rt is None or not affixes:
+            return []
+        already_mounted = set(self.bootstrap_state.mounted_affix_abilities)
+        pending_affixes = [(ab, params) for ab, params in affixes if ab not in already_mounted]
+        if not pending_affixes:
+            return []
         before_all_uids = set(rt.modifier_engine.by_uid.keys())
-        new_level_mods = _mount_level_affix_abilities(rt, affixes)
-        # 对已入场实体补发一次 OnListenCharacterCreate，使所有新挂载环境词条挂到全部现有角色与敌方
-        for ent in list(self.sim.entities):
-            if getattr(ent, "is_countdown", False):
-                continue
-            prev_max = float(self.sim.port.max_hp(ent.name)) if hasattr(self.sim, "port") else float(ent.max_hp)
-            was_full = abs(float(ent.current_hp) - prev_max) <= 1.0
-            if new_level_mods:
-                rt.modifier_engine.dispatch_event_to_modifiers(
-                    new_level_mods,
-                    "OnListenCharacterCreate",
-                    param_entity_id=ent.name,
-                )
-            if was_full and hasattr(self.sim, "port"):
-                new_max = float(self.sim.port.max_hp(ent.name))
-                if new_max > ent.current_hp:
-                    ent.current_hp = new_max
-                    ent.max_hp = new_max
-        if getattr(rt, "_battle_entered", False):
+        new_level_mods = _mount_level_affix_abilities(rt, pending_affixes)
+        for ab_name, _ in pending_affixes:
+            if ab_name not in self.bootstrap_state.mounted_affix_abilities and rt.loader.get_ability(ab_name) is not None:
+                self.bootstrap_state.mounted_affix_abilities.append(ab_name)
+        if dispatch_create:
+            # 对已入场实体补发一次 OnListenCharacterCreate，使所有新挂载环境词条挂到全部现有角色与敌方
+            for ent in list(self.sim.entities):
+                if getattr(ent, "is_countdown", False):
+                    continue
+                prev_max = float(self.sim.port.max_hp(ent.name)) if hasattr(self.sim, "port") else float(ent.max_hp)
+                was_full = abs(float(ent.current_hp) - prev_max) <= 1.0
+                if new_level_mods:
+                    rt.modifier_engine.dispatch_event_to_modifiers(
+                        new_level_mods,
+                        "OnListenCharacterCreate",
+                        param_entity_id=ent.name,
+                    )
+                _sync_entity_full_hp(self.sim, ent, was_full=was_full)
+        if dispatch_enter_battle and getattr(rt, "_battle_entered", False):
             new_mods = [m for m in rt.modifier_engine.by_uid.values() if m.uid not in before_all_uids]
             if new_mods:
                 rt.modifier_engine.dispatch_event_to_modifiers(new_mods, "OnEnterBattle")
+        return new_level_mods
 
-    def _init_stage_battle_events(self) -> None:
-        """挂载关卡级 BattleEvent（含无限波次补怪与带速度的倒计时警告事件）。"""
+    def _init_stage_battle_events(
+        self,
+        *,
+        only_infinite_spawners: bool = False,
+        dispatch_create: bool = True,
+        dispatch_enter_battle: bool = True,
+    ) -> List[Any]:
+        """挂载关卡级 BattleEvent（统一承接 pre-tech 无限补怪与进战后计时警告事件）。"""
         rt = getattr(self.sim, "vm_runtime", None)
         if rt is None:
-            return
+            return []
         battle_events = list(getattr(self.runner.built_stage, "battle_events", ()))
         if not battle_events:
-            return
+            return []
         rt.loader.ensure_ability_index()
         from simulator.vm.loader import CompiledCharacterSpec
         from simulator.vm.target_alias import ExecutionContext
 
         before_all_uids = set(rt.modifier_engine.by_uid.keys())
+        already_mounted_be = set(self.bootstrap_state.mounted_battle_event_abilities)
         for be in battle_events:
             sub_type = str(getattr(be, "event_sub_type", "") or "")
             if getattr(be, "team", "") not in ("", "TeamNeutral") or sub_type in (
@@ -275,7 +355,23 @@ class DataDrivenStageDirector:
             param_list = [float(p) for p in getattr(be, "param_list", ())]
             be_id = int(getattr(be, "battle_event_id", 0) or 0)
             be_spd = float(getattr(be, "effective_speed", 0.0) or 0.0)
-            use_countdown_entity = bool(sub_type == "BattleVersusBarWarningEvent" and be_id > 0 and be_spd > 0.0)
+            if only_infinite_spawners and sub_type == "BattleVersusBarWarningEvent" and be_spd > 0.0:
+                continue
+            raw_abilities = [str(ab_name) for ab_name in getattr(be, "ability_names", ())]
+            target_abilities = [
+                ab_name
+                for ab_name in raw_abilities
+                if ab_name not in already_mounted_be
+                and ((not only_infinite_spawners) or ("SummonMonsterInfinite" in ab_name))
+            ]
+            if not target_abilities:
+                continue
+            use_countdown_entity = bool(
+                (not only_infinite_spawners)
+                and sub_type == "BattleVersusBarWarningEvent"
+                and be_id > 0
+                and be_spd > 0.0
+            )
             host_id = "__LEVEL__"
             if use_countdown_entity:
                 host_id = f"BattleEvent_{be_id}"
@@ -300,7 +396,7 @@ class DataDrivenStageDirector:
                     self.sim.add_entity(be_ent, trigger_battle_start=False)
                 be_abilities: Dict[str, Dict[str, Any]] = {}
                 be_dyn: Dict[int, float] = {}
-                for ab_name in getattr(be, "ability_names", ()):
+                for ab_name in raw_abilities:
                     for check_ab_name in (ab_name, f"{ab_name}_Insert"):
                         chk_doc = rt.loader.get_ability(check_ab_name)
                         if not isinstance(chk_doc, dict):
@@ -330,7 +426,7 @@ class DataDrivenStageDirector:
                 be_list = rt.named_targets.setdefault("BattleEventEntityList", [])
                 if host_id not in be_list:
                     be_list.append(host_id)
-            for ab_name in getattr(be, "ability_names", ()):
+            for ab_name in target_abilities:
                 ab = rt.loader.get_ability(ab_name)
                 if not ab:
                     continue
@@ -347,7 +443,13 @@ class DataDrivenStageDirector:
                             if ri.get("Type") == "BattleEvent":
                                 idx = int(ri.get("Index", 0) or 0)
                                 if 0 <= idx < len(param_list):
-                                    rt.set_dynamic_value(host_id, int(h_str), param_list[idx], ability_name=check_ab_name)
+                                    rt.set_ability_dynamic_value(
+                                        host_id,
+                                        str(check_ab_name),
+                                        int(h_str),
+                                        param_list[idx],
+                                        mirror_entity=(host_id != "__LEVEL__"),
+                                    )
                 on_add = ab.get("OnAdd") or []
                 if on_add:
                     ctx = ExecutionContext(
@@ -358,39 +460,45 @@ class DataDrivenStageDirector:
                         modifier_owner_id=host_id,
                     )
                     rt.executor.execute_tasks(on_add, ctx)
+                if ab_name not in self.bootstrap_state.mounted_battle_event_abilities:
+                    self.bootstrap_state.mounted_battle_event_abilities.append(ab_name)
+                already_mounted_be.add(ab_name)
         new_be_mods = [m for m in rt.modifier_engine.by_uid.values() if m.uid not in before_all_uids]
-        for ent in list(self.sim.entities):
-            if getattr(ent, "is_countdown", False):
-                continue
-            prev_max = float(self.sim.port.max_hp(ent.name)) if hasattr(self.sim, "port") else float(ent.max_hp)
-            was_full = abs(float(ent.current_hp) - prev_max) <= 1.0
-            if new_be_mods:
-                rt.modifier_engine.dispatch_event_to_modifiers(
-                    new_be_mods,
-                    "OnListenCharacterCreate",
-                    param_entity_id=ent.name,
-                )
-            if was_full and hasattr(self.sim, "port"):
-                new_max = float(self.sim.port.max_hp(ent.name))
-                if new_max > ent.current_hp:
-                    ent.current_hp = new_max
-                    ent.max_hp = new_max
-        if new_be_mods and getattr(rt, "_battle_entered", False):
+        if dispatch_create:
+            for ent in list(self.sim.entities):
+                if getattr(ent, "is_countdown", False):
+                    continue
+                prev_max = float(self.sim.port.max_hp(ent.name)) if hasattr(self.sim, "port") else float(ent.max_hp)
+                was_full = abs(float(ent.current_hp) - prev_max) <= 1.0
+                if new_be_mods:
+                    rt.modifier_engine.dispatch_event_to_modifiers(
+                        new_be_mods,
+                        "OnListenCharacterCreate",
+                        param_entity_id=ent.name,
+                    )
+                _sync_entity_full_hp(self.sim, ent, was_full=was_full)
+        if dispatch_enter_battle and new_be_mods and getattr(rt, "_battle_entered", False):
             sched = getattr(self.sim, "scheduler", None)
             if sched is not None:
                 with sched.action_frame():
                     rt.modifier_engine.dispatch_event_to_modifiers(new_be_mods, "OnEnterBattle")
             else:
                 rt.modifier_engine.dispatch_event_to_modifiers(new_be_mods, "OnEnterBattle")
+        return new_be_mods
 
-    def _apply_wave_ability(self, wave_index: int) -> None:
+    def _apply_wave_ability(
+        self,
+        wave_index: int,
+        *,
+        dispatch_create: bool = True,
+    ) -> List[Any]:
         """挂载当前波次配置的 Wave Ability（如 FantasticStory_Wave_Ability_0001）。"""
         rt = getattr(self.sim, "vm_runtime", None)
         if rt is None:
-            return
+            return []
         waves = getattr(self.runner.built_stage.source_spec, "waves", ())
         if not (0 <= wave_index < len(waves)):
-            return
+            return []
         src_wave = waves[wave_index]
         if getattr(src_wave, "clear_previous_ability", False) and self._active_wave_ability:
             prev_ab = self._active_wave_ability
@@ -405,12 +513,14 @@ class DataDrivenStageDirector:
 
         ab_name = getattr(src_wave, "wave_ability", None)
         if not ab_name:
-            return
+            return []
         rt.loader.ensure_ability_index()
         ab = rt.loader.get_ability(ab_name)
         if not ab:
-            return
+            return []
         self._active_wave_ability = ab_name
+        if wave_index == 0:
+            self.bootstrap_state.active_wave0_ability = str(ab_name)
         params = getattr(src_wave, "wave_ability_params", ()) or ()
         maze_buff_param_hashes = (462955996, 59671469, 1625755410, 866240523, -1862642832)
         init_dyn = {}
@@ -418,7 +528,9 @@ class DataDrivenStageDirector:
             if idx < len(maze_buff_param_hashes):
                 h = maze_buff_param_hashes[idx]
                 init_dyn[h] = float(val)
-                rt.set_dynamic_value("__LEVEL__", h, float(val), ability_name=ab_name)
+                rt.set_ability_dynamic_value(
+                    "__LEVEL__", str(ab_name), h, float(val), mirror_entity=False
+                )
         before_uids = {m.uid for m in rt.modifier_engine.get_modifiers("__LEVEL__")}
         on_add = ab.get("OnAdd") or []
         if on_add:
@@ -439,22 +551,20 @@ class DataDrivenStageDirector:
                     if idx < len(maze_buff_param_hashes):
                         mod.dynamic_values[maze_buff_param_hashes[idx]] = float(val)
         new_level_mods = [m for m in rt.modifier_engine.get_modifiers("__LEVEL__") if m.uid not in before_uids]
-        for ent in list(self.sim.entities):
-            if getattr(ent, "is_countdown", False):
-                continue
-            prev_max = float(self.sim.port.max_hp(ent.name)) if hasattr(self.sim, "port") else float(ent.max_hp)
-            was_full = abs(float(ent.current_hp) - prev_max) <= 1.0
-            if new_level_mods:
-                rt.modifier_engine.dispatch_event_to_modifiers(
-                    new_level_mods,
-                    "OnListenCharacterCreate",
-                    param_entity_id=ent.name,
-                )
-            if was_full and hasattr(self.sim, "port"):
-                new_max = float(self.sim.port.max_hp(ent.name))
-                if new_max > ent.current_hp:
-                    ent.current_hp = new_max
-                    ent.max_hp = new_max
+        if dispatch_create:
+            for ent in list(self.sim.entities):
+                if getattr(ent, "is_countdown", False):
+                    continue
+                prev_max = float(self.sim.port.max_hp(ent.name)) if hasattr(self.sim, "port") else float(ent.max_hp)
+                was_full = abs(float(ent.current_hp) - prev_max) <= 1.0
+                if new_level_mods:
+                    rt.modifier_engine.dispatch_event_to_modifiers(
+                        new_level_mods,
+                        "OnListenCharacterCreate",
+                        param_entity_id=ent.name,
+                    )
+                _sync_entity_full_hp(self.sim, ent, was_full=was_full)
+        return new_level_mods
 
     def _current_wave_cycle(self) -> int:
         return self._wave_mode.current_wave_cycle(self.sim)
@@ -775,10 +885,7 @@ class DataDrivenStageDirector:
                             param_entity_id=ent.name,
                         )
                     if getattr(ent, "is_enemy", False) and hasattr(self.sim, "port"):
-                        new_max = float(self.sim.port.max_hp(ent.name))
-                        if new_max > ent.current_hp:
-                            ent.current_hp = new_max
-                            ent.max_hp = new_max
+                        _sync_entity_full_hp(self.sim, ent, was_full=True)
                     kit = getattr(ent, "kit", None)
                     if kit is not None and hasattr(kit, "_ensure_monster_dynamic_values"):
                         kit._ensure_monster_dynamic_values(rt)
@@ -1254,6 +1361,308 @@ class DataDrivenStageDirector:
             self.sync_spawned_entities()
         self._flush_ready_battle_events()
 
+    def ensure_stage_ability_elation(self, allies: Sequence[Any], *, phase: str) -> bool:
+        """按需挂载 StageAbility_Elation，并把挂载阶段与触发原因记录到 bootstrap_state。"""
+        rt = getattr(self.sim, "vm_runtime", None)
+        mounted, reason = _mount_stage_ability_elation(rt, self.runner, allies)
+        if mounted:
+            self.bootstrap_state.elation_mounted = True
+            self.bootstrap_state.elation_mount_phase = phase
+            self.bootstrap_state.elation_trigger_reason = reason
+        elif (
+            not self.bootstrap_state.elation_mounted
+            and rt is not None
+            and rt.modifier_engine.get_modifiers("__LEVEL__", "MLevel_Elation_Common")
+        ):
+            self.bootstrap_state.elation_mounted = True
+        return mounted
+
+    def run_pre_tech_bootstrap(
+        self,
+        *,
+        wave0_enemies: Sequence[Entity],
+        extra_maze_buff_ids: Sequence[int],
+        entry_elem: Optional[str],
+        entry_toughness: float,
+        use_vm_enter_battle_stance: bool,
+        enter_battle_ab_name: str,
+        team_leader: Optional[str],
+        pre_battle_hook: Optional[Any],
+    ) -> None:
+        """执行战前秘技前 4 个声明式阶段：绑定上下文/队长、挂载词条规则、波次/补怪与首波怪初始化。"""
+        from simulator.vm.runtime import ensure_vm_runtime
+
+        sim_inst = self.sim
+        bootstrap = self.bootstrap_state
+        bootstrap.pre_tech_active = True
+        bootstrap.entry_element = entry_elem
+        bootstrap.entry_toughness = float(entry_toughness)
+        bootstrap.use_vm_enter_battle_stance = bool(use_vm_enter_battle_stance)
+
+        # Phase 1: bind_context_and_team_leader
+        sim_inst._entry_element = entry_elem
+        setattr(sim_inst, "current_wave", 1)
+        setattr(sim_inst, "_stage_runner", self.runner)
+        allies_pre = [
+            e
+            for e in sim_inst.entities
+            if not getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
+        ]
+        rt = ensure_vm_runtime(sim_inst, loader=self.runner.factory.game_loader)
+        rt.loader.ensure_ability_index()
+        for e in allies_pre:
+            kit = getattr(e, "kit", None)
+            if kit is not None and hasattr(kit, "_ensure_registered"):
+                kit._ensure_registered(trigger_passives=False)
+        if (
+            any(hasattr(getattr(e, "kit", None), "_ensure_registered") for e in allies_pre)
+            and allies_pre
+            and rt.loader.get_global_modifier("StageAbility_MazeCommon_EnterBattle_MarkTeamLeader") is not None
+        ):
+            leader_ent = allies_pre[0]
+            if team_leader:
+                leader_base = team_leader.split("_", 1)[0]
+                for ent_cand in allies_pre:
+                    if ent_cand.name == team_leader or ent_cand.name == leader_base:
+                        leader_ent = ent_cand
+                        break
+            rt.modifier_engine.add_modifier(
+                owner_id=leader_ent.name,
+                caster_id="__LEVEL__",
+                mod_name="StageAbility_MazeCommon_EnterBattle_MarkTeamLeader",
+                ability_name="StageAbility_MazeCommon_EnterBattle_CheckTeamLeader",
+            )
+            if use_vm_enter_battle_stance and enter_battle_ab_name and entry_toughness > 0.0:
+                eb_caster = leader_ent
+                if entry_elem and str(getattr(eb_caster, "element", "") or "").capitalize() != entry_elem:
+                    for ent_cand in allies_pre:
+                        if str(getattr(ent_cand, "element", "") or "").capitalize() == entry_elem:
+                            eb_caster = ent_cand
+                            break
+                rt.trigger_ability(
+                    caster_id=eb_caster.name,
+                    ability_name=enter_battle_ab_name,
+                    target_ids=(eb_caster.name,),
+                )
+                eb_mod_name = f"{enter_battle_ab_name}_Modifier"
+                for m_eb in rt.modifier_engine.get_modifiers(eb_caster.name):
+                    if m_eb.name == eb_mod_name:
+                        m_eb.dynamic_values[-1699110901] = 0.0
+                        m_eb.dynamic_values[1486738352] = float(entry_toughness)
+                        m_eb.dynamic_values[-1763421411] = float(entry_toughness)
+                        break
+        bootstrap.mark_phase("bind_context_and_team_leader")
+
+        # Phase 2: mount_common_rules_and_affixes
+        if rt.loader.get_ability("StageAbility_BattleCommonRule") is not None:
+            rt.trigger_ability(
+                caster_id="__LEVEL__",
+                ability_name="StageAbility_BattleCommonRule",
+                target_ids=("__LEVEL__",),
+            )
+        self._init_stage_affix_abilities(
+            extra_maze_buff_ids=extra_maze_buff_ids,
+            entities=allies_pre,
+            dispatch_create=False,
+            dispatch_enter_battle=False,
+        )
+        bootstrap.mark_phase("mount_common_rules_and_affixes")
+
+        # Phase 3: mount_wave0_and_infinite_spawners
+        self._apply_wave_ability(0, dispatch_create=False)
+        self._init_stage_battle_events(
+            only_infinite_spawners=True,
+            dispatch_create=False,
+            dispatch_enter_battle=False,
+        )
+        self.ensure_stage_ability_elation(allies_pre, phase="pre_tech")
+        bootstrap.pre_setup_level_uids.update(m.uid for m in rt.modifier_engine.get_modifiers("__LEVEL__"))
+        for ent in list(sim_inst.entities):
+            if getattr(ent, "is_countdown", False):
+                continue
+            rt.modifier_engine.dispatch_event("OnListenCharacterCreate", param_entity_id=ent.name)
+            bootstrap.char_create_dispatched.add(ent.name)
+            _sync_entity_full_hp(sim_inst, ent, was_full=True)
+        bootstrap.mark_phase("mount_wave0_and_infinite_spawners")
+
+        # Phase 4: init_wave0_enemies_and_monster_be
+        if (not use_vm_enter_battle_stance) and entry_elem and entry_toughness > 0.0:
+            self._entry_weakness_break = (
+                entry_elem,
+                float(entry_toughness),
+                {e.name for e in wave0_enemies},
+            )
+        self.attach_kits_to_entities(wave0_enemies, wave_index=0)
+        self._init_wave_monster_battle_events(
+            wave0_enemies,
+            wave_index=0,
+            flush_ready_events=False,
+        )
+        bootstrap.initialized_wave0_enemies.update(e.name for e in wave0_enemies)
+        for ent in list(sim_inst.entities):
+            if getattr(ent, "is_enemy", False) and not getattr(ent, "is_countdown", False):
+                bootstrap.entered_battle_enemies.add(ent.name)
+                bootstrap.char_create_dispatched.add(ent.name)
+        if callable(pre_battle_hook):
+            pre_battle_hook(sim_inst)
+        bootstrap.mark_phase("init_wave0_enemies_and_monster_be")
+
+    def run_post_enter_bootstrap(
+        self,
+        *,
+        wave0_enemies: Sequence[Entity],
+        entry_elem: Optional[str],
+        entry_toughness: float,
+        defer_opening_drain: bool,
+    ) -> None:
+        """执行进战后 3 个声明式阶段：激活其余关卡能力/BattleEvent、同步首波实体与欢愉规则、排空开场动作。"""
+        sim = self.sim
+        bootstrap = self.bootstrap_state
+        bootstrap.entry_element = entry_elem
+        bootstrap.entry_toughness = float(entry_toughness)
+        setattr(sim, "current_wave", 1)
+
+        # Phase 5: post_enter_stage_abilities_and_battle_events
+        self.init_stage_abilities()
+        if (not bootstrap.pre_tech_active) and entry_elem and entry_toughness > 0.0:
+            self._entry_weakness_break = (
+                entry_elem,
+                float(entry_toughness),
+                {e.name for e in wave0_enemies},
+            )
+        bootstrap.mark_phase("post_enter_stage_abilities_and_battle_events")
+
+        # Phase 6: sync_wave0_and_conditional_elation
+        prev_auto_ult = getattr(sim, "auto_ult", False)
+        sim.auto_ult = False
+        try:
+            uninit_w0 = [e for e in wave0_enemies if e.name not in bootstrap.initialized_wave0_enemies]
+            if uninit_w0:
+                self.attach_kits_to_entities(uninit_w0, wave_index=0)
+                self._init_wave_monster_battle_events(
+                    uninit_w0,
+                    wave_index=0,
+                    flush_ready_events=False,
+                )
+                bootstrap.initialized_wave0_enemies.update(e.name for e in uninit_w0)
+            if bootstrap.pre_tech_active:
+                self.sync_spawned_entities()
+                self._entry_weakness_break = None
+            rt_post = getattr(sim, "vm_runtime", None)
+            if rt_post is not None:
+                post_allies = [
+                    e
+                    for e in sim.entities
+                    if not getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
+                ]
+                self.ensure_stage_ability_elation(post_allies, phase="post_enter")
+            if bootstrap.pre_setup_level_uids and rt_post is not None:
+                pre_level_mods = [
+                    m
+                    for m in rt_post.modifier_engine.get_modifiers("__LEVEL__")
+                    if m.uid in bootstrap.pre_setup_level_uids
+                ]
+                if pre_level_mods:
+                    for e in wave0_enemies:
+                        if e.name in bootstrap.char_create_dispatched:
+                            continue
+                        prev_max = float(sim.port.max_hp(e.name)) if hasattr(sim, "port") else float(e.max_hp)
+                        was_full = abs(float(e.current_hp) - prev_max) <= 1.0
+                        rt_post.modifier_engine.dispatch_event_to_modifiers(
+                            pre_level_mods,
+                            "OnListenCharacterCreate",
+                            param_entity_id=e.name,
+                        )
+                        bootstrap.char_create_dispatched.add(e.name)
+                        _sync_entity_full_hp(sim, e, was_full=was_full)
+            if rt_post is not None and getattr(rt_post, "_battle_entered", False):
+                w0_all_enemies = [
+                    e.name
+                    for e in sim.entities
+                    if getattr(e, "is_enemy", False)
+                    and not getattr(e, "is_countdown", False)
+                    and e.name not in bootstrap.entered_battle_enemies
+                ]
+                if w0_all_enemies:
+                    rt_post.modifier_engine.dispatch_event("OnEnterBattle", owner_ids=w0_all_enemies)
+                    bootstrap.entered_battle_enemies.update(w0_all_enemies)
+            bootstrap.mark_phase("sync_wave0_and_conditional_elation")
+
+            # Phase 7: drain_opening_actions
+            if not defer_opening_drain:
+                self.drain_opening_actions()
+                bootstrap.mark_phase("drain_opening_actions")
+        finally:
+            sim.auto_ult = prev_auto_ult
+
+
+def _should_mount_stage_ability_elation(rt: Any, allies: Sequence[Any]) -> Tuple[bool, str]:
+    """判定当前战斗是否存在欢愉命途我方单位或需欢愉全局规则驱动的实体，并返回触发原因。"""
+    for ent in allies:
+        if getattr(ent, "is_countdown", False):
+            continue
+        if getattr(ent, "is_elation_avatar", False) or getattr(ent, "path", "") == "Elation":
+            return True, f"elation_ally:{ent.name}"
+        kit = getattr(ent, "kit", None)
+        spec = getattr(kit, "compiled_spec", None) if kit is not None else None
+        if spec is not None and (
+            getattr(spec, "path", "") == "Elation"
+            or getattr(spec, "base_type", "") == "Elation"
+        ):
+            return True, f"elation_ally:{ent.name}"
+    if rt is None or getattr(rt, "executor", None) is None:
+        return False, ""
+    lv_ctx = ExecutionContext(runtime=rt, caster_id="__LEVEL__", modifier_owner_id="__LEVEL__")
+    for alias in ("Elation_AllEntities", "Elation_ExtraElationSkillEntities"):
+        try:
+            targets = rt.executor._resolve_targets(
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": alias},
+                lv_ctx,
+            )
+        except Exception:
+            targets = []
+        if targets:
+            return True, f"alias:{alias}:{','.join(targets)}"
+    return False, ""
+
+
+def _mount_stage_ability_elation(
+    rt: Any, runner: Any, allies: Sequence[Any]
+) -> Tuple[bool, str]:
+    """按需挂载 StageAbility_Elation；返回 (是否新挂载, 触发原因)。"""
+    if (
+        rt is None
+        or getattr(runner.built_stage, "stage_type", "") == "FateRin"
+        or rt.loader.get_ability("StageAbility_Elation") is None
+    ):
+        return False, ""
+    if rt.modifier_engine.get_modifiers("__LEVEL__", "MLevel_Elation_Common"):
+        return False, ""
+    should_mount, reason = _should_mount_stage_ability_elation(rt, allies)
+    if not should_mount:
+        return False, ""
+    was_entered = bool(getattr(rt, "_battle_entered", False))
+    rt.trigger_ability(
+        caster_id="__LEVEL__",
+        ability_name="StageAbility_Elation",
+        target_ids=("__LEVEL__",),
+    )
+    new_mods = rt.modifier_engine.get_modifiers("__LEVEL__", "MLevel_Elation_Common")
+    if was_entered and new_mods:
+        sched = getattr(getattr(rt, "sim", None), "scheduler", None)
+        if sched is not None and hasattr(sched, "action_frame"):
+            with sched.action_frame():
+                rt.modifier_engine.dispatch_event_to_modifiers(new_mods, "OnEnterBattle")
+        else:
+            rt.modifier_engine.dispatch_event_to_modifiers(new_mods, "OnEnterBattle")
+    return bool(new_mods), (reason if new_mods else "")
+
+
+def _ensure_stage_ability_elation(rt: Any, runner: Any, allies: Sequence[Any]) -> bool:
+    """按需挂载 StageAbility_Elation；若已在入战后补挂，向新增 MLevel_Elation_Common 补发 OnEnterBattle。"""
+    mounted, _ = _mount_stage_ability_elation(rt, runner, allies)
+    return mounted
+
 
 def build_data_driven_stage(
     stage_id: int,
@@ -1268,6 +1677,7 @@ def build_data_driven_stage(
     defer_opening_drain: bool = False,
     initial_energies: Optional[Mapping[Union[int, str], float]] = None,
     stage_factory: Optional[StageFactory] = None,
+    pre_battle_hook: Optional[Any] = None,
 ) -> Tuple[TurnSimulator, DataDrivenStageDirector]:
     """Build a ``(TurnSimulator, DataDrivenStageDirector)`` purely from official stage tables."""
     for member in team:
@@ -1323,106 +1733,36 @@ def build_data_driven_stage(
         if technique_users is not None
         else None
     )
-    pre_setup_level_uids: set[int] = set()
-    pre_dispatched_enemy_names: set[str] = set()
+    director_holder: List[Optional[DataDrivenStageDirector]] = [None]
 
     def _apply_pre_tech_stage_setup(sim_inst: TurnSimulator) -> None:
-        from simulator.vm.runtime import ensure_vm_runtime
-
-        sim_inst._entry_element = entry_elem
-        setattr(sim_inst, "current_wave", 1)
-        setattr(sim_inst, "_stage_runner", runner)
         allies_pre = [
-            e for e in sim_inst.entities
+            e
+            for e in sim_inst.entities
             if not getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
         ]
-        stage_loader = getattr(runner.factory, "stage_loader", None)
-        stage_affixes = list(getattr(runner.built_stage.source_spec, "stage_affix_abilities", ()))
-        inv_info, inv_affixes = _resolve_stage_invasion_affixes(stage_loader, int(stage_id))
-        if inv_info is not None:
-            setattr(sim_inst, "_stage_invasion_info", inv_info)
-        seen_abs = {ab for ab, _ in stage_affixes}
-        for inv_ab, inv_params in inv_affixes:
-            if inv_ab not in seen_abs:
-                stage_affixes.append((inv_ab, inv_params))
-                seen_abs.add(inv_ab)
         has_vm_ally = any(hasattr(getattr(e, "kit", None), "_ensure_registered") for e in allies_pre)
         if not has_vm_ally and not extra_maze_buff_ids:
+            sim_inst._entry_element = entry_elem
+            setattr(sim_inst, "current_wave", 1)
+            setattr(sim_inst, "_stage_runner", runner)
+            stage_loader = getattr(runner.factory, "stage_loader", None)
+            inv_info, _ = _resolve_stage_invasion_affixes(stage_loader, int(stage_id))
+            if inv_info is not None:
+                setattr(sim_inst, "_stage_invasion_info", inv_info)
             return
-        rt = ensure_vm_runtime(sim_inst, loader=runner.factory.game_loader)
-        rt.loader.ensure_ability_index()
-        for e in allies_pre:
-            kit = getattr(e, "kit", None)
-            if kit is not None and hasattr(kit, "_ensure_registered"):
-                kit._ensure_registered(trigger_passives=False)
-        if (
-            has_vm_ally
-            and allies_pre
-            and rt.loader.get_global_modifier("StageAbility_MazeCommon_EnterBattle_MarkTeamLeader") is not None
-        ):
-            leader_ent = allies_pre[0]
-            if team_leader:
-                leader_base = team_leader.split("_", 1)[0]
-                for ent_cand in allies_pre:
-                    if ent_cand.name == team_leader or ent_cand.name == leader_base:
-                        leader_ent = ent_cand
-                        break
-            rt.modifier_engine.add_modifier(
-                owner_id=leader_ent.name,
-                caster_id="__LEVEL__",
-                mod_name="StageAbility_MazeCommon_EnterBattle_MarkTeamLeader",
-                ability_name="StageAbility_MazeCommon_EnterBattle_CheckTeamLeader",
-            )
-            if use_vm_enter_battle_stance and enter_battle_ab_name and entry_toughness > 0.0:
-                eb_caster = leader_ent
-                if entry_elem and str(getattr(eb_caster, "element", "") or "").capitalize() != entry_elem:
-                    for ent_cand in allies_pre:
-                        if str(getattr(ent_cand, "element", "") or "").capitalize() == entry_elem:
-                            eb_caster = ent_cand
-                            break
-                rt.trigger_ability(
-                    caster_id=eb_caster.name,
-                    ability_name=enter_battle_ab_name,
-                    target_ids=(eb_caster.name,),
-                )
-                eb_mod_name = f"{enter_battle_ab_name}_Modifier"
-                for m_eb in rt.modifier_engine.get_modifiers(eb_caster.name):
-                    if m_eb.name == eb_mod_name:
-                        m_eb.dynamic_values[-1699110901] = 0.0
-                        m_eb.dynamic_values[1486738352] = float(entry_toughness)
-                        m_eb.dynamic_values[-1763421411] = float(entry_toughness)
-                        break
-        if (
-            getattr(runner.built_stage, "stage_type", "") != "FateRin"
-            and rt.loader.get_ability("StageAbility_Elation") is not None
-        ):
-            rt.trigger_ability(caster_id="__LEVEL__", ability_name="StageAbility_Elation", target_ids=("__LEVEL__",))
-        if rt.loader.get_ability("StageAbility_BattleCommonRule") is not None:
-            rt.trigger_ability(
-                caster_id="__LEVEL__",
-                ability_name="StageAbility_BattleCommonRule",
-                target_ids=("__LEVEL__",),
-            )
-
-        affixes: List[Tuple[str, Tuple[float, ...]]] = list(stage_affixes)
-        affixes.extend(
-            _collect_avatar_global_buff_abilities(
-                rt, allies_pre, extra_maze_buff_ids=extra_maze_buff_ids
-            )
+        director = DataDrivenStageDirector(sim_inst, runner, ai_loader, auto_init=False)
+        director_holder[0] = director
+        director.run_pre_tech_bootstrap(
+            wave0_enemies=wave0_enemies,
+            extra_maze_buff_ids=extra_maze_buff_ids,
+            entry_elem=entry_elem,
+            entry_toughness=entry_toughness,
+            use_vm_enter_battle_stance=use_vm_enter_battle_stance,
+            enter_battle_ab_name=enter_battle_ab_name,
+            team_leader=team_leader,
+            pre_battle_hook=pre_battle_hook,
         )
-        if extra_maze_buff_ids and stage_loader is not None and hasattr(stage_loader, "resolve_maze_buff_abilities"):
-            affixes.extend(stage_loader.resolve_maze_buff_abilities(extra_maze_buff_ids))
-        _mount_level_affix_abilities(rt, affixes)
-        pre_setup_level_uids.update(m.uid for m in rt.modifier_engine.get_modifiers("__LEVEL__"))
-        for ent in list(sim_inst.entities):
-            if getattr(ent, "is_countdown", False):
-                continue
-            rt.modifier_engine.dispatch_event("OnListenCharacterCreate", param_entity_id=ent.name)
-            if getattr(ent, "is_enemy", False):
-                pre_dispatched_enemy_names.add(ent.name)
-            new_mhp = float(ent.max_hp)
-            if new_mhp > ent.current_hp:
-                ent.current_hp = new_mhp
 
     sim = TurnSimulator(
         entities=list(team) + list(wave0_enemies),
@@ -1432,55 +1772,13 @@ def build_data_driven_stage(
         pre_technique_hook=_apply_pre_tech_stage_setup,
         defer_opening_drain=defer_opening_drain,
     )
-    setattr(sim, "current_wave", 1)
-    director = DataDrivenStageDirector(sim, runner, ai_loader)
-    if entry_elem and entry_toughness > 0.0:
-        director._entry_weakness_break = (
-            entry_elem,
-            float(entry_toughness),
-            {e.name for e in wave0_enemies},
-        )
-    prev_auto_ult = getattr(sim, "auto_ult", False)
-    sim.auto_ult = False
-    try:
-        director.attach_kits_to_entities(wave0_enemies, wave_index=0)
-        director._init_wave_monster_battle_events(
-            wave0_enemies,
-            wave_index=0,
-            flush_ready_events=False,
-        )
-        rt_post = getattr(sim, "vm_runtime", None)
-        if pre_setup_level_uids and rt_post is not None:
-            pre_level_mods = [
-                m for m in rt_post.modifier_engine.get_modifiers("__LEVEL__")
-                if m.uid in pre_setup_level_uids
-            ]
-            if pre_level_mods:
-                for e in wave0_enemies:
-                    if e.name in pre_dispatched_enemy_names:
-                        continue
-                    prev_max = float(sim.port.max_hp(e.name)) if hasattr(sim, "port") else float(e.max_hp)
-                    was_full = abs(float(e.current_hp) - prev_max) <= 1.0
-                    rt_post.modifier_engine.dispatch_event_to_modifiers(
-                        pre_level_mods,
-                        "OnListenCharacterCreate",
-                        param_entity_id=e.name,
-                    )
-                    if was_full and hasattr(sim, "port"):
-                        new_max = float(sim.port.max_hp(e.name))
-                        if new_max > e.current_hp:
-                            e.current_hp = new_max
-                            e.max_hp = new_max
-        if rt_post is not None and getattr(rt_post, "_battle_entered", False):
-            w0_all_enemies = [
-                e.name
-                for e in sim.entities
-                if getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
-            ]
-            if w0_all_enemies:
-                rt_post.modifier_engine.dispatch_event("OnEnterBattle", owner_ids=w0_all_enemies)
-        if not defer_opening_drain:
-            director.drain_opening_actions()
-    finally:
-        sim.auto_ult = prev_auto_ult
+    director = director_holder[0]
+    if director is None:
+        director = DataDrivenStageDirector(sim, runner, ai_loader, auto_init=False)
+    director.run_post_enter_bootstrap(
+        wave0_enemies=wave0_enemies,
+        entry_elem=entry_elem,
+        entry_toughness=entry_toughness,
+        defer_opening_drain=defer_opening_drain,
+    )
     return sim, director

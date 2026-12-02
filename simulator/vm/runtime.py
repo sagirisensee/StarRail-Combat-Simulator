@@ -340,14 +340,19 @@ class VMRuntime:
                     ssl = m_spec.ability_stance_lists.get(ability_name) if m_spec is not None else None
             if ssl is not None and st_idx < len(ssl) and ssl[st_idx] > 0.0:
                 return float(ssl[st_idx])
-        if ability_name:
-            if (caster_id, ability_name) in self.equip_dynamics:
-                eq_map = self.equip_dynamics[(caster_id, ability_name)]
+        eff_ab = ability_name or (
+            getattr(local_ctx.modifier_instance, "ability_name", "")
+            if local_ctx is not None and local_ctx.modifier_instance is not None
+            else ""
+        )
+        if eff_ab:
+            if (caster_id, eff_ab) in self.equip_dynamics:
+                eq_map = self.equip_dynamics[(caster_id, eff_ab)]
                 if hash_val in eq_map:
                     return eq_map[hash_val]
             ent = self.sim.get_entity(caster_id)
             if ent is not None and getattr(ent, "master_name", None):
-                m_eq = self.equip_dynamics.get((ent.master_name, ability_name))
+                m_eq = self.equip_dynamics.get((ent.master_name, eff_ab))
                 if m_eq and hash_val in m_eq:
                     return m_eq[hash_val]
         dyn = self.entity_dynamics.get(caster_id)
@@ -363,6 +368,10 @@ class VMRuntime:
         if local_ctx is not None and local_ctx.modifier_instance is not None:
             mod_caster = getattr(local_ctx.modifier_instance, "caster_id", None)
             if mod_caster:
+                if eff_ab:
+                    mc_eq = self.equip_dynamics.get((mod_caster, eff_ab))
+                    if mc_eq and hash_val in mc_eq:
+                        return mc_eq[hash_val]
                 mc_dyn = self.entity_dynamics.get(mod_caster)
                 if mc_dyn and hash_val in mc_dyn:
                     return mc_dyn[hash_val]
@@ -378,6 +387,30 @@ class VMRuntime:
     ) -> float:
         return self.resolve_hash(entity_id, key_hash, ability_name=ability_name, local_ctx=local_ctx)
 
+    def set_ability_dynamic_value(
+        self,
+        entity_id: str,
+        ability_name: str,
+        key_hash: int,
+        value: float,
+        *,
+        mirror_entity: bool = False,
+    ) -> None:
+        """写入能力私有作用域 (`equip_dynamics[(entity_id, ability_name)]`) 的动态值。"""
+        ab_key = (entity_id, str(ability_name))
+        eq_map = self.equip_dynamics.setdefault(ab_key, {})
+        if key_hash in eq_map:
+            old_val = eq_map[key_hash]
+        else:
+            old_val = self.entity_dynamics.get(entity_id, {}).get(key_hash, 0.0)
+        new_val = float(value)
+        eq_map[key_hash] = new_val
+        if mirror_entity:
+            self.entity_dynamics.setdefault(entity_id, {})[key_hash] = new_val
+        self.modifier_engine.check_dynamic_value_changes(
+            entity_id, key_hash, old_val, new_val, modifier=None
+        )
+
     def set_dynamic_value(
         self,
         entity_id: str,
@@ -386,20 +419,37 @@ class VMRuntime:
         *,
         modifier: Optional[VMModifierInstance] = None,
         ability_name: str = "",
+        scope: str = "",
     ) -> None:
+        new_val = float(value)
         if modifier is not None:
             old_val = modifier.dynamic_values.get(key_hash, 0.0)
-            modifier.dynamic_values[key_hash] = float(value)
-        else:
-            dyn = self.entity_dynamics.setdefault(entity_id, {})
-            old_val = dyn.get(key_hash, 0.0)
-            dyn[key_hash] = float(value)
-            if ability_name and (entity_id, ability_name) in self.equip_dynamics:
-                eq = self.equip_dynamics[(entity_id, ability_name)]
-                if key_hash in eq:
-                    eq[key_hash] = float(value)
+            modifier.dynamic_values[key_hash] = new_val
+            self.modifier_engine.check_dynamic_value_changes(
+                entity_id, key_hash, old_val, new_val, modifier=modifier
+            )
+            return
+        if scope == "ContextAbility" and ability_name:
+            self.set_ability_dynamic_value(
+                entity_id, ability_name, key_hash, new_val, mirror_entity=False
+            )
+            return
+        if ability_name and (entity_id, ability_name) in self.equip_dynamics:
+            eq = self.equip_dynamics[(entity_id, ability_name)]
+            if key_hash in eq:
+                if entity_id == "__LEVEL__":
+                    old_val = eq[key_hash]
+                    eq[key_hash] = new_val
+                    self.modifier_engine.check_dynamic_value_changes(
+                        entity_id, key_hash, old_val, new_val, modifier=None
+                    )
+                    return
+                eq[key_hash] = new_val
+        dyn = self.entity_dynamics.setdefault(entity_id, {})
+        old_val = dyn.get(key_hash, 0.0)
+        dyn[key_hash] = new_val
         self.modifier_engine.check_dynamic_value_changes(
-            entity_id, key_hash, old_val, float(value), modifier=modifier
+            entity_id, key_hash, old_val, new_val, modifier=None
         )
 
     def modify_elation_points(self, value: float, *, mode: str = "add", source: str = "") -> None:

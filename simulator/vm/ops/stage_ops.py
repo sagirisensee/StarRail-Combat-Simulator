@@ -10,7 +10,7 @@ from ...lifecycle import clear_deathrattle_limbo, emit_sim_event
 from ...status import StatType
 from ..expr import dotnet_hash
 from ..target_alias import ExecutionContext
-from .predicates import _str_val
+from .predicates import _get_stage_runner, _str_val
 
 
 class StageOpsMixin:
@@ -147,8 +147,7 @@ class StageOpsMixin:
                         defer_in_after_attack=False,
                     )
                 me.destroy_all_for_entity(tid)
-                director = getattr(sim, "_stage_director", None)
-                runner = getattr(director, "runner", None) if director is not None else None
+                runner = _get_stage_runner(sim)
                 is_inf_stage = bool(
                     runner is not None
                     and getattr(getattr(runner.built_stage, "source_spec", None), "stage_infinite_group_id", None) is not None
@@ -180,7 +179,7 @@ class StageOpsMixin:
             director.flush_ally_talent_heals()
         data_list = task.get("SummonMonsterDataList") or []
         if data_list and isinstance(data_list[0], Mapping) and data_list[0].get("LocationType") == "FormationRecord":
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = _get_stage_runner(sim)
             if runner is not None and hasattr(runner, "refill_next_infinite_monster"):
                 slot_spec = data_list[0].get("MonsterSlot")
                 slot_val = int(round(self._eval_num(slot_spec, ctx, -1.0))) if slot_spec is not None else -1
@@ -231,8 +230,7 @@ class StageOpsMixin:
         t = task.get("$type", "")
         if t == "RPG.GameCore.LockHP" and ctx.modifier_instance is not None:
             setattr(ctx.modifier_instance, "_applied_lock_hp", True)
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         if runner is not None and hasattr(runner, "execute_stage_task"):
             targets = (
                 self._resolve_targets(task.get("TargetType"), ctx)
@@ -304,8 +302,7 @@ class StageOpsMixin:
                 ctx.modifier_instance.stacked_weaknesses.setdefault(tid, []).append((op_type, norm_list))
                 me.recompute_entity_weaknesses(tid)
         else:
-            director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = _get_stage_runner(sim)
             if runner is not None:
                 for tid in targets:
                     if tid in getattr(runner, "_enemy_by_name", ()):
@@ -403,8 +400,7 @@ class StageOpsMixin:
             if owner_ent is not None:
                 owner_ent.barrier_guarded = True
                 owner_ent.toughness_locked = True
-                director = getattr(sim, "_stage_director", None)
-                runner = getattr(director, "runner", None) if director is not None else None
+                runner = _get_stage_runner(sim)
                 if runner is not None:
                     try:
                         if runner.get_enemy_state(mod.owner_id).phase >= 2:
@@ -422,13 +418,20 @@ class StageOpsMixin:
             can_replace = bool(task.get("CanReplace", True))
             eq_key = (owner, ab_name)
             if can_replace or eq_key not in rt.equip_dynamics:
-                dyn_map: Dict[int, float] = {}
+                if can_replace:
+                    rt.equip_dynamics[eq_key] = {}
+                else:
+                    rt.equip_dynamics.setdefault(eq_key, {})
                 for dk, dv in (task.get("DynamicValues") or {}).items():
                     val = self._eval_num(dv, ctx, 0.0)
                     kh = dotnet_hash(str(dk))
-                    dyn_map[kh] = val
-                    rt.set_dynamic_value(owner, kh, val, ability_name=ab_name)
-                rt.equip_dynamics[eq_key] = dyn_map
+                    rt.set_ability_dynamic_value(
+                        owner,
+                        ab_name,
+                        kh,
+                        val,
+                        mirror_entity=(owner != "__LEVEL__"),
+                    )
             ab = rt.loader.get_ability(ab_name)
             if ab is not None and ab.get("OnAdd"):
                 add_key = (owner, ab_name)
@@ -834,7 +837,13 @@ class StageOpsMixin:
             ab_doc = rt.loader.get_ability(ab_name)
             for tid in targets:
                 for kh, val in init_dyn.items():
-                    rt.set_dynamic_value(tid, kh, val, ability_name=ab_name)
+                    rt.set_ability_dynamic_value(
+                        tid,
+                        ab_name,
+                        kh,
+                        val,
+                        mirror_entity=(tid != "__LEVEL__"),
+                    )
                 if ab_doc:
                     sub_ctx = ctx.clone(
                         caster_id=tid,
@@ -850,8 +859,7 @@ class StageOpsMixin:
     def _op_infinite_wave_add_max_count(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
         delta = int(round(self._eval_num(task.get("AddDelta"), ctx, 0.0)))
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         if runner is not None:
             runner.state.infinite_wave_max_count = max(
                 0, runner.state.infinite_wave_max_count + delta
@@ -860,8 +868,7 @@ class StageOpsMixin:
     def _op_record_entity_formation_index(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
         targets = self._resolve_targets(task.get("TargetType"), ctx)
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         if runner is not None:
             for tid in targets:
                 for idx, mrs in enumerate(runner.state.enemies):
@@ -873,8 +880,7 @@ class StageOpsMixin:
     def _op_infinite_wave_next_monster_id(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt
         sim = rt.sim
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         if runner is not None:
             wave_bp = runner.built_stage.waves[runner.state.wave_index]
             cur = runner.state.infinite_wave_cursor
@@ -899,23 +905,20 @@ class StageOpsMixin:
 
     def _op_clear_record_entity_formation(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         if runner is not None:
             runner.state.recorded_formation_slots.clear()
 
     def _op_set_level_challenge_turn_limit(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
         val = self._eval_num(task.get("LimitCount"), ctx, 0.0)
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         if runner is not None:
             runner.state.challenge_turn_limit = max(0, int(round(val)))
 
     def _op_level_challenge_turn_acc(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         if runner is not None:
             runner.state.challenge_turns_elapsed += 1
 
@@ -990,8 +993,7 @@ class StageOpsMixin:
         if not isinstance(chosen_group, Mapping):
             return
 
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         stage_loader = getattr(getattr(runner, "factory", None), "stage_loader", None)
         if stage_loader is None:
             stage_loader = getattr(rt, "_cached_stage_loader", None)
@@ -1025,7 +1027,13 @@ class StageOpsMixin:
                         if pidx < len(maze_buff_param_hashes):
                             h = maze_buff_param_hashes[pidx]
                             init_dyn[h] = float(val)
-                            rt.set_dynamic_value(tid, h, float(val), ability_name=ab_name)
+                            rt.set_ability_dynamic_value(
+                                tid,
+                                ab_name,
+                                h,
+                                float(val),
+                                mirror_entity=(tid != "__LEVEL__"),
+                            )
                     before_uids = {m.uid for m in rt.modifier_engine.get_modifiers(tid)}
                     on_add = ab.get("OnAdd") or ()
                     if on_add:

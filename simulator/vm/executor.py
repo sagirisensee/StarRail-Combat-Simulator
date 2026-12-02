@@ -44,7 +44,6 @@ IGNORED_MECHANICAL_TASK_STUBS: Set[str] = {
     "RPG.GameCore.SetStanceCount",
     "RPG.GameCore.RemoveEntityFromRelationGroup",
     "RPG.GameCore.SetEntityRelationGroup",
-    "RPG.GameCore.SwitchCaseByAttackDamageType",
     "RPG.GameCore.TargetFetchUniqueNameEntity",
     "RPG.GameCore.TriggerBreak",
     "RPG.GameCore.SwitchByCommandType",
@@ -546,6 +545,45 @@ class TaskExecutor(
                 self.execute_tasks(c.get("TaskList", []), ctx)
                 return
         self.execute_tasks(task.get("DefaultTaskList", []), ctx)
+
+    def _op_switch_case_by_attack_damage_type(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        def _norm_elem(raw: Any) -> str:
+            if raw is None:
+                return ""
+            val = getattr(raw, "value", raw)
+            s = str(val).strip()
+            if s.lower() in ("lightning", "thunder"):
+                return "Thunder"
+            return s
+
+        src = task.get("Source")
+        elem = ""
+        if isinstance(src, Mapping):
+            src_type = str(src.get("SourceType") or "")
+            if src_type == "ReadTargetType" or "ReadTargetType" in src:
+                tgts = self._resolve_targets(src.get("ReadTargetType"), ctx)
+                if tgts:
+                    ent = self.rt.sim.get_entity(tgts[0])
+                    if ent is not None:
+                        elem = _norm_elem(getattr(ent, "element", ""))
+            if not elem:
+                dt = str(src.get("DamageType") or "")
+                if dt and dt != "AllType":
+                    elem = _norm_elem(dt)
+        elif isinstance(src, str) and src:
+            elem = _norm_elem(src)
+        if not elem and isinstance(ctx.damage_data, Mapping):
+            elem = _norm_elem(ctx.damage_data.get("Element") or ctx.damage_data.get("DamageType"))
+
+        cases = task.get("CaseTaskList") if "CaseTaskList" in task else task.get("CaseList", ())
+        for c in cases:
+            if not isinstance(c, Mapping):
+                continue
+            c_val = _norm_elem(c.get("Case") if "Case" in c else c.get("Value"))
+            if c_val and elem and c_val.lower() == elem.lower():
+                self.execute_tasks(c.get("TaskList", ()), ctx)
+                return
+        self.execute_tasks(task.get("DefaultTaskList", ()), ctx)
 
     def _op_condition_loop_execute_task_list(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         max_loop = (
@@ -1196,6 +1234,7 @@ class TaskExecutor(
         "RPG.GameCore.PredicateTaskList": _op_predicate_task_list,
         "RPG.GameCore.SwitchCase": _op_switch_case,
         "RPG.GameCore.SwitchCaseByDynamicValue": _op_switch_case_by_dynamic_value,
+        "RPG.GameCore.SwitchCaseByAttackDamageType": _op_switch_case_by_attack_damage_type,
         "RPG.GameCore.ConditionLoopExecuteTaskList": _op_condition_loop_execute_task_list,
         "RPG.GameCore.ConditionLoopExecuteTaskListWithInterval": _op_condition_loop_execute_task_list,
         "RPG.GameCore.LoopExecuteTaskList": _op_loop_execute_task_list,

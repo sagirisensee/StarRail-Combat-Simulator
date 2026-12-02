@@ -877,15 +877,20 @@ class CombatOpsMixin:
                     vm_hit_hooks_applied=True,
                     element=spec.element,
                 )
-                sim.resolver.enqueue(
-                    ApplyDamageEffect(
-                        request=req,
-                        element=spec.element,
-                        damage_tag=spec.damage_type.value,
-                        damage_type=spec.damage_type,
+                prev_diag_ab = getattr(sim, "_diag_last_dmg_ability", "")
+                sim._diag_last_dmg_ability = ctx.ability_name
+                try:
+                    sim.resolver.enqueue(
+                        ApplyDamageEffect(
+                            request=req,
+                            element=spec.element,
+                            damage_tag=spec.damage_type.value,
+                            damage_type=spec.damage_type,
+                        )
                     )
-                )
-                sim.resolver.resolve_all()
+                    sim.resolver.resolve_all()
+                finally:
+                    sim._diag_last_dmg_ability = prev_diag_ab
             finally:
                 if applied_def_red:
                     tgt_ent.damage_reduction = prev_dmg_red
@@ -1208,14 +1213,21 @@ class CombatOpsMixin:
                     and not spec.is_true_dmg
                     and not spec.is_dot_dmg
                 ):
-                    me.dispatch_event(
-                        "OnBeforeBeingAttacked",
-                        owner_id=tid,
-                        param_entity_id=spec.eff_attacker_id,
-                        attack_target_ids=tuple(spec.targets),
-                        damage_data=hit_dmg_data,
-                        current_attack_type=spec.atk_type,
-                    )
+                    bba_fired = getattr(rt, "_before_being_attacked_fired", None)
+                    if bba_fired is None:
+                        bba_fired = set()
+                        rt._before_being_attacked_fired = bba_fired
+                    bba_key = (prep.atk_key, tid)
+                    if bba_key not in bba_fired:
+                        bba_fired.add(bba_key)
+                        me.dispatch_event(
+                            "OnBeforeBeingAttacked",
+                            owner_id=tid,
+                            param_entity_id=spec.eff_attacker_id,
+                            attack_target_ids=tuple(spec.targets),
+                            damage_data=hit_dmg_data,
+                            current_attack_type=spec.atk_type,
+                        )
                 if not spec.is_true_dmg:
                     me.dispatch_event(
                         "OnBeforeHitAll",
@@ -1431,44 +1443,49 @@ class CombatOpsMixin:
                         if spec.is_true_dmg
                         else me.get_element_res_pen(prop_src_id, spec.element)
                     )
-                    sim.port.attack(
-                        spec.eff_attacker_id,
-                        tid,
-                        element=spec.element,
-                        atk_multiplier=hit_eff_pct,
-                        flat_damage=hit_eff_flat,
-                        toughness_damage=hit_eff_stance,
-                        scaling_stat=spec.scaling_stat,
-                        damage_type=spec.damage_type,
-                        force_crit=(False if spec.is_dot_dmg else None),
-                        extra_dmg_boost=hit_extra_dmg_boost,
-                        extra_def_ignore=hit_extra_def_ignore + tgt_extra_def_ignore,
-                        extra_res_pen=hit_extra_res_pen + tgt_extra_res_pen + elem_res_pen,
-                        extra_vuln=hit_extra_vuln + tgt_extra_vuln,
-                        extra_crit_dmg=hit_extra_crit_dmg,
-                        vm_hit_hooks_applied=not spec.is_true_dmg,
-                        source_entity=(
-                            getattr(ctx.modifier_instance, "caster_snapshot_entity", None)
-                            if ctx.modifier_instance is not None
-                            else None
-                        ),
-                        property_source_id=(prop_src_id if prop_src_id != spec.eff_attacker_id else None),
-                        is_elation_dmg=spec.is_elation_dmg,
-                        elation_level_base=elation_level_base,
-                        elation_point_num=elation_point_num,
-                        extra_elation=extra_elation,
-                        extra_elation_extra=extra_elation_extra,
-                    )
-                    if not spec.is_true_dmg and not spec.is_dot_dmg and was_alive and tgt_ent is not None and not getattr(tgt_ent, "is_enemy", False):
-                        caster_ent = sim.get_entity(spec.eff_attacker_id)
-                        if caster_ent is not None and getattr(caster_ent, "is_enemy", False):
-                            sp_base = self._resolve_enemy_sp_hit_base(caster_ent, ctx.ability_name)
-                            sp_ratio = self._eval_num(spec.atk_prop.get("SPHitRatio"), ctx, 0.0)
-                            sp_hit = sp_base * sp_ratio * prep.hit_split
-                            if sp_hit > 0.0:
-                                energy_tid = (getattr(tgt_ent, "master_name", None) or tid) if getattr(tgt_ent, "is_memosprite", False) else tid
-                                sim.port.gain_hit_energy(energy_tid, base_amount=sp_hit)
-                    sim.resolver.resolve_all()
+                    prev_diag_ab = getattr(sim, "_diag_last_dmg_ability", "")
+                    sim._diag_last_dmg_ability = ctx.ability_name
+                    try:
+                        sim.port.attack(
+                            spec.eff_attacker_id,
+                            tid,
+                            element=spec.element,
+                            atk_multiplier=hit_eff_pct,
+                            flat_damage=hit_eff_flat,
+                            toughness_damage=hit_eff_stance,
+                            scaling_stat=spec.scaling_stat,
+                            damage_type=spec.damage_type,
+                            force_crit=(False if spec.is_dot_dmg else None),
+                            extra_dmg_boost=hit_extra_dmg_boost,
+                            extra_def_ignore=hit_extra_def_ignore + tgt_extra_def_ignore,
+                            extra_res_pen=hit_extra_res_pen + tgt_extra_res_pen + elem_res_pen,
+                            extra_vuln=hit_extra_vuln + tgt_extra_vuln,
+                            extra_crit_dmg=hit_extra_crit_dmg,
+                            vm_hit_hooks_applied=not spec.is_true_dmg,
+                            source_entity=(
+                                getattr(ctx.modifier_instance, "caster_snapshot_entity", None)
+                                if ctx.modifier_instance is not None
+                                else None
+                            ),
+                            property_source_id=(prop_src_id if prop_src_id != spec.eff_attacker_id else None),
+                            is_elation_dmg=spec.is_elation_dmg,
+                            elation_level_base=elation_level_base,
+                            elation_point_num=elation_point_num,
+                            extra_elation=extra_elation,
+                            extra_elation_extra=extra_elation_extra,
+                        )
+                        if not spec.is_true_dmg and not spec.is_dot_dmg and was_alive and tgt_ent is not None and not getattr(tgt_ent, "is_enemy", False):
+                            caster_ent = sim.get_entity(spec.eff_attacker_id)
+                            if caster_ent is not None and getattr(caster_ent, "is_enemy", False):
+                                sp_base = self._resolve_enemy_sp_hit_base(caster_ent, ctx.ability_name)
+                                sp_ratio = self._eval_num(spec.atk_prop.get("SPHitRatio"), ctx, 0.0)
+                                sp_hit = sp_base * sp_ratio * prep.hit_split
+                                if sp_hit > 0.0:
+                                    energy_tid = (getattr(tgt_ent, "master_name", None) or tid) if getattr(tgt_ent, "is_memosprite", False) else tid
+                                    sim.port.gain_hit_energy(energy_tid, base_amount=sp_hit)
+                        sim.resolver.resolve_all()
+                    finally:
+                        sim._diag_last_dmg_ability = prev_diag_ab
                     hit_dmg_data["IsCrit"] = bool(getattr(self, "_last_damage_is_crit", False))
                     per_target_hits.append((tid, captured[0] - before_tid_cap, hit_dmg_data))
                 finally:

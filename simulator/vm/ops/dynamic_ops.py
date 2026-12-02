@@ -61,13 +61,15 @@ class DynamicOpsMixin:
                 if str(key_h) in mod_floats or key_h in ctx.modifier_instance.dynamic_values:
                     if "TargetType" not in task or target_id == ctx.modifier_instance.owner_id:
                         mod_target = ctx.modifier_instance
-        eff_ab = "" if (target_id == "__LEVEL__" and scope != "ContextAbility") else ctx.ability_name
+        if scope == "ContextAbility" and mod_target is None:
+            ctx.local_dynamics[key_h] = float(value)
         self.rt.set_dynamic_value(
             target_id,
             key_h,
             value,
             modifier=mod_target,
-            ability_name=eff_ab,
+            ability_name=ctx.ability_name,
+            scope=scope,
         )
 
     def _write_dyn(

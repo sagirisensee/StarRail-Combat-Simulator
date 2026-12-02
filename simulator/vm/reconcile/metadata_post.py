@@ -58,6 +58,9 @@ def build_enemy_uid_map(
     stage_id: int,
     initial_enemy_uids: Sequence[int],
     spawn_events_raw: Sequence[Tuple[int, str]],
+    *,
+    init_enemy_max_hp: Optional[Mapping[int, float]] = None,
+    init_enemy_first_hp: Optional[Mapping[int, float]] = None,
 ) -> Tuple[Dict[int, str], Optional[Any], List[int]]:
     """基于官方 StageDataLoader 通用映射任意关卡的初始敌方与召唤物 UID（零关卡硬编码）。"""
     spawn_euids = {u for u, _ in spawn_events_raw}
@@ -90,12 +93,45 @@ def build_enemy_uid_map(
                 formation_init_uids = sorted_init
         else:
             formation_init_uids = sorted_init
-        init_names = [m.name for m in w0_monsters if m.monster_id != 8003060][: len(formation_init_uids)]
+        w0_formation = [m for m in w0_monsters if m.monster_id != 8003060][:max_field]
         inf_seen_cnt: Dict[str, int] = {}
-        for euid, nm in zip(formation_init_uids, init_names):
-            inf_seen_cnt[nm] = inf_seen_cnt.get(nm, 0) + 1
-            cnt = inf_seen_cnt[nm]
-            enemy_uid_map.setdefault(euid, nm if cnt == 1 else f"{nm}_{cnt}")
+        if len(formation_init_uids) < len(w0_formation) and (init_enemy_max_hp or init_enemy_first_hp):
+            # 进战秘技在首条日志前击杀部分首波敌怪时，按实测 MaxHP / CurrentHP 匹配残存敌怪并保留完整初始计数
+            slot_names: List[str] = []
+            for m in w0_formation:
+                inf_seen_cnt[m.name] = inf_seen_cnt.get(m.name, 0) + 1
+                cnt = inf_seen_cnt[m.name]
+                slot_names.append(m.name if cnt == 1 else f"{m.name}_{cnt}")
+            used_slots: Set[int] = set()
+            for euid in formation_init_uids:
+                obs_mhp = float(init_enemy_max_hp.get(euid, 0.0)) if init_enemy_max_hp else 0.0
+                obs_hp = float(init_enemy_first_hp.get(euid, 0.0)) if init_enemy_first_hp else 0.0
+                picked_idx: Optional[int] = None
+                if obs_mhp > 0.0:
+                    for idx, m in enumerate(w0_formation):
+                        if idx in used_slots or m.raw_hp <= 0.0:
+                            continue
+                        if abs(obs_mhp - m.raw_hp) / m.raw_hp < 0.02 or abs(obs_mhp - 5.0 * m.raw_hp) / (5.0 * m.raw_hp) < 0.02:
+                            picked_idx = idx
+                            break
+                if picked_idx is None and obs_hp > 0.0:
+                    for idx, m in enumerate(w0_formation):
+                        if idx in used_slots or m.raw_hp <= 0.0:
+                            continue
+                        if 5.0 * m.raw_hp >= obs_hp - 1.0:
+                            picked_idx = idx
+                            break
+                if picked_idx is None:
+                    picked_idx = next((idx for idx in range(len(w0_formation)) if idx not in used_slots), None)
+                if picked_idx is not None:
+                    used_slots.add(picked_idx)
+                    enemy_uid_map.setdefault(euid, slot_names[picked_idx])
+        else:
+            init_names = [m.name for m in w0_formation][: len(formation_init_uids)]
+            for euid, nm in zip(formation_init_uids, init_names):
+                inf_seen_cnt[nm] = inf_seen_cnt.get(nm, 0) + 1
+                cnt = inf_seen_cnt[nm]
+                enemy_uid_map.setdefault(euid, nm if cnt == 1 else f"{nm}_{cnt}")
         later_wave_monster_names = {m.name for w in stage_spec.waves[1:] for m in w.monsters}
         only_summon_names = summon_monster_names - later_wave_monster_names
         summon_seq_by_name: Dict[str, int] = {}
@@ -572,6 +608,62 @@ def _infer_team_weakness_implant_stance(
     return total
 
 
+def _has_prebattle_weakness_implant_maze(ldr: Any, uid: int, *, enhanced: bool = False) -> bool:
+    """检查指定角色的 SkillMaze/SkillMazeInLevel 是否在进战时挂弱点（如流萤秘技）。"""
+    av = ldr.get_avatar_config(int(uid), enhanced=enhanced)
+    if not av or not av.get("JsonPath"):
+        return False
+    cfg = ldr._read_json(av["JsonPath"])
+    maze_abs: List[str] = []
+    for item in cfg.get("SkillAbilityList") or ():
+        if isinstance(item, Mapping) and item.get("Skill") in ("SkillMaze", "SkillMazeInLevel"):
+            maze_abs.extend(str(a) for a in (item.get("AbilityList") or ()) if a)
+    if not maze_abs:
+        return False
+    ldr.ensure_ability_index()
+    found = False
+
+    def _walk(node: Any) -> None:
+        nonlocal found
+        if found:
+            return
+        if isinstance(node, Mapping):
+            if node.get("$type") == "RPG.GameCore.AddModifier":
+                mn = node.get("ModifierName")
+                mname = str(mn.get("Value") if isinstance(mn, Mapping) else (mn or ""))
+                if "WeakType" in mname or "Weakness" in mname:
+                    found = True
+                    return
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                _walk(v)
+
+    for ab_name in maze_abs:
+        ab = ldr.get_ability(ab_name)
+        if ab:
+            _walk(ab)
+    return found
+
+
+def _get_skill_maze_show_stance(ldr: Any, uid: int, *, enhanced: bool = False) -> float:
+    """读取角色官方技能表中 SkillMaze 的 ShowStanceList 首项削韧值。"""
+    av = ldr.get_avatar_config(int(uid), enhanced=enhanced)
+    if not av:
+        return 0.0
+    ldr._ensure_avatar_skills()
+    skills_map = ldr._avatar_skills or {}
+    for sid in av.get("SkillList") or ():
+        row = skills_map.get((int(sid), 1))
+        if isinstance(row, Mapping) and str(row.get("SkillTriggerKey") or "") == "SkillMaze":
+            for sv in row.get("ShowStanceList") or ():
+                val = float(sv.get("Value", 0.0) if isinstance(sv, Mapping) else (sv or 0.0))
+                if val > 0.0:
+                    return val
+    return 0.0
+
+
 def infer_entry_technique_stance(
     stage_spec: Optional[Any],
     enemy_uid_map: Mapping[int, str],
@@ -628,13 +720,18 @@ def infer_entry_technique_stance(
                     break
         elem = av_elems.get(eff_actor_uid)
         if elem:
+            eff_enh = bool(enhanced_avatars and eff_actor_uid in enhanced_avatars)
             n_init = max(1, sum(1 for m in stage_spec.waves[0].monsters if m.monster_id != 8003060))
             maze_st = _infer_maze_insert_stance(
                 ldr,
                 eff_actor_uid,
                 n_init,
-                enhanced=bool(enhanced_avatars and eff_actor_uid in enhanced_avatars),
+                enhanced=eff_enh,
             )
+            has_maze_weak_implant = _has_prebattle_weakness_implant_maze(
+                ldr, eff_actor_uid, enhanced=eff_enh
+            )
+            maze_show_st = _get_skill_maze_show_stance(ldr, eff_actor_uid, enhanced=eff_enh)
             extra_pre_st = 0.0
             if pre_skill_dmg_type == "Follow-Up" and pre_skill_stance_step:
                 extra_pre_st += float(next(iter(pre_skill_stance_step.values())))
@@ -646,9 +743,24 @@ def infer_entry_technique_stance(
                     if m_spec.toughness <= 0.0:
                         continue
                     norm_weak = {"Lightning" if w == "Thunder" else w for w in getattr(m_spec, "weaknesses", ())}
-                    if elem not in norm_weak:
+                    if elem not in norm_weak and not has_maze_weak_implant:
                         continue
                     missing = float(m_spec.toughness) - float(maze_st) - float(extra_pre_st) - float(obs_st)
+                    # 若主韧性条已在入战阶段击破并打入虚韧性（如忘归人 40% RedStance），按官方 SkillMaze ShowStanceList 结合击破效率反推
+                    if (
+                        has_maze_weak_implant
+                        and maze_show_st > 0.0
+                        and obs_st < max(30.0, 0.4 * float(m_spec.toughness))
+                        and missing < maze_show_st
+                    ):
+                        exo_bar = max(30.0, 0.4 * float(m_spec.toughness))
+                        missing_with_exo = (
+                            float(m_spec.toughness) + exo_bar - float(maze_st) - float(extra_pre_st) - float(obs_st)
+                        )
+                        wbe_mult = 1.5 if extra_pre_st > 0.0 else 1.0
+                        cand_st = round(maze_show_st * wbe_mult, 1)
+                        if missing_with_exo >= cand_st - 1.0:
+                            missing = cand_st
                     if missing >= 5.0:
                         entry_toughness = round(missing, 1)
                         entry_element = elem

@@ -2209,6 +2209,21 @@ class ModifierEngine:
                             item[2],
                         )
                     )
+                elif event_name == "OnEnterBattle":
+                    sim_eb = getattr(self.rt, "sim", None)
+                    ent_pos = (
+                        {e.name: idx for idx, e in enumerate(getattr(sim_eb, "entities", ()))}
+                        if sim_eb is not None
+                        else {}
+                    )
+                    collected.sort(
+                        key=lambda item: (
+                            item[0],
+                            -1 if item[3].owner_id == "__LEVEL__" else ent_pos.get(item[3].owner_id, 9999),
+                            item[1],
+                            item[2],
+                        )
+                    )
                 else:
                     collected.sort(key=lambda item: (item[0], item[1], item[2]))
             return collected

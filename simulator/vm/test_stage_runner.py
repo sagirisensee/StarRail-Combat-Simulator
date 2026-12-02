@@ -13,6 +13,9 @@ from __future__ import annotations
 import math
 import unittest
 
+from simulator.actions import DamageType
+from simulator.core import Entity
+from simulator.events import DamageAppliedEvent
 from simulator.vm._test_stage_30126122_refs import (
     APOLI_PHASE1_HP,
     APOLI_PHASE2_HP,
@@ -22,6 +25,7 @@ from simulator.vm._test_stage_30126122_refs import (
     SPROUT_HP,
 )
 from simulator.vm.executor import IGNORED_MECHANICAL_TASK_STUBS
+from simulator.vm.expr import dotnet_hash
 from simulator.vm.loader import GameDataLoader
 from simulator.vm.stage_prunable_types import (
     ALL_SAFE_PRUNABLE_TYPES,
@@ -32,7 +36,9 @@ from simulator.vm.stage_prunable_types import (
     is_safe_prunable_type,
     prune_stage_task_list,
 )
+from simulator.vm.stage_director import build_data_driven_stage
 from simulator.vm.stage_runner import StageRunner
+from simulator.vm.target_alias import ExecutionContext
 
 
 class TestStagePrunableTypes(unittest.TestCase):
@@ -71,6 +77,29 @@ class TestStagePrunableTypes(unittest.TestCase):
             [t["$type"] for t in pruned[0]["SuccessTaskList"]],
             ["RPG.GameCore.SetMonsterPhase"],
         )
+
+
+class _DummyVMKit:
+    def _ensure_registered(self, trigger_passives: bool = False) -> None:
+        return None
+
+    def on_battle_start(self) -> None:
+        return None
+
+    def on_event(self, _evt: object) -> None:
+        return None
+
+
+def _make_dummy_vm_ally(name: str, element: str) -> Entity:
+    return Entity(
+        name=name,
+        base_speed=120.0,
+        base_atk=1000.0,
+        max_hp=5000.0,
+        current_hp=5000.0,
+        element=element,
+        kit=_DummyVMKit(),
+    )
 
 
 class TestStageRunner(unittest.TestCase):
@@ -385,6 +414,324 @@ class TestStageRunner(unittest.TestCase):
         self.assertTrue(math.isclose(pam.max_toughness, 2520.0, rel_tol=1e-9))
         self.assertTrue(math.isclose(pam.current_toughness, 2520.0, rel_tol=1e-9))
         self.assertFalse(pam.is_broken)
+
+    def test_pre_tech_director_summons_once_without_double_enter_battle_or_base_hp_mutation(self) -> None:
+        ally = _make_dummy_vm_ally("PreTechAlly", "Quantum")
+        sim, director = build_data_driven_stage(
+            420574,
+            [ally],
+            extra_maze_buff_ids=(3111065,),
+            defer_opening_drain=True,
+            entry_element="Quantum",
+            entry_toughness=30.0,
+            auto_ult=False,
+        )
+        self.assertIs(getattr(sim, "_stage_director", None), director)
+        self.assertTrue(math.isclose(ally.base_max_hp, 5000.0, rel_tol=1e-9))
+
+        by_name = {e.name: e for e in sim.entities}
+        for arm_name in ("哀悯长臂_1", "哀悯长臂_2"):
+            self.assertIn(arm_name, by_name)
+            self.assertIsNotNone(by_name[arm_name].kit)
+            if "Quantum" in getattr(by_name[arm_name], "weaknesses", ()):
+                self.assertGreaterEqual(
+                    by_name[arm_name].current_toughness,
+                    by_name[arm_name].max_toughness - 30.0 - 1e-6,
+                )
+
+        sched = sim.scheduler
+        queued_names = [
+            getattr(intent, "name", "")
+            for q in (
+                sched._immediate_queue,
+                sched._followup_queue,
+                sched._reserved_queue,
+                sched._voyage_queue,
+            )
+            for intent in q
+        ]
+        pollux_inserts = [n for n in queued_names if "Monster_W4_Pollux_00_IF_SkillP01_Insert01" in n]
+        self.assertLessEqual(len(pollux_inserts), 1)
+
+    def test_stage_ability_elation_conditional_mounting(self) -> None:
+        ally_non_elation = _make_dummy_vm_ally("NonElationAlly", "Ice")
+        sim_30126122, _ = build_data_driven_stage(30126122, [ally_non_elation], auto_ult=False)
+        self.assertEqual(
+            sim_30126122.vm_runtime.modifier_engine.get_modifiers("__LEVEL__", "MLevel_Elation_Common"),
+            [],
+        )
+
+        ally_assist = _make_dummy_vm_ally("NonElationAlly30326041", "Ice")
+        sim_30326041, _ = build_data_driven_stage(
+            30326041,
+            [ally_assist],
+            extra_maze_buff_ids=(3031366, 151104),
+            auto_ult=False,
+        )
+        self.assertTrue(
+            any(
+                getattr(e, "battle_event_id", None) == 30505 or e.name == "BattleEvent_30505"
+                for e in sim_30326041.entities
+            )
+        )
+        self.assertGreater(
+            len(sim_30326041.vm_runtime.modifier_engine.get_modifiers("__LEVEL__", "MLevel_Elation_Common")),
+            0,
+        )
+        self.assertEqual(
+            sim_30326041.vm_runtime.equip_dynamics[("__LEVEL__", "FantasticStory_Wave_Ability_0001")][462955996],
+            0.0,
+        )
+        wave0_enemies = [
+            e
+            for e in sim_30326041.entities
+            if getattr(e, "is_enemy", False)
+            and not getattr(e, "is_countdown", False)
+            and not getattr(e, "is_unselectable", False)
+        ]
+        self.assertGreater(len(wave0_enemies), 0)
+        for enemy in wave0_enemies:
+            wave_mods = sim_30326041.vm_runtime.modifier_engine.get_modifiers(
+                enemy.name,
+                "MFantasticStory_Wave_Ability_0001_Enemy",
+            )
+            self.assertGreater(len(wave_mods), 0, msg=enemy.name)
+            for mod in wave_mods:
+                self.assertEqual(mod.properties.get("AttackAddedRatio", 0.0), 0.0, msg=enemy.name)
+            self.assertTrue(
+                math.isclose(
+                    sim_30326041.vm_runtime.modifier_engine.get_entity_property(
+                        enemy.name, "AttackAddedRatio"
+                    ),
+                    enemy.base_atk,
+                    rel_tol=1e-9,
+                ),
+                msg=enemy.name,
+            )
+
+    def test_bootstrap_pipeline_7_phases_and_zero_base_hp_mutation(self) -> None:
+        ally_vm = _make_dummy_vm_ally("PipelineAlly", "Ice")
+        sim, director = build_data_driven_stage(
+            30326041,
+            [ally_vm],
+            extra_maze_buff_ids=(3031366, 151104),
+            auto_ult=False,
+        )
+        self.assertTrue(director.bootstrap_state.pre_tech_active)
+        self.assertEqual(
+            director.bootstrap_state.completed_phases,
+            [
+                "bind_context_and_team_leader",
+                "mount_common_rules_and_affixes",
+                "mount_wave0_and_infinite_spawners",
+                "init_wave0_enemies_and_monster_be",
+                "post_enter_stage_abilities_and_battle_events",
+                "sync_wave0_and_conditional_elation",
+                "drain_opening_actions",
+            ],
+        )
+        self.assertTrue(director.bootstrap_state.elation_mounted)
+        self.assertTrue(bool(director.bootstrap_state.elation_trigger_reason))
+
+        w0_selectable = [
+            e
+            for e in sim.entities
+            if getattr(e, "is_enemy", False)
+            and not getattr(e, "is_countdown", False)
+            and not getattr(e, "is_unselectable", False)
+        ]
+        self.assertGreater(len(w0_selectable), 0)
+        for enemy in w0_selectable:
+            self.assertTrue(
+                math.isclose(sim.port.max_hp(enemy.name), 5.0 * enemy.base_max_hp, rel_tol=1e-9),
+                msg=enemy.name,
+            )
+            self.assertTrue(
+                math.isclose(enemy.current_hp, 5.0 * enemy.base_max_hp, rel_tol=1e-9),
+                msg=enemy.name,
+            )
+
+        plain_ally = Entity(
+            name="PlainNonVMAlly",
+            base_speed=120.0,
+            base_atk=1000.0,
+            max_hp=5000.0,
+            current_hp=5000.0,
+        )
+        sim_plain, director_plain = build_data_driven_stage(30126122, [plain_ally], auto_ult=False)
+        self.assertFalse(director_plain.bootstrap_state.pre_tech_active)
+        self.assertEqual(
+            director_plain.bootstrap_state.completed_phases,
+            [
+                "post_enter_stage_abilities_and_battle_events",
+                "sync_wave0_and_conditional_elation",
+                "drain_opening_actions",
+            ],
+        )
+        plain_enemies = [
+            e for e in sim_plain.entities if getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
+        ]
+        self.assertGreater(len(plain_enemies), 0)
+        for enemy in plain_enemies:
+            self.assertIsNotNone(enemy.kit, msg=enemy.name)
+
+    def test_level_host_ability_dynamic_isolation_and_context_ability_scope(self) -> None:
+        ally = _make_dummy_vm_ally("DynScopeAlly", "Ice")
+        sim, _director = build_data_driven_stage(
+            30326041,
+            [ally],
+            extra_maze_buff_ids=(3031366, 151104),
+            auto_ult=False,
+        )
+        rt = sim.vm_runtime
+        self.assertEqual(
+            rt.equip_dynamics[("__LEVEL__", "FantasticStory_PlusAbility_2215")][462955996],
+            0.5,
+        )
+        self.assertEqual(
+            rt.equip_dynamics[("__LEVEL__", "FantasticStory_Wave_Ability_0001")][462955996],
+            0.0,
+        )
+        self.assertNotIn(462955996, rt.entity_dynamics.get("__LEVEL__", {}))
+
+        local_h = dotnet_hash("DV_LocalScopeTest")
+        ctx_alpha = ExecutionContext(
+            runtime=rt,
+            caster_id="__LEVEL__",
+            ability_name="TestAbilityAlpha",
+            ability_target_ids=("__LEVEL__",),
+            modifier_owner_id="__LEVEL__",
+        )
+        rt.executor.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.SetDynamicValue",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "LevelEntity"},
+                    "ContextScope": "ContextAbility",
+                    "DynamicKey": {"Value": "DV_LocalScopeTest"},
+                    "Value": {"IsDynamic": False, "FixedValue": {"Value": 7.0}},
+                }
+            ],
+            ctx_alpha,
+        )
+        self.assertEqual(rt.equip_dynamics[("__LEVEL__", "TestAbilityAlpha")][local_h], 7.0)
+        self.assertNotIn(local_h, rt.entity_dynamics.get("__LEVEL__", {}))
+        self.assertEqual(rt.get_dynamic_value("__LEVEL__", local_h, ability_name="TestAbilityAlpha"), 7.0)
+        self.assertEqual(rt.get_dynamic_value("__LEVEL__", local_h, ability_name="TestAbilityBeta"), 0.0)
+
+        pred_local = {
+            "$type": "AGAGMFCPBED",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "LevelEntity"},
+            "Key": {"Value": "DV_LocalScopeTest"},
+        }
+        ctx_beta = ExecutionContext(
+            runtime=rt,
+            caster_id="__LEVEL__",
+            ability_name="TestAbilityBeta",
+            ability_target_ids=("__LEVEL__",),
+            modifier_owner_id="__LEVEL__",
+        )
+        self.assertTrue(rt.executor.eval_predicate(pred_local, ctx_alpha))
+        self.assertFalse(rt.executor.eval_predicate(pred_local, ctx_beta))
+
+        shared_h = dotnet_hash("DV_SharedTestFlag")
+        rt.executor.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.SetDynamicValue",
+                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "LevelEntity"},
+                    "ContextScope": "ContextCaster",
+                    "DynamicKey": {"Value": "DV_SharedTestFlag"},
+                    "Value": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                }
+            ],
+            ctx_alpha,
+        )
+        self.assertEqual(rt.entity_dynamics["__LEVEL__"][shared_h], 1.0)
+        self.assertEqual(rt.get_dynamic_value("__LEVEL__", shared_h, ability_name="TestAbilityBeta"), 1.0)
+
+    def test_diff_log_turn_init_snapshot_and_enemy_atk_diag(self) -> None:
+        from scripts.diff_log_turn import _attach_sim_timeline_recorder, _capture_init_snapshot
+
+        ally = _make_dummy_vm_ally("DiagAlly", "Ice")
+        sim, _director = build_data_driven_stage(
+            30326041,
+            [ally],
+            extra_maze_buff_ids=(3031366, 151104),
+            auto_ult=False,
+        )
+        snap = _capture_init_snapshot(sim)
+        self.assertTrue(snap["elation_mounted"])
+        self.assertIn("FantasticStory_Wave_Ability_0001", snap["level_ability_dynamics"])
+
+        lines_out: list[str] = []
+        tot_dmg = [0.0]
+        _attach_sim_timeline_recorder(sim, 0.0, 1.0, lines_out, tot_dmg)
+
+        rt = sim.vm_runtime
+        enemy = next(
+            e
+            for e in sim.entities
+            if getattr(e, "is_enemy", False)
+            and not getattr(e, "is_countdown", False)
+            and not getattr(e, "is_unselectable", False)
+        )
+        wave_mods = rt.modifier_engine.get_modifiers(enemy.name, "MFantasticStory_Wave_Ability_0001_Enemy")
+        self.assertGreater(len(wave_mods), 0)
+        rt.executor.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.StackProperty",
+                    "Property": "AttackAddedRatio",
+                    "PropertyValue": {"IsDynamic": False, "FixedValue": {"Value": 0.3}},
+                }
+            ],
+            ExecutionContext(
+                runtime=rt,
+                caster_id=enemy.name,
+                modifier_owner_id=enemy.name,
+                modifier_instance=wave_mods[0],
+            ),
+        )
+        sim.event_bus.publish(
+            DamageAppliedEvent(
+                av=0.0,
+                cycle=0,
+                attacker_name=enemy.name,
+                target_name=ally.name,
+                damage=500.0,
+                is_crit=False,
+                breakdown=None,
+                target_hp_left=4500.0,
+                damage_type=DamageType.BASIC,
+            )
+        )
+        self.assertTrue(
+            any(f"(base={enemy.base_atk:.1f}, +30.0%)" in ln for ln in lines_out),
+            msg=lines_out,
+        )
+
+        sim._diag_last_dmg_ability = "Ability23042"
+        try:
+            sim.event_bus.publish(
+                DamageAppliedEvent(
+                    av=0.0,
+                    cycle=0,
+                    attacker_name=ally.name,
+                    target_name=enemy.name,
+                    damage=1234.0,
+                    is_crit=False,
+                    breakdown=None,
+                    target_hp_left=enemy.current_hp,
+                    damage_type=DamageType.ADDITIONAL,
+                )
+            )
+        finally:
+            sim._diag_last_dmg_ability = ""
+        self.assertTrue(
+            any("ab=Ability23042" in ln for ln in lines_out),
+            msg=lines_out,
+        )
 
 
 if __name__ == "__main__":

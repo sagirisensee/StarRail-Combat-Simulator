@@ -38,6 +38,13 @@ def _str_val(v: Any) -> str:
     return str(v)
 
 
+def _get_stage_runner(sim: Any) -> Any:
+    director = getattr(sim, "_stage_director", None)
+    if director is not None:
+        return getattr(director, "runner", None)
+    return getattr(sim, "_stage_runner", None)
+
+
 def _format_dynamic_raw_string(rt: Any, raw_spec: Any, ctx: ExecutionContext) -> str:
     if isinstance(raw_spec, Mapping):
         raw = str(raw_spec.get("RawString") or raw_spec.get("Value") or "")
@@ -431,8 +438,7 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByCheckFightFinish":
             has_enemy = any(getattr(e, "is_enemy", False) and e.current_hp > 0 for e in sim.entities)
             has_ally = any(not getattr(e, "is_enemy", False) and e.current_hp > 0 for e in sim.entities)
-            director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = _get_stage_runner(sim)
             has_more_waves = bool(
                 runner is not None
                 and (runner.state.wave_index + 1) < len(runner.built_stage.source_spec.waves)
@@ -669,13 +675,11 @@ class PredicateOpsMixin:
             if "TargetType" in pred:
                 targets = self._resolve_targets(pred.get("TargetType"), ctx)
                 return any(int(getattr(sim.get_entity(tid), "avatar_id", 0) or 0) == want_be_id for tid in targets)
-            director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = _get_stage_runner(sim)
             return bool(runner is not None and want_be_id in runner.state.battle_events)
 
         if t == "RPG.GameCore.ByInfiniteMonsterWaveLeft":
-            director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = _get_stage_runner(sim)
             if runner is None:
                 return False
             src_spec = getattr(runner.built_stage, "source_spec", None)
@@ -889,7 +893,10 @@ class PredicateOpsMixin:
                 return False
             key_h = dotnet_hash(key_str)
             expected = bool(pred.get("EKFIEAALOFF", True))
-            val = any(bool(rt.entity_dynamics.get(tid, {}).get(key_h, 0.0)) for tid in targets)
+            val = any(
+                bool(rt.get_dynamic_value(tid, key_h, ability_name=ctx.ability_name, local_ctx=ctx))
+                for tid in targets
+            )
             return val == expected
 
         if t in ("NDFKINKPKHF", "RPG.GameCore.ByCompareSomatoType"):
@@ -911,8 +918,7 @@ class PredicateOpsMixin:
             return any(bool(getattr(sim.get_entity(tid), "_is_avatar_change_target", False)) for tid in targets)
 
         if t == "RPG.GameCore.ByCompareChallengeLeft":
-            director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = _get_stage_runner(sim)
             left = (
                 max(0, runner.state.challenge_turn_limit - runner.state.challenge_turns_elapsed)
                 if (runner is not None and runner.state.challenge_turn_limit > 0)
@@ -922,8 +928,7 @@ class PredicateOpsMixin:
             return _compare_values(float(left), rhs, str(pred.get("CompareType", "LessEqual")))
 
         if t == "RPG.GameCore.ByBattleHasCertainResult":
-            director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = _get_stage_runner(sim)
             return bool(runner is not None and runner.state.special_outcome is not None)
 
         if t == "RPG.GameCore.ByCompareHP":
@@ -947,8 +952,7 @@ class PredicateOpsMixin:
                 else [ctx.modifier_owner_id or ctx.caster_id]
             )
             rhs = int(round(self._eval_num(pred.get("TargetMonsterUniqueID"), ctx, 0.0)))
-            director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = _get_stage_runner(sim)
             for tid in targets:
                 ent = sim.get_entity(tid)
                 if ent is not None and int(getattr(ent, "monster_id", 0) or 0) == rhs:
@@ -1475,8 +1479,7 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByTargetLockHP":
             targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "ModifierOwnerEntity"}, ctx)
             lock_key = str(pred.get("LockKey") or "")
-            director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else None
+            runner = _get_stage_runner(sim)
             for tid in targets:
                 ent = sim.get_entity(tid)
                 if ent is None:
@@ -1739,8 +1742,7 @@ class PredicateOpsMixin:
                 for tid in targets
             )
 
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         if runner is not None and hasattr(runner, "eval_stage_predicate"):
             try:
                 return bool(

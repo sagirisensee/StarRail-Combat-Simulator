@@ -13,7 +13,7 @@ from ...status import StatType
 from ..expr import dotnet_hash
 from ..loader import CompiledCharacterSpec
 from ..target_alias import ExecutionContext
-from .predicates import _str_val
+from .predicates import _get_stage_runner, _str_val
 
 
 class TurnOpsMixin:
@@ -1112,8 +1112,7 @@ class TurnOpsMixin:
 
         compiled_be = None
         src_spec = None
-        director = getattr(sim, "_stage_director", None)
-        runner = getattr(director, "runner", None) if director is not None else None
+        runner = _get_stage_runner(sim)
         if runner is not None:
             src_spec = getattr(getattr(runner, "built_stage", None), "source_spec", None)
             if src_spec is not None:
@@ -1194,6 +1193,12 @@ class TurnOpsMixin:
             )
         else:
             spd = 140.0
+
+        if callable(diag_cb := getattr(sim, "timeline_diag_cb", None)):
+            diag_cb(
+                "BE_NEW",
+                f"id={event_id} name={be_name} sub={event_sub_type or 'Common'} caster={ctx.caster_id} ab={ctx.ability_name}",
+            )
 
         if event_sub_type in ("DummyCharacter", "Elation"):
             self._create_dummy_character_battle_event(

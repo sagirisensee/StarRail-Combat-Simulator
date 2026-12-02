@@ -382,7 +382,12 @@ class EffectResolver:
             ):
                 weaknesses = getattr(target, "weaknesses", [])
                 vm_rt_pre = getattr(self.simulator, "vm_runtime", None)
-                elem_match = bool(effect.ignore_weakness or (effect.element in weaknesses))
+                is_red_active_pre = bool(
+                    getattr(target, "is_broken", False)
+                    and getattr(target, "red_stance_active", False)
+                    and float(getattr(target, "current_red_stance", 0.0) or 0.0) > 0.0
+                )
+                elem_match = bool(effect.ignore_weakness or is_red_active_pre or (effect.element in weaknesses))
                 eff_amount = float(effect.amount)
                 can_reduce = elem_match
                 if not can_reduce and vm_rt_pre is not None and getattr(effect, "attacker", None) is not None:
@@ -397,11 +402,6 @@ class EffectResolver:
                         eff_amount *= force_ratio
                         can_reduce = eff_amount > 0.0
                 if can_reduce and eff_amount > 0.0:
-                    is_red_active_pre = bool(
-                        getattr(target, "is_broken", False)
-                        and getattr(target, "red_stance_active", False)
-                        and float(getattr(target, "current_red_stance", 0.0) or 0.0) > 0.0
-                    )
                     if vm_rt_pre is not None and getattr(effect, "attacker", None) is not None:
                         planned_bar = (
                             float(getattr(target, "current_red_stance", 0.0) or 0.0)

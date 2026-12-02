@@ -168,7 +168,7 @@ class TurnSimulator:
 
                 # 3. 战斗开始被动与光环 (on_battle_start)
                 for e in list(self.entities):
-                    if getattr(e, "kit", None) is not None:
+                    if getattr(e, "kit", None) is not None and hasattr(e.kit, "on_battle_start"):
                         e.kit.on_battle_start()
                     if getattr(e, "light_cone", None) is not None:
                         e.light_cone.on_battle_start()

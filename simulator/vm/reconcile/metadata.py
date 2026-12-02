@@ -337,6 +337,8 @@ def extract_log_metadata(
         roster_tracker.stage_id,
         roster_tracker.initial_enemy_uids,
         roster_tracker.spawn_events_raw,
+        init_enemy_max_hp=roster_tracker.init_enemy_max_hp,
+        init_enemy_first_hp=roster_tracker.init_enemy_first_hp,
     )
     reconstruct_shielded_aha_damages(aha_tracker.aha_turns, enemy_uid_map)
     player_enemy_targets, servant_targets = resolve_player_and_servant_targets(

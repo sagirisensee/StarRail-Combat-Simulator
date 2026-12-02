@@ -65,6 +65,7 @@ class RosterAndSpawnTracker:
         self.init_enemy_first_stance: Dict[int, Tuple[int, int, float, int]] = {}
         self.init_stance_seen_euids: Set[int] = set()
         self.init_enemy_first_hp: Dict[int, float] = {}
+        self.init_enemy_max_hp: Dict[int, float] = {}
         self.init_enemy_first_dmg: Dict[int, float] = {}
         self._pending_first_hp_euid: Optional[int] = None
         self.pre_skill_stance_obs: Dict[int, float] = {}
@@ -191,6 +192,10 @@ class RosterAndSpawnTracker:
         ):
             self.init_enemy_first_hp[uid] = val
             self._pending_first_hp_euid = uid
+        if ptype == "MaxHP" and val > 0.0 and uid in self.seen_init_enemy_uids:
+            prev_mhp = self.init_enemy_max_hp.get(uid)
+            if prev_mhp is None or val < prev_mhp:
+                self.init_enemy_max_hp[uid] = val
         if ptype == "MaxHP" and uid in self.gluttony_locked_euids:
             self.gluttony_revived_euids.add(uid)
         elif ptype == "CurrentHP" and abs(val - 1.0) < 0.01:

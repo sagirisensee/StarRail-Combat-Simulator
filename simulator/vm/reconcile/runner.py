@@ -71,6 +71,7 @@ def build_stage_for_id(
     team_leader: Optional[str] = None,
     initial_energies: Optional[Mapping[Union[int, str], float]] = None,
     stage_factory: Optional[StageFactory] = None,
+    pre_battle_hook: Optional[Callable[[Any], None]] = None,
 ) -> Tuple[Any, Any, str]:
     """统一走纯数据驱动 DataDrivenStageDirector 底座（零手写关卡硬编码）。"""
     sim, director = build_data_driven_stage(
@@ -84,6 +85,7 @@ def build_stage_for_id(
         defer_opening_drain=True,
         initial_energies=initial_energies,
         stage_factory=stage_factory,
+        pre_battle_hook=pre_battle_hook,
     )
     return sim, director, f"data_driven({stage_id})"
 
@@ -410,6 +412,26 @@ def _run_single_pass(
                 if int(obs_spd) == int(ent.base_speed) and 1e-4 < abs(obs_spd - ent.base_speed) < 0.999:
                     ent.base_speed = float(obs_spd)
                     break
+    need_dot_rng_hooks = bool(
+        plugin_fn is None
+        and (
+            randcfg_overrides is not None
+            or chance_overrides is not None
+            or rng_trace_out is not None
+            or sim_dot_hits_out is not None
+        )
+    )
+
+    def _pre_battle_rng_hook(sim_inst: Any) -> None:
+        if need_dot_rng_hooks:
+            attach_dot_rng_hooks(
+                sim_inst,
+                randcfg_overrides=randcfg_overrides,
+                chance_overrides=chance_overrides,
+                rng_trace_out=rng_trace_out,
+                sim_dot_hits_out=sim_dot_hits_out,
+            )
+
     sim, director, stage_mode = build_stage_for_id(
         meta.stage_id,
         team,
@@ -421,6 +443,7 @@ def _run_single_pass(
         team_leader=meta.team_leader_name,
         initial_energies=initial_energies,
         stage_factory=stage_factory,
+        pre_battle_hook=_pre_battle_rng_hook if need_dot_rng_hooks else None,
     )
 
     ambiguous_slots: List[AmbiguousMemospriteSlot] = []
@@ -530,19 +553,7 @@ def _run_single_pass(
         )
         plugin_mode = ""
 
-    if plugin_fn is None and (
-        randcfg_overrides is not None
-        or chance_overrides is not None
-        or rng_trace_out is not None
-        or sim_dot_hits_out is not None
-    ):
-        attach_dot_rng_hooks(
-            sim,
-            randcfg_overrides=randcfg_overrides,
-            chance_overrides=chance_overrides,
-            rng_trace_out=rng_trace_out,
-            sim_dot_hits_out=sim_dot_hits_out,
-        )
+    # dot_rng_hooks 已在 pre_battle_hook 中于 OnEnterBattle / 秘技执行前挂载
 
     if on_sim_ready is not None:
         on_sim_ready(sim)
@@ -1182,6 +1193,21 @@ def reconcile_log(
                             if a_keys not in seen_patches:
                                 seen_patches.add(a_keys)
                                 multi_target_groups.append((a_keys, {x.key: not bool(x.chosen_idx) for x in a_grp}))
+                            # 当同行动存在 3..5 个目标（如扩散/弹射）时，补充 2-目标子集组合以支持部分目标同时抵抗
+                            by_tgt: Dict[str, List[RngTraceEntry]] = {}
+                            for x in a_grp:
+                                by_tgt.setdefault(x.target_id, []).append(x)
+                            if 3 <= len(by_tgt) <= 5:
+                                tgt_lists = list(by_tgt.values())
+                                for i_t in range(len(tgt_lists)):
+                                    for j_t in range(i_t + 1, len(tgt_lists)):
+                                        pair_grp = tgt_lists[i_t] + tgt_lists[j_t]
+                                        pair_keys = tuple(x.key for x in pair_grp)
+                                        if pair_keys not in seen_patches:
+                                            seen_patches.add(pair_keys)
+                                            multi_target_groups.append(
+                                                (pair_keys, {x.key: not bool(x.chosen_idx) for x in pair_grp})
+                                            )
                 for e in reversed(cand_entries[-16:]):
                     s_keys = (e.key,)
                     if s_keys not in seen_patches:

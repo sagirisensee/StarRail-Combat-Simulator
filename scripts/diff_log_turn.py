@@ -16,7 +16,7 @@ import argparse
 import json
 import pathlib
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -44,6 +44,67 @@ def _parse_extra_buffs(raw: Optional[str]) -> Tuple[int, ...]:
     return tuple(int(x.strip()) for x in raw.split(",") if x.strip())
 
 
+def _capture_init_snapshot(sim: Any) -> Dict[str, Any]:
+    """捕获关卡初始化完成时（Pre-Tech 与 Post-Enter 收敛后）的阶段、Elation 与 __LEVEL__ 作用域状态。"""
+    director = getattr(sim, "_stage_director", None)
+    rt = getattr(sim, "vm_runtime", None)
+    bs = getattr(director, "bootstrap_state", None) if director is not None else None
+    level_dyn: Dict[str, Dict[int, float]] = {}
+    if rt is not None:
+        for (eid, ab), d in sorted(getattr(rt, "equip_dynamics", {}).items()):
+            if eid == "__LEVEL__" and d:
+                level_dyn[str(ab)] = dict(d)
+    return {
+        "phases": list(getattr(bs, "completed_phases", ()) or ()),
+        "elation_mounted": bool(getattr(bs, "elation_mounted", False)),
+        "elation_mount_phase": str(getattr(bs, "elation_mount_phase", "") or ""),
+        "elation_trigger_reason": str(getattr(bs, "elation_trigger_reason", "") or ""),
+        "active_wave0_ability": str(
+            getattr(bs, "active_wave0_ability", None)
+            or getattr(director, "_active_wave_ability", "")
+            or ""
+        ),
+        "mounted_affixes": list(getattr(bs, "mounted_affix_abilities", ()) or ()),
+        "mounted_be_abilities": list(getattr(bs, "mounted_battle_event_abilities", ()) or ()),
+        "level_ability_dynamics": level_dyn,
+        "enemies": [
+            e.name
+            for e in getattr(sim, "entities", ())
+            if getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
+        ],
+        "battle_events": [
+            e.name
+            for e in getattr(sim, "entities", ())
+            if getattr(e, "is_battle_event", False)
+        ],
+    }
+
+
+def _print_init_diag(snap: Mapping[str, Any], *, verbose: bool = False) -> None:
+    """打印开局阶段生命周期与 __LEVEL__ 隔离动态参数诊断。"""
+    phases = snap.get("phases") or []
+    el_mounted = bool(snap.get("elation_mounted", False))
+    el_phase = snap.get("elation_mount_phase") or "-"
+    el_reason = snap.get("elation_trigger_reason") or "-"
+    w0_ab = snap.get("active_wave0_ability") or "-"
+    enemies = snap.get("enemies") or []
+    be_ents = snap.get("battle_events") or []
+    print(
+        f"  init: phases={len(phases)} elation={el_mounted}({el_phase}:{el_reason}) "
+        f"w0_ab={w0_ab} w0_enemies={len(enemies)} be={be_ents}"
+    )
+    if verbose:
+        print(f"    completed_phases={phases}")
+        print(f"    mounted_affixes={snap.get('mounted_affixes') or []}")
+        print(f"    mounted_be_abilities={snap.get('mounted_be_abilities') or []}")
+        print(f"    w0_enemies={enemies}")
+        lvl_dyn = snap.get("level_ability_dynamics") or {}
+        if lvl_dyn:
+            print("    __LEVEL__ ability_dynamics:")
+            for ab_nm, d_map in sorted(lvl_dyn.items()):
+                print(f"      {ab_nm}: {dict(sorted(d_map.items()))}")
+
+
 def _print_summary(
     log_path: str,
     meta: LogMetadata,
@@ -52,6 +113,8 @@ def _print_summary(
     *,
     threshold: float,
     show_dots: bool = False,
+    init_snap: Optional[Mapping[str, Any]] = None,
+    init_diag: bool = False,
 ) -> None:
     print(
         f"=== {log_path} | stage={meta.stage_id} | team={meta.team_names} | "
@@ -72,6 +135,8 @@ def _print_summary(
         f"gt_dot_total={gt_dot_total:13.2f}  sim_dot_total={sim_dot_total:13.2f}  "
         f"dot_diff={sim_dot_total - gt_dot_total:+13.2f}"
     )
+    if init_snap is not None:
+        _print_init_diag(init_snap, verbose=init_diag)
     if r.enemy_hit_mismatches:
         print(f"  enemy_hit_mismatches ({len(r.enemy_hit_mismatches)}):")
         for m in r.enemy_hit_mismatches:
@@ -310,9 +375,23 @@ def _attach_sim_timeline_recorder(
                     cur_st = float(getattr(tgt_ent, "current_toughness", 0.0) or 0.0)
                     brk_s = " BRK" if getattr(tgt_ent, "is_broken", False) else ""
                     st_str = f" st={cur_st:.2f}/{max_st:.0f}{brk_s}"
+            atk_diag_str = ""
+            if atk_ent is not None and getattr(atk_ent, "is_enemy", False):
+                eff_atk = float(getattr(atk_ent, "atk", 0.0) or 0.0)
+                base_atk = float(getattr(atk_ent, "base_atk", 0.0) or 0.0)
+                if base_atk > 0.0 and abs(eff_atk - base_atk) > 1e-3:
+                    pct = (eff_atk / base_atk - 1.0) * 100.0
+                    atk_diag_str = f" atk={eff_atk:.1f}(base={base_atk:.1f}, {pct:+.1f}%)"
+                else:
+                    atk_diag_str = f" atk={eff_atk:.1f}"
+            ab_diag_str = ""
+            if dtype in ("Additional", "True", "Elation", "Break", "DoT"):
+                dmg_ab = str(getattr(sim, "_diag_last_dmg_ability", "") or "")
+                if dmg_ab:
+                    ab_diag_str = f" ab={dmg_ab}"
             line_txt = (
                 f"  [DMG  ] av={av_val:6.2f} {ev.attacker_name} -> {ev.target_name} "
-                f"{dtype:<10s} dmg={ev.damage:12.2f} hp={float(getattr(ev, 'target_hp_left', 0.0)):.1f} crit={ev.is_crit}{bd_str}{st_str}"
+                f"{dtype:<10s} dmg={ev.damage:12.2f} hp={float(getattr(ev, 'target_hp_left', 0.0)):.1f} crit={ev.is_crit}{bd_str}{st_str}{atk_diag_str}{ab_diag_str}"
             )
             lines_out.append(line_txt)
             if (
@@ -469,6 +548,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--diff-hits", action="store_true", help="逐 Hit 比对 GT 与 SIM 的玩家非 DoT 伤害（需配合 --av）")
     parser.add_argument("--energy", action="store_true", help="在 --timeline 中输出我方能量变动 [EN   ]")
     parser.add_argument("--dump-mods", action="store_true", help="在 --av 窗口首次动作时输出所有实体的激活 Modifier 与属性增量")
+    parser.add_argument("--init-diag", action="store_true", help="打印关卡开场初始化阶段、Elation 挂载原因与 __LEVEL__ 能力参数表")
     parser.add_argument("--summary", action="store_true", help="同时打印 reconcile_log 摘要")
     parser.add_argument("--dot-summary", action="store_true", help="按 AV 打印 DoT 分项对比摘要")
     parser.add_argument("--no-dot-rng", action="store_true", help="禁用 Layer-4 DoT RNG 自动求解（用于诊断基线偏差）")
@@ -495,7 +575,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         tot_dmg = [0.0]
         gt_hits: List[Tuple[int, float, str, str, float, str]] = []
         sim_hits: List[Tuple[int, float, str, str, float, str, str]] = []
-        on_sim_ready = None
+        init_snap: List[Optional[Dict[str, Any]]] = [None]
         if show_timeline or show_hit_diff:
             _print_gt_timeline(
                 lp,
@@ -531,7 +611,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if abs(d_av - args.av) <= args.av_window:
                         print(f"  [META_ATK_RT] av={d_av:6.2f} sid={d_sid} ({d_stype}) {d_msg}")
 
-            def _on_sim_ready(sim: Any) -> None:
+        def _on_sim_ready(sim: Any) -> None:
+            init_snap[0] = _capture_init_snapshot(sim)
+            if show_timeline or show_hit_diff:
                 sim_lines.clear()
                 sim_hits.clear()
                 tot_dmg[0] = 0.0
@@ -546,8 +628,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     sim_hits_out=sim_hits if show_hit_diff else None,
                 )
 
-            on_sim_ready = _on_sim_ready
-
         # 统一经 reconcile_log 运行，确保自动推断 non_crits 与 RNG overrides 始终生效
         tech_users_override = _parse_tech_users(args.tech_users, meta)
         r = reconcile_log(
@@ -560,18 +640,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             extra_maze_buff_ids=extra_buffs,
             av_budget=eff_budget,
             threshold=args.threshold,
-            on_sim_ready=on_sim_ready,
+            on_sim_ready=_on_sim_ready,
             initial_energies=init_ep_override,
             technique_users=tech_users_override,
             resolve_dots=not bool(args.no_dot_rng),
             resolve_chances=not bool(args.no_chance_rng),
         )
+        if show_timeline and not args.summary and not args.dot_summary and args.init_diag and init_snap[0] is not None:
+            _print_init_diag(init_snap[0], verbose=True)
         if show_timeline:
             _print_sim_timeline_block(lp, args.av, args.av_window, sim_lines, tot_dmg[0])
         if show_hit_diff:
             _print_hit_diff(args.av, args.av_window, gt_hits, sim_hits)
         if (not show_timeline and not show_hit_diff) or args.summary or args.dot_summary:
-            _print_summary(lp, meta, extra_buffs, r, threshold=args.threshold, show_dots=bool(args.dot_summary))
+            _print_summary(
+                lp,
+                meta,
+                extra_buffs,
+                r,
+                threshold=args.threshold,
+                show_dots=bool(args.dot_summary),
+                init_snap=init_snap[0],
+                init_diag=bool(args.init_diag or args.dump_mods),
+            )
     return 0
 
 
