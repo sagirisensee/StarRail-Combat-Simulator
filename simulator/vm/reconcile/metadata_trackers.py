@@ -1421,13 +1421,14 @@ class PlayerTargetTracker:
         self._pending_hit_had_stance = False
         self._pending_insert_extra_ssp = None
         self._pre_turn_fua_seen_euids.clear()
-        if uid == 0 and cname.startswith("BattleEvent_") and sk_id >= 1000000:
+        if uid == 0 and sk_id >= 1000000:
             sel_euid: Optional[int] = None
             if isinstance(v2_selected_target, Mapping) and v2_selected_target.get("team") == "Enemy":
                 cand_u = int(v2_selected_target.get("uid") or 0)
                 if cand_u > 0:
                     sel_euid = cand_u
-            self.battle_event_actions_raw.append((round(cur_av, 2), sk_id // 100, sk_id, sel_euid))
+            if sk_type != "Unknown" or sel_euid is not None:
+                self.battle_event_actions_raw.append((round(cur_av, 2), sk_id // 100, sk_id, sel_euid))
             if sk_id == 2004201 and sel_euid:
                 self._pending_gluttony_20042_shoot = (round(cur_av, 2), sel_euid)
             return

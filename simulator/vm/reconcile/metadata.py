@@ -252,6 +252,11 @@ def extract_log_metadata(
                         if isinstance(e, Mapping) and int(e.get("uid") or 0) > 0
                     }
             elif ev == "OnInitializeEnemy":
+                if sctx.v2_enemy_formation is not None:
+                    _init_ent = data.get("enemy") if isinstance(data.get("enemy"), Mapping) else data
+                    _init_uid = int(_init_ent.get("uid") or 0) if isinstance(_init_ent, Mapping) else 0
+                    if _init_uid > 0:
+                        sctx.v2_enemy_formation.add(_init_uid)
                 if not battle_started:
                     roster_tracker.on_wave0_initialize_enemy(data, sctx)
                 else:

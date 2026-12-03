@@ -338,7 +338,6 @@ class TurnOpsMixin:
                     preempt_follow_up=(
                         prio in (
                             "AvatarBuffSelf",
-                            "MonsterSummon",
                             "MonsterBattleCry",
                             "MonsterChangeState",
                             "MonsterChangePhase",
@@ -1122,6 +1121,9 @@ class TurnOpsMixin:
             rt.elation_time_override_points = 0.0
             rt.elation_time_custom_tag = ""
             rt.elation_time_units = []
+            for _ent in list(sim.entities):
+                if getattr(_ent, "_elation_insert_limbo", False) and getattr(_ent, "_in_deathrattle_limbo", False):
+                    rt.lifecycle._finalize_limbo_entity(_ent, immediate_listen_die=True)
 
         sim.scheduler.enqueue(
             be_id,
@@ -1670,6 +1672,10 @@ class TurnOpsMixin:
                     return "Skill03"
                 if kind == ActionKind.SKILL and "Skill02" in skill_meta_by_key:
                     return "Skill02"
+                if kind == ActionKind.SKILL:
+                    mapped_c1 = rt.control_skill_mapping.get((self.owner_id, "ControlSkill01"))
+                    if mapped_c1 and mapped_c1 in skill_meta_by_key:
+                        return mapped_c1
                 if kind == ActionKind.BASIC and "Skill01" in skill_meta_by_key:
                     return "Skill01"
                 return default_skill_key

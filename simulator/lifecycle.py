@@ -430,6 +430,23 @@ class ExecutionLifecycle:
     def enqueue_pending_dead(self, dead_tid: str) -> None:
         if dead_tid and dead_tid not in self.pending_dead_enemies:
             self.pending_dead_enemies.append(dead_tid)
+        if dead_tid and getattr(self.rt, "in_elation_time", False):
+            sim = self.rt.sim
+            ent = sim.get_entity(dead_tid)
+            if (
+                ent is not None
+                and getattr(ent, "is_enemy", False)
+                and not getattr(ent, "_in_deathrattle_limbo", False)
+            ):
+                sched = getattr(sim, "scheduler", None)
+                if sched is not None:
+                    has_pending_insert = any(
+                        getattr(it, "actor_id", None) == dead_tid
+                        for it in (*sched._immediate_queue, *sched._staging_intents)
+                    )
+                    if has_pending_insert:
+                        enter_deathrattle_limbo(ent)
+                        setattr(ent, "_elation_insert_limbo", True)
 
     def discard_pending_dead(self, dead_tid: str) -> None:
         if dead_tid in self.pending_dead_enemies:
@@ -750,6 +767,7 @@ class ExecutionLifecycle:
         setattr(ent, "_deferred_listen_die_killer", "")
         def_killer = str(getattr(ent, "_deferred_defeat_killer", "") or "")
         setattr(ent, "_deferred_defeat_killer", "")
+        setattr(ent, "_elation_insert_limbo", False)
         _, was_deferred_die = clear_deathrattle_limbo(ent)
         ent.current_hp = 0.0
         if getattr(ent, "is_memosprite", False) and hasattr(sim, "port"):
@@ -801,6 +819,12 @@ class ExecutionLifecycle:
         """若实体无异步亡语插入动作且 HP<=0，则立即结束亡语悬停态并销毁 Modifier。"""
         sim = self.rt.sim
         ent = sim.get_entity(entity_id)
+        if (
+            ent is not None
+            and getattr(ent, "_elation_insert_limbo", False)
+            and getattr(self.rt, "in_elation_time", False)
+        ):
+            return
         if (
             ent is not None
             and getattr(ent, "_in_deathrattle_limbo", False)

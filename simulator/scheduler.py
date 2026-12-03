@@ -161,6 +161,10 @@ class ActionScheduler:
                 ActionScheduleCategory.RESERVED_EXTRA_TURN,
                 ActionScheduleCategory.VOYAGE_EXTRA_TURN,
             )
+            and not (
+                it.category == ActionScheduleCategory.IMMEDIATE_EXTRA_TURN
+                and it.preempt_follow_up
+            )
             for it in self._staging_intents
         )
 
@@ -464,8 +468,17 @@ class ActionScheduler:
         """按严格四层优先级弹出下一个待执行动作；若被 continuous_action_hold 锁死则返回 `_BLOCKED`，全空返回 `_EMPTY`。"""
         self._discard_dead_heads()
 
-        # 1. Tier 0 (preempt_follow_up=True, 如昔涟首次大招全队激活): 甚至抢占 _followup_queue
+        # 1. Tier 0 (preempt_follow_up=True, 如昔涟首次大招全队激活 / 阿哈时刻欢愉技与结算): 甚至抢占 _followup_queue
+        # 若队列中同时存在更高优先级的亡语/无限波次补怪 (immediate_priority <= 5)，
+        # 即使其 preempt_follow_up=False，仍应先于 prio > 5 的抢占插队 (如阿哈时刻下一位角色欢愉技/EndElationTime) 执行。
         if self._immediate_queue and self._immediate_queue[0].preempt_follow_up:
+            if self._immediate_queue[0].immediate_priority > 5:
+                high_prio = [i for i in self._immediate_queue if i.immediate_priority <= 5]
+                if high_prio:
+                    high_prio.sort(key=lambda x: (x.immediate_priority, x.enqueue_seq))
+                    chosen = high_prio[0]
+                    self._immediate_queue.remove(chosen)
+                    return chosen
             return self._immediate_queue.popleft()
 
         # 2. Tier 1 (_followup_queue): 真正追加攻击队列
@@ -532,7 +545,9 @@ class ActionScheduler:
             while True:
                 if self._staging_intents:
                     self.commit_staging_wave()
-                self._try_advance_cleared_infinite_wave()
+                if self._try_advance_cleared_infinite_wave():
+                    blocked = True
+                    break
 
                 popped = self._pop_next_intent()
                 if popped is _EMPTY:
@@ -641,7 +656,9 @@ class ActionScheduler:
                 # 当前派生动作完整结算完毕后，将其诱发的新一波暂存动作立即排序入队，
                 # 以便下一轮循环从最高优先级队列重新检查（实现跨级抢占与队列内 FIFO）
                 self.commit_staging_wave()
-                self._try_advance_cleared_infinite_wave()
+                if self._try_advance_cleared_infinite_wave():
+                    blocked = True
+                    break
                 if getattr(self.sim, "auto_ult", False) and hasattr(self.sim, "enqueue_ready_ultimates"):
                     self.sim.enqueue_ready_ultimates()
                     self.commit_staging_wave()
@@ -653,39 +670,52 @@ class ActionScheduler:
         self.last_drain_result = DrainResult(executed_count=executed_count, blocked=blocked)
         return self.last_drain_result
 
-    def _try_advance_cleared_infinite_wave(self) -> None:
+    def _try_advance_cleared_infinite_wave(self) -> bool:
         """虚构叙事等无缝多波次关卡：若当前波次参战敌方已全部清空且无待结算亡语/非无限补怪高优插队，
-        取消挂起的 BattleEventAbility_SummonMonsterInfinite_Insert 并重置 Insert_Flag 后立即切换至下一波次。
+        取消挂起的 BattleEventAbility_SummonMonsterInfinite_Insert 并重置 Insert_Flag 后切换至下一波次。
+        若仍在当前行动者的自然回合内（尚未执行 _end_current_turn），则暂停本次 drain 让回合先结束并结算状态寿命，
+        待回合结束后再换波并继续派发挂起追击/终结技。
         """
         director = getattr(self.sim, "_stage_director", None)
         if (
             director is None
             or not self.has_pending()
-            or getattr(
-                getattr(getattr(director.runner, "built_stage", None), "source_spec", None),
-                "stage_infinite_group_id",
-                None,
+            or not bool(
+                getattr(
+                    getattr(getattr(director.runner, "built_stage", None), "source_spec", None),
+                    "stage_infinite_group_id",
+                    None,
+                )
             )
-            is None
             or director.runner.state.wave_index + 1 >= director.max_waves
         ):
-            return
+            return False
         if any(
             it.immediate_priority <= 5
             and it.name != "BattleEventAbility_SummonMonsterInfinite_Insert"
             for it in self._immediate_queue
         ):
-            return
+            return False
         if any(
             getattr(e, "is_enemy", False) and getattr(e, "_in_deathrattle_limbo", False)
             for e in getattr(self.sim, "entities", ())
         ):
-            return
+            return False
         if any(
             not getattr(e, "_is_stage_controller", False)
             for e in director.runner.living_enemies()
         ):
-            return
+            return False
+        w_idx = director.runner.state.wave_index
+        src_wave = director.runner.built_stage.source_spec.waves[w_idx]
+        max_mc = int(getattr(src_wave, "max_monster_count", 0) or 0)
+        max_tc = int(getattr(src_wave, "max_teammate_count", 5) or 5)
+        if max_mc <= max_tc:
+            return False
+        wave_bp = director.runner.built_stage.waves[w_idx]
+        inf_limit = min(len(wave_bp.enemies), director.runner.state.infinite_wave_max_count)
+        if director.runner.state.infinite_wave_cursor < inf_limit:
+            return False
 
         if any(
             it.name == "BattleEventAbility_SummonMonsterInfinite_Insert"
@@ -701,8 +731,20 @@ class ActionScheduler:
                 for be_id in vm_rt.named_targets.get("BattleEventEntityList", ()):
                     vm_rt.set_dynamic_value(be_id, insert_flag_hash, 0.0)
 
+        self._reserved_queue = deque(
+            it for it in self._reserved_queue if it.category != ActionScheduleCategory.RESERVED_EXTRA_TURN
+        )
+        self._staging_intents = [
+            it for it in self._staging_intents if it.category != ActionScheduleCategory.RESERVED_EXTRA_TURN
+        ]
+        if not self.has_pending():
+            return False
+        if getattr(self.sim, "_current_turn_entity", None) is not None and not self.continuous_action_hold:
+            return True
+
         director.after_step()
         self.commit_staging_wave()
+        return False
 
     def drain(self) -> int:
         """级联排空所有可执行派生动作，返回本次实际执行的动作数量。"""

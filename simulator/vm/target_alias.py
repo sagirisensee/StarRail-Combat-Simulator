@@ -448,12 +448,14 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
     elif base == "AllLightTeamIgnoreServant":
         cur = _alive_avatars(include_unselectable=False)
     elif base == "AllDarkTeamDyingCharacter":
-        cur = [
-            e.name
-            for e in sim.entities
+        dying_pairs = [
+            (idx, e)
+            for idx, e in enumerate(sim.entities)
             if getattr(e, "is_enemy", False)
             and (getattr(e, "_in_deathrattle_limbo", False) or getattr(e, "_vm_limbo_pending", False))
         ]
+        dying_pairs.sort(key=lambda pair: (getattr(pair[1], "_spawn_seq", pair[0]), pair[0]))
+        cur = [e.name for _, e in dying_pairs]
     elif base == "CurrentTurnActionEntity":
         t = getattr(sim, "current_turn_entity", None)
         if t is not None:
@@ -971,21 +973,24 @@ def resolve_target_type(target_spec: Any, ctx: ExecutionContext) -> List[str]:
         team_mask = str(target_spec.get("TeamTypeMask") or "")
         alive_mask = str(target_spec.get("AliveStateMask") or "")
         want_enemy = ("TeamDark" in team_mask) if team_mask else None
-        out: List[str] = []
-        for e in sim.entities:
+        dying_query = "Bit_Dying" in alive_mask or "Bit_Deathrattle" in alive_mask or alive_mask == "Dead"
+        matched_ents: List[Tuple[int, Any]] = []
+        for idx, e in enumerate(sim.entities):
             if getattr(e, "is_countdown", False) or getattr(e, "is_battle_event", False):
                 continue
             if want_enemy is not None and bool(getattr(e, "is_enemy", False)) != want_enemy:
                 continue
-            if "Bit_Dying" in alive_mask or "Bit_Deathrattle" in alive_mask or alive_mask == "Dead":
+            if dying_query:
                 if getattr(e, "current_hp", 0.0) <= 0.0 and (
                     getattr(e, "_in_deathrattle_limbo", False) or getattr(e, "_vm_limbo_pending", False)
                 ):
-                    out.append(e.name)
+                    matched_ents.append((idx, e))
             elif getattr(e, "current_hp", 0.0) > 0.0 or getattr(e, "is_infinite_hp", False):
                 if not _is_unselectable_for_ctx(sim, e, ctx):
-                    out.append(e.name)
-        return out
+                    matched_ents.append((idx, e))
+        if dying_query and len(matched_ents) >= 2:
+            matched_ents.sort(key=lambda pair: (getattr(pair[1], "_spawn_seq", pair[0]), pair[0]))
+        return [e.name for _, e in matched_ents]
     # 默认回退：若含 Alias 字段
     if "Alias" in target_spec:
         return resolve_target_alias(str(target_spec["Alias"]), ctx)

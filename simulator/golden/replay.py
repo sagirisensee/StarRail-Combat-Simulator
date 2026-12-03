@@ -1033,6 +1033,12 @@ def run_trajectory_replay(
         )
         if actor_ent.name in _sim_player_actors(sim) and not _act_disabled:
             override, target_ids = _pop_actor_decision(actor_ent.name, require_due=False)
+        elif getattr(actor_ent, "is_battle_event", False) and not _act_disabled:
+            prov = getattr(sim, "insert_action_decision_provider", None)
+            if callable(prov):
+                p_dec = prov(actor_ent.name)
+                if p_dec is not None and p_dec[0] is not None:
+                    override, target_ids = p_dec
         sim.step(action_override=override, target_ids=target_ids)
         if director is not None:
             director.after_step()
