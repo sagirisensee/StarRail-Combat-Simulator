@@ -198,6 +198,7 @@ def _detect_non_crits_from_trace(
     detected: Set[Tuple[int, int]] = set()
     for key, s_list, g_list, same_len in _group_gt_and_sim_hits(g, crit_records):
         for (act_i, hit_i, is_crit, eff_cr, crit_mult, s_dmg), (g_dmg, gt_crit) in zip(s_list, g_list):
+            matched = (abs(s_dmg - g_dmg) < 1e-4) if g_dmg <= 0.0 else (abs(s_dmg - g_dmg) / g_dmg < 1e-4)
             if gt_crit is False:
                 if is_crit and eff_cr < 0.9999:
                     detected.add((act_i, hit_i))
@@ -206,18 +207,18 @@ def _detect_non_crits_from_trace(
                             f"r{round_idx} av={key[0]:.2f} ({act_i},{hit_i}) {key[1]}:{key[2]} "
                             f"v2_is_crit=False sim={s_dmg:.2f} gt={g_dmg:.2f} eff_cr={eff_cr:.4f}"
                         )
-                if not same_len and (g_dmg <= 0.0 or abs(s_dmg - g_dmg) / g_dmg >= 1e-4):
+                if not same_len and not matched:
                     break
                 continue
             if gt_crit is True:
-                if not same_len and (g_dmg <= 0.0 or abs(s_dmg - g_dmg) / g_dmg >= 1e-4):
+                if not same_len and not matched:
                     break
                 continue
             if g_dmg <= 0.0:
-                if not same_len:
+                if not same_len and not matched:
                     break
                 continue
-            if abs(s_dmg - g_dmg) / g_dmg < 1e-4:
+            if matched:
                 continue
             if is_crit and crit_mult > 1.05 and eff_cr < 0.999:
                 ratio = s_dmg / g_dmg
@@ -248,8 +249,9 @@ def _prune_stale_non_crits(
     stale: Set[Tuple[int, int]] = set()
     for key, s_list, g_list, same_len in _group_gt_and_sim_hits(g, crit_records):
         for (act_i, hit_i, is_crit, eff_cr, crit_mult, s_dmg), (g_dmg, gt_crit) in zip(s_list, g_list):
+            matched = (abs(s_dmg - g_dmg) < 1e-4) if g_dmg <= 0.0 else (abs(s_dmg - g_dmg) / g_dmg < 1e-4)
             if gt_crit is False:
-                if not same_len and (g_dmg <= 0.0 or abs(s_dmg - g_dmg) / g_dmg >= 1e-4):
+                if not same_len and not matched:
                     break
                 continue
             if gt_crit is True:
@@ -260,15 +262,15 @@ def _prune_stale_non_crits(
                             f"r{round_idx} PRUNE av={key[0]:.2f} ({act_i},{hit_i}) {key[1]}:{key[2]} "
                             f"v2_is_crit=True sim={s_dmg:.2f} gt={g_dmg:.2f} eff_cr={eff_cr:.4f}"
                         )
-                if not same_len and (g_dmg <= 0.0 or abs(s_dmg - g_dmg) / g_dmg >= 1e-4):
+                if not same_len and not matched:
                     break
                 continue
             if g_dmg <= 0.0:
-                if not same_len:
+                if not same_len and not matched:
                     break
                 continue
             if (act_i, hit_i) in non_crits and not is_crit:
-                if abs(s_dmg - g_dmg) / g_dmg >= 1e-4:
+                if not matched:
                     inv_ratio = (g_dmg / s_dmg) if s_dmg > 0.0 else 0.0
                     if eff_cr >= 0.999 or (crit_mult > 1.05 and abs(inv_ratio - crit_mult) / crit_mult < 0.06):
                         stale.add((act_i, hit_i))
@@ -277,7 +279,7 @@ def _prune_stale_non_crits(
                                 f"r{round_idx} PRUNE av={key[0]:.2f} ({act_i},{hit_i}) {key[1]}:{key[2]} "
                                 f"sim={s_dmg:.2f} gt={g_dmg:.2f} gt/sim={inv_ratio:.4f} crit={crit_mult:.4f} eff_cr={eff_cr:.4f}"
                             )
-            if not same_len and abs(s_dmg - g_dmg) / g_dmg >= 1e-4:
+            if not same_len and not matched:
                 break
     return stale
 
@@ -313,7 +315,6 @@ def _run_single_pass(
 ) -> Tuple[ReconcileReport, List[AmbiguousMemospriteSlot], List[Tuple[float, int, int, str, float, float, float]]]:
     effective_loadouts = loadouts
     v2_snap_by_uid: Dict[int, Mapping[str, Any]] = {}
-    v2_mismatched_uids: Set[int] = set()
     if meta.schema_version >= 2 and meta.v2_team_snapshots:
         for snap in meta.v2_team_snapshots:
             su = int(snap.get("uid") or 0)
@@ -327,22 +328,13 @@ def _run_single_pass(
             if snap is None:
                 continue
             prof = char_db.get_by_name(prof_name) or char_db.get(uid_i)
-            if prof is None:
-                continue
-            _aid, p_eid, p_lc_id, p_lc_rank, p_relics = _infer_loadout_from_profile(prof)
+            p_eid, p_lc_id, p_lc_rank, p_relics = (0, 0, 1, ())
+            if prof is not None:
+                _aid, p_eid, p_lc_id, p_lc_rank, p_relics = _infer_loadout_from_profile(prof)
             obs_rank = int(snap["rank"]) if snap.get("rank") is not None else p_eid
             obs_lc_id = int(snap["light_cone_id"]) if snap.get("light_cone_id") is not None else p_lc_id
             obs_lc_rank = int(snap["light_cone_rank"]) if snap.get("light_cone_rank") is not None else p_lc_rank
-            extra = snap.get("extra_stats") if isinstance(snap.get("extra_stats"), Mapping) else {}
-            bd_hp = _bd_white(prof, "hp")
-            bd_atk = _bd_white(prof, "atk")
-            white_diff = (
-                (extra.get("BaseHP") is not None and bd_hp is not None and abs(float(extra["BaseHP"]) - bd_hp) > 1.0)
-                or (extra.get("BaseAttack") is not None and bd_atk is not None and abs(float(extra["BaseAttack"]) - bd_atk) > 1.0)
-            )
-            if obs_rank != p_eid or obs_lc_id != p_lc_id or obs_lc_rank != p_lc_rank or white_diff:
-                v2_mismatched_uids.add(uid_i)
-                auto_loadouts[uid_i] = (uid_i, obs_rank, obs_lc_id, obs_lc_rank, p_relics)
+            auto_loadouts[uid_i] = (uid_i, obs_rank, obs_lc_id, obs_lc_rank, p_relics)
         if auto_loadouts:
             effective_loadouts = auto_loadouts
 
@@ -353,11 +345,9 @@ def _run_single_pass(
         loadouts=effective_loadouts,
         enhanced_avatars=meta.enhanced_avatars,
     )
-    if v2_mismatched_uids:
+    if v2_snap_by_uid:
         for ent in team:
             uid_i = int(getattr(ent, "avatar_id", 0) or 0)
-            if uid_i not in v2_mismatched_uids:
-                continue
             snap = v2_snap_by_uid.get(uid_i)
             if not snap:
                 continue
@@ -366,42 +356,37 @@ def _run_single_pass(
             extra = snap.get("extra_stats") if isinstance(snap.get("extra_stats"), Mapping) else {}
             if extra.get("BaseHP") is not None:
                 ent.base_white_hp = float(extra["BaseHP"])
-            if snap.get("max_hp") is not None:
-                mhp = float(snap["max_hp"])
-                ent.base_max_hp = mhp
-                ent.current_hp = float(extra.get("CurrentHP", mhp))
             if extra.get("BaseAttack") is not None:
                 ent.base_white_atk = float(extra["BaseAttack"])
-            if snap.get("attack") is not None:
-                ent.base_atk = float(snap["attack"])
             if extra.get("BaseDefence") is not None:
                 ent.base_white_def = float(extra["BaseDefence"])
-            if snap.get("defence") is not None:
-                ent.base_def = float(snap["defence"])
             if extra.get("BaseSpeed") is not None:
                 ent.base_white_speed = float(extra["BaseSpeed"])
-            cr_base = float(extra.get("CriticalChanceBase", 0.05) or 0.05)
-            obs_cr = float(snap.get("crit_rate", 0.05) or 0.05)
-            ent.base_crit_rate = (
-                cr_base + 0.05
-                if (0.0 < cr_base < 0.05 or abs((cr_base + 0.05) - obs_cr) < 1e-4)
-                else obs_cr
-            )
-            cd_base = float(extra.get("CriticalDamageBase", 0.50) or 0.50)
-            ent.base_crit_dmg = (0.50 + cd_base) if cd_base < 0.50 else cd_base
-            ent.base_effect_hit_rate = float(extra.get("StatusProbability", 0.0) or 0.0)
-            ent.base_effect_res = float(extra.get("StatusResistance", 0.0) or 0.0)
-            ent.base_break_effect = float(extra.get("BreakDamageAddedRatio", 0.0) or 0.0)
-            ent.base_err = float(extra.get("SPRatio", 1.0) or 1.0)
-            ent.base_outgoing_healing = float(
-                extra.get("HealRatioBase", extra.get("HealRatio", 0.0)) or 0.0
-            )
-            elem_obj = getattr(ent, "element", None)
-            raw_elem = str(getattr(elem_obj, "name", elem_obj) or "Physical").strip()
-            cap_elem = raw_elem.capitalize()
-            elem_key = {"Lightning": "Thunder"}.get(cap_elem, cap_elem)
-            ent.base_elem_dmg_boost = float(extra.get(f"{elem_key}AddedRatio", 0.0) or 0.0)
-            ent.base_dmg_boost = 0.0
+            # 若角色在 DB 中缺失，则直接用日志头部快照初始化基础面板
+            if char_db.get(uid_i) is None:
+                if snap.get("max_hp") is not None:
+                    ent.base_max_hp = float(snap["max_hp"])
+                    ent.current_hp = float(extra.get("CurrentHP", ent.base_max_hp))
+                if snap.get("attack") is not None:
+                    ent.base_atk = float(snap["attack"])
+                if snap.get("defence") is not None:
+                    ent.base_def = float(snap["defence"])
+                if snap.get("speed") is not None:
+                    ent.base_speed = float(snap["speed"])
+                if snap.get("crit_rate") is not None:
+                    ent.base_crit_rate = float(snap["crit_rate"])
+                if snap.get("crit_dmg") is not None:
+                    ent.base_crit_dmg = float(snap["crit_dmg"])
+                ent.base_effect_hit_rate = float(extra.get("StatusProbabilityBase", extra.get("StatusProbability", 0.0)) or 0.0)
+                ent.base_effect_res = float(extra.get("StatusResistanceBase", extra.get("StatusResistance", 0.0)) or 0.0)
+                ent.base_err = 1.0 + float(extra.get("SPRatioBase", 0.0) or 0.0) if "SPRatioBase" in extra else float(extra.get("SPRatio", 1.0) or 1.0)
+                ent.base_outgoing_healing = float(extra.get("HealRatioBase", extra.get("HealRatio", 0.0)) or 0.0)
+                elem_obj = getattr(ent, "element", None)
+                raw_elem = str(getattr(elem_obj, "name", elem_obj) or "Physical").strip()
+                cap_elem = raw_elem.capitalize()
+                elem_key = {"Lightning": "Thunder"}.get(cap_elem, cap_elem)
+                ent.base_elem_dmg_boost = float(extra.get(f"{elem_key}AddedRatio", 0.0) or 0.0)
+                ent.base_dmg_boost = 0.0
 
     if meta.player_obs_speeds:
         for ent in team:
@@ -441,21 +426,116 @@ def _run_single_pass(
     )
 
     if meta.schema_version >= 2 and v2_snap_by_uid:
-        for ent in sim.entities:
-            if getattr(ent, "is_enemy", False) or getattr(ent, "is_memosprite", False) or getattr(ent, "is_countdown", False):
-                continue
-            uid_i = int(getattr(ent, "avatar_id", 0) or 0)
-            snap = v2_snap_by_uid.get(uid_i)
-            if not snap or float(snap.get("speed") or 0.0) <= 0.0:
-                continue
-            obs_spd = float(snap["speed"])
-            sim_spd = float(sim.port.stat(ent.name, StatType.SPEED))
-            if 1e-4 < abs(obs_spd - sim_spd) < 25.0:
-                ent.base_speed += (obs_spd - sim_spd)
-                rt_inst = getattr(sim, "vm_runtime", None)
-                if rt_inst is not None:
-                    rt_inst.modifier_engine._invalidate_stat_cache(ent.name)
-                    rt_inst.modifier_engine.check_property_changes(ent.name)
+        rt_inst = getattr(sim, "vm_runtime", None)
+        # 多轮差值校准：以日志头部 OnBattleBegin.team 实机快照为准精确收敛全队面板（覆盖 DB 过期或副词条差异）
+        for _calib_round in range(4):
+            any_changed = False
+            for ent in sim.entities:
+                if getattr(ent, "is_enemy", False) or getattr(ent, "is_memosprite", False) or getattr(ent, "is_countdown", False):
+                    continue
+                uid_i = int(getattr(ent, "avatar_id", 0) or 0)
+                snap = v2_snap_by_uid.get(uid_i)
+                if not snap:
+                    continue
+                extra = snap.get("extra_stats") if isinstance(snap.get("extra_stats"), Mapping) else {}
+                ent_changed = False
+
+                if float(snap.get("speed") or 0.0) > 0.0:
+                    obs_spd = float(snap["speed"])
+                    sim_spd = float(sim.port.stat(ent.name, StatType.SPEED))
+                    if 1e-6 < abs(obs_spd - sim_spd) < 100.0:
+                        ent.base_speed += (obs_spd - sim_spd)
+                        ent_changed = True
+
+                if extra.get("BreakDamageAddedRatio") is not None:
+                    obs_be = float(extra["BreakDamageAddedRatio"])
+                    sim_be = float(sim.port.stat(ent.name, StatType.BREAK_EFFECT))
+                    if 1e-6 < abs(obs_be - sim_be) < 10.0:
+                        ent.base_break_effect += (obs_be - sim_be)
+                        ent_changed = True
+
+                if float(snap.get("attack") or 0.0) > 0.0:
+                    obs_atk = float(snap["attack"])
+                    sim_atk = float(sim.port.stat(ent.name, StatType.ATK))
+                    if 1e-4 < abs(obs_atk - sim_atk) < 5000.0:
+                        ent.base_atk += (obs_atk - sim_atk)
+                        ent_changed = True
+
+                if float(snap.get("defence") or 0.0) > 0.0:
+                    obs_def = float(snap["defence"])
+                    sim_def = float(sim.port.stat(ent.name, StatType.DEF))
+                    if 1e-4 < abs(obs_def - sim_def) < 5000.0:
+                        ent.base_def += (obs_def - sim_def)
+                        ent_changed = True
+
+                if float(snap.get("max_hp") or 0.0) > 0.0:
+                    obs_hp = float(snap["max_hp"])
+                    sim_hp = float(sim.status_mgr._calc_entity_max_hp(ent))
+                    if 1e-4 < abs(obs_hp - sim_hp) < 15000.0:
+                        ent.base_max_hp += (obs_hp - sim_hp)
+                        if extra.get("CurrentHP") is not None and float(extra["CurrentHP"]) > 0.0:
+                            ent.current_hp = float(extra["CurrentHP"])
+                        ent_changed = True
+
+                if snap.get("crit_rate") is not None:
+                    obs_cr = float(snap["crit_rate"])
+                    sim_cr = float(sim.port.stat(ent.name, StatType.CRIT_RATE))
+                    if 1e-6 < abs(obs_cr - sim_cr) < 2.0:
+                        ent.base_crit_rate += (obs_cr - sim_cr)
+                        ent_changed = True
+
+                if snap.get("crit_dmg") is not None:
+                    obs_cd = float(snap["crit_dmg"])
+                    sim_cd = float(sim.port.stat(ent.name, StatType.CRIT_DMG))
+                    if 1e-6 < abs(obs_cd - sim_cd) < 5.0:
+                        ent.base_crit_dmg += (obs_cd - sim_cd)
+                        ent_changed = True
+
+                if extra.get("SPRatio") is not None:
+                    obs_err = float(extra["SPRatio"])
+                    sim_err = float(sim.port.stat(ent.name, StatType.ERR))
+                    if 1e-6 < abs(obs_err - sim_err) < 2.0:
+                        ent.base_err += (obs_err - sim_err)
+                        ent_changed = True
+
+                if extra.get("AllDamageTypeAddedRatio") is not None:
+                    obs_dmg = float(extra["AllDamageTypeAddedRatio"])
+                    sim_dmg = float(sim.port.stat(ent.name, StatType.DMG_BOOST))
+                    if 1e-6 < abs(obs_dmg - sim_dmg) < 5.0:
+                        ent.base_dmg_boost += (obs_dmg - sim_dmg)
+                        ent_changed = True
+
+                elem_obj = getattr(ent, "element", None)
+                raw_elem = str(getattr(elem_obj, "name", elem_obj) or "").strip().capitalize()
+                elem_key = {"Lightning": "Thunder"}.get(raw_elem, raw_elem)
+                elem_prop = f"{elem_key}AddedRatio" if elem_key else ""
+                if elem_prop and extra.get(elem_prop) is not None:
+                    obs_elem = float(extra[elem_prop])
+                    mod_elem = 0.0
+                    if rt_inst is not None:
+                        for _m in rt_inst.modifier_engine.get_modifiers(ent.name):
+                            mod_elem += float(_m.properties.get(elem_prop, 0.0) or 0.0)
+                    sim_elem = float(getattr(ent, "base_elem_dmg_boost", 0.0) or 0.0) + mod_elem
+                    if 1e-6 < abs(obs_elem - sim_elem) < 5.0:
+                        ent.base_elem_dmg_boost = float(getattr(ent, "base_elem_dmg_boost", 0.0) or 0.0) + (
+                            obs_elem - sim_elem
+                        )
+                        ent_changed = True
+
+                if extra.get("ElationDamageAddedRatio") is not None and rt_inst is not None:
+                    obs_elat = float(extra["ElationDamageAddedRatio"])
+                    sim_elat = float(rt_inst.modifier_engine.get_entity_property(ent.name, "ElationDamageAddedRatio") or 0.0)
+                    if 1e-6 < abs(obs_elat - sim_elat) < 10.0:
+                        ent.base_elation = float(getattr(ent, "base_elation", 0.0) or 0.0) + (obs_elat - sim_elat)
+                        ent_changed = True
+
+                if ent_changed:
+                    any_changed = True
+                    if rt_inst is not None:
+                        rt_inst.modifier_engine._invalidate_stat_cache(ent.name)
+                        rt_inst.modifier_engine.check_property_changes(ent.name)
+            if not any_changed:
+                break
 
     attach_exact_crit_oracle(sim, log_path=log_path, non_crits=non_crits)
     crit_records = _attach_crit_hit_recorder(sim) if record_crits else []

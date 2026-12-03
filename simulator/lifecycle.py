@@ -742,7 +742,7 @@ class ExecutionLifecycle:
                     self.finalize_dead_enemy(dead_tid)
             self.pending_dead_enemies[:] = remaining_dead
 
-    def _finalize_limbo_entity(self, ent: Any) -> None:
+    def _finalize_limbo_entity(self, ent: Any, *, immediate_listen_die: bool = False) -> None:
         """退出亡语悬停态并收口实体/Modifier 销毁与延迟死亡监听。"""
         sim = self.rt.sim
         entity_id = str(getattr(ent, "name", "") or "")
@@ -789,7 +789,10 @@ class ExecutionLifecycle:
                 ),
             )
         if was_deferred_die:
-            self.defer_or_dispatch_listen_die(entity_id, killer_id=killer_id)
+            if immediate_listen_die:
+                self._dispatch_listen_die_once(entity_id, killer_id)
+            else:
+                self.defer_or_dispatch_listen_die(entity_id, killer_id=killer_id)
         self.rt.modifier_engine.destroy_all_for_entity(entity_id)
         setattr(ent, "_pre_deathrattle_behavior_flags", frozenset())
         self.discard_pending_dead(entity_id)

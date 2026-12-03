@@ -466,12 +466,21 @@ class StageOpsMixin:
         atk_id = atk_targets[0] if atk_targets else ctx.caster_id
         atk_ent = sim.get_entity(atk_id) if atk_id else None
         force_stance = bool(task.get("ForceStanceDamage", False) or task.get("IgnoreMuteBreak", False))
+        from ..stage_factory import normalize_element
+
         sdt = task.get("StanceDamageType")
-        explicit_elem = (
-            str(sdt.get("DamageType"))
-            if isinstance(sdt, Mapping) and sdt.get("DamageType")
-            else (str(sdt) if sdt else "")
-        )
+        explicit_elem = ""
+        if isinstance(sdt, Mapping):
+            if sdt.get("DamageType"):
+                explicit_elem = normalize_element(str(sdt.get("DamageType")))
+            elif sdt.get("SourceType") == "ReadTargetType" and sdt.get("ReadTargetType") is not None:
+                rt_ids = self._resolve_targets(sdt.get("ReadTargetType"), ctx)
+                if rt_ids:
+                    rt_ent = sim.get_entity(rt_ids[0])
+                    if rt_ent is not None and getattr(rt_ent, "element", None):
+                        explicit_elem = normalize_element(str(rt_ent.element))
+        elif sdt:
+            explicit_elem = normalize_element(str(sdt))
         break_table = getattr(rt.loader, "_break_base_by_level", None)
         if break_table is None:
             break_table = {}
@@ -535,6 +544,9 @@ class StageOpsMixin:
             )
 
         sval = self._eval_num(task.get("StanceValue"), ctx, 0.0)
+        ignore_attacker_add_ratio = bool(task.get("IgnoreAttackerAddRatio", False))
+        if sval > 0.0 and atk_id and atk_ent is not None and not ignore_attacker_add_ratio:
+            sval *= max(0.0, 1.0 + float(sim.port.stat(atk_id, StatType.BREAK_EFFICIENCY)))
         if sval > 0.0:
             diag_cb = getattr(sim, "timeline_diag_cb", None)
             for tid in targets:
@@ -807,19 +819,16 @@ class StageOpsMixin:
     def _op_set_die_immediately(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt
         sim = rt.sim
-        me = rt.modifier_engine
         targets = self._resolve_targets(task.get("TargetType"), ctx) or [ctx.modifier_owner_id or ctx.caster_id]
         active_dr = getattr(rt, "_active_deathrattle_entities", ())
+        force_dead = bool(task.get("MakeDyingEntityDeadImmediately", False))
         for tid in targets:
             ent = sim.get_entity(tid)
             if ent is not None and getattr(ent, "_in_deathrattle_limbo", False):
-                if tid in active_dr or int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+                if not force_dead and (tid in active_dr or int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0):
                     setattr(ent, "_die_immediately_after_deathrattle", True)
                 else:
-                    setattr(ent, "_die_immediately_after_deathrattle", False)
-                    setattr(ent, "_in_deathrattle_limbo", False)
-                    ent.current_hp = 0.0
-                    me.destroy_all_for_entity(tid)
+                    rt.lifecycle._finalize_limbo_entity(ent, immediate_listen_die=force_dead)
 
     def _op_owner_entity_add_ability(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt

@@ -41,17 +41,22 @@ class TurnOpsMixin:
                 out[str(k)] = str(v)
         return out
 
-    def _resolve_insert_skill_meta(self, actor_id: str, ab_name: str) -> Tuple[int, float]:
+    def _resolve_insert_skill_full_meta(self, actor_id: str, ab_name: str) -> Tuple[int, float, Optional[str]]:
         spec = self.rt.entity_specs.get(actor_id)
         if spec is None:
-            return 0, 0.0
+            return 0, 0.0, None
         sk_key = ""
         for item in spec.config.get("SkillAbilityList", []):
             if ab_name in item.get("AbilityList", []):
                 sk_key = str(item.get("Skill", ""))
                 break
         if not sk_key:
-            return 0, 0.0
+            for sk in spec.config.get("SkillList", []):
+                if isinstance(sk, Mapping) and str(sk.get("EntryAbility") or "") == ab_name:
+                    sk_key = str(sk.get("Name") or "")
+                    break
+        if not sk_key:
+            return 0, 0.0, None
         if spec.is_servant:
             self.rt.loader._ensure_servants()
             self.rt.loader._ensure_servant_skills()
@@ -61,8 +66,30 @@ class TurnOpsMixin:
                 if row and row.get("SkillTriggerKey") == sk_key:
                     sp_obj = row.get("SPBase") or {}
                     sp_base = float(sp_obj.get("Value", 0.0)) if isinstance(sp_obj, dict) else 0.0
-                    return int(row.get("SkillID") or 0), sp_base
-            return 0, 0.0
+                    atk_t = row.get("AttackType")
+                    return int(row.get("SkillID") or 0), sp_base, (str(atk_t) if atk_t else None)
+            return 0, 0.0, None
+        ent = self.rt.sim.get_entity(actor_id)
+        if ent is not None and getattr(ent, "is_battle_event", False):
+            be_id = int(spec.unit_id or 0)
+            if be_id > 0:
+                try:
+                    skill_id_list: List[int] = []
+                    for row in self.rt.loader._read_excel("BattleEventData.json"):
+                        if int(row.get("BattleEventID", 0) or 0) == be_id:
+                            skill_id_list = [int(s) for s in (row.get("SkillIDList") or ()) if isinstance(s, int)]
+                            break
+                    for row in self.rt.loader._read_excel("BattleEventSkillConfig.json"):
+                        sid = int(row.get("SkillID", 0) or 0)
+                        if (skill_id_list and sid in skill_id_list) or (not skill_id_list and sid // 100 == be_id):
+                            if str(row.get("SkillTriggerKey") or "") == sk_key:
+                                sp_obj = row.get("SPBase") or {}
+                                sp_base = float(sp_obj.get("Value", 0.0)) if isinstance(sp_obj, dict) else 0.0
+                                atk_t = row.get("AttackType")
+                                return sid, sp_base, (str(atk_t) if atk_t else None)
+                except Exception:
+                    pass
+            return 0, 0.0, None
         self.rt.loader._ensure_avatar_skills()
         av = self.rt.loader.get_avatar_config(spec.unit_id, enhanced=getattr(spec, "enhanced", False))
         for sid in av.get("SkillList", []):
@@ -70,8 +97,13 @@ class TurnOpsMixin:
             if row and row.get("SkillTriggerKey") == sk_key:
                 sp_obj = row.get("SPBase") or {}
                 sp_base = float(sp_obj.get("Value", 0.0)) if isinstance(sp_obj, dict) else 0.0
-                return int(row.get("SkillID") or 0), sp_base
-        return 0, 0.0
+                atk_t = row.get("AttackType")
+                return int(row.get("SkillID") or 0), sp_base, (str(atk_t) if atk_t else None)
+        return 0, 0.0, None
+
+    def _resolve_insert_skill_meta(self, actor_id: str, ab_name: str) -> Tuple[int, float]:
+        sid, sp_base, _ = self._resolve_insert_skill_full_meta(actor_id, ab_name)
+        return sid, sp_base
 
     def _execute_turn_insert(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt
@@ -286,8 +318,11 @@ class TurnOpsMixin:
                             else (
                                 5 if prio == "MonsterSummon"
                                 else (
-                                    6 if prio in ("MonsterChangePhase", "MonsterChangeState", "MonsterBuffSelf")
-                                    else (7 if prio == "MonsterBattleCry" else 10)
+                                    6 if prio in ("MonsterChangePhase", "MonsterChangeState")
+                                    else (
+                                        7 if prio == "MonsterBattleCry"
+                                        else (9 if prio == "MonsterBuffSelf" else 10)
+                                    )
                                 )
                             )
                         )
@@ -303,6 +338,7 @@ class TurnOpsMixin:
                     preempt_follow_up=(
                         prio in (
                             "AvatarBuffSelf",
+                            "MonsterSummon",
                             "MonsterBattleCry",
                             "MonsterChangeState",
                             "MonsterChangePhase",
@@ -959,7 +995,13 @@ class TurnOpsMixin:
             entry_ab = str(chosen_sk.get("EntryAbility") or "")
             if not entry_ab:
                 continue
-            sk_id, sp_base = self._resolve_insert_skill_meta(tid, entry_ab)
+            sk_id, sp_base, raw_atk_type = self._resolve_insert_skill_full_meta(tid, entry_ab)
+            if raw_atk_type:
+                eff_atk_type = raw_atk_type
+            elif getattr(ent, "is_battle_event", False):
+                eff_atk_type = "Unknown"
+            else:
+                eff_atk_type = "ElationDamage"
             prio_val = rt.loader.get_elation_skill_priority(sk_id) if sk_id > 0 else 9999
             t_info = (chosen_sk.get("TargetInfo") or {}).get("TargetType", "")
             candidates.append(
@@ -969,6 +1011,7 @@ class TurnOpsMixin:
                     "entry_ab": entry_ab,
                     "skill_id": sk_id,
                     "sp_base": sp_base,
+                    "attack_type": eff_atk_type,
                     "prio": prio_val,
                     "orig_idx": idx,
                     "target_type": str(t_info or ""),
@@ -1045,7 +1088,7 @@ class TurnOpsMixin:
                         target_ids=eff_tgts,
                         skill_target_ids=eff_tgts,
                         skill_type="Elation",
-                        attack_type="ElationDamage",
+                        attack_type=_u["attack_type"],
                         skill_name=_u["sk_name"],
                         sp_base=_u["sp_base"],
                         energy_cause=f"欢愉技回能 {_u['entry_ab']}",
@@ -1073,6 +1116,7 @@ class TurnOpsMixin:
         be_id = ctx.caster_id
         def _finish_elation_time(_be_id: str = be_id, _p_strs: Tuple[str, ...] = p_strs) -> None:
             me.dispatch_event("OnListenElationTimeWaitEnd", param_entity_id=_be_id, param_strings=_p_strs)
+            sim.scheduler.commit_reserved_wave()
             me.dispatch_event("OnListenElationTimeEnd", param_entity_id=_be_id, param_strings=_p_strs)
             rt.in_elation_time = False
             rt.elation_time_override_points = 0.0

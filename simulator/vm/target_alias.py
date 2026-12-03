@@ -582,6 +582,20 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                 for eid in _alive_enemies(include_unselectable=False, include_countdown=False)
                 if not getattr(sim.get_entity(eid), "is_memosprite", False)
             ]
+    elif base == "TauntOrRandomEnemyWithoutServant":
+        if _caster_is_enemy():
+            cur = _alive_avatars(include_unselectable=False)
+        else:
+            cur = [
+                eid
+                for eid in _alive_enemies(include_unselectable=False, include_countdown=False)
+                if not getattr(sim.get_entity(eid), "is_memosprite", False)
+            ]
+    elif base == "TauntOrRandomEnemy":
+        if _caster_is_enemy():
+            cur = _alive_allies(include_unselectable=False, include_countdown=False)
+        else:
+            cur = _alive_enemies(include_unselectable=False, include_countdown=False)
     elif base == "AllDarkTeamWithAllDarkTeamUnselectable":
         cur = _alive_enemies(include_unselectable=True, include_countdown=False)
     elif base == "AllEnemyWithUnSelectable":

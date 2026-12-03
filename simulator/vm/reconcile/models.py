@@ -532,6 +532,7 @@ class LogMetadata:
     v2_entry_toughness: Optional[float] = None
     v2_entry_actor_uid: Optional[int] = None
     battle_event_actions: Tuple[Tuple[float, int, int, Optional[str]], ...] = ()
+    v2_enemy_friend_targets: Tuple[Tuple[float, str, int, str], ...] = ()
 
 
 @dataclass

@@ -95,7 +95,7 @@ def _match_v2_team_profile(snap: Mapping[str, Any], char_db: CharacterDB) -> str
             ("AttackDelta", _bd_attr("atk", "flat_bonus"), 1.0),
             ("DefenceDelta", _bd_attr("def", "flat_bonus"), 1.0),
             ("SpeedDelta", _bd_attr("spd", "flat_bonus"), 1.0),
-            ("SPRatioBase", (float(getattr(panel, "err", 1.0)) - 1.0) if panel is not None else None, 1.0),
+            ("SPRatio", float(getattr(panel, "err", 1.0)) if panel is not None else None, 10.0),
             ("CriticalChanceBase", float(getattr(panel, "crit_rate", 0.0)) if panel is not None else None, 0.1),
             ("CriticalDamageBase", float(getattr(panel, "crit_dmg", 0.0)) if panel is not None else None, 0.1),
         ]
@@ -105,6 +105,38 @@ def _match_v2_team_profile(snap: Mapping[str, Any], char_db: CharacterDB) -> str
             obs = float(extra[stat_key])
             denom = max(abs(expected), abs(obs), 1.0)
             score -= weight * abs(obs - expected) / denom
+
+        # 依据 V2 开局快照的遗器特征（翁瓦克开局拉条/充能、魔术师/朋克洛德词条）辅助区分同角色不同配装
+        relic_set_ids = {int(s_id) for s_id, _cnt in (getattr(prof, "relic_set_counts", None) or ())}
+        if not relic_set_ids:
+            for r_desc in (getattr(prof, "relic_sets", None) or ()):
+                m_id = None
+                if isinstance(r_desc, str) and "(ID " in r_desc:
+                    try:
+                        m_id = int(r_desc.split("(ID ", 1)[1].split(")", 1)[0])
+                    except ValueError:
+                        m_id = None
+                if m_id:
+                    relic_set_ids.add(m_id)
+        if relic_set_ids:
+            obs_spd = float(snap.get("speed") or 0.0)
+            obs_ad = extra.get("ActionDelay")
+            if obs_spd >= 120.0 and obs_ad is not None:
+                init_dist = float(obs_ad) * obs_spd
+                has_vonwacq = 308 in relic_set_ids
+                # 翁瓦克开局提前 40% (dist <= 6001)
+                if has_vonwacq and init_dist <= 6050.0:
+                    score += 50.0
+                elif has_vonwacq and init_dist > 9000.0:
+                    score -= 50.0
+                elif (not has_vonwacq) and abs(init_dist - 6000.0) < 50.0 and float(extra.get("SPRatioBase") or 0.0) >= 0.049:
+                    score -= 50.0
+            if 325 in relic_set_ids:
+                obs_el_base = float(extra.get("ElationDamageAddedRatioBase") or 0.0)
+                score += 20.0 if obs_el_base >= 0.075 else -20.0
+            if 130 in relic_set_ids:
+                obs_spd_pct = float(extra.get("SpeedAddedRatio") or 0.0)
+                score += 20.0 if obs_spd_pct >= 0.055 else -20.0
 
         if prof.name == canonical_name:
             score += 1e-6
@@ -212,6 +244,13 @@ def extract_log_metadata(
                 roster_tracker.on_battle_begin(data)
             elif ev == "OnUpdateWave":
                 player_tracker.on_update_wave()
+            elif ev == "OnUpdateTeamFormation":
+                if data.get("team") == "Enemy":
+                    sctx.v2_enemy_formation = {
+                        int(e.get("uid") or 0)
+                        for e in (data.get("entities") or ())
+                        if isinstance(e, Mapping) and int(e.get("uid") or 0) > 0
+                    }
             elif ev == "OnInitializeEnemy":
                 if not battle_started:
                     roster_tracker.on_wave0_initialize_enemy(data, sctx)
@@ -361,7 +400,7 @@ def extract_log_metadata(
                     val = float(prop.get("value", 0.0))
                     if ent.get("team") == "Enemy" and uid > 0:
                         if ptype == "CurrentStance":
-                            roster_tracker.v2_pre_battle_stance[uid] = val
+                            roster_tracker.v2_pre_battle_stance.setdefault(uid, val)
                         elif ptype == "CurrentHP":
                             sctx.last_enemy_hp[uid] = val
                         elif ptype == "MaxHP" and val > 0.0:
@@ -720,14 +759,16 @@ def extract_log_metadata(
         )
     v2_modifier_timeline: Tuple[Tuple[int, float, str, str, str, str, int, Tuple[str, ...]], ...] = tuple(timeline_list)
     seen_ww_events = set(enemy_tracker.windwalk_events)
-    for m_av, _m_caster, m_owner, mod_name, _m_layer, _is_stack, _bflags in v2_mod_events_raw:
+    for m_av, m_caster, m_owner, mod_name, _m_layer, _is_stack, _bflags in v2_mod_events_raw:
         if (
             mod_name == "MCommon_FastAction"
             and isinstance(m_owner, Mapping)
             and m_owner.get("team") == "Enemy"
         ):
             eu = int(m_owner.get("uid") or 0)
-            if eu > 0:
+            caster_eu = int(m_caster.get("uid") or 0) if isinstance(m_caster, Mapping) else 0
+            # 仅自身触发的风行再动记入 windwalk_events；友方技能赋予的 MCommon_FastAction 由施法者 ConfigAbility 原生施加
+            if eu > 0 and (caster_eu == 0 or caster_eu == eu):
                 enemy_tracker.windwalk_enemy_uids.add(eu)
                 ww_key = (m_av, eu)
                 if ww_key not in seen_ww_events:
@@ -772,6 +813,11 @@ def extract_log_metadata(
     battle_event_actions: Tuple[Tuple[float, int, int, Optional[str]], ...] = tuple(
         (b_av, b_id, b_sid, enemy_uid_map.get(b_euid) if b_euid is not None else None)
         for b_av, b_id, b_sid, b_euid in player_tracker.battle_event_actions_raw
+    )
+    v2_enemy_friend_targets: Tuple[Tuple[float, str, int, str], ...] = tuple(
+        (f_av, enemy_uid_map[f_euid], f_sid, enemy_uid_map[f_tgt])
+        for f_av, f_euid, f_sid, f_tgt in enemy_tracker.v2_enemy_friend_targets
+        if f_euid in enemy_uid_map and f_tgt in enemy_uid_map
     )
 
     return LogMetadata(
@@ -832,4 +878,5 @@ def extract_log_metadata(
         v2_entry_toughness=roster_tracker.v2_explicit_entry_toughness,
         v2_entry_actor_uid=roster_tracker.v2_explicit_entry_actor_uid,
         battle_event_actions=battle_event_actions,
+        v2_enemy_friend_targets=v2_enemy_friend_targets,
     )

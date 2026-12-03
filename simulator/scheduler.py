@@ -388,10 +388,13 @@ class ActionScheduler:
         if reserved:
             def _reserved_sort_key(intent: ScheduledActionIntent):
                 cat_rank = RESERVED_CATEGORY_ORDER.get(intent.category, 99)
-                if intent.category == ActionScheduleCategory.ULTIMATE:
-                    # 终结技按预约先后顺序 (enqueue_seq) 排列
+                if intent.category in (
+                    ActionScheduleCategory.ULTIMATE,
+                    ActionScheduleCategory.RESERVED_EXTRA_TURN,
+                ):
+                    # 终结技与预约型追加回合 (TurnInsertAction) 严格按预约先后顺序 (enqueue_seq) 排列
                     return (cat_rank, intent.enqueue_seq, 0)
-                # 同介入波次同时被动触发的 AUTO_SKILL / ELATION_SKILL / RESERVED_EXTRA_TURN 按类别 -> 编队站位 -> 入队序号排列
+                # 同介入波次同时被动触发的 AUTO_SKILL / ELATION_SKILL 按类别 -> 编队站位 -> 入队序号排列
                 return (cat_rank, self._party_slot(intent.actor_id), intent.enqueue_seq)
 
             reserved.sort(key=_reserved_sort_key)
@@ -529,6 +532,7 @@ class ActionScheduler:
             while True:
                 if self._staging_intents:
                     self.commit_staging_wave()
+                self._try_advance_cleared_infinite_wave()
 
                 popped = self._pop_next_intent()
                 if popped is _EMPTY:
@@ -637,6 +641,7 @@ class ActionScheduler:
                 # 当前派生动作完整结算完毕后，将其诱发的新一波暂存动作立即排序入队，
                 # 以便下一轮循环从最高优先级队列重新检查（实现跨级抢占与队列内 FIFO）
                 self.commit_staging_wave()
+                self._try_advance_cleared_infinite_wave()
                 if getattr(self.sim, "auto_ult", False) and hasattr(self.sim, "enqueue_ready_ultimates"):
                     self.sim.enqueue_ready_ultimates()
                     self.commit_staging_wave()
@@ -647,6 +652,57 @@ class ActionScheduler:
         self.last_drain_blocked = blocked
         self.last_drain_result = DrainResult(executed_count=executed_count, blocked=blocked)
         return self.last_drain_result
+
+    def _try_advance_cleared_infinite_wave(self) -> None:
+        """虚构叙事等无缝多波次关卡：若当前波次参战敌方已全部清空且无待结算亡语/非无限补怪高优插队，
+        取消挂起的 BattleEventAbility_SummonMonsterInfinite_Insert 并重置 Insert_Flag 后立即切换至下一波次。
+        """
+        director = getattr(self.sim, "_stage_director", None)
+        if (
+            director is None
+            or not self.has_pending()
+            or getattr(
+                getattr(getattr(director.runner, "built_stage", None), "source_spec", None),
+                "stage_infinite_group_id",
+                None,
+            )
+            is None
+            or director.runner.state.wave_index + 1 >= director.max_waves
+        ):
+            return
+        if any(
+            it.immediate_priority <= 5
+            and it.name != "BattleEventAbility_SummonMonsterInfinite_Insert"
+            for it in self._immediate_queue
+        ):
+            return
+        if any(
+            getattr(e, "is_enemy", False) and getattr(e, "_in_deathrattle_limbo", False)
+            for e in getattr(self.sim, "entities", ())
+        ):
+            return
+        if any(
+            not getattr(e, "_is_stage_controller", False)
+            for e in director.runner.living_enemies()
+        ):
+            return
+
+        if any(
+            it.name == "BattleEventAbility_SummonMonsterInfinite_Insert"
+            for it in self._immediate_queue
+        ):
+            self.abort_pending_actions(None, "BattleEventAbility_SummonMonsterInfinite_Insert")
+            vm_rt = getattr(self.sim, "vm_runtime", None)
+            if vm_rt is not None:
+                from simulator.vm.expr import dotnet_hash
+
+                insert_flag_hash = dotnet_hash("Insert_Flag")
+                vm_rt.set_dynamic_value("__LEVEL__", insert_flag_hash, 0.0)
+                for be_id in vm_rt.named_targets.get("BattleEventEntityList", ()):
+                    vm_rt.set_dynamic_value(be_id, insert_flag_hash, 0.0)
+
+        director.after_step()
+        self.commit_staging_wave()
 
     def drain(self) -> int:
         """级联排空所有可执行派生动作，返回本次实际执行的动作数量。"""

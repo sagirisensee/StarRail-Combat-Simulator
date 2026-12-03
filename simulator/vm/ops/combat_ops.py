@@ -860,6 +860,8 @@ class CombatOpsMixin:
                 and float(getattr(tgt_ent, "current_hp", 0.0)) > 0.0
                 and not getattr(tgt_ent, "is_infinite_hp", False)
             )
+            captured = [0.0]
+            self._damage_capture_stack.append(captured)
             try:
                 req = DamageRequest(
                     attacker=atk_ent,
@@ -892,10 +894,22 @@ class CombatOpsMixin:
                 finally:
                     sim._diag_last_dmg_ability = prev_diag_ab
             finally:
+                self._damage_capture_stack.pop()
                 if applied_def_red:
                     tgt_ent.damage_reduction = prev_dmg_red
                 setattr(tgt_ent, "_vm_damage_reduction_active", prev_vm_red_active)
                 setattr(tgt_ent, "_vm_base_damage_reduction", prev_vm_base_red)
+            per_dd = dict(hit_dmg_data)
+            per_dd["Result_FinalDamageBase"] = captured[0]
+            per_dd["FinalDamage"] = captured[0]
+            me.dispatch_event(
+                "OnAfterBeingHitAll",
+                owner_id=tid,
+                param_entity_id=atk_ent.name,
+                attack_target_ids=tuple(spec.targets),
+                damage_data=per_dd,
+                current_attack_type=hook_atk_type,
+            )
             if getattr(tgt_ent, "is_enemy", False):
                 director = getattr(sim, "_stage_director", None)
                 runner = getattr(director, "runner", None) if director is not None else None
@@ -1195,6 +1209,7 @@ class CombatOpsMixin:
             any_alive_target_hit = False
             pending_limbo: List[str] = []
             pending_dying: List[str] = []
+            deferred_splits: List[Tuple[Any, ...]] = []
             prop_src_id = spec.prop_source_id or spec.eff_attacker_id
             for idx, tid in enumerate(real_targets):
                 live_attack_targets = (
@@ -1449,13 +1464,21 @@ class CombatOpsMixin:
                     )
                     prev_diag_ab = getattr(sim, "_diag_last_dmg_ability", "")
                     sim._diag_last_dmg_ability = ctx.ability_name
+                    split_self_ratio = float(tgt_hit_data.get("HitDamageSplit_SelfRatio", 1.0)) * float(
+                        hit_dmg_data.get("HitDamageSplit_SelfRatio", 1.0)
+                    )
+                    split_entries = list(tgt_hit_data.get("HitDamageSplit_Targets") or ()) + list(
+                        hit_dmg_data.get("HitDamageSplit_Targets") or ()
+                    )
+                    primary_pct = hit_eff_pct * split_self_ratio if split_entries else hit_eff_pct
+                    primary_flat = hit_eff_flat * split_self_ratio if split_entries else hit_eff_flat
                     try:
                         sim.port.attack(
                             spec.eff_attacker_id,
                             tid,
                             element=spec.element,
-                            atk_multiplier=hit_eff_pct,
-                            flat_damage=hit_eff_flat,
+                            atk_multiplier=primary_pct,
+                            flat_damage=primary_flat,
                             toughness_damage=hit_eff_stance,
                             scaling_stat=spec.scaling_stat,
                             damage_type=spec.damage_type,
@@ -1478,6 +1501,24 @@ class CombatOpsMixin:
                             extra_elation=extra_elation,
                             extra_elation_extra=extra_elation_extra,
                         )
+                        for st_ids, st_ratio in split_entries:
+                            if st_ratio > 1e-9:
+                                deferred_splits.append((
+                                    st_ids,
+                                    st_ratio,
+                                    hit_eff_pct,
+                                    hit_eff_flat,
+                                    hit_extra_dmg_boost,
+                                    hit_extra_def_ignore,
+                                    hit_extra_res_pen,
+                                    hit_extra_vuln,
+                                    hit_extra_crit_dmg,
+                                    elem_res_pen,
+                                    elation_level_base,
+                                    elation_point_num,
+                                    extra_elation,
+                                    extra_elation_extra,
+                                ))
                         if not spec.is_true_dmg and not spec.is_dot_dmg and was_alive and tgt_ent is not None and not getattr(tgt_ent, "is_enemy", False):
                             caster_ent = sim.get_entity(spec.eff_attacker_id)
                             if caster_ent is not None and getattr(caster_ent, "is_enemy", False):
@@ -1618,6 +1659,115 @@ class CombatOpsMixin:
                         if tid not in pending_dying:
                             pending_dying.append(tid)
                         rt.lifecycle.enqueue_pending_dead(tid)
+            if deferred_splits:
+                prev_diag_ab_sp = getattr(sim, "_diag_last_dmg_ability", "")
+                sim._diag_last_dmg_ability = ctx.ability_name
+                try:
+                    for (
+                        st_ids,
+                        st_ratio,
+                        sp_eff_pct,
+                        sp_eff_flat,
+                        sp_extra_dmg_boost,
+                        sp_extra_def_ignore,
+                        sp_extra_res_pen,
+                        sp_extra_vuln,
+                        sp_extra_crit_dmg,
+                        sp_elem_res_pen,
+                        sp_elation_level_base,
+                        sp_elation_point_num,
+                        sp_extra_elation,
+                        sp_extra_elation_extra,
+                    ) in deferred_splits:
+                        for st_id in st_ids:
+                            st_ent = sim.get_entity(st_id)
+                            if st_ent is None:
+                                continue
+                            st_was_strictly_alive = bool(float(getattr(st_ent, "current_hp", 0.0)) > 0.0)
+                            st_prev_red = float(getattr(st_ent, "damage_reduction", 0.0) or 0.0)
+                            st_applied_red = False
+                            st_extra_vuln = 0.0
+                            st_extra_def_ignore = 0.0
+                            st_extra_res_pen = 0.0
+                            if not spec.is_true_dmg:
+                                st_hit_data: Dict[str, Any] = {
+                                    "Element": spec.element,
+                                    "CustomName": spec.custom_name,
+                                    "IsSplitDamage": True,
+                                }
+                                st_res_mod = 0.0
+                                st_red_mult = 1.0 - st_prev_red
+                                if getattr(st_ent, "is_enemy", False):
+                                    me.dispatch_event(
+                                        "OnBeforeBeingHitAll",
+                                        owner_id=st_id,
+                                        param_entity_id=spec.eff_attacker_id,
+                                        damage_data=st_hit_data,
+                                        current_attack_type=spec.atk_type,
+                                    )
+                                    st_extra_vuln = float(st_hit_data.get("Defender_AllDamageTypeTakenRatio", 0.0))
+                                    st_extra_def_ignore = -float(st_hit_data.get("Defender_DefenceAddedRatio", 0.0))
+                                    st_res_mod = float(st_hit_data.get("Defender_AllDamageTypeResistance", 0.0))
+                                    st_def_red = float(st_hit_data.get("Defender_AllDamageReduce", 0.0))
+                                    if st_def_red > 0.0:
+                                        st_red_mult *= max(0.0, 1.0 - st_def_red)
+                                for m_def in me.get_modifiers(st_id):
+                                    m_red = float(m_def.properties.get("AllDamageReduce", 0.0))
+                                    if m_red > 0.0:
+                                        st_red_mult *= max(0.0, 1.0 - m_red)
+                                    st_res_mod += float(m_def.properties.get("AllDamageTypeResistance", 0.0))
+                                if float(st_hit_data.get("AttackData_ConstFinalDamage", 1.0)) <= 0.0:
+                                    st_red_mult = 0.0
+                                st_extra_res_pen = -st_res_mod
+                                st_combined_red = max(0.0, 1.0 - st_red_mult)
+                                if abs(st_combined_red - st_prev_red) > 1e-9:
+                                    st_ent.damage_reduction = st_combined_red
+                                    st_applied_red = True
+                            try:
+                                sim.port.attack(
+                                    spec.eff_attacker_id,
+                                    st_id,
+                                    element=spec.element,
+                                    atk_multiplier=sp_eff_pct * st_ratio,
+                                    flat_damage=sp_eff_flat * st_ratio,
+                                    toughness_damage=0.0,
+                                    scaling_stat=spec.scaling_stat,
+                                    damage_type=spec.damage_type,
+                                    force_crit=(False if spec.is_dot_dmg else None),
+                                    extra_dmg_boost=sp_extra_dmg_boost,
+                                    extra_def_ignore=sp_extra_def_ignore + st_extra_def_ignore,
+                                    extra_res_pen=sp_extra_res_pen + st_extra_res_pen + sp_elem_res_pen,
+                                    extra_vuln=sp_extra_vuln + st_extra_vuln,
+                                    extra_crit_dmg=sp_extra_crit_dmg,
+                                    vm_hit_hooks_applied=True,
+                                    source_entity=(
+                                        getattr(ctx.modifier_instance, "caster_snapshot_entity", None)
+                                        if ctx.modifier_instance is not None
+                                        else None
+                                    ),
+                                    property_source_id=(prop_src_id if prop_src_id != spec.eff_attacker_id else None),
+                                    is_elation_dmg=spec.is_elation_dmg,
+                                    elation_level_base=sp_elation_level_base,
+                                    elation_point_num=sp_elation_point_num,
+                                    extra_elation=sp_extra_elation,
+                                    extra_elation_extra=sp_extra_elation_extra,
+                                )
+                                sim.resolver.resolve_all()
+                            finally:
+                                if st_applied_red:
+                                    st_ent.damage_reduction = st_prev_red
+                            if st_was_strictly_alive and float(getattr(st_ent, "current_hp", 0.0)) <= 0.0:
+                                if getattr(st_ent, "is_enemy", False):
+                                    any_died_mid_aoe = True
+                                    if me.has_behavior_flag(st_id, "Deathrattle"):
+                                        s_sum = getattr(st_ent, "summoner_name", None)
+                                        if not s_sum or not me.has_behavior_flag(s_sum, "Break"):
+                                            enter_deathrattle_limbo(st_ent)
+                                if st_id not in pending_dying:
+                                    pending_dying.append(st_id)
+                                rt.lifecycle.enqueue_pending_dead(st_id)
+                finally:
+                    sim._diag_last_dmg_ability = prev_diag_ab_sp
             sim.resolver.resolve_all()
             if (
                 any_alive_target_hit
@@ -1717,6 +1867,40 @@ class CombatOpsMixin:
                 eff_sk_type,
                 fallback_targets=tuple(spec.targets),
             )
+
+    def _op_hit_damage_split(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        dd = ctx.damage_data
+        if not isinstance(dd, dict):
+            return
+        sim = self.rt.sim
+        owner_id = ctx.modifier_owner_id or ctx.caster_id
+        raw_targets = self._resolve_targets(task.get("SplitTarget"), ctx)
+        alive_state = str(task.get("AliveState") or "Mask_AliveOnly")
+        allow_limbo = ("Limbo" in alive_state) or ("Deathrattle" in alive_state)
+        split_targets: List[str] = []
+        for st_id in raw_targets:
+            if not st_id or st_id == "__LEVEL__" or st_id == owner_id:
+                continue
+            ent = sim.get_entity(st_id)
+            if ent is None:
+                continue
+            alive = (
+                float(getattr(ent, "current_hp", 0.0)) > 0.0
+                or getattr(ent, "is_infinite_hp", False)
+            )
+            if not alive and allow_limbo:
+                alive = bool(
+                    getattr(ent, "_in_deathrattle_limbo", False)
+                    or getattr(ent, "_vm_limbo_pending", False)
+                )
+            if alive and st_id not in split_targets:
+                split_targets.append(st_id)
+        if not split_targets:
+            return
+        self_ratio = max(0.0, float(self._eval_num(task.get("SelfSplitRatio"), ctx, 1.0)))
+        target_ratio = max(0.0, float(self._eval_num(task.get("TargetSplitRatio"), ctx, 0.0)))
+        dd["HitDamageSplit_SelfRatio"] = float(dd.get("HitDamageSplit_SelfRatio", 1.0)) * self_ratio
+        dd.setdefault("HitDamageSplit_Targets", []).append((tuple(split_targets), target_ratio))
 
     def _execute_damage(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         spec = self._parse_damage_spec(task, ctx)

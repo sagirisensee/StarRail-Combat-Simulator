@@ -645,7 +645,6 @@ class TaskExecutor(
                 and (
                     float(getattr(e, "current_hp", 0.0)) > 0.0
                     or getattr(e, "is_infinite_hp", False)
-                    or getattr(e, "_in_deathrattle_limbo", False)
                 )
             )
         )
@@ -1484,6 +1483,7 @@ class TaskExecutor(
         # 4. 战斗结算与回合插队/召唤（CombatOpsMixin / TurnOpsMixin）
         "RPG.GameCore.HealHP": CombatOpsMixin._execute_heal,
         "RPG.GameCore.DamageByAttackProperty": CombatOpsMixin._execute_damage,
+        "RPG.GameCore.HitDamageSplit": CombatOpsMixin._op_hit_damage_split,
         "RPG.GameCore.LoseHPByRatio": CombatOpsMixin._execute_lose_hp,
         "RPG.GameCore.LoseHP": CombatOpsMixin._execute_lose_hp,
         "RPG.GameCore.ModifySP": CombatOpsMixin._execute_modify_sp,

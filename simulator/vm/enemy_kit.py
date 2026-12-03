@@ -521,7 +521,13 @@ class DataDrivenEnemyKit(EnemyKit):
                 target_ids = tuple(e.name for e in living_allies)
         elif tinfo == "FriendSelect":
             if ai_picked_alive:
-                target_ids = (ai_picked_alive[0],)
+                fs_prov = getattr(sim, "friend_select_provider", None)
+                chosen_fs = (
+                    fs_prov(self.owner_id, int(getattr(sk, "skill_id", 0) or 0), list(ai_picked_alive))
+                    if callable(fs_prov) and len(ai_picked_alive) > 1
+                    else None
+                )
+                target_ids = (chosen_fs,) if (chosen_fs and chosen_fs in ai_picked_alive) else (ai_picked_alive[0],)
             else:
                 other_enemies = [
                     e
@@ -532,7 +538,14 @@ class DataDrivenEnemyKit(EnemyKit):
                     and e.name != self.owner_id
                 ]
                 if other_enemies:
-                    target_ids = (other_enemies[0].name,)
+                    fs_prov = getattr(sim, "friend_select_provider", None)
+                    cand_names = [e.name for e in other_enemies]
+                    chosen_fs = (
+                        fs_prov(self.owner_id, int(getattr(sk, "skill_id", 0) or 0), cand_names)
+                        if callable(fs_prov) and len(cand_names) > 1
+                        else None
+                    )
+                    target_ids = (chosen_fs,) if (chosen_fs and chosen_fs in cand_names) else (cand_names[0],)
         elif tinfo == "SkillPointEntity":
             other_enemies = [
                 e
@@ -551,7 +564,13 @@ class DataDrivenEnemyKit(EnemyKit):
         elif tinfo in ("SkillTargetEntityList", "EnemySelect", ""):
             cand_allies = [e for e in living_allies if e.name in ai_picked_alive] if ai_picked_alive else []
             if (not has_dmg) and ai_picked_alive and not cand_allies:
-                target_ids = (ai_picked_alive[0],)
+                fs_prov = getattr(sim, "friend_select_provider", None)
+                chosen_fs = (
+                    fs_prov(self.owner_id, int(getattr(sk, "skill_id", 0) or 0), list(ai_picked_alive))
+                    if callable(fs_prov) and len(ai_picked_alive) > 1
+                    else None
+                )
+                target_ids = (chosen_fs,) if (chosen_fs and chosen_fs in ai_picked_alive) else (ai_picked_alive[0],)
             elif (has_dmg and living_allies) or (
                 (not has_dmg) and (cand_allies or (tinfo == "EnemySelect" and living_allies))
             ):
@@ -754,8 +773,14 @@ class DataDrivenEnemyKit(EnemyKit):
         skill_tinfo = ""
         try:
             mrs = self.runner.get_enemy_state(self.owner_id)
-            _json_cfg = str(getattr(mrs.blueprint, "json_config_path", "") or "")
             stage_loader = getattr(self.runner.factory, "stage_loader", None)
+            _json_cfg = ""
+            if stage_loader is not None:
+                tpl_id = mrs.blueprint.monster_template_id
+                trow = stage_loader.monster_templates.get(tpl_id, {})
+                _json_cfg = stage_loader.resolve_monster_json_config_path(trow) or str(
+                    getattr(mrs.blueprint, "json_config_path", "") or ""
+                )
             if _json_cfg and stage_loader is not None:
                 char_cfg = stage_loader._load_char_config(_json_cfg) or {}
                 for sk_cfg in char_cfg.get("SkillList") or ():
@@ -783,26 +808,61 @@ class DataDrivenEnemyKit(EnemyKit):
                 and e.current_hp > 0.0
             ]
 
-        def _match_selector(cand_id: str, sel: Any) -> bool:
-            if not isinstance(sel, Mapping):
-                return True
+        rank_to_num = {
+            "Minion": 1,
+            "MinionLv2": 2,
+            "Elite": 3,
+            "LittleBoss": 4,
+            "BigBoss": 5,
+            "Boss": 5,
+        }
+
+        def _get_monster_rank(cid: str) -> int:
+            try:
+                r_str = str(self.runner.get_enemy_state(cid).blueprint.rank)
+                return rank_to_num.get(r_str, 0)
+            except KeyError:
+                ent = sim.get_entity(cid)
+                return 4 if (ent is not None and getattr(ent, "is_boss", False)) else 2
+
+        def _apply_selector(pool: List[str], sel: Any) -> List[str]:
+            if not pool or not isinstance(sel, Mapping):
+                return pool
             st = str(sel.get("$type") or "")
             inv = bool(sel.get("InverseResultFlag", False))
-            matched = True
             if st == "RPG.GameCore.AIComposeSelector":
-                subs = sel.get("SelectorList") or ()
-                matched = all(_match_selector(cand_id, sub) for sub in subs)
-            elif st == "RPG.GameCore.AITaskTargetTypeSelector":
-                t_ids = rt.executor._resolve_targets(sel.get("TargetType"), ai_ctx)
-                matched = cand_id in t_ids
-            elif st == "RPG.GameCore.AIModifierNameSelector":
+                cur = list(pool)
+                for sub in sel.get("SelectorList") or ():
+                    cur = _apply_selector(cur, sub)
+                return cur
+            if st == "RPG.GameCore.AITaskTargetTypeSelector":
+                t_ids = set(rt.executor._resolve_targets(sel.get("TargetType"), ai_ctx))
+                return [cid for cid in pool if (cid not in t_ids if inv else cid in t_ids)]
+            if st == "RPG.GameCore.AIModifierNameSelector":
                 mn = sel.get("ModifierName")
                 mname = str(mn.get("Value") if isinstance(mn, Mapping) else (mn or ""))
-                matched = bool(mname and rt.modifier_engine.has_modifier(cand_id, mname))
-            return (not matched) if inv else matched
+                if not mname:
+                    return pool
+                return [
+                    cid
+                    for cid in pool
+                    if (
+                        not rt.modifier_engine.has_modifier(cid, mname)
+                        if inv
+                        else rt.modifier_engine.has_modifier(cid, mname)
+                    )
+                ]
+            if st == "RPG.GameCore.AIMonsterRankSelector":
+                strat = str(sel.get("PropertyStrategy") or "Max")
+                ranks = {cid: _get_monster_rank(cid) for cid in pool}
+                target_rank = min(ranks.values()) if strat == "Min" else max(ranks.values())
+                if inv:
+                    return [cid for cid in pool if ranks[cid] != target_rank]
+                return [cid for cid in pool if ranks[cid] == target_rank]
+            return pool
 
         selector = task.get("Selector")
-        filtered = [cid for cid in candidates if _match_selector(cid, selector)]
+        filtered = _apply_selector(candidates, selector)
         if filtered:
             self._ai_selected_targets[sk_name] = tuple(filtered)
 

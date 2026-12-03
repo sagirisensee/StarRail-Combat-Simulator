@@ -437,14 +437,26 @@ class StageRunner:
         self._spawn_counter = getattr(self, "_spawn_counter", 0) + 1
         setattr(ent, "_runner_spawn_order", self._spawn_counter)
         mrs = self._register_enemy(ent, bp)
-        # If formation_slot points to a defeated placeholder slot, replace it in-place to preserve spatial order
+        # Replace the recorded dead formation slot (or first dead non-controller slot) in-place to preserve spatial order
+        target_slot: Optional[int] = None
         if (
             formation_slot is not None
             and 0 <= formation_slot < len(self.state.enemies) - 1
             and self.state.enemies[formation_slot].entity.current_hp <= 0.0
+            and not getattr(self.state.enemies[formation_slot].entity, "_is_stage_controller", False)
         ):
+            target_slot = formation_slot
+        else:
+            for idx, existing in enumerate(self.state.enemies[:-1]):
+                if (
+                    existing.entity.current_hp <= 0.0
+                    and not getattr(existing.entity, "_is_stage_controller", False)
+                ):
+                    target_slot = idx
+                    break
+        if target_slot is not None:
             self.state.enemies.pop()
-            self.state.enemies[formation_slot] = mrs
+            self.state.enemies[target_slot] = mrs
         return ent
 
     def refill_infinite_wave_slot(self, max_slots: Optional[int] = None) -> List[Entity]:

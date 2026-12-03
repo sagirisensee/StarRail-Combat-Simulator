@@ -251,7 +251,12 @@ class PredicateOpsMixin:
         if t in ("RPG.GameCore.ByCompareTargetCount", "RPG.GameCore.ByCompareTargetCountClientOnly"):
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
             if pred.get("AliveOnly"):
-                targets = [tid for tid in targets if _is_alive(sim, tid)]
+                targets = [
+                    tid
+                    for tid in targets
+                    if _is_alive(sim, tid)
+                    and not getattr(sim.get_entity(tid), "_in_deathrattle_limbo", False)
+                ]
             lhs = float(len(targets))
             rhs = self._eval_num(pred.get("Number"), ctx, 0.0)
             return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
@@ -291,6 +296,10 @@ class PredicateOpsMixin:
                     continue
                 ent = sim.get_entity(tid)
                 if ent is not None:
+                    if getattr(ent, "is_battle_event", False) or getattr(ent, "is_countdown", False):
+                        if want_team in ("TeamNeutral", "Neutral"):
+                            return True
+                        continue
                     is_dark = bool(getattr(ent, "is_enemy", False))
                 elif tid in getattr(rt, "_entity_is_enemy", {}):
                     is_dark = bool(rt.is_enemy_entity_id(tid))
@@ -763,6 +772,10 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByIsConvertDamage":
             dd = ctx.damage_data or {}
             return bool(dd.get("IsConvertDamage", False))
+
+        if t == "RPG.GameCore.ByIsSplitDamage":
+            dd = ctx.damage_data or {}
+            return bool(dd.get("IsSplitDamage", False))
 
         if t == "RPG.GameCore.ByCheckModifierCallBackStatusType":
             want = str(pred.get("TargetStatusType") or "")

@@ -966,5 +966,31 @@ def resolve_v2_maze_buffs_and_entry(
         matching = [int(u) for u in team_uids if av_elems.get(int(u)) == entry_element]
         if len(matching) == 1:
             entry_actor_uid = matching[0]
+        elif matching and entry_toughness > 10.0:
+            # 多名同属性角色共存时，优先选取官方 SkillMaze ShowStanceList 含入战削韧的角色，并还原 WBE 放大前的基础削韧值
+            try:
+                from simulator.vm.loader import GameDataLoader
+
+                ldr_st = GameDataLoader()
+                maze_cands = [
+                    (u, _get_skill_maze_show_stance(ldr_st, u))
+                    for u in matching
+                ]
+                maze_cands = [(u, st) for u, st in maze_cands if st > 0.0]
+                if len(maze_cands) == 1:
+                    entry_actor_uid, base_maze_st = maze_cands[0]
+                    if entry_toughness > base_maze_st + 1e-3:
+                        entry_toughness = base_maze_st
+            except Exception:
+                pass
+    if entry_actor_uid is not None and entry_toughness > 10.0:
+        try:
+            from simulator.vm.loader import GameDataLoader
+
+            base_maze_st = _get_skill_maze_show_stance(GameDataLoader(), entry_actor_uid)
+            if base_maze_st > 0.0 and entry_toughness > base_maze_st + 1e-3:
+                entry_toughness = base_maze_st
+        except Exception:
+            pass
 
     return tuple(auto_extra), entry_element, entry_toughness, entry_actor_uid

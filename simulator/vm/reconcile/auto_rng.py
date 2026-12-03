@@ -843,6 +843,7 @@ def attach_auto_rng_plugin(
 
     used_retarget_indices: Set[int] = set()
     used_neutral_hp_indices: Set[int] = set()
+    used_v2_be_hit_indices: Set[Tuple[float, int]] = set()
 
     def _enemy_retarget_provider(caster: Any, candidates: List[Any]) -> Optional[Any]:
         av = float(getattr(sim, "current_av", 0.0))
@@ -876,6 +877,16 @@ def attach_auto_rng_plugin(
                         return cand_by_name[vname]
                     elif not pass_used and callable(diag_cb := getattr(sim, "timeline_diag_cb", None)):
                         diag_cb("RTSKIP", f"idx={idx}/{len(meta.enemy_retarget_picks)} caster={cname} missing={vname} cands={sorted(cand_by_name)}")
+        if getattr(caster, "is_battle_event", False) and meta.v2_aha_damages:
+            for a_av, hits in meta.v2_aha_damages.items():
+                if abs(av - a_av) < 0.05:
+                    for h_idx, (vname, _dmg) in enumerate(hits):
+                        key_hit = (a_av, h_idx)
+                        if key_hit in used_v2_be_hit_indices:
+                            continue
+                        if vname in cand_by_name:
+                            used_v2_be_hit_indices.add(key_hit)
+                            return cand_by_name[vname]
         if getattr(caster, "is_battle_event", False) and meta.neutral_enemy_hp_hits:
             for idx, (h_av, v_uid) in enumerate(meta.neutral_enemy_hp_hits):
                 if idx in used_neutral_hp_indices:
@@ -1068,11 +1079,20 @@ def attach_auto_rng_plugin(
         sim.gluttony_target_provider = lambda name: name in meta.gluttony_enemy_names
 
     fs_seq: Dict[Tuple[float, int, str], int] = {}
+    used_v2_enemy_friend_indices: Set[int] = set()
 
     def _friend_select_provider(caster_id: str, skill_id: int, candidates: List[str]) -> Optional[str]:
         if not candidates:
             return None
         av_k = round(float(getattr(sim, "current_av", 0.0) or 0.0), 2)
+        if getattr(meta, "v2_enemy_friend_targets", ()):
+            for idx, (f_av, f_caster, f_sid, f_tgt) in enumerate(meta.v2_enemy_friend_targets):
+                if idx in used_v2_enemy_friend_indices:
+                    continue
+                if abs(f_av - av_k) <= 0.25 and f_caster == caster_id and (not skill_id or not f_sid or f_sid == int(skill_id)):
+                    if f_tgt in candidates:
+                        used_v2_enemy_friend_indices.add(idx)
+                        return f_tgt
         seq_key = (av_k, int(skill_id), caster_id)
         seq = fs_seq.get(seq_key, 0)
         fs_seq[seq_key] = seq + 1
@@ -1349,6 +1369,9 @@ def attach_v2_rng_truth_providers(sim: Any, meta: LogMetadata) -> None:
                             if fallback_match is not None:
                                 used_mods.add(fallback_match[0])
                                 return fallback_match[1]
+                            empty_branches = [bi for bi, s in enumerate(bsets) if not s]
+                            if len(empty_branches) == 1 and len(non_empty) == n_branches - 1:
+                                return empty_branches[0]
                 return (
                     prev_rc_tgt(caster_id, target_id, ability_name, n_branches, weights)
                     if callable(prev_rc_tgt)

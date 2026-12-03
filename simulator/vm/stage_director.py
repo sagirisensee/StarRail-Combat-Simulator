@@ -768,6 +768,7 @@ class DataDrivenStageDirector:
             be_ent = self.sim.get_entity(be_name)
             if (
                 be_ent is not None
+                and be_ent is not getattr(self.sim, "_current_turn_entity", None)
                 and getattr(be_ent, "is_countdown", False)
                 and not getattr(be_ent, "is_dummy", False)
                 and be_ent.distance_remaining <= 1e-6

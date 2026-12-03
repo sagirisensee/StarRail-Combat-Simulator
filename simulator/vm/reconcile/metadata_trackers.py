@@ -39,6 +39,7 @@ class StreamContext:
     last_player_sp: Dict[int, float] = field(default_factory=dict)
     last_player_spd: Dict[int, float] = field(default_factory=dict)
     enemy_hp_at_turn_end_raw: Dict[Tuple[float, int], float] = field(default_factory=dict)
+    v2_enemy_formation: Optional[Set[int]] = None
 
 
 class RosterAndSpawnTracker:
@@ -359,6 +360,7 @@ class EnemyTurnTracker:
         self.cur_sub_v2_targets: List[str] = []
         self.cur_sub_v2_selected: Optional[str] = None
         self.has_v2_enemy_events: bool = False
+        self.v2_enemy_friend_targets: List[Tuple[float, int, int, int]] = []
 
     def clear_paused(self) -> None:
         self.paused_enemy_ctx = None
@@ -626,6 +628,11 @@ class EnemyTurnTracker:
             self.cur_sub_v2_selected = sel_name
             if self.cur_v2_selected_target is None:
                 self.cur_v2_selected_target = sel_name
+        elif isinstance(v2_sel, Mapping) and v2_sel.get("team") == "Enemy":
+            tgt_euid = int(v2_sel.get("uid") or 0)
+            sk_id = int((data.get("skill") or {}).get("skill_config_id") or 0)
+            if tgt_euid > 0:
+                self.v2_enemy_friend_targets.append((round(cur_av, 2), euid, sk_id, tgt_euid))
 
     def on_v2_enemy_damage(
         self,
@@ -1045,6 +1052,24 @@ class PlayerTargetTracker:
                                 return True
                     return False
 
+                def _skip_split_echoes(next_idx: int, wave_seg: List[Any]) -> int:
+                    zero_cnt = sum(1 for h in wave_seg if h[4] <= 1e-6)
+                    if zero_cnt <= 0:
+                        return 0
+                    wave_atk = wave_seg[0][0]
+                    wave_tgts = {h[1] for h in wave_seg}
+                    last_t = wave_seg[-1][2]
+                    skipped = 0
+                    while skipped < zero_cnt and next_idx + skipped < len(hits):
+                        cand = hits[next_idx + skipped]
+                        if cand[0] != wave_atk or cand[1] not in wave_tgts or cand[4] <= 1e-6:
+                            break
+                        if last_t is not None and cand[2] is not None and not (0.0 <= cand[2] - last_t <= 50.0):
+                            break
+                        last_t = cand[2]
+                        skipped += 1
+                    return skipped
+
                 rt_skips: List[str] = []
                 rt_kept = 0
                 solo_seen_attackers: Set[int] = set()
@@ -1081,8 +1106,9 @@ class PlayerTargetTracker:
                                 if re - rs + 1 >= n_pri + 2 and (i != rs or i != 0) and not _is_multi_wave_aoe_run(rs, re):
                                     skip_pri = False
                             if skip_pri:
-                                rt_skips.append(f"pri@{i}:{n_pri}")
-                                i += n_pri
+                                sp_skip = _skip_split_echoes(i + n_pri, hits[i:i + n_pri])
+                                rt_skips.append(f"pri@{i}:{n_pri}+{sp_skip}")
+                                i += n_pri + sp_skip
                                 continue
                     elif cur_sk_eff != "Bounce":
                         k_aoe = _matches_aoe_wave(i)
@@ -1100,7 +1126,7 @@ class PlayerTargetTracker:
                                 rs, re = _contiguous_run_bounds(i)
                                 run_len = re - rs + 1
                                 if run_len >= k_aoe + 2:
-                                    if i != rs or i != 0:
+                                    if i != rs or (i > 0 and hits[i - 1][0] == a_atk):
                                         k_aoe = 0
                                 else:
                                     k_next = _matches_aoe_wave(i + 1) if i + 1 < len(hits) else 0
@@ -1110,8 +1136,9 @@ class PlayerTargetTracker:
                                         if next_dmgs and (cur_dmg < 0.75 * min(next_dmgs) or cur_dmg > 1.85 * max(next_dmgs)):
                                             k_aoe = 0
                             if k_aoe >= 2:
-                                rt_skips.append(f"aoe@{i}:{k_aoe}")
-                                i += k_aoe
+                                sp_skip = _skip_split_echoes(i + k_aoe, hits[i:i + k_aoe])
+                                rt_skips.append(f"aoe@{i}:{k_aoe}+{sp_skip}")
+                                i += k_aoe + sp_skip
                                 continue
                     a_uid, e_uid = hits[i][0], hits[i][1]
                     solo_seen_attackers.add(a_uid)
@@ -1383,6 +1410,7 @@ class PlayerTargetTracker:
     ) -> None:
         self.flush_bp_draw_carry()
         self.flush_active_elation_insert()
+        self._commit_wave_entry_inserts()
         self.flush_pending_neutral_enemy_hp()
         self.flush_pending_gluttony_shoot()
         self._last_enemy_max_hp_uid = 0
@@ -1391,6 +1419,7 @@ class PlayerTargetTracker:
         self._neutral_last_hit_player_uid = 0
         self._cur_use_skill_uid = uid
         self._pending_hit_had_stance = False
+        self._pending_insert_extra_ssp = None
         self._pre_turn_fua_seen_euids.clear()
         if uid == 0 and cname.startswith("BattleEvent_") and sk_id >= 1000000:
             sel_euid: Optional[int] = None
@@ -1504,9 +1533,32 @@ class PlayerTargetTracker:
                 self._wave_entry_insert_uids.add(a_uid_wave0)
         if self._seen_turn_begin and atk_ent.get("team") == "Player":
             a_uid_ins = int(atk_ent.get("uid") or 0)
-            if dtype == "True" and self._active_elation_insert is not None and self._active_elation_insert[1] == a_uid_ins:
+            ab_name_ins = str(data.get("ability_name") or "")
+            v2_item_branch: Optional[int] = None
+            if ab_name_ins.endswith("_Item1_Phase02"):
+                v2_item_branch = 0
+            elif ab_name_ins.endswith("_Item2_Phase02"):
+                v2_item_branch = 1
+            elif ab_name_ins.endswith("_Item3_Phase02"):
+                v2_item_branch = 2
+            if v2_item_branch is not None and dtype == "Elation" and a_uid_ins > 0 and a_uid_ins != self._cur_use_skill_uid:
+                av_ins = round(cur_av, 2)
+                if (
+                    self._active_elation_insert is not None
+                    and self._active_elation_insert[1] == a_uid_ins
+                    and self._active_elation_insert[3] == v2_item_branch
+                    and abs(self._active_elation_insert[0] - av_ins) <= 0.05
+                    and t_ms is not None
+                    and self._active_elation_insert[2] is not None
+                    and 0.0 <= t_ms - self._active_elation_insert[2] <= 250.0
+                ):
+                    self._active_elation_insert[2] = t_ms
+                else:
+                    self.flush_active_elation_insert()
+                    self._active_elation_insert = [av_ins, a_uid_ins, t_ms, v2_item_branch]
+            elif not ab_name_ins and dtype == "True" and self._active_elation_insert is not None and self._active_elation_insert[1] == a_uid_ins:
                 self._active_elation_insert[3] = 0
-            elif dtype == "Elation" and hit_had_stance and a_uid_ins > 0 and a_uid_ins != self._cur_use_skill_uid:
+            elif not ab_name_ins and dtype == "Elation" and hit_had_stance and a_uid_ins > 0 and a_uid_ins != self._cur_use_skill_uid:
                 av_ins = round(cur_av, 2)
                 if (
                     self._active_elation_insert is not None
@@ -1607,8 +1659,14 @@ class PlayerTargetTracker:
                         or is_active_bounce
                     )
                 ):
+                    form_set = sctx.v2_enemy_formation if sctx is not None else None
                     alive_set: FrozenSet[int] = frozenset(
-                        {u for u, hp in (last_enemy_hp or {}).items() if hp > 0.0 and u not in ghosts} | {confirmed_euid}
+                        {
+                            u
+                            for u, hp in (last_enemy_hp or {}).items()
+                            if hp > 0.0 and u not in ghosts and (form_set is None or u in form_set)
+                        }
+                        | {confirmed_euid}
                     )
                     self.pending_player_elation_hits.append(
                         (
