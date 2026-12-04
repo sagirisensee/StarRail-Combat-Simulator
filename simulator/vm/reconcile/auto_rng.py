@@ -254,7 +254,7 @@ def attach_auto_rng_plugin(
 
     sim.card_buff_selection_provider = _card_buff_selection_provider
 
-    # 4. 自动阿哈回合处理器（优先消费 V2 AHA_TURN / BattleEvent 伤害，其次回退 V1 日志提取）
+    # 4. 自动阿哈回合处理器（优先消费 OnRngChoice.AHA_TURN，其次由实时 BattleEvent 伤害与状态变化推导）
     v2_aha_turns = [r for r in meta.v2_rng_choices if str(r.get("kind") or "") == "AHA_TURN"]
     if v2_aha_turns:
         triggered_v2_aha: Set[int] = set()
@@ -297,7 +297,7 @@ def attach_auto_rng_plugin(
                     triggered_aha.add(idx)
                     if hasattr(sim, "_action_seq"):
                         sim._action_seq += 1
-                    # 直接按实机日志记录的敌方扣血总量施加（优先 V2 BattleEvent 伤害，其次 V1 扣血解析）
+                    # 直接按实机日志记录的敌方扣血总量施加（优先 V2 BattleEvent 伤害，其次状态扣血解析）
                     dmg_by_enemy: Dict[str, float] = {}
                     lethal_names: Set[str] = {
                         meta.enemy_uid_map.get(u, str(u)) for u in rec.lethal_enemy_uids

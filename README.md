@@ -5,9 +5,10 @@
 > **架构主线**：角色、伴生忆灵、光锥、遗器、怪物与关卡波次/AI **100% 由官方 `data/TurnBasedGameData/` 配置与 `ExcelOutput` 数值表驱动**，零手写角色/光锥/遗器/关卡代码。实机日志全量逐动达成总伤与每动误差 **`< 0.0001%`**。
 >
 > 📘 **核心规范导航**：
-> - **全仓研发与日志对账总纲**：[《开发与实机日志对账规范 (AGENTS.md)》](AGENTS.md)（含四大红线、五步法 SOP、四层边界、VM 算子扩展与比值数学定位法）
+> - **全仓研发与日志对账总纲**：[《开发与实机日志对账规范 (AGENTS.md)》](AGENTS.md)（含五大红线、五步法 SOP、四层边界、`PriorityConfig` 全序表、三条阶段栅栏与纯 V2 规范）
+> - **微内核统一执行管线与阶段栅栏蓝图**：[《微内核统一执行管线架构蓝图 (docs/KERNEL_EXECUTION_PIPELINE.md)》](docs/KERNEL_EXECUTION_PIPELINE.md)
 > - **代码索引与架构速查表**：[《代码索引与架构速查表 (CODEBASE_INDEX.md)》](CODEBASE_INDEX.md)
-> - **当前活跃攻坚台账**：[《VM 覆盖率扩展与审查交接进度 (docs/VM_COVERAGE_PROGRESS_20261201.md)》](docs/VM_COVERAGE_PROGRESS_20261201.md)（历史周本 1052096 对齐台账见 [docs/PROGRESS_DoT_1052096_Hysilens.md](docs/PROGRESS_DoT_1052096_Hysilens.md)）
+> - **V2 迁移与当前对齐台账**：[《新版 V2 Veritas DLL 与模拟器改造进度台账 (docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)》](docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)
 
 ---
 
@@ -29,15 +30,15 @@ flowchart TB
     end
 
     subgraph L3 ["3. 战斗调度微内核层 (Microkernel)"]
-        C1["core.py & scheduler.py: TurnSimulator + ActionScheduler (AV跑条与五级派生队列)"]
+        C1["core.py & scheduler.py & priority_table.py: TurnSimulator + ActionScheduler (PriorityConfig 全序轴 + 三条阶段栅栏)"]
         C2["entity.py & status.py & protocols.py: Entity + StatusManager + Kit/LC/Relic 统一协议"]
         C3["events.py & effects.py & damage.py & combat_port.py: 事件总线 + 事务结算 + 8大乘区"]
-        C4["kits/enemies/: EnemyKit 契约与 BaseEnemyCombatPortImpl 敌方战斗端口"]
+        C4["enemy_port.py / lifecycle.py: DataDrivenEnemyCombatPort 与 8 阶段攻击收口帧"]
     end
 
-    subgraph L4 ["4. 自动化对账与验证层 (Reconcile & Golden Diff)"]
-        S1["golden/{models,parser,replay,diff}.py & scripts/diff_log_turn.py: 逐动切片诊断与时间线全乘区比对"]
-        S2["vm/reconcile/{models,metadata,auto_rng,runner,codegen}.py: 全自动对账与 RNG 抽取"]
+    subgraph L4 ["4. 自动化 V2 对账与验证层 (V2 Reconcile & Golden Diff)"]
+        S1["golden/{models,parser,replay,diff}.py & scripts/diff_log_turn.py: 纯 V2 (schema_version=2) 逐动全乘区比对"]
+        S2["vm/reconcile/{models,metadata,auto_rng,runner,codegen}.py: 全自动 V2 对账与 RNG 抽取"]
         S3["scripts/inspect_ability.py: 官方 AST / Modifier / Hash / 怪物配置磁盘索引秒查"]
     end
 
@@ -109,7 +110,11 @@ flowchart LR
    - 优先级严格升序：所有回调严格按 `_CallbackList.Priority` 升序触发（如 `-92 → -80 → 0`）。
 5. **严格模式 AST 解释器 ([`simulator/vm/executor.py`](simulator/vm/executor.py) & `ops/`)**：
    - 默认运行在 `strict=True` 模式，杜绝未知节点静默吞错；
-   - 算子分流：`predicates.py`（谓词断言）、`combat_ops.py`（伤害/治疗/护盾）、`turn_ops.py`（拉推条/召唤）、`executor.py`（控制流）。
+   - 算子分流：`predicates.py`（谓词断言）、`combat_ops.py`（伤害/治疗/护盾）、`modifier_ops.py`（状态/属性/战技点/欢愉点）、`dynamic_ops.py`（动态变量）、`turn_ops.py`（拉推条/召唤/插队）、`stage_ops.py`（关卡与波次）与 `executor.py`（控制流）。
+6. **官方优先级全序表与三条阶段栅栏 ([`simulator/priority_table.py`](simulator/priority_table.py), [`simulator/scheduler.py`](simulator/scheduler.py), [`simulator/vm/stage_director.py`](simulator/vm/stage_director.py))**：
+   - **PriorityConfig SSOT 全序轴**：将 `PriorityConfig.json` 的 `InsertAbilityPriority` / `InsertActionPriority` 统一映射至单一全序数值轴（`< 95` 追击前置带、`95~136` 我方追击组、`145~247` 追击后置敌方插队带、`250~310` 超必杀与连携行动），并支持 `GlobalModifyInsertAbilityPriority` 动态重映射，消灭零散手写优先级开关；
+   - **三条不可逾越的阶段栅栏**：(1) **亡语栅栏**（存在未结算亡语或 `_in_deathrattle_limbo` 时禁止 `MonsterSummon` 抢跑或切波）；(2) **无限波切波栅栏**（切下一波必须同时满足非控场敌方全灭、无亡语/limbo、无限补怪池真正耗尽、无挂起 `MonsterSummon` 且处于原子帧外）；(3) **单一排空入口**（波次推进仅在动作边界经 `drain_window()` / `drain_at_boundary()` 外层执行，严禁在 `drain_with_status()` 内重入 `director.after_step()`）；
+   - **纯 V2 日志契约 (`schema_version == 2`)**：全仓录制、解析（`simulator/golden/parser.py`）与对账（`simulator/vm/reconcile/`）统一采用 Veritas V2 事件流，已正式退役 V1 (`schema_version == 1`) 兼容分支与旧插件目录。
 
 ---
 
@@ -118,10 +123,13 @@ flowchart LR
 ### 1. 运行测试套件
 
 ```bash
-# 1. 快速回归核心单测与代表性对账 (~10s)
+# 1. 1 秒级调度器与阶段栅栏构造单测 (改动调度器/turn_ops/stage_director 时必先秒跑)
+pytest simulator/test_scheduler_mechanics.py -v
+
+# 2. 快速回归核心单测 (~10s)
 pytest -v
 
-# 2. 全量对账用例回归 (含慢速关卡)
+# 3. 全量对账用例回归 (含慢速关卡)
 pytest -m "slow or not slow" simulator/vm/test_vm_*.py -v
 ```
 
@@ -180,7 +188,10 @@ StarRail-Combat-Simulator/
 │   │   ├── stage_sim_adapter.py        #   数据驱动关卡适配器门面
 │   │   └── reconcile/                  #   自动对账模块 (models / metadata / auto_rng / runner / codegen)
 │   │
-│   ├── core.py & scheduler.py          # AV 跑条调度微内核与五级派生队列调度器
+│   ├── core.py & scheduler.py          # AV 跑条调度微内核、阶段栅栏与派生队列调度器
+│   ├── priority_table.py               # 官方 PriorityConfig.json 全序表 SSOT 与动态重映射
+│   ├── lifecycle.py                    # 统一 Ability 帧、8 阶段攻击收口栅栏与事实事件路由
+│   ├── test_scheduler_mechanics.py     # 1 秒级调度时序与三条阶段栅栏构造单测防线
 │   ├── entity.py & status.py           # 战斗实体模型、动态属性管线与语义标签
 │   ├── protocols.py                    # 统一行为处理器协议 (KitHandler / LightConeHandler / RelicSetHandler)
 │   ├── combat_port.py                  # 插件安全窄接口契约

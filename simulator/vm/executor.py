@@ -64,6 +64,63 @@ def _collect_task_modifier_names(node: Any) -> Tuple[str, ...]:
     return tuple(found)
 
 
+_PARAM_ENTITY_ALIASES = frozenset({"ParamEntity", "AllParamEntity", "ParamEntity2"})
+
+# 当 TargetType 缺省时不读取 ParamEntity / ability_target_ids 的常见控制流与自身算子
+_NON_PARAM_DEFAULT_TARGET_TASKS = frozenset(
+    {
+        "RPG.GameCore.TurnInsertAction",
+        "RPG.GameCore.TurnInsertAbility",
+        "RPG.GameCore.RemoveSelfModifier",
+        "RPG.GameCore.PredicateTaskList",
+        "RPG.GameCore.LoopExecuteTaskList",
+        "RPG.GameCore.ConditionLoopExecuteTaskList",
+        "RPG.GameCore.DefineDynamicValue",
+        "RPG.GameCore.SetDynamicValue",
+        "RPG.GameCore.ModifyDynamicValue",
+        "RPG.GameCore.DefineDynamicString",
+        "RPG.GameCore.SetDynamicString",
+        "RPG.GameCore.DebugLog",
+    }
+)
+
+
+def _retarget_obj_mentions_param_entity(obj: Any) -> bool:
+    if isinstance(obj, str):
+        return obj in _PARAM_ENTITY_ALIASES
+    if isinstance(obj, Mapping):
+        for v in obj.values():
+            if _retarget_obj_mentions_param_entity(v):
+                return True
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_retarget_obj_mentions_param_entity(x) for x in obj)
+    return False
+
+
+def _retarget_tasks_depend_on_param_entity(tasks: Any) -> bool:
+    """判断 Retarget.TaskList 的机械语义是否真正依赖选中的 ParamEntity。"""
+    if not isinstance(tasks, (list, tuple)):
+        return True
+    for item in tasks:
+        if not isinstance(item, Mapping):
+            continue
+        t = str(item.get("$type") or "")
+        if t in ("RPG.GameCore.IncludeTaskListTemplate", "RPG.GameCore.IncludeGlobalTaskListTemplate"):
+            return True
+        if _retarget_obj_mentions_param_entity(item):
+            return True
+        if t in _NON_PARAM_DEFAULT_TARGET_TASKS:
+            for sub_key in ("TaskList", "SuccessTaskList", "FailedTaskList", "OnInsertAbort"):
+                if isinstance(item.get(sub_key), (list, tuple)):
+                    if _retarget_tasks_depend_on_param_entity(item[sub_key]):
+                        return True
+            continue
+        if "TargetType" not in item:
+            return True
+    return False
+
+
 def _pred_has_random_chance(pred: Any) -> bool:
     if not isinstance(pred, (dict, Mapping)):
         return False
@@ -1063,16 +1120,18 @@ class TaskExecutor(
                 p_ctx = eval_ctx.clone(param_entity_id=cid)
                 if self.eval_predicate(pred, p_ctx):
                     out.append(cid)
+            sub_tasks = task.get("TaskList") or ()
             if "MaxNumber" in task:
                 cap = max(0, int(round(self._eval_num(task.get("MaxNumber"), eval_ctx, len(out)))))
                 if task.get("ByRandom") and out and cap > 0:
+                    needs_param_rng = _retarget_tasks_depend_on_param_entity(sub_tasks)
                     caster_ent = sim.get_entity(ctx.caster_id)
                     if caster_ent is not None and getattr(caster_ent, "is_enemy", False):
                         t_prov = getattr(sim, "target_provider", None)
                         b_prov = getattr(sim, "blast_target_provider", None)
                         cand_ents = [sim.get_entity(cid) for cid in out]
                         cand_ents = [e for e in cand_ents if e is not None and not getattr(e, "is_enemy", False)]
-                        if cand_ents:
+                        if cand_ents and needs_param_rng:
                             picked_order: List[str] = []
                             if getattr(sim, "current_turn_entity", None) is caster_ent and callable(t_prov):
                                 if not getattr(rt, "_current_enemy_skill_has_damage", True):
@@ -1093,7 +1152,7 @@ class TaskExecutor(
                                         picked_order.append(pname)
                             if picked_order:
                                 out = picked_order + [cid for cid in out if cid not in picked_order]
-                        elif not cand_ents:
+                        elif not cand_ents and needs_param_rng:
                             r_prov = getattr(sim, "enemy_retarget_provider", None)
                             dark_cands = [sim.get_entity(cid) for cid in out]
                             dark_cands = [e for e in dark_cands if e is not None and getattr(e, "is_enemy", False)]
@@ -1102,7 +1161,7 @@ class TaskExecutor(
                                 pname = getattr(picked, "name", picked) if picked is not None else None
                                 if isinstance(pname, str) and pname in out:
                                     out = [pname] + [cid for cid in out if cid != pname]
-                    elif caster_ent is not None and len(out) > cap:
+                    elif caster_ent is not None and len(out) > cap and needs_param_rng:
                         r_prov = getattr(sim, "enemy_retarget_provider", None)
                         dark_cands = [sim.get_entity(cid) for cid in out]
                         dark_cands = [e for e in dark_cands if e is not None and getattr(e, "is_enemy", False)]
@@ -1135,7 +1194,7 @@ class TaskExecutor(
                                 if isinstance(pname, str) and pname in out:
                                     out = [pname] + [cid for cid in out if cid != pname]
                 out = out[:cap]
-            elif task.get("ByRandom") and len(out) >= 2:
+            elif task.get("ByRandom") and len(out) >= 2 and _retarget_tasks_depend_on_param_entity(sub_tasks):
                 shuf_prov = getattr(sim, "retarget_shuffle_provider", None)
                 if callable(shuf_prov):
                     reordered = shuf_prov(ctx.caster_id, out)

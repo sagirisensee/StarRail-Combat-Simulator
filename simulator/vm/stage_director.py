@@ -1240,7 +1240,31 @@ class DataDrivenStageDirector:
                 )
         return new_phase
 
-    def can_advance_cleared_wave(self, *, has_vm_infinite_summon: bool) -> bool:
+    def _has_vm_infinite_summon(self) -> bool:
+        """检查关卡是否启用了 VM 无限波次补怪监听 Modifier。"""
+        rt_inf = getattr(self.sim, "vm_runtime", None)
+        return bool(
+            rt_inf is not None
+            and (
+                rt_inf.modifier_engine.has_modifier(
+                    "__LEVEL__", "BattleEventAbility_SummonMonsterInfinite_Modifier"
+                )
+                or any(
+                    rt_inf.modifier_engine.has_modifier(
+                        e.name, "BattleEventAbility_SummonMonsterInfinite_Modifier"
+                    )
+                    for e in self.sim.entities
+                    if getattr(e, "is_battle_event", False)
+                )
+            )
+        )
+
+    def can_advance_cleared_wave(
+        self,
+        *,
+        has_vm_infinite_summon: bool,
+        ignore_draining: bool = False,
+    ) -> bool:
         """切波三栅栏联合校验：全灭 + 无亡语/limbo + 无限波池真正耗尽 + 当前原子动作帧已结束。"""
         living_formation_enemies = [
             e for e in self.runner.living_enemies() if not getattr(e, "_is_stage_controller", False)
@@ -1252,13 +1276,21 @@ class DataDrivenStageDirector:
         lc = getattr(rt, "lifecycle", None) if rt is not None else None
         sched = getattr(self.sim, "scheduler", None)
 
-        # 栅栏 1：亡语/limbo 悬停态或待执行亡语动作未清空时，严禁切波
+        # 栅栏 1：亡语/limbo 悬停态、待执行亡语动作或延后插入死亡未清空时，严禁切波
         for ent in getattr(self.sim, "entities", ()):
-            if getattr(ent, "_in_deathrattle_limbo", False) or int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+            if (
+                getattr(ent, "_in_deathrattle_limbo", False)
+                or int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0
+                or getattr(ent, "_deferred_insert_death_killer", "")
+            ):
                 return False
         for mrs in self.runner.state.enemies:
             m_ent = mrs.entity
-            if getattr(m_ent, "_in_deathrattle_limbo", False) or int(getattr(m_ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+            if (
+                getattr(m_ent, "_in_deathrattle_limbo", False)
+                or int(getattr(m_ent, "_pending_deathrattle_actions", 0) or 0) > 0
+                or getattr(m_ent, "_deferred_insert_death_killer", "")
+            ):
                 return False
         if lc is not None and int(getattr(lc, "pending_deathrattle_together", 0) or 0) > 0:
             return False
@@ -1277,13 +1309,23 @@ class DataDrivenStageDirector:
 
         # 栅栏 3：必须处于原子动作帧外部且未在 drain / after_attack 循环内部
         if sched is not None and (
-            getattr(sched, "_draining", False) or getattr(sched, "_action_frame_depth", 0) > 0
+            (not ignore_draining and getattr(sched, "_draining", False))
+            or getattr(sched, "_action_frame_depth", 0) > 0
         ):
             return False
         if lc is not None and getattr(lc, "in_after_attack", False):
             return False
 
         return True
+
+    def is_next_wave_ready_for_transition(self) -> bool:
+        """只读校验：当前波次是否已满足切波条件且仍有下一波等待生成（供调度器在 drain 边界让位，不触发重入）。"""
+        if self.runner.state.wave_index + 1 >= self.runner.built_stage.num_waves:
+            return False
+        return self.can_advance_cleared_wave(
+            has_vm_infinite_summon=self._has_vm_infinite_summon(),
+            ignore_draining=True,
+        )
 
     def after_step(self) -> None:
         # 0. Aha cycle check & special damage check
@@ -1303,22 +1345,7 @@ class DataDrivenStageDirector:
 
         # 3. Infinite wave slot refill if wave not yet cleared (legacy fallback when VM SummonMonsterInfinite is not active)
         src_wave = self.runner.built_stage.source_spec.waves[self.runner.state.wave_index]
-        rt_inf = getattr(self.sim, "vm_runtime", None)
-        has_vm_infinite_summon = bool(
-            rt_inf is not None
-            and (
-                rt_inf.modifier_engine.has_modifier(
-                    "__LEVEL__", "BattleEventAbility_SummonMonsterInfinite_Modifier"
-                )
-                or any(
-                    rt_inf.modifier_engine.has_modifier(
-                        e.name, "BattleEventAbility_SummonMonsterInfinite_Modifier"
-                    )
-                    for e in self.sim.entities
-                    if getattr(e, "is_battle_event", False)
-                )
-            )
-        )
+        has_vm_infinite_summon = self._has_vm_infinite_summon()
         if (
             self.runner.built_stage.source_spec.stage_infinite_group_id is not None
             and not has_vm_infinite_summon

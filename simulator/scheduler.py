@@ -270,6 +270,16 @@ class ActionScheduler:
                     cnt += 1
         return cnt
 
+    def has_pending_non_limbo_insert(self, actor_id: str) -> bool:
+        """检查指定实体是否仍持有待执行的非亡语悬停态 TurnInsertAbility（需待其 Abort 后再正式结算死亡）。"""
+        ent = self.sim.get_entity(actor_id)
+        resolved = ent.name if ent is not None else actor_id
+        for q in (self._staging_intents, self._immediate_queue, self._followup_queue):
+            for it in q:
+                if it.actor_id == resolved and not it.allow_limbo and it.on_dead_abort is not None:
+                    return True
+        return False
+
     def abort_pending_actions(self, actor_ids: Optional[Sequence[str]], name: str) -> int:
         """从所有调度队列中取消指定实体的待执行同名派生动作（AbortInsertAbility）。"""
         if not name:
@@ -296,6 +306,13 @@ class ActionScheduler:
             removed += len(q) - len(kept)
             q.clear()
             q.extend(kept)
+        if removed > 0:
+            rt = getattr(self.sim, "vm_runtime", None)
+            lc = getattr(rt, "lifecycle", None) if rt is not None else None
+            if lc is not None and hasattr(lc, "finalize_deferred_insert_death"):
+                for ent in list(getattr(self.sim, "entities", ())):
+                    if getattr(ent, "_deferred_insert_death_killer", "") and not self.has_pending_non_limbo_insert(ent.name):
+                        lc.finalize_deferred_insert_death(ent.name)
         return removed
 
     def _party_slot(self, actor_id: str) -> int:
@@ -361,6 +378,7 @@ class ActionScheduler:
         immediate_priority: int = 10,
         priority_key: Optional[str] = None,
         allow_limbo: bool = False,
+        on_dead_abort: Optional[Callable[[], None]] = None,
     ) -> ScheduledActionIntent:
         """将一个派生动作意图挂入当前介入波次的暂存列表 (`_staging_intents`)。"""
         ent = self.sim.get_entity(actor_id)
@@ -415,6 +433,7 @@ class ActionScheduler:
             immediate_priority=immediate_priority,
             priority_key=priority_key,
             allow_limbo=allow_limbo,
+            on_dead_abort=on_dead_abort,
             owner_turn_id=owner_turn_id,
             owner_turn_actor_id=owner_turn_actor,
         )
@@ -522,9 +541,13 @@ class ActionScheduler:
         )
 
     def _discard_dead_heads(self) -> None:
-        """清理各队列队首已阵亡实体的失效动作意图，防止阵亡角色造成死锁阻塞。"""
+        """清理各队列队首已阵亡实体的失效动作意图，防止阵亡角色造成死锁阻塞（保留带 on_dead_abort 的延后中断项）。"""
         for q in (self._immediate_queue, self._followup_queue, self._reserved_queue, self._voyage_queue):
-            while q and not (q[0].allow_limbo or self._is_entity_alive(q[0].actor_id)):
+            while q and not (
+                q[0].allow_limbo
+                or q[0].on_dead_abort is not None
+                or self._is_entity_alive(q[0].actor_id)
+            ):
                 q.popleft()
 
     def _pop_immediate_with_deathrattle_fence(self, *, max_rank: Optional[int] = None) -> object:
@@ -594,7 +617,19 @@ class ActionScheduler:
         if post_res is not _EMPTY:
             return post_res
 
-        # 4. Tier 2 (_reserved_queue): 统一预约动作队列 (ULTIMATE / AUTO_SKILL / ELATION_SKILL / RESERVED_EXTRA_TURN)
+        # 4. Tier 2 (_reserved_queue) 与 Tier 3 (_voyage_queue):
+        # 若当前波次已全灭且满足切波栅栏、正等待外层动作边界切换到下一波，暂停在此，
+        # 避免跨波预约行动/终结技在旧波空场上提前执行或被误中止。
+        if self._reserved_queue or self._voyage_queue:
+            director = getattr(self.sim, "_stage_director", None)
+            if (
+                director is not None
+                and hasattr(director, "is_next_wave_ready_for_transition")
+                and director.is_next_wave_ready_for_transition()
+            ):
+                return _BLOCKED
+
+        # 统一预约动作队列 (ULTIMATE / AUTO_SKILL / ELATION_SKILL / RESERVED_EXTRA_TURN)
         if self._reserved_queue:
             head = self._reserved_queue[0]
             if (
@@ -634,6 +669,19 @@ class ActionScheduler:
 
                 popped = self._pop_next_intent()
                 if popped is _EMPTY:
+                    rt_end = getattr(self.sim, "vm_runtime", None)
+                    lc_end = getattr(rt_end, "lifecycle", None) if rt_end is not None else None
+                    finalized_any = False
+                    if lc_end is not None and hasattr(lc_end, "finalize_deferred_insert_death"):
+                        for ent_end in list(getattr(self.sim, "entities", ())):
+                            if getattr(ent_end, "_deferred_insert_death_killer", "") and not self.has_pending_non_limbo_insert(ent_end.name):
+                                lc_end.finalize_deferred_insert_death(ent_end.name)
+                                finalized_any = True
+                    if finalized_any:
+                        self.sim.resolver.resolve_all()
+                        self.commit_staging_wave()
+                        if self.has_pending():
+                            continue
                     blocked = False
                     break
                 if popped is _BLOCKED:
@@ -642,6 +690,10 @@ class ActionScheduler:
 
                 intent: ScheduledActionIntent = popped  # type: ignore[assignment]
                 if not (intent.allow_limbo or self._is_entity_alive(intent.actor_id)):
+                    if intent.on_dead_abort is not None:
+                        intent.on_dead_abort()
+                        self.sim.resolver.resolve_all()
+                        self.commit_staging_wave()
                     continue
                 if (
                     intent.action_kind == ActionKind.MEMOSPRITE_SKILL

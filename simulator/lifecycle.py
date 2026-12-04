@@ -665,6 +665,7 @@ class ExecutionLifecycle:
         while self.pending_level_kills:
             lvl_batch = list(self.pending_level_kills)
             self.pending_level_kills.clear()
+            killed_tids: List[str] = []
             for dead_tid, eff_killer in lvl_batch:
                 ent = sim.get_entity(dead_tid)
                 if ent is None:
@@ -679,8 +680,14 @@ class ExecutionLifecycle:
                         target_name=dead_tid,
                     ),
                 )
-                me.destroy_all_for_entity(dead_tid)
-                sim.entities[:] = [e for e in sim.entities if e.name != dead_tid]
+                killed_tids.append(dead_tid)
+            if killed_tids:
+                # 先在实体仍在场时排空 OnListenCharacterDie（避免 ByCompareMonsterRank 等谓词找不到实体）
+                self.flush_listen_die()
+                killed_set = set(killed_tids)
+                for dead_tid in killed_tids:
+                    me.destroy_all_for_entity(dead_tid)
+                sim.entities[:] = [e for e in sim.entities if e.name not in killed_set]
 
         # Stage 6
         if after_end_payload is not None:
@@ -736,11 +743,88 @@ class ExecutionLifecycle:
             remaining_dead: List[str] = []
             for dead_tid in list(self.pending_dead_enemies):
                 dead_ent = sim.get_entity(dead_tid)
-                if dead_ent is not None and getattr(dead_ent, "_in_deathrattle_limbo", False):
+                if dead_ent is not None and (
+                    getattr(dead_ent, "_in_deathrattle_limbo", False)
+                    or getattr(dead_ent, "_deferred_insert_death_killer", "")
+                ):
                     remaining_dead.append(dead_tid)
                 else:
                     self.finalize_dead_enemy(dead_tid)
             self.pending_dead_enemies[:] = remaining_dead
+
+    def _grant_deferred_kill_energy_and_event(self, ent: Any, killer_id: str) -> None:
+        """为延后死亡收口（亡语悬停或待中断插队）补发击杀回能与 EnemyDefeatedEvent。"""
+        sim = self.rt.sim
+        entity_id = str(getattr(ent, "name", "") or "")
+        if not killer_id or not getattr(ent, "is_enemy", False):
+            return
+        if killer_id != "__LEVEL__":
+            me = self.rt.modifier_engine
+            killer_ent = sim._find_entity(killer_id) if hasattr(sim, "_find_entity") else None
+            energy_recipient = killer_id
+            if (
+                killer_ent is not None
+                and getattr(killer_ent, "is_memosprite", False)
+                and getattr(killer_ent, "master_name", None)
+            ):
+                energy_recipient = str(killer_ent.master_name)
+            recipient_ent = sim._find_entity(energy_recipient) if hasattr(sim, "_find_entity") else None
+            killer_alive = bool(
+                killer_ent is not None
+                and (
+                    float(getattr(killer_ent, "current_hp", 0.0)) > 0.0
+                    or getattr(killer_ent, "is_infinite_hp", False)
+                )
+            )
+            vm_handles_kill_sp = me.has_modifier(killer_id, "Local_SPAdd") or me.has_modifier(
+                energy_recipient, "Local_SPAdd"
+            )
+            if (
+                not vm_handles_kill_sp
+                and killer_alive
+                and recipient_ent is not None
+                and (
+                    float(getattr(recipient_ent, "current_hp", 0.0)) > 0.0
+                    or getattr(recipient_ent, "is_infinite_hp", False)
+                )
+                and hasattr(sim, "port")
+                and hasattr(sim.port, "gain_hit_energy")
+            ):
+                sim.port.gain_hit_energy(
+                    energy_recipient,
+                    10.0,
+                    cause=f"击败【{ent.name}】击杀回能 (基础 10.0, 受 ERR 放大)",
+                )
+        emit_sim_event(
+            sim,
+            EnemyDefeatedEvent(
+                av=round(float(getattr(sim, "current_av", 0.0)), 2),
+                cycle=int(getattr(sim, "current_cycle", 0)),
+                attacker_name=killer_id,
+                target_name=entity_id,
+            ),
+        )
+
+    def finalize_deferred_insert_death(self, entity_id: str) -> None:
+        """在阵亡敌方最后一个待执行非亡语 TurnInsertAbility 中断/移除后，正式完成其死亡收口。"""
+        sim = self.rt.sim
+        ent = sim.get_entity(entity_id)
+        if ent is None:
+            return
+        killer_id = str(getattr(ent, "_deferred_insert_death_killer", "") or "")
+        if not killer_id:
+            return
+        sched = getattr(sim, "scheduler", None)
+        if sched is not None and sched.has_pending_non_limbo_insert(entity_id):
+            return
+        setattr(ent, "_deferred_insert_death_killer", "")
+        if float(getattr(ent, "current_hp", 0.0)) > 0.0:
+            return
+        self.process_single_dying_entity(entity_id, killer_id)
+        self._grant_deferred_kill_energy_and_event(ent, killer_id)
+        self.flush_listen_die()
+        self.finalize_dead_enemy(entity_id)
+        self.discard_pending_dead(entity_id)
 
     def _finalize_limbo_entity(self, ent: Any, *, immediate_listen_die: bool = False) -> None:
         """退出亡语悬停态并收口实体/Modifier 销毁与延迟死亡监听。"""
@@ -754,40 +838,7 @@ class ExecutionLifecycle:
         ent.current_hp = 0.0
         if getattr(ent, "is_memosprite", False) and hasattr(sim, "port"):
             sim.port.despawn_spirit(entity_id, reason="death")
-        if def_killer and getattr(ent, "is_enemy", False):
-            me = self.rt.modifier_engine
-            killer_ent = sim._find_entity(def_killer) if hasattr(sim, "_find_entity") else None
-            energy_recipient = def_killer
-            if killer_ent is not None and getattr(killer_ent, "is_memosprite", False) and getattr(killer_ent, "master_name", None):
-                energy_recipient = str(killer_ent.master_name)
-            recipient_ent = sim._find_entity(energy_recipient) if hasattr(sim, "_find_entity") else None
-            killer_alive = bool(
-                killer_ent is not None
-                and (float(getattr(killer_ent, "current_hp", 0.0)) > 0.0 or getattr(killer_ent, "is_infinite_hp", False))
-            )
-            vm_handles_kill_sp = me.has_modifier(def_killer, "Local_SPAdd") or me.has_modifier(energy_recipient, "Local_SPAdd")
-            if (
-                not vm_handles_kill_sp
-                and killer_alive
-                and recipient_ent is not None
-                and (float(getattr(recipient_ent, "current_hp", 0.0)) > 0.0 or getattr(recipient_ent, "is_infinite_hp", False))
-                and hasattr(sim, "port")
-                and hasattr(sim.port, "gain_hit_energy")
-            ):
-                sim.port.gain_hit_energy(
-                    energy_recipient,
-                    10.0,
-                    cause=f"击败【{ent.name}】击杀回能 (基础 10.0, 受 ERR 放大)",
-                )
-            emit_sim_event(
-                sim,
-                EnemyDefeatedEvent(
-                    av=round(float(getattr(sim, "current_av", 0.0)), 2),
-                    cycle=int(getattr(sim, "current_cycle", 0)),
-                    attacker_name=def_killer,
-                    target_name=entity_id,
-                ),
-            )
+        self._grant_deferred_kill_energy_and_event(ent, def_killer)
         if was_deferred_die:
             if immediate_listen_die:
                 self._dispatch_listen_die_once(entity_id, killer_id)
@@ -971,6 +1022,7 @@ class ExecutionLifecycle:
                         param_entity_id=spec.caster_id,
                         skill_target_ids=insert_start_tgts,
                         param_skill_targets=insert_start_tgts,
+                        param_strings=((spec.ability_name,) if spec.ability_name else ()),
                     )
                 if spec.emit_before_skill or spec.emit_action_end_hooks or spec.emit_insert_start:
                     me.dispatch_event(
@@ -1091,7 +1143,11 @@ class ExecutionLifecycle:
                 rt._current_skill_name = prev_sk_name
 
         if spec.emit_insert_finish:
-            me.dispatch_event("OnListenInsertAbilityFinish", param_entity_id=spec.caster_id)
+            me.dispatch_event(
+                "OnListenInsertAbilityFinish",
+                param_entity_id=spec.caster_id,
+                param_strings=((spec.ability_name,) if spec.ability_name else ()),
+            )
             me.dispatch_event("OnListenInsertActionFinish", param_entity_id=spec.caster_id)
 
         if spec.emit_settle_callback:

@@ -163,7 +163,7 @@ class BattleSequence:
     total_damage: float = 0.0
     final_av: float = 0.0
     enemy_names: Dict[int, str] = field(default_factory=dict)
-    schema_version: int = 1
+    schema_version: int = 2
 
     def damage_by_attacker(self) -> Dict[str, float]:
         out: Dict[str, float] = {}

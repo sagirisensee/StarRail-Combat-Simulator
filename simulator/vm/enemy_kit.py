@@ -503,6 +503,9 @@ class DataDrivenEnemyKit(EnemyKit):
             return False
 
         tinfo = str((ab.get("TargetInfo") or {}).get("TargetType", ""))
+        sk_tinfo = str(getattr(sk, "target_type", None) or "")
+        if tinfo in ("SkillTargetEntityList", "") and sk_tinfo:
+            tinfo = sk_tinfo
         sk_key = str(getattr(sk, "skill_trigger_key", "") or "")
         ai_picked = self._ai_selected_targets.pop(sk_key, ())
         target_ids: Tuple[str, ...] = (self.owner_id,)
@@ -529,23 +532,48 @@ class DataDrivenEnemyKit(EnemyKit):
                 )
                 target_ids = (chosen_fs,) if (chosen_fs and chosen_fs in ai_picked_alive) else (ai_picked_alive[0],)
             else:
-                other_enemies = [
-                    e
-                    for e in sim.entities
-                    if e.is_enemy
-                    and not getattr(e, "is_countdown", False)
-                    and e.current_hp > 0.0
-                    and e.name != self.owner_id
-                ]
-                if other_enemies:
+                sk_filter = getattr(sk, "target_filter", None)
+                filtered_names: List[str] = []
+                if isinstance(sk_filter, Mapping) and getattr(rt, "executor", None) is not None:
+                    from simulator.vm.target_alias import ExecutionContext
+
+                    f_ctx = ExecutionContext(
+                        runtime=rt,
+                        caster_id=self.owner_id,
+                        ability_name=entry_ab,
+                    )
+                    for tid in rt.executor._resolve_targets(sk_filter, f_ctx):
+                        t_ent = sim.get_entity(tid)
+                        if (
+                            t_ent is not None
+                            and t_ent.is_enemy
+                            and not getattr(t_ent, "is_countdown", False)
+                            and t_ent.current_hp > 0.0
+                        ):
+                            filtered_names.append(t_ent.name)
+                if not filtered_names:
+                    filtered_names = [
+                        e.name
+                        for e in sim.entities
+                        if e.is_enemy
+                        and not getattr(e, "is_countdown", False)
+                        and e.current_hp > 0.0
+                        and e.name != self.owner_id
+                    ]
+                if filtered_names:
                     fs_prov = getattr(sim, "friend_select_provider", None)
-                    cand_names = [e.name for e in other_enemies]
                     chosen_fs = (
-                        fs_prov(self.owner_id, int(getattr(sk, "skill_id", 0) or 0), cand_names)
-                        if callable(fs_prov) and len(cand_names) > 1
+                        fs_prov(self.owner_id, int(getattr(sk, "skill_id", 0) or 0), filtered_names)
+                        if callable(fs_prov) and len(filtered_names) > 1
                         else None
                     )
-                    target_ids = (chosen_fs,) if (chosen_fs and chosen_fs in cand_names) else (cand_names[0],)
+                    target_ids = (chosen_fs,) if (chosen_fs and chosen_fs in filtered_names) else (filtered_names[0],)
+                diag_cb_fs = getattr(sim, "timeline_diag_cb", None)
+                if callable(diag_cb_fs):
+                    diag_cb_fs(
+                        "ETARG",
+                        f"{self.owner_id} sk={sk.skill_trigger_key} fsel={target_ids} cands={filtered_names}",
+                    )
         elif tinfo == "SkillPointEntity":
             other_enemies = [
                 e

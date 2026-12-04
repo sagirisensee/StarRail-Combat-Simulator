@@ -117,7 +117,7 @@ def _print_summary(
     init_diag: bool = False,
 ) -> None:
     eff_buffs = tuple(dict.fromkeys((*(getattr(meta, "auto_extra_maze_buff_ids", ()) or ()), *(extra_buffs or ()))))
-    v_tag = f" | schema=v{meta.schema_version}" if int(getattr(meta, "schema_version", 1) or 1) >= 2 else ""
+    v_tag = f" | schema=v{int(getattr(meta, 'schema_version', 2) or 2)}"
     print(
         f"=== {log_path} | stage={meta.stage_id} | team={meta.team_names} | "
         f"extra_buffs={eff_buffs} | entry={meta.entry_element}:{meta.entry_toughness} leader={meta.team_leader_name}{v_tag} ==="

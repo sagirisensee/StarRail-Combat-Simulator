@@ -619,23 +619,29 @@ class PredicateOpsMixin:
             cmp_type = str(pred.get("CompareType", "Equal"))
             for tid in targets:
                 ent = sim.get_entity(tid)
-                if ent is None:
+                ent_rank_str = ""
+                if runner is not None:
+                    try:
+                        ent_rank_str = str(runner.get_enemy_state(tid).blueprint.rank)
+                    except KeyError:
+                        pass
+                if ent is None and not ent_rank_str:
                     continue
                 if cmp_val is not None:
-                    ent_rank_str = ""
-                    if runner is not None:
-                        try:
-                            ent_rank_str = str(runner.get_enemy_state(tid).blueprint.rank)
-                        except KeyError:
-                            pass
                     if not ent_rank_str:
                         ent_rank_str = "LittleBoss" if getattr(ent, "is_boss", False) else "MinionLv2"
                     lhs = float(rank_to_num.get(ent_rank_str, 0))
                     rhs = float(cmp_val) if isinstance(cmp_val, (int, float)) else self._eval_num(cmp_val, ctx, 0.0)
                     if _compare_values(lhs, rhs, cmp_type):
                         return True
-                elif getattr(ent, "is_boss", False) and pred.get("Rank") in ("Boss", "LittleBoss"):
-                    return True
+                else:
+                    is_boss_rank = (
+                        ent_rank_str in ("Boss", "LittleBoss", "BigBoss")
+                        if ent_rank_str
+                        else bool(ent is not None and getattr(ent, "is_boss", False))
+                    )
+                    if is_boss_rank and pred.get("Rank") in ("Boss", "LittleBoss"):
+                        return True
             return False
 
         if t == "RPG.GameCore.ByCompareMonsterPhase":

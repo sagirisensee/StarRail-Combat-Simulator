@@ -3,8 +3,8 @@
 > 📘 **核心文档导航**：
 > - [项目总览与 VM 执行流水线架构 (README.md)](README.md)
 > - [微内核统一执行管线架构蓝图 (docs/KERNEL_EXECUTION_PIPELINE.md)](docs/KERNEL_EXECUTION_PIPELINE.md)
-> - [研发工程规范、四大铁律与对账 SOP 总纲 (AGENTS.md)](AGENTS.md)
-> - [当前活跃攻坚台账 (docs/PROGRESS_ApocalypticShadow_420564-84.md)](docs/PROGRESS_ApocalypticShadow_420564-84.md)
+> - [研发工程规范、五大铁律与对账 SOP 总纲 (AGENTS.md)](AGENTS.md)
+> - [V2 DLL 迁移与当前对齐台账 (docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)](docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)
 
 本文档用于在研发、VM 算子扩展与官方日志对账排障时**秒级定位**核心模块、数据源、适配器、关卡引擎与测试套件。
 
@@ -14,7 +14,9 @@
 
 - **纯数据驱动架构收敛完成**：所有旧手写角色/敌方/光锥/遗器/关卡代码及 Nanoka 中间层已彻底清除；面板数值由 [tables.py](simulator/db/tables.py) 直读官方 `ExcelOutput`，战斗逻辑由 `simulator/vm/` 解释官方 `ConfigAbility` + `ConfigAI`。
 - **微内核三阶段收敛与 Free-Run 自证完成**：`ExecutionLifecycle` + `AbilityFrameSpec` + `InterventionHook` + 分步敌方子动作协议已消除 `EventBus` 双向耦合与动态猴子补丁；脱离日志的 Free-Run 不变量套件见 [`simulator/test_free_run_invariants.py`](simulator/test_free_run_invariants.py)。
-- **全仓对齐与回归测试**：已涵盖 `30126121` / `30126122` / `30126123` / `30325041–43` / `30510021` / `420564–84` 共 24 份官方实机日志（`< 0.0001%` 归零，三方命中零错配）及内核/Free-Run 单测套件（见下文全量运行命令）。
+- **官方 `PriorityConfig.json` 全序轴 + 三条阶段栅栏收口**：[`simulator/priority_table.py`](simulator/priority_table.py) 作为插队优先级唯一真相源（支持 `GlobalModifyInsertAbilityPriority` 动态重映射），[`ActionScheduler`](simulator/scheduler.py) 与 [`DataDrivenStageDirector`](simulator/vm/stage_director.py) 联合执行亡语栅栏、无限波切波栅栏与单一排空入口；关键时序均固化于 1 秒级构造单测 [`simulator/test_scheduler_mechanics.py`](simulator/test_scheduler_mechanics.py)。
+- **纯 V2 日志契约（`schema_version == 2`）**：全仓日志录制、黄金解析与对账框架已彻底退役 V1 兼容分支与旧 `simulator/plugins/` 目录，全面统一至 V2 事件流。
+- **全仓对齐与回归测试**：涵盖多模式官方 V2 实机日志对齐（`< 0.0001%` 归零，三方命中零错配）及内核/调度栅栏/Free-Run 单测套件（见下文全量运行命令）。
 
 ---
 
@@ -28,8 +30,8 @@
 | [`simulator/vm/expr.py`](simulator/vm/expr.py) | `dotnet_hash`, `CompiledPostfixExpr`, `eval_dynamic_float` | `.NET` 32-bit 哈希（LRU 缓存）与 `PostfixExpr` 字节码求值器（现代 `17` / 早期 `10` + 预解码缓存） |
 | [`simulator/vm/target_alias.py`](simulator/vm/target_alias.py) | `ExecutionContext`, `resolve_target_alias`, `resolve_target_type` | 官方目标别名解析、集合 `+` / `-` 运算与 `.GetServant` / `.GetSummoner` 链式后缀 |
 | [`simulator/vm/modifier_engine.py`](simulator/vm/modifier_engine.py) | `ModifierEngine`, `VMModifierInstance`, `PROPERTY_TO_STAT` | Modifier 叠层/生命周期、面向 `StatusManager` 的只读属性汇总接口、`*Convert` 防自循环、Priority 回调与光环 |
-| [`simulator/vm/executor.py`](simulator/vm/executor.py) | `TaskExecutor` | 官方 AST `Task` & `Predicate` 严格模式主调度器（组合 `ops/` 三个 Mixin） |
-| [`simulator/vm/ops/`](simulator/vm/ops/) | `PredicateOpsMixin`, `CombatOpsMixin`, `TurnOpsMixin` | 拆分为断言 (`predicates.py`)、伤害/治疗/护盾/状态 (`combat_ops.py`)、拉推条/召唤/插队 (`turn_ops.py`) |
+| [`simulator/vm/executor.py`](simulator/vm/executor.py) | `TaskExecutor` | 官方 AST `Task` & `Predicate` 严格模式主调度器（组合 `ops/` 6 大算子 Mixin） |
+| [`simulator/vm/ops/`](simulator/vm/ops/) | `PredicateOpsMixin`, `CombatOpsMixin`, `ModifierOpsMixin`, `DynamicOpsMixin`, `TurnOpsMixin`, `StageOpsMixin` | 拆分为断言 (`predicates.py`)、伤害/治疗/护盾 (`combat_ops.py`)、状态/属性 (`modifier_ops.py`)、动态变量 (`dynamic_ops.py`)、拉推条/召唤/插队 (`turn_ops.py`) 与关卡波次 (`stage_ops.py`) |
 | [`simulator/vm/runtime.py`](simulator/vm/runtime.py) | `VMRuntime`, `ConfigAbilityKitAdapter`, `ConfigAbilityLightConeAdapter`, `ConfigAbilityRelicAdapter` | `TurnSimulator` 统一 VM 运行时协调器、`EventBus` 桥接与 `protocols.py` 适配器实现 |
 | [`simulator/vm/factory.py`](simulator/vm/factory.py) | `build_vm_entity`, `build_vm_team` | VM 队伍/实体构建工厂（零硬编码属性修正） |
 | [`simulator/vm/stage_data_loader.py`](simulator/vm/stage_data_loader.py) | `StageDataLoader`, `CompiledStageSpec` | 官方关卡波次、怪物面板曲线、技能倍率与 `BattleEvent` 编译 |
@@ -39,7 +41,7 @@
 | [`simulator/vm/enemy_kit.py`](simulator/vm/enemy_kit.py) | `DataDrivenEnemyKit` | 敌方 `ConfigAI` + `ConfigAbility` 技能执行与护盾/锁血拦截 |
 | [`simulator/vm/stage_director.py`](simulator/vm/stage_director.py) | `DataDrivenStageDirector`, `build_data_driven_stage` | 波次换波、轮次边界、阿哈回合与 `TurnSimulator` 组装入口 |
 | [`simulator/vm/stage_sim_adapter.py`](simulator/vm/stage_sim_adapter.py) | 门面导出 | 重导出 `DataDrivenEnemyKit`, `DataDrivenStageDirector`, `build_data_driven_stage` |
-| [`simulator/vm/reconcile/`](simulator/vm/reconcile/) | `extract_log_metadata`, `attach_auto_rng_plugin`, `reconcile_log`, `emit_plugin`, `emit_alignment_test` | 自动对账子包：`models.py` / `metadata.py` / `auto_rng.py` / `runner.py` / `codegen.py` |
+| [`simulator/vm/reconcile/`](simulator/vm/reconcile/) | `extract_log_metadata`, `attach_auto_rng_plugin`, `reconcile_log`, `format_report`, `emit_alignment_test` | 纯 V2 自动对账子包：`models.py` / `metadata.py` / `metadata_trackers.py` / `metadata_post.py` / `auto_rng.py` / `runner.py` / `codegen.py` |
 | [`simulator/vm/reconcile_generator.py`](simulator/vm/reconcile_generator.py) | `main()` 门面 | `python -m simulator.vm.reconcile_generator` CLI 入口与符号重导出 |
 | [`simulator/vm/ir_compiler.py`](simulator/vm/ir_compiler.py) | `DynamicHashRegistry`, `KNOWN_OBFUSCATED_OPS`, `AbilityIRCompiler` | 全局哈希反查字典、混淆 `$type` 语义注册与指纹缓存扁平 IR 编译器 |
 | [`simulator/vm/audit_vm_coverage.py`](simulator/vm/audit_vm_coverage.py) | `VMCoverageAuditor` | 静态扫描 `executor.py` + `ops/*.py` 与全量官方 AST 的算子覆盖率审计 |
@@ -53,7 +55,9 @@
 | :--- | :--- | :--- |
 | [`simulator/core.py`](simulator/core.py) | `TurnSimulator` | AV 跑条调度微内核、`_run_kit_action_frame()`、`_run_enemy_turn_frame()`、`_run_char_one_more_chain()`、`InterventionHook` 与 `emit_event()` 事实路由编排 |
 | [`simulator/lifecycle.py`](simulator/lifecycle.py) | `ExecutionLifecycle`, `AbilityFrameSpec`, `InterventionHook`, `CallbackInterventionHook`, `DamageHitSnapshot`, `dispatch_combat_fact`, `emit_sim_event` | 统一 Ability/Attack 帧、8 阶段 `SettlementBarrier`、受控伤害目标捕获与确定性内核事实路由（`EventBus` 降格为只读） |
-| [`simulator/scheduler.py`](simulator/scheduler.py) | `ActionScheduler` | 五级优先级派生队列调度器与 `drain_window()` / `drain_at_boundary()` 受控排空窗口 |
+| [`simulator/priority_table.py`](simulator/priority_table.py) | `INSERT_ABILITY_PRIORITY_TABLE`, `INTERNAL_SCHEDULER_PRIORITY_TABLE`, `resolve_priority_rank`, `DEATHRATTLE_PRIORITY_KEYS`, `SUMMON_PRIORITY_KEYS` | 官方 `PriorityConfig.json` 全序优先级表 SSOT、`GlobalModifyInsertAbilityPriority` 重映射与亡语/补怪键分类 |
+| [`simulator/scheduler.py`](simulator/scheduler.py) | `ActionScheduler`, `DrainResult` | 全序优先级调度器、亡语/切波栅栏保护与 `drain_window()` / `drain_at_boundary()` 单一受控排空入口 |
+| [`simulator/test_scheduler_mechanics.py`](simulator/test_scheduler_mechanics.py) | `TestSchedulerMechanics` | 1 秒级构造单测套件：覆盖 `PriorityConfig` 对齐、亡语 vs 补怪、无限波切波栅栏、清屏 `OnInsertAbort` 与阿哈时刻时序 |
 | [`simulator/entity.py`](simulator/entity.py) | `Entity` | 战斗实体模型、静态白字与动态属性只读 `@property` |
 | [`simulator/protocols.py`](simulator/protocols.py) | `KitHandler`, `LightConeHandler`, `RelicSetHandler`, `apply_equipped_relics_affixes` | 角色/光锥/遗器行为处理器统一抽象协议层 |
 | [`simulator/combat_port.py`](simulator/combat_port.py) | `CombatPort`, `SimulatorCombatPort`, `BuffSpec` | 插件安全窄接口契约、召唤物入场四阶段屏障与事务桥接 |
@@ -69,15 +73,15 @@
 
 ---
 
-### 3. 官方数值面板与黄金日志对账 (`simulator/db/`, `simulator/golden/`, `simulator/plugins/`)
+### 3. 官方数值面板与纯 V2 黄金日志对账 (`simulator/db/`, `simulator/golden/`, `simulator/vm/reconcile/`)
 
 | 路径 | 核心组件 | 职责说明 |
 | :--- | :--- | :--- |
-| [`simulator/db/tables.py`](simulator/db/tables.py) | `AVATAR_STATS`, `LIGHT_CONE_STATS`, `RELIC_SETS`, `RELIC_MAIN_AFFIX`, `RELIC_SUB_AFFIX` | 启动时直读官方 7 张 `ExcelOutput/*.json`（95 角色 / 172 光锥 / 64 遗器套装） |
+| [`simulator/db/tables.py`](simulator/db/tables.py) | `AVATAR_STATS`, `LIGHT_CONE_STATS`, `RELIC_SETS`, `RELIC_MAIN_AFFIX`, `RELIC_SUB_AFFIX` | 启动时直读官方 7 张 `ExcelOutput/*.json` |
 | [`simulator/db/calculator.py`](simulator/db/calculator.py) | `StatCalculator` | 按官方成长公式与精炼/强化等级精确计算局外白字与面板 |
 | [`simulator/db/character_db.py`](simulator/db/character_db.py) | `CharacterDB` | 玩家存档解析、多维度查询与 `to_combat_entity()` |
-| [`simulator/golden/`](simulator/golden/) | `parse_golden_jsonl`, `SequenceRecorder`, `extract_timeline`, `run_trajectory_replay`, `diff_sequences` | Golden Trace 真值拆分模块：`models.py` / `parser.py` / `replay.py` / `diff.py` |
-| [`simulator/plugins/`](simulator/plugins/) | `log_<tag>.py` (`NON_CRITS` + `attach_log_<tag>_plugin`) | 单场日志专属 RNG 真值插件（非暴击账本、受击/弹射/阿哈序列） |
+| [`simulator/golden/`](simulator/golden/) | `parse_golden_jsonl`, `SequenceRecorder`, `extract_timeline`, `run_trajectory_replay`, `diff_sequences` | 纯 V2 (`schema_version == 2`) Golden Trace 真值拆分模块：`models.py` / `parser.py` / `replay.py` / `diff.py` |
+| [`simulator/vm/reconcile/auto_rng.py`](simulator/vm/reconcile/auto_rng.py) | `attach_auto_rng_plugin` | 从单场 V2 实机日志自动提取并注入 RNG 先知（非暴击账本、敌方点名、召唤 ID 与随机弹射/欢愉序列） |
 
 ---
 
@@ -85,10 +89,11 @@
 
 | 研发 / 调试目标 | 首选目标文件 | 关键注意事项 |
 | :--- | :--- | :--- |
-| **一键对账新实机日志** | [`gen_reconcile.py`](gen_reconcile.py)<br>[`simulator/vm/reconcile/`](simulator/vm/reconcile/) | 运行 `python gen_reconcile.py battle_logs/<log>.jsonl --data-driven` |
+| **一键对账新实机日志** | [`simulator/vm/reconcile_generator.py`](simulator/vm/reconcile_generator.py)<br>[`simulator/vm/reconcile/`](simulator/vm/reconcile/) | 运行 `python -m simulator.vm.reconcile_generator battle_logs/<log>.jsonl --data-driven` |
+| **调整插队优先级或调度栅栏** | [`simulator/priority_table.py`](simulator/priority_table.py)<br>[`simulator/scheduler.py`](simulator/scheduler.py)<br>[`simulator/vm/stage_director.py`](simulator/vm/stage_director.py)<br>[`simulator/test_scheduler_mechanics.py`](simulator/test_scheduler_mechanics.py) | 严禁新增 `imm_prio` 魔数或零散 `preempt_follow_up` 特判；改动后先 1 秒跑通 `pytest simulator/test_scheduler_mechanics.py` |
 | **扩展官方 `$type` Task / Predicate** | [`simulator/vm/ops/predicates.py`](simulator/vm/ops/predicates.py)<br>[`simulator/vm/ops/combat_ops.py`](simulator/vm/ops/combat_ops.py)<br>[`simulator/vm/ops/turn_ops.py`](simulator/vm/ops/turn_ops.py)<br>[`simulator/vm/executor.py`](simulator/vm/executor.py) | 纯表现节点加入 `loader.py` 的 `PRUNABLE_PRESENTATION_TYPES`，逻辑节点须严格实现 |
 | **扩展 TargetAlias / Property 映射** | [`simulator/vm/target_alias.py`](simulator/vm/target_alias.py)<br>[`simulator/vm/modifier_engine.py`](simulator/vm/modifier_engine.py) | `*Convert` 属性务必同步登记 `CONVERT_PROPERTY_PAIR` 防二次转化死循环 |
 | **调试 `PostfixExpr` 或数值加载** | [`simulator/vm/expr.py`](simulator/vm/expr.py)<br>[`simulator/vm/loader.py`](simulator/vm/loader.py) | 注意现代（`17`）与早期（`10`）字节码差异，用 `dotnet_hash` 核对 Key |
-| **调试敌方 AI / 换波 / 锁血 / 护盾** | [`simulator/vm/enemy_kit.py`](simulator/vm/enemy_kit.py)<br>[`simulator/vm/stage_director.py`](simulator/vm/stage_director.py)<br>[`simulator/vm/stage_runner.py`](simulator/vm/stage_runner.py) | 严禁写死中文怪物名，按 `monster_template_id` 或官方配置字段判定 |
-| **调试轨迹回放或时序对齐** | [`simulator/golden/parser.py`](simulator/golden/parser.py)<br>[`simulator/golden/replay.py`](simulator/golden/replay.py) | 严禁在通用回放中硬编码单场日志分支，单场随机真值一律放 `simulator/plugins/` |
-| **运行全套回归测试** | `python -m pytest -m "slow or not slow" -v` | 涵盖内核生命周期、Free-Run 不变量与全部 24 份官方日志对齐用例（`< 0.0001%`） |
+| **调试敌方 AI / 换波 / 锁血 / 护盾** | [`simulator/vm/enemy_kit.py`](simulator/vm/enemy_kit.py)<br>[`simulator/vm/stage_director.py`](simulator/vm/stage_director.py)<br>[`simulator/vm/stage_runner.py`](simulator/vm/stage_runner.py) | 严禁写死中文怪物名，按 `monster_template_id` 或官方配置字段判定；切波必须尊重三条阶段栅栏 |
+| **调试轨迹回放或时序对齐** | [`simulator/golden/parser.py`](simulator/golden/parser.py)<br>[`simulator/golden/replay.py`](simulator/golden/replay.py) | 严禁在通用回放中硬编码单场日志分支，所有 RNG 真值由 `auto_rng.py` 从 V2 日志机械提取 |
+| **运行全套回归测试** | `python -m pytest -m "slow or not slow" -v` | 先用 `pytest simulator/test_scheduler_mechanics.py -v` 秒跑验证调度时序，再跑全量回归 |

@@ -515,7 +515,7 @@ class LogMetadata:
     shake_aoe_avs: Tuple[float, ...] = ()
     neutral_enemy_hp_hits: List[Tuple[float, int]] = field(default_factory=list)
     enemy_death_order: List[Tuple[float, int]] = field(default_factory=list)
-    schema_version: int = 1
+    schema_version: int = 2
     maze_buff_ids: Tuple[int, ...] = ()
     auto_extra_maze_buff_ids: Tuple[int, ...] = ()
     technique_users_from_log: Tuple[str, ...] = ()

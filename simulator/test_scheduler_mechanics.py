@@ -509,6 +509,479 @@ class TestSchedulerMechanics(unittest.TestCase):
             246,
         )
 
+    def test_elation_time_end_preempts_summon_and_deferred_insert_deaths_abort_before_summon(self) -> None:
+        """阿哈时刻收尾 LevelPerformAvatarInsert(14) 抢占 DuringElationTime_MonsterSummon(80)，
+        重置映射后带待中断 MonsterBuffSelf(185) 的阵亡敌人依序 Abort 并退场，早于 MonsterSummon(246)。"""
+        from simulator.events import EnemyDefeatedEvent
+        from simulator.vm.executor import ExecutionContext
+        from simulator.vm.runtime import VMRuntime
+
+        ally = _make_dummy_entity("我方", speed=120.0)
+        e1 = _make_dummy_entity("敌A", speed=100.0, is_enemy=True)
+        e2 = _make_dummy_entity("敌B", speed=90.0, is_enemy=True)
+        sim = TurnSimulator(entities=[ally, e1, e2], use_techniques=False, auto_ult=False)
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        rt.loader._ability_by_name["FakeEnemyBuffInsert"] = {
+            "Name": "FakeEnemyBuffInsert",
+            "OnStart": [],
+            "OnInsertAbort": [],
+        }
+
+        sched = sim.scheduler
+        sched.set_priority_overrides(
+            {
+                "MonsterSummon": "DuringElationTime_MonsterSummon",
+                "UseElationSkill": "DuringElationTime_UseElationSkill",
+            }
+        )
+
+        trace: List[str] = []
+        for eid in ("敌A", "敌B"):
+            m_name = f"AbortWatch_{eid}"
+            rt.loader._global_mod_by_name[m_name] = {
+                "_CallbackList": [
+                    {
+                        "Event": "OnInsertAbilityAbort",
+                        "CallbackConfig": [],
+                    }
+                ]
+            }
+            rt.modifier_engine.add_modifier(
+                owner_id=eid,
+                caster_id=eid,
+                mod_name=m_name,
+                ability_name="TestAbortWatch",
+            )
+
+        orig_dispatch = rt.modifier_engine.dispatch_event
+
+        def _spy_dispatch(event_name: str, **kwargs):
+            if event_name == "OnInsertAbilityAbort":
+                trace.append(f"abort:{kwargs.get('owner_id')}")
+            elif event_name == "OnListenCharacterDie":
+                trace.append(f"die:{kwargs.get('param_entity_id')}")
+            return orig_dispatch(event_name, **kwargs)
+
+        rt.modifier_engine.dispatch_event = _spy_dispatch  # type: ignore[method-assign]
+
+        for eid in ("敌A", "敌B"):
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.TurnInsertAbility",
+                        "AbilityName": {"Value": "FakeEnemyBuffInsert"},
+                        "TargetType": {"Alias": "Caster"},
+                        "InsertAbilityPriority": "MonsterBuffSelf",
+                    }
+                ],
+                ExecutionContext(runtime=rt, caster_id=eid, ability_name="Init", modifier_owner_id=eid),
+            )
+
+        sched.enqueue(
+            "__LEVEL__",
+            lambda: (trace.append("summon")),
+            name="MonsterSummon",
+            category=ActionScheduleCategory.IMMEDIATE_EXTRA_TURN,
+            priority_key="MonsterSummon",
+        )
+        # 模拟末位欢愉技完成后触发 EndElationTime (LevelPerformAvatarInsert=14)
+        sched.enqueue(
+            "__LEVEL__",
+            lambda: (sched.reset_priority_overrides(), trace.append("end_elation")),
+            name="EndElationTime",
+            category=ActionScheduleCategory.IMMEDIATE_EXTRA_TURN,
+            priority_key="LevelPerformAvatarInsert",
+            allow_limbo=True,
+        )
+
+        # 敌A/敌B 归零且各自持有 pending non-limbo TurnInsertAbility -> 延后正式死亡至 Abort 时
+        self.assertTrue(sched.has_pending_non_limbo_insert("敌A"))
+        self.assertTrue(sched.has_pending_non_limbo_insert("敌B"))
+        e1.current_hp = 0.0
+        e2.current_hp = 0.0
+        sim.resolver._handle_enemy_defeated(ally, e1, 0.0, 0)
+        sim.resolver._handle_enemy_defeated(ally, e2, 0.0, 0)
+
+        sched.drain()
+        self.assertEqual(
+            trace,
+            ["end_elation", "abort:敌A", "die:敌A", "abort:敌B", "die:敌B", "summon"],
+        )
+
+    def test_turn_insert_ability_abort_behavior_flags_dispatches_abort(self) -> None:
+        """存活敌方的 TurnInsertAbility 命中 AbortBehaviorFlags 时，应跳过正体执行并触发 OnInsertAbilityAbort 与 OnInsertAbort。"""
+        from simulator.vm.expr import dotnet_hash
+        from simulator.vm.executor import ExecutionContext
+        from simulator.vm.runtime import VMRuntime
+
+        ally = _make_dummy_entity("我方", speed=120.0)
+        enemy = _make_dummy_entity("电视", speed=100.0, is_enemy=True)
+        sim = TurnSimulator(entities=[ally, enemy], use_techniques=False, auto_ult=False)
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        rt.loader._ability_by_name["FakeEnemyInsertWithAbortFlags"] = {
+            "Name": "FakeEnemyInsertWithAbortFlags",
+            "OnStart": [
+                {
+                    "$type": "RPG.GameCore.DefineDynamicValue",
+                    "TargetType": {"Alias": "Caster"},
+                    "DynamicKey": {"Value": "_executed_body"},
+                    "ResetValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                }
+            ],
+            "OnInsertAbort": [
+                {
+                    "$type": "RPG.GameCore.DefineDynamicValue",
+                    "TargetType": {"Alias": "Caster"},
+                    "DynamicKey": {"Value": "_ran_on_insert_abort"},
+                    "ResetValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                }
+            ],
+        }
+        rt.loader._global_mod_by_name["MTest_AbortListener"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnInsertAbilityAbort",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {
+                                "$type": "RPG.GameCore.ByCompareParamString",
+                                "CompareValue": {"Value": "FakeEnemyInsertWithAbortFlags"},
+                            },
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.DefineDynamicValue",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                    "DynamicKey": {"Value": "_listener_saw_abort"},
+                                    "ResetValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        rt.modifier_engine.add_modifier(
+            owner_id="电视",
+            caster_id="电视",
+            mod_name="MTest_AbortListener",
+            ability_name="TestAbortListener",
+        )
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.TurnInsertAbility",
+                    "AbilityName": {"Value": "FakeEnemyInsertWithAbortFlags"},
+                    "TargetType": {"Alias": "Caster"},
+                    "AbortBehaviorFlags": ["STAT_CTRL", "Break", "DisableAction"],
+                    "InsertAbilityPriority": "MonsterBuffSelf",
+                }
+            ],
+            ExecutionContext(runtime=rt, caster_id="电视", ability_name="Init", modifier_owner_id="电视"),
+        )
+        # 在实际弹出执行前被施加 STAT_CTRL
+        rt.loader._global_mod_by_name["MTest_Stun"] = {
+            "BehaviorFlagList": ["STAT_CTRL"],
+        }
+        rt.modifier_engine.add_modifier(
+            owner_id="电视",
+            caster_id="我方",
+            mod_name="MTest_Stun",
+            ability_name="Stun",
+        )
+        sim.scheduler.drain()
+        self.assertAlmostEqual(rt.get_dynamic_value("电视", dotnet_hash("_executed_body")), 0.0)
+        self.assertAlmostEqual(rt.get_dynamic_value("电视", dotnet_hash("_ran_on_insert_abort")), 1.0)
+        self.assertAlmostEqual(rt.get_dynamic_value("电视", dotnet_hash("_listener_saw_abort")), 1.0)
+
+    def test_level_kill_dispatches_listen_die_before_removal_and_triggers_monster_rank(self) -> None:
+        """DamagePerformFinish 阶段5 `__LEVEL__` 击杀应在删除实体前派发 OnListenCharacterDie，使 ByCompareMonsterRank 触发 InfiniteWaveAddCurWaveMaxCount(-99)。"""
+        from dataclasses import replace
+        from simulator.vm.expr import dotnet_hash
+        from simulator.vm.executor import ExecutionContext
+        from simulator.vm.runtime import VMRuntime
+        from simulator.vm.stage_sim_adapter import build_data_driven_stage
+
+        ally = _make_dummy_entity("我方", speed=120.0)
+        sim, director = build_data_driven_stage(30326043, [ally])
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        director.init_stage_abilities()
+
+        enemy = next(
+            e
+            for e in sim.entities
+            if getattr(e, "is_enemy", False) and not getattr(e, "_is_stage_controller", False)
+        )
+        mrs = director.runner.get_enemy_state(enemy.name)
+        mrs.blueprint = replace(mrs.blueprint, rank="Elite")
+        self.assertGreater(director.runner.state.infinite_wave_max_count, 0)
+
+        entity_present_during_listen = []
+
+        rt.loader._global_mod_by_name["MTest_LevelKillListenRank"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnListenCharacterDie",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {
+                                "$type": "RPG.GameCore.ByCompareMonsterRank",
+                                "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                                "CompareType": "GreaterEqual",
+                                "CompareValue": 3,
+                            },
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.InfiniteWaveAddCurWaveMaxCount",
+                                    "AddDelta": {"IsDynamic": False, "FixedValue": {"Value": -99}},
+                                },
+                                {
+                                    "$type": "RPG.GameCore.DefineDynamicValue",
+                                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                                    "DynamicKey": {"Value": "_listen_rank_ok"},
+                                    "ResetValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        orig_dispatch = rt.lifecycle._dispatch_listen_die_once
+
+        def _spy_dispatch(dead_id: str, killer_id: str = "") -> None:
+            if dead_id == enemy.name:
+                entity_present_during_listen.append(sim.get_entity(dead_id) is not None)
+            orig_dispatch(dead_id, killer_id)
+
+        rt.lifecycle._dispatch_listen_die_once = _spy_dispatch  # type: ignore[method-assign]
+        rt.modifier_engine.add_modifier(
+            owner_id="__LEVEL__",
+            caster_id="__LEVEL__",
+            mod_name="MTest_LevelKillListenRank",
+            ability_name="TestLevelKillListenRank",
+        )
+
+        # 在内层 attack_scope 中执行 DamagePerformFinish (对应 Stage 5 延后 __LEVEL__ 击杀)
+        with rt.lifecycle.attack_scope():
+            enemy.current_hp = 0.0
+            rt.lifecycle.enqueue_level_kill(enemy.name, "__LEVEL__")
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.DamagePerformFinish"}],
+                ExecutionContext(runtime=rt, caster_id="我方", ability_name="TestFinish", modifier_owner_id="我方"),
+            )
+
+        self.assertEqual(entity_present_during_listen, [True])
+        self.assertAlmostEqual(rt.get_dynamic_value("__LEVEL__", dotnet_hash("_listen_rank_ok")), 1.0)
+        self.assertEqual(director.runner.state.infinite_wave_max_count, 0)
+        self.assertIsNone(sim.get_entity(enemy.name))
+
+    def test_cleared_wave_pauses_reserved_queue_until_director_advances_wave(self) -> None:
+        """清屏且下一波就绪时，drain 应在 _reserved_queue 前安全让位 (blocked=True)，待外层 after_step 切波后再在新波执行预约行动。"""
+        from simulator.vm.runtime import VMRuntime
+        from simulator.vm.stage_sim_adapter import build_data_driven_stage
+
+        ally = _make_dummy_entity("我方", speed=140.0)
+        sim, director = build_data_driven_stage(30326043, [ally])
+        sim.vm_runtime = VMRuntime(sim)
+        director.init_stage_abilities()
+        self.assertEqual(director.wave, 1)
+
+        # 清空 Wave 1 非控制器敌方并耗尽无限池，使切波三栅栏全通
+        director.runner.state.infinite_wave_max_count = 0
+        for ent in sim.entities:
+            if getattr(ent, "is_enemy", False) and not getattr(ent, "_is_stage_controller", False):
+                ent.current_hp = 0.0
+
+        seen: List[tuple] = []
+        sim.scheduler.enqueue(
+            "我方",
+            lambda: seen.append((
+                director.wave,
+                sum(
+                    1
+                    for e in sim.entities
+                    if getattr(e, "is_enemy", False)
+                    and not getattr(e, "_is_stage_controller", False)
+                    and float(getattr(e, "current_hp", 0.0)) > 0.0
+                ),
+            )),
+            name="TestReservedCrossWave",
+            category=ActionScheduleCategory.RESERVED_EXTRA_TURN,
+            publish_execute_event=False,
+        )
+
+        res = sim.scheduler.drain_with_status()
+        self.assertEqual(res.executed_count, 0)
+        self.assertTrue(res.blocked)
+        self.assertEqual(director.wave, 1)
+        self.assertEqual(seen, [])
+
+        # 外层动作边界调用 after_step：先切换至 Wave 2，再在边界排空 _reserved_queue
+        director.after_step()
+        self.assertEqual(director.wave, 2)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], 2)
+        self.assertGreater(seen[0][1], 0)
+
+    def test_turn_begin_skips_allow_action_for_action_state_false_or_wave_transition(self) -> None:
+        """BattleEvent/ActionStateFalse 实体或待切波边界的 on_turn_begin 不应派发 OnListenAllowAction；正常可行动实体则应派发。"""
+        from simulator.events import TurnBeginEvent
+        from simulator.vm.runtime import VMRuntime
+        from simulator.vm.stage_sim_adapter import build_data_driven_stage
+
+        ally = _make_dummy_entity("我方", speed=140.0)
+        sim, director = build_data_driven_stage(30326043, [ally])
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        director.init_stage_abilities()
+
+        rt.loader._global_mod_by_name["MTest_InsertActionSave"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnListenAllowAction",
+                    "CallbackConfig": [{"$type": "RPG.GameCore.RemoveSelfModifier"}],
+                }
+            ]
+        }
+        rt.modifier_engine.add_modifier(
+            owner_id="我方",
+            caster_id="我方",
+            mod_name="MTest_InsertActionSave",
+            ability_name="TestInsertActionSave",
+        )
+        self.assertEqual(len(rt.modifier_engine.get_modifiers("我方", "MTest_InsertActionSave")), 1)
+
+        be = next(e for e in sim.entities if getattr(e, "is_countdown", False) and not getattr(e, "is_dummy", False))
+        be._action_state_false_keys = {"MTest_False"}
+        rt.on_turn_begin(TurnBeginEvent(av=sim.current_av, cycle=sim.current_cycle, actor_id=be.name, actor_name=be.name, speed=be.speed, turn_id=1))
+        self.assertEqual(len(rt.modifier_engine.get_modifiers("我方", "MTest_InsertActionSave")), 1)
+
+        # 清屏使 Wave 1->2 待切波，即使正常角色触发 on_turn_begin 也不应在切波前提前派发 OnListenAllowAction
+        director.runner.state.infinite_wave_max_count = 0
+        for ent in sim.entities:
+            if getattr(ent, "is_enemy", False) and not getattr(ent, "_is_stage_controller", False):
+                ent.current_hp = 0.0
+        self.assertTrue(director.is_next_wave_ready_for_transition())
+        rt.on_turn_begin(TurnBeginEvent(av=sim.current_av, cycle=sim.current_cycle, actor_id="我方", actor_name="我方", speed=ally.speed, turn_id=2))
+        self.assertEqual(len(rt.modifier_engine.get_modifiers("我方", "MTest_InsertActionSave")), 1)
+
+        # 切入 Wave 2 后存在存活敌人，正常角色进入 AllowAction 应派发 OnListenAllowAction 并移除 Save Modifier
+        director.after_step()
+        self.assertEqual(director.wave, 2)
+        self.assertFalse(director.is_next_wave_ready_for_transition())
+        rt.on_turn_begin(TurnBeginEvent(av=sim.current_av, cycle=sim.current_cycle, actor_id="我方", actor_name="我方", speed=ally.speed, turn_id=3))
+        self.assertEqual(len(rt.modifier_engine.get_modifiers("我方", "MTest_InsertActionSave")), 0)
+
+    def test_turn_insert_action_on_empty_enemies_runs_on_insert_abort_preserving_save_layer(self) -> None:
+        """TurnInsertAction 在场上无活敌被跳过时应触发 OnInsertAbort，配合 LayerAddWhenStack=-1 保留暂存层数至下一波刷怪。"""
+        from simulator.vm.runtime import VMRuntime
+
+        ally = _make_dummy_entity("我方", speed=120.0)
+        enemy = _make_dummy_entity("木桩", speed=90.0, is_enemy=True)
+        sim = TurnSimulator(entities=[ally, enemy], use_techniques=False, auto_ult=False)
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+
+        save_mod_cfg = {
+            "Stacking": "ReplaceByCaster",
+            "LayerAddWhenStack": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+            "_CallbackList": [
+                {
+                    "Event": "OnCustomEvent",
+                    "CallbackConfig": [{"$type": "RPG.GameCore.IncludeTaskListTemplate", "Name": "Temp_TestInsertActionSave"}],
+                },
+                {
+                    "Event": "OnListenInsertAbilityFinish",
+                    "CallbackConfig": [{"$type": "RPG.GameCore.IncludeTaskListTemplate", "Name": "Temp_TestInsertActionSave"}],
+                },
+                {
+                    "Event": "OnWaveMonster",
+                    "CallbackConfig": [{"$type": "RPG.GameCore.IncludeTaskListTemplate", "Name": "Temp_TestInsertActionSave"}],
+                },
+                {
+                    "Event": "OnEnterBattle",
+                    "Priority": -55,
+                    "CallbackConfig": [{"$type": "RPG.GameCore.IncludeTaskListTemplate", "Name": "Temp_TestInsertActionSave"}],
+                },
+            ],
+            "TaskListTemplate": [
+                {
+                    "Name": "Temp_TestInsertActionSave",
+                    "TaskList": [
+                        {
+                            "$type": "RPG.GameCore.SetDynamicValueByModifierValue",
+                            "ValueType": "Layer",
+                            "Multiplier": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                            "DynamicKey": "MDF_Layer",
+                        },
+                        {
+                            "$type": "RPG.GameCore.LoopExecuteTaskList",
+                            "MaxLoopCount": {
+                                "IsDynamic": True,
+                                "PostfixExpr": {"OpCodes": "AQAR", "FixedValues": [], "DynamicHashes": [1662446059]},
+                            },
+                            "TaskList": [
+                                {
+                                    "$type": "RPG.GameCore.TurnInsertAction",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                    "CustomTags": [{"Value": "SavedExtraAction"}],
+                                    "OnInsertAbort": [
+                                        {
+                                            "$type": "RPG.GameCore.AddModifier",
+                                            "TargetType": {"Alias": "Caster"},
+                                            "ModifierName": {"Value": "MTest_SparxieStyleSave"},
+                                        }
+                                    ],
+                                },
+                                {
+                                    "$type": "RPG.GameCore.AddModifier",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                    "ModifierName": {"Value": "MTest_SparxieStyleSave"},
+                                    "LayerAddWhenStack": {"IsDynamic": False, "FixedValue": {"Value": -1}},
+                                },
+                            ],
+                        },
+                        {
+                            "$type": "RPG.GameCore.SetDynamicValue",
+                            "Value": {"IsDynamic": False, "FixedValue": {"Value": 0}},
+                            "DynamicKey": {"Value": "MDF_Layer"},
+                        },
+                    ],
+                }
+            ],
+        }
+        rt.loader._global_mod_by_name["MTest_SparxieStyleSave"] = save_mod_cfg
+        rt.modifier_engine.add_modifier(
+            owner_id="我方",
+            caster_id="我方",
+            mod_name="MTest_SparxieStyleSave",
+            ability_name="TestSparxieSave",
+        )
+        mods = rt.modifier_engine.get_modifiers("我方", "MTest_SparxieStyleSave")
+        self.assertEqual(len(mods), 1)
+        self.assertEqual(mods[0].layer, 1)
+
+        # 清场后触发 OnCustomEvent 与 OnListenInsertAbilityFinish：应执行 OnInsertAbort 使 layer 保持 1 (1->2->1)，不提前入队
+        enemy.current_hp = 0.0
+        rt.modifier_engine.dispatch_event("OnCustomEvent", owner_id="我方")
+        rt.modifier_engine.dispatch_event("OnListenInsertAbilityFinish", param_entity_id="__LEVEL__")
+        self.assertEqual(rt.modifier_engine.get_modifiers("我方", "MTest_SparxieStyleSave")[0].layer, 1)
+        self.assertEqual(sim.scheduler.count_pending_actions("我方", "SavedExtraAction"), 0)
+
+        # 下一波刷怪后依次触发 OnWaveMonster 与 OnEnterBattle：应只入队 1 次，且 layer 归 0
+        wave2_enemy = _make_dummy_entity("二波怪", speed=90.0, is_enemy=True)
+        sim.add_entity(wave2_enemy)
+        rt.modifier_engine.dispatch_event("OnWaveMonster")
+        self.assertEqual(sim.scheduler.count_pending_actions("我方", "SavedExtraAction"), 1)
+        self.assertEqual(rt.modifier_engine.get_modifiers("我方", "MTest_SparxieStyleSave")[0].layer, 0)
+        rt.modifier_engine.dispatch_event("OnEnterBattle")
+        self.assertEqual(sim.scheduler.count_pending_actions("我方", "SavedExtraAction"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

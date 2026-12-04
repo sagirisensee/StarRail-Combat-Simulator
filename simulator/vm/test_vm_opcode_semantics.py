@@ -2150,6 +2150,78 @@ class TestVMOpcodeSemantics(unittest.TestCase):
             ):
                 rt.loader._global_mod_by_name.pop(k, None)
 
+    def test_retarget_by_random_without_param_dependency_skips_provider(self) -> None:
+        """Retarget(ByRandom=True, MaxNumber=1) 若 TaskList 不依赖 ParamEntity（如仅 Caster 自身 TurnInsertAction），不得消耗随机选敌真值。"""
+        sim, rt, ally, enemy1 = _make_sim_with_vm()
+        enemy2 = Entity(
+            name="测试木桩2",
+            base_speed=90.0,
+            base_atk=800.0,
+            max_hp=100_000.0,
+            current_hp=100_000.0,
+            is_enemy=True,
+            weaknesses=["Ice", "Quantum"],
+        )
+        sim.add_entity(enemy2, trigger_battle_start=False)
+
+        provider_calls: list[str] = []
+
+        def _fake_enemy_retarget_provider(caster, candidates):
+            provider_calls.append(getattr(caster, "name", ""))
+            return candidates[-1] if candidates else None
+
+        sim.enemy_retarget_provider = _fake_enemy_retarget_provider  # type: ignore[attr-defined]
+        ctx = ExecutionContext(
+            runtime=rt,
+            caster_id=ally.name,
+            modifier_owner_id=ally.name,
+            ability_name="TestRetargetNoParam",
+        )
+        # 1. 不依赖 ParamEntity 的守卫型 Retarget -> 不消费 enemy_retarget_provider，仍入队 1 次
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.Retarget",
+                    "TargetType": {"Alias": "AllEnemy"},
+                    "ByRandom": True,
+                    "MaxNumber": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                    "TaskList": [
+                        {
+                            "$type": "RPG.GameCore.TurnInsertAction",
+                            "InsertActionPriority": "Character_ChainSkill",
+                            "CustomTags": [{"Value": "TestChainTag"}],
+                        }
+                    ],
+                }
+            ],
+            ctx,
+        )
+        self.assertEqual(provider_calls, [])
+        self.assertEqual(sim.scheduler.count_pending_actions(ally.name, "TestChainTag"), 1)
+
+        # 2. 依赖 ParamEntity 的 Retarget -> 正常调用 enemy_retarget_provider
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.Retarget",
+                    "TargetType": {"Alias": "AllEnemy"},
+                    "ByRandom": True,
+                    "MaxNumber": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                    "TaskList": [
+                        {
+                            "$type": "RPG.GameCore.DefineDynamicValue",
+                            "TargetType": {"Alias": "ParamEntity"},
+                            "DynamicKey": {"Value": "_marked_by_retarget"},
+                            "ResetValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                        }
+                    ],
+                }
+            ],
+            ctx,
+        )
+        self.assertEqual(provider_calls, [ally.name])
+        self.assertAlmostEqual(rt.get_dynamic_value(enemy2.name, dotnet_hash("_marked_by_retarget")), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,7 +79,7 @@ class RosterAndSpawnTracker:
         self._cur_turn_owner_team: Optional[str] = None
         self._cur_turn_owner_uid: int = 0
         self._turn_ad_recorded_uids: Set[int] = set()
-        self.schema_version: int = 1
+        self.schema_version: int = 2
         self.max_cycles: int = -1
         self.v2_lineup_uids: List[int] = []
         self.v2_maze_buff_ids: List[int] = []
@@ -133,7 +133,7 @@ class RosterAndSpawnTracker:
 
     def on_battle_begin(self, data: Mapping[str, Any]) -> None:
         self.stage_id = int(data.get("stage_id") or 0)
-        self.schema_version = max(self.schema_version, int(data.get("schema_version") or 1))
+        self.schema_version = max(self.schema_version, int(data.get("schema_version") or 2))
         if data.get("max_cycles") is not None:
             self.max_cycles = int(data["max_cycles"])
         self._merge_maze_buff_ids(data.get("maze_buff_ids"))
@@ -865,6 +865,7 @@ class PlayerTargetTracker:
         self._seen_turn_begin: bool = False
         self._cur_use_skill_uid: int = 0
         self._pending_hit_had_stance: bool = False
+        self._pending_hit_had_break: bool = False
         self._last_special_sp_by_uid: Dict[int, float] = {}
         self._pending_insert_extra_ssp: Optional[Tuple[int, Optional[float]]] = None
         self._active_elation_insert: Optional[List[Any]] = None
@@ -891,11 +892,12 @@ class PlayerTargetTracker:
         self._pre_turn_fua_seen_euids: Dict[int, Set[int]] = {}
         self.pending_player_primary_dmg_hits: int = 0
         self.pending_player_is_servant: bool = False
+        self.pending_player_skill_uid: int = 0
         self.pending_player_skill_id: int = 0
         self.pending_player_skill_type: str = ""
         self.pending_v2_selected_euid: Optional[int] = None
         self.pending_player_primary_euids: List[int] = []
-        self.pending_player_elation_hits: List[Tuple[int, int, Optional[float], FrozenSet[int], float, bool]] = []
+        self.pending_player_elation_hits: List[Tuple[int, int, Optional[float], FrozenSet[int], float, bool, bool]] = []
         self.pending_player_atk_records: List[PlayerAttackRecord] = []
 
         self.cur_player_sk_info: Optional[Tuple[int, int, int]] = None
@@ -937,7 +939,8 @@ class PlayerTargetTracker:
                         return 0
                     for j in range(k - 1):
                         t0, t1 = seg[j][2], seg[j + 1][2]
-                        if t0 is None or t1 is None or not (0.0 <= t1 - t0 <= max_gap_ms):
+                        step_max = 150.0 if seg[j + 1][6] else max_gap_ms
+                        if t0 is None or t1 is None or not (0.0 <= t1 - t0 <= step_max):
                             return 0
                     return k
 
@@ -951,7 +954,11 @@ class PlayerTargetTracker:
                     k = _matches_aoe_wave_strict(idx, 4.0)
                     if k >= 2:
                         return k
-                    if idx == 0 and cur_sk_eff != "Bounce":
+                    is_foreign = (
+                        self.pending_player_skill_uid > 0
+                        and hits[idx][0] != self.pending_player_skill_uid
+                    )
+                    if idx == 0 and not is_foreign and cur_sk_eff != "Bounce":
                         k_open = _matches_aoe_wave_strict(0, 150.0)
                         if k_open >= 2:
                             return k_open
@@ -1075,7 +1082,11 @@ class PlayerTargetTracker:
                 solo_seen_attackers: Set[int] = set()
                 i = 0
                 while i < len(hits):
-                    if len(pri) >= 2 and cur_sk_eff != "Bounce":
+                    is_foreign_atk = (
+                        self.pending_player_skill_uid > 0
+                        and hits[i][0] != self.pending_player_skill_uid
+                    )
+                    if not is_foreign_atk and len(pri) >= 2 and cur_sk_eff != "Bounce":
                         alive_s = hits[i][3]
                         pri_cur = [e for e in pri if e in alive_s] if alive_s else pri
                         n_pri = len(pri_cur)
@@ -1089,18 +1100,21 @@ class PlayerTargetTracker:
                             skip_pri = True
                             if self.pending_player_skill_type == "ElationDamage":
                                 rs, re = _contiguous_run_bounds(i)
-                                if re - rs + 1 >= n_pri + 2 and (i != rs or i != 0):
-                                    prev_d = hits[i - 1][4] if i > 0 else 0.0
-                                    wave_ds = [h[4] for h in hits[i:i + n_pri] if h[4] > 0.0]
-                                    is_tail_aoe = (
-                                        i + n_pri == len(hits)
-                                        and (
-                                            n_pri >= 3
-                                            or (prev_d > 0.0 and wave_ds and prev_d < 0.75 * max(wave_ds))
-                                        )
+                                prev_d = hits[i - 1][4] if i > 0 else 0.0
+                                wave_ds = [h[4] for h in hits[i:i + n_pri] if h[4] > 0.0]
+                                is_tail_aoe = (
+                                    i + n_pri == len(hits)
+                                    and (
+                                        n_pri >= 3
+                                        or (prev_d > 0.0 and wave_ds and prev_d < 0.75 * max(wave_ds))
                                     )
-                                    if not is_tail_aoe:
-                                        skip_pri = False
+                                )
+                                a_atk = hits[i][0]
+                                if (
+                                    a_atk in solo_seen_attackers
+                                    or (re - rs + 1 >= n_pri + 2 and (i != rs or i != 0))
+                                ) and not is_tail_aoe:
+                                    skip_pri = False
                             else:
                                 rs, re = _contiguous_run_bounds(i)
                                 if re - rs + 1 >= n_pri + 2 and (i != rs or i != 0) and not _is_multi_wave_aoe_run(rs, re):
@@ -1110,7 +1124,7 @@ class PlayerTargetTracker:
                                 rt_skips.append(f"pri@{i}:{n_pri}+{sp_skip}")
                                 i += n_pri + sp_skip
                                 continue
-                    elif cur_sk_eff != "Bounce":
+                    if is_foreign_atk or (cur_sk_eff != "Bounce" and (len(pri) < 2 or cur_sk_eff == "AoEAttack")):
                         k_aoe = _matches_aoe_wave(i)
                         if k_aoe >= 2:
                             a_atk = hits[i][0]
@@ -1186,11 +1200,13 @@ class PlayerTargetTracker:
         self.last_player_hit_euid = None
         self.pending_player_primary_dmg_hits = 0
         self.pending_player_is_servant = False
+        self.pending_player_skill_uid = 0
         self.pending_player_skill_id = 0
         self.pending_player_skill_type = ""
         self.pending_v2_selected_euid = None
         self.pending_player_primary_euids = []
         self.pending_player_elation_hits = []
+        self._pending_hit_had_break = False
 
     def flush_pending_q_break(self) -> None:
         if self.pending_q_break is not None:
@@ -1253,21 +1269,20 @@ class PlayerTargetTracker:
         t_ms: Optional[float] = None,
     ) -> None:
         if ptype == "CurrentSpecialSP":
-            delta = round(val - self._last_special_sp) if self._last_special_sp is not None else 0
-            self._last_special_sp = val
             prev_u = self._last_special_sp_by_uid.get(uid)
             delta_u = round(val - prev_u) if prev_u is not None else 0
             self._last_special_sp_by_uid[uid] = val
+            self._last_special_sp = val
             if delta_u == 3 and uid != self._bp_draw_caster_uid:
                 self._pending_insert_extra_ssp = (uid, t_ms)
-            if self._bp_draw_caster_uid and delta > 0:
+            if self._bp_draw_caster_uid and delta_u > 0:
                 if val < 59.999:
-                    if delta in (1, 2, 14):
+                    if delta_u in (1, 2, 14):
                         self.random_config_draws.append(
-                            (round(cur_av, 2), self._bp_draw_caster_uid, 0 if delta >= 2 else 1)
+                            (round(cur_av, 2), self._bp_draw_caster_uid, 0 if delta_u >= 2 else 1)
                         )
                 else:
-                    self._bp_draw_cap_carry += delta
+                    self._bp_draw_cap_carry += delta_u
                     self._bp_draw_av = round(cur_av, 2)
         elif ptype == "CurExtraSpecialSP":
             extra = round(val)
@@ -1419,6 +1434,7 @@ class PlayerTargetTracker:
         self._neutral_last_hit_player_uid = 0
         self._cur_use_skill_uid = uid
         self._pending_hit_had_stance = False
+        self._pending_hit_had_break = False
         self._pending_insert_extra_ssp = None
         self._pre_turn_fua_seen_euids.clear()
         if uid == 0 and cname.startswith("BattleEvent_") and sk_id >= 1000000:
@@ -1480,6 +1496,7 @@ class PlayerTargetTracker:
             # 忆灵技（Servant）的施法者 UID 是召唤师本体，主目标仍需按官方日志锁定
             self.pending_player_atk = (round(cur_av, 2), cname)
             self.pending_player_is_servant = sk_type == "Servant"
+            self.pending_player_skill_uid = uid
             self.pending_player_skill_id = sk_id
             self.pending_player_skill_type = sk_type
             v2_euid: Optional[int] = None
@@ -1524,6 +1541,11 @@ class PlayerTargetTracker:
         hit_had_stance = self._pending_hit_had_stance
         if dtype != "Break":
             self._pending_hit_had_stance = False
+        hit_had_break = self._pending_hit_had_break
+        if dtype == "Break":
+            self._pending_hit_had_break = True
+        elif dtype not in ("Additional", "True"):
+            self._pending_hit_had_break = False
         if dtype in ("Ultimate", "Ultra") and self.pending_ally_ult_caster is not None:
             self._clear_pending_ally_ult()
         atk_ent = data.get("attacker") or {}
@@ -1676,6 +1698,7 @@ class PlayerTargetTracker:
                             alive_set,
                             float(data.get("damage") or 0.0),
                             self.pending_hit_direct_euid is not None,
+                            hit_had_break,
                         )
                     )
             if confirmed_euid is not None and dtype not in ("Break", "Additional", "True"):

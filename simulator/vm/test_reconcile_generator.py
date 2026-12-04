@@ -457,6 +457,116 @@ class TestMetadataPostProcessors(unittest.TestCase):
         tracker.on_player_stat_change_ult(1307, "CurrentSP", 24.0, db)
         self.assertIsNone(tracker.pending_ally_ult_sp_fallback)
 
+    def test_blast_skill_ignores_foreign_aoe_with_break_hitch_but_keeps_foreign_bounce(self) -> None:
+        tracker = PlayerTargetTracker()
+        alive_hp = {100110: 50000.0, 100112: 50000.0, 100114: 50000.0, 100116: 50000.0, 100118: 50000.0}
+        pri_targets = [100114, 100112, 100116]
+        tracker.on_player_use_skill(39.66, 1501, "火花", "Normal", 150108)
+        for idx, tgt_uid in enumerate(pri_targets):
+            tracker.on_damage(
+                {
+                    "attacker": {"team": "Player", "uid": 1501},
+                    "target": {"team": "Enemy", "uid": tgt_uid},
+                    "type": "Basic",
+                    "damage": 1000.0,
+                },
+                cur_av=39.66,
+                t_ms=1000.0 + idx,
+                last_enemy_hp=alive_hp,
+            )
+        for idx, tgt_uid in enumerate(pri_targets):
+            tracker.on_damage(
+                {
+                    "attacker": {"team": "Player", "uid": 1501},
+                    "target": {"team": "Enemy", "uid": tgt_uid},
+                    "type": "Elation",
+                    "damage": 2000.0,
+                },
+                cur_av=39.66,
+                t_ms=1010.0 + idx,
+                last_enemy_hp=alive_hp,
+            )
+        for idx, tgt_uid in enumerate((100114, 100116)):
+            tracker.on_damage(
+                {
+                    "attacker": {"team": "Player", "uid": 1501},
+                    "target": {"team": "Enemy", "uid": tgt_uid},
+                    "type": "Elation",
+                    "damage": 1500.0,
+                },
+                cur_av=39.66,
+                t_ms=1040.0 + idx * 25.0,
+                last_enemy_hp=alive_hp,
+            )
+        # Foreign attacker AoE wave 1 (<= 3ms gaps)
+        for idx, tgt_uid in enumerate((100110, 100112, 100114, 100116, 100118)):
+            tracker.on_damage(
+                {
+                    "attacker": {"team": "Player", "uid": 1506},
+                    "target": {"team": "Enemy", "uid": tgt_uid},
+                    "type": "Elation",
+                    "damage": 3000.0,
+                },
+                cur_av=39.66,
+                t_ms=1200.0 + idx * 2.0,
+                last_enemy_hp=alive_hp,
+            )
+        # Foreign attacker AoE wave 2 starting with exact Blast pri targets,
+        # plus an intervening Break causing a 6ms gap before target #4.
+        wave2_order = [100114, 100112, 100116, 100110, 100118]
+        wave2_ts = [1500.0, 1501.0, 1503.0, 1509.0, 1511.0]
+        for idx, (tgt_uid, hit_ts) in enumerate(zip(wave2_order, wave2_ts)):
+            if idx == 3:
+                tracker.on_damage(
+                    {
+                        "attacker": {"team": "Player", "uid": 1506},
+                        "target": {"team": "Enemy", "uid": tgt_uid},
+                        "type": "Break",
+                        "damage": 500.0,
+                    },
+                    cur_av=39.66,
+                    t_ms=1506.0,
+                    last_enemy_hp=alive_hp,
+                )
+            tracker.on_damage(
+                {
+                    "attacker": {"team": "Player", "uid": 1506},
+                    "target": {"team": "Enemy", "uid": tgt_uid},
+                    "type": "Elation",
+                    "damage": 3000.0,
+                },
+                cur_av=39.66,
+                t_ms=hit_ts,
+                last_enemy_hp=alive_hp,
+            )
+        tracker.flush_pending_player_atk()
+        self.assertEqual(
+            tracker.enemy_retarget_picks,
+            [(39.66, 1501, 100114), (39.66, 1501, 100116)],
+        )
+
+        # Foreign 2-hit random bounce (30ms gap, no Break, 2 alive enemies) must keep both picks.
+        tracker2 = PlayerTargetTracker()
+        two_hp = {2001: 5000.0, 2002: 5000.0}
+        tracker2.on_player_use_skill(40.0, 1501, "火花", "Normal", 150108)
+        for idx, tgt_uid in enumerate((2001, 2002)):
+            tracker2.on_damage(
+                {
+                    "attacker": {"team": "Player", "uid": 1506},
+                    "target": {"team": "Enemy", "uid": tgt_uid},
+                    "type": "Elation",
+                    "damage": 2000.0,
+                },
+                cur_av=40.0,
+                t_ms=2000.0 + idx * 30.0,
+                last_enemy_hp=two_hp,
+            )
+        tracker2.flush_pending_player_atk()
+        self.assertEqual(
+            tracker2.enemy_retarget_picks,
+            [(40.0, 1506, 2001), (40.0, 1506, 2002)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
