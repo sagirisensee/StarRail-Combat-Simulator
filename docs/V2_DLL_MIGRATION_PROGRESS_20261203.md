@@ -67,8 +67,15 @@
 
 ---
 
-## 4. 后续收口优先级建议
+## 4. 后续收口与交接状态（2026-12-04 更新）
 
-1. **先排查本次 18 个本地修改文件引入的跨关退化**：重点核查 `combat_ops.py`、`enemy_kit.py`、`reconcile/runner.py`、`turn_ops.py`、`scheduler.py` 改动，优先恢复已通过关卡（`30126122/23`、`30325041-43`、`30326041-42`、`30510021`、`30511021`、`420564`）全绿。
-2. **完成 `30326043` 对账与单测落盘**：在 `scheduler.py` 落地亡语-补怪栅栏修复、定位消除 `sp_granted=1`，并在 `test_vm_30326041_43_alignment.py` 新增 `test_vm_30326043_20261203_031656`。
-3. **Milestone 4 清理与文档刷新**：修复 `test_reconcile_generator.py`（移除已删 `184651` 引用）、清理剩余 V1 兼容代码与更新 `AGENTS.md` / `CODEBASE_INDEX.md` / `README.md`，最终跑通全量 `pytest -m "slow or not slow"` 后提交。
+- **已完成（开发规范、V1 退役与通用机制修复）**：
+  1. **开发手册与架构文档完善**：已将 `PriorityConfig.json` 全序表 SSOT（[simulator/priority_table.py](../simulator/priority_table.py)）、`GlobalModifyInsertAbilityPriority` 动态重映射、三条不可逾越的阶段栅栏（亡语栅栏 / 无限波切波栅栏 `is_next_wave_ready_for_transition()` / 单一排空入口 `drain_window()` & `drain_at_boundary()`）、1 秒级构造单测防线（[simulator/test_scheduler_mechanics.py](../simulator/test_scheduler_mechanics.py)）及纯 V2 规范写入 [README.md](../README.md)、[AGENTS.md](../AGENTS.md)、[CODEBASE_INDEX.md](../CODEBASE_INDEX.md) 与 [docs/KERNEL_EXECUTION_PIPELINE.md](../docs/KERNEL_EXECUTION_PIPELINE.md)（并清理过期 `simulator/plugins/` / `gen_reconcile.py` 文档引用）。
+  2. **V1 阶段正式退役与全 V2 收敛（Milestone 4）**：已将 [simulator/golden/models.py](../simulator/golden/models.py)、[simulator/golden/parser.py](../simulator/golden/parser.py)、[simulator/vm/reconcile/](../simulator/vm/reconcile/) 与 [scripts/diff_log_turn.py](../scripts/diff_log_turn.py) 统一为 `schema_version == 2`（移除 `schema_version == 1` 兼容分支，保留面向历史升级日志缺失事件字段的字段级兜底），并修正 [simulator/vm/reconcile_generator.py](../simulator/vm/reconcile_generator.py) 的 CLI 示例路径。
+  3. **已落地的通用机制修复**：
+     - [simulator/vm/reconcile/metadata_trackers.py](../simulator/vm/reconcile/metadata_trackers.py)：`on_player_special_sp_change()` 改为按 UID 独立维护上一时刻 `CurrentSpecialSP` 差值，避免跨角色切换时的虚假差额累计；
+     - [simulator/vm/runtime.py](../simulator/vm/runtime.py)：支持非 `HideInUI` 技能中负值 `BPNeed`（如 `-1`）回补战技点；
+     - [simulator/vm/stage_data_loader.py](../simulator/vm/stage_data_loader.py) & [simulator/vm/enemy_kit.py](../simulator/vm/enemy_kit.py)：编译 `CharConfig.SkillList[].TargetInfo` 的 `target_type` 与 `target_filter`，并在 `SkillTargetEntityList`/`FriendSelect` 执行时评估 `TargetFilter` 与补全 `[ETARG]` 诊断日志；
+     - 快速测试套件 `python3 -m pytest -q` 全绿：**`122 passed, 27 deselected`**（含全部 18 项调度栅栏单测、18 项内核生命周期单测与 9 项对账单测）；`python3 -m simulator.vm.audit_vm_coverage` 通过（已注册 Task `208` / Predicate `177` / 可裁剪表现节点 `283`，未支持 OpCode `0`）。
+- **交接给对齐负责人继续推进**：
+  - `30326043` 关卡对账暂按要求停止继续调参/对账；后续对齐需继续排查 `Monster_W5_Ripper_00` / `Monster_W5_RipperPart_00_Buff` (`Buff_DamageUpRatio`) 在 `AV 68.60` 的生效链路及 Wave 3 无限波 `FormationRecord` 活体槽位插入与亡语顺序，随后跑全量 `pytest -m "slow or not slow" -v` 验收。
