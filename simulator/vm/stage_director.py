@@ -1240,6 +1240,51 @@ class DataDrivenStageDirector:
                 )
         return new_phase
 
+    def can_advance_cleared_wave(self, *, has_vm_infinite_summon: bool) -> bool:
+        """切波三栅栏联合校验：全灭 + 无亡语/limbo + 无限波池真正耗尽 + 当前原子动作帧已结束。"""
+        living_formation_enemies = [
+            e for e in self.runner.living_enemies() if not getattr(e, "_is_stage_controller", False)
+        ]
+        if living_formation_enemies:
+            return False
+
+        rt = getattr(self.sim, "vm_runtime", None)
+        lc = getattr(rt, "lifecycle", None) if rt is not None else None
+        sched = getattr(self.sim, "scheduler", None)
+
+        # 栅栏 1：亡语/limbo 悬停态或待执行亡语动作未清空时，严禁切波
+        for ent in getattr(self.sim, "entities", ()):
+            if getattr(ent, "_in_deathrattle_limbo", False) or int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+                return False
+        for mrs in self.runner.state.enemies:
+            m_ent = mrs.entity
+            if getattr(m_ent, "_in_deathrattle_limbo", False) or int(getattr(m_ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+                return False
+        if lc is not None and int(getattr(lc, "pending_deathrattle_together", 0) or 0) > 0:
+            return False
+        if sched is not None and sched.has_pending_deathrattle_or_limbo():
+            return False
+
+        # 栅栏 2：无限波次切波必须等待补怪池真正耗尽且无待执行 MonsterSummon
+        if (
+            self.runner.built_stage.source_spec.stage_infinite_group_id is not None
+            and has_vm_infinite_summon
+        ):
+            if not self.runner.is_infinite_wave_pool_exhausted():
+                return False
+            if sched is not None and sched.has_pending_summon():
+                return False
+
+        # 栅栏 3：必须处于原子动作帧外部且未在 drain / after_attack 循环内部
+        if sched is not None and (
+            getattr(sched, "_draining", False) or getattr(sched, "_action_frame_depth", 0) > 0
+        ):
+            return False
+        if lc is not None and getattr(lc, "in_after_attack", False):
+            return False
+
+        return True
+
     def after_step(self) -> None:
         # 0. Aha cycle check & special damage check
         self._check_cycle_aha_extra_turn()
@@ -1286,10 +1331,7 @@ class DataDrivenStageDirector:
                 self.sim.add_entity(ent, trigger_battle_start=True)
 
         # 4. Wave clearance & transition
-        living_formation_enemies = [
-            e for e in self.runner.living_enemies() if not getattr(e, "_is_stage_controller", False)
-        ]
-        if not living_formation_enemies:
+        if self.can_advance_cleared_wave(has_vm_infinite_summon=has_vm_infinite_summon):
             # 清理非参战控制器实体（如 8003060 虚构集合体）
             rt_clr = getattr(self.sim, "vm_runtime", None)
             for mrs in list(self.runner.state.enemies):

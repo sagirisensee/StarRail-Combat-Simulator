@@ -21,7 +21,7 @@
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Deque, List, Optional, Sequence, TYPE_CHECKING
+from typing import Callable, Deque, Dict, List, Mapping, Optional, Sequence, TYPE_CHECKING
 
 from .actions import (
     ActionKind,
@@ -31,6 +31,13 @@ from .actions import (
 )
 from .events import ActionExecuteEvent, PrimaryDamageCompleteEvent, ActionEndEvent, TurnBeginEvent
 from .lifecycle import emit_sim_event
+from .priority_table import (
+    FOLLOW_UP_PRIORITY_BAND_START,
+    MONSTER_INSERT_ABILITY_MAX_RANK,
+    is_deathrattle_priority_key,
+    is_summon_priority_key,
+    resolve_priority_rank as resolve_table_priority_rank,
+)
 
 if TYPE_CHECKING:
     from .core import TurnSimulator
@@ -71,10 +78,68 @@ class ActionScheduler:
         self._draining: bool = False
         self._action_frame_depth: int = 0
         self._hold_depth: int = 0
+        self._priority_overrides: Dict[str, str] = {}
         self.active_intent: Optional[ScheduledActionIntent] = None
         self._drain_executed_count: int = 0
         self.last_drain_blocked: bool = False
         self.last_drain_result: DrainResult = DrainResult(0, False)
+
+    def set_priority_overrides(self, mapping: Mapping[str, str]) -> None:
+        """更新官方 `GlobalModifyInsertAbilityPriority` 动态重映射表并立即重排即时队列。"""
+        self._priority_overrides = {str(k): str(v) for k, v in mapping.items()}
+        if self._immediate_queue:
+            reordered = sorted(
+                self._immediate_queue,
+                key=lambda i: (self.resolve_priority_rank(i), i.enqueue_seq),
+            )
+            self._immediate_queue = deque(reordered)
+
+    def reset_priority_overrides(self) -> None:
+        """恢复默认官方优先级映射并重排即时队列。"""
+        self._priority_overrides.clear()
+        if self._immediate_queue:
+            reordered = sorted(
+                self._immediate_queue,
+                key=lambda i: (self.resolve_priority_rank(i), i.enqueue_seq),
+            )
+            self._immediate_queue = deque(reordered)
+
+    def resolve_priority_rank(self, intent: ScheduledActionIntent) -> int:
+        """解析动作意图在统一官方优先级全序轴上的数值（越小越先执行）。"""
+        return resolve_table_priority_rank(
+            intent.priority_key,
+            self._priority_overrides,
+            fallback_preempt=intent.preempt_follow_up,
+            fallback_immediate_priority=intent.immediate_priority,
+        )
+
+    def has_pending_deathrattle_or_limbo(self) -> bool:
+        """亡语栅栏检查：是否存在待执行亡语动作 (`MonsterDeathRattle*`/`MonsterForceKill`) 或处于亡语悬停态的实体。"""
+        for ent in getattr(self.sim, "entities", ()):
+            if getattr(ent, "_in_deathrattle_limbo", False):
+                return True
+            if int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+                return True
+        rt = getattr(self.sim, "vm_runtime", None)
+        lc = getattr(rt, "lifecycle", None) if rt is not None else None
+        if lc is not None and int(getattr(lc, "pending_deathrattle_together", 0) or 0) > 0:
+            return True
+        for q in (self._staging_intents, self._immediate_queue, self._followup_queue):
+            for it in q:
+                if (
+                    is_deathrattle_priority_key(it.priority_key, self._priority_overrides)
+                    and (it.allow_limbo or self._is_entity_alive(it.actor_id))
+                ):
+                    return True
+        return False
+
+    def has_pending_summon(self) -> bool:
+        """检查当前是否存在待执行的补怪/召唤意图 (`MonsterSummon` / `DuringElationTime_MonsterSummon`)。"""
+        for q in (self._staging_intents, self._immediate_queue):
+            for it in q:
+                if is_summon_priority_key(it.priority_key, self._priority_overrides):
+                    return True
+        return False
 
     @property
     def continuous_action_hold(self) -> bool:
@@ -294,6 +359,7 @@ class ActionScheduler:
         publish_execute_event: bool = True,
         preempt_follow_up: bool = False,
         immediate_priority: int = 10,
+        priority_key: Optional[str] = None,
         allow_limbo: bool = False,
     ) -> ScheduledActionIntent:
         """将一个派生动作意图挂入当前介入波次的暂存列表 (`_staging_intents`)。"""
@@ -347,6 +413,7 @@ class ActionScheduler:
             publish_execute_event=publish_execute_event,
             preempt_follow_up=preempt_follow_up,
             immediate_priority=immediate_priority,
+            priority_key=priority_key,
             allow_limbo=allow_limbo,
             owner_turn_id=owner_turn_id,
             owner_turn_actor_id=owner_turn_actor,
@@ -382,7 +449,7 @@ class ActionScheduler:
 
         if immediates:
             merged_immediates = list(self._immediate_queue) + immediates
-            merged_immediates.sort(key=lambda i: (0 if i.preempt_follow_up else 1, i.immediate_priority, i.enqueue_seq))
+            merged_immediates.sort(key=lambda i: (self.resolve_priority_rank(i), i.enqueue_seq))
             self._immediate_queue = deque(merged_immediates)
 
         if reserved:
@@ -460,21 +527,48 @@ class ActionScheduler:
             while q and not (q[0].allow_limbo or self._is_entity_alive(q[0].actor_id)):
                 q.popleft()
 
+    def _pop_immediate_with_deathrattle_fence(self, *, max_rank: Optional[int] = None) -> object:
+        """从 `_immediate_queue` 按统一全序弹出动作，同时强制执行亡语栅栏（禁止 `MonsterSummon` 抢跑亡语/悬停态）。"""
+        if not self._immediate_queue:
+            return _EMPTY
+        head = self._immediate_queue[0]
+        head_rank = self.resolve_priority_rank(head)
+        if max_rank is not None and head_rank >= max_rank:
+            return _EMPTY
+        if (
+            is_summon_priority_key(head.priority_key, self._priority_overrides)
+            and self.has_pending_deathrattle_or_limbo()
+        ):
+            for idx, it in enumerate(self._immediate_queue):
+                if max_rank is not None and self.resolve_priority_rank(it) >= max_rank:
+                    break
+                if (
+                    is_deathrattle_priority_key(it.priority_key, self._priority_overrides)
+                    and (it.allow_limbo or self._is_entity_alive(it.actor_id))
+                ):
+                    del self._immediate_queue[idx]
+                    return it
+            return _BLOCKED
+        return self._immediate_queue.popleft()
+
     def _pop_next_intent(self) -> object:
-        """按严格四层优先级弹出下一个待执行动作；若被 continuous_action_hold 锁死则返回 `_BLOCKED`，全空返回 `_EMPTY`。"""
+        """按官方 PriorityConfig 全序表与四层队列语义弹出下一个待执行动作；阻塞返回 `_BLOCKED`，全空返回 `_EMPTY`。"""
         self._discard_dead_heads()
 
-        # 1. Tier 0 (preempt_follow_up=True, 如昔涟首次大招全队激活): 甚至抢占 _followup_queue
-        if self._immediate_queue and self._immediate_queue[0].preempt_follow_up:
-            return self._immediate_queue.popleft()
+        # 1. 追击前置即时插队带 (rank < FOLLOW_UP_PRIORITY_BAND_START=95):
+        #    包括 Highest / LevelPerform* / MonsterForceKill / MonsterChangePhase / StartElationTime /
+        #    MonsterBattleCry / MonsterChangeState / DuringElationTime_* / EndElationTime / AvatarBuffSelf 等
+        pre_res = self._pop_immediate_with_deathrattle_fence(max_rank=FOLLOW_UP_PRIORITY_BAND_START)
+        if pre_res is not _EMPTY:
+            return pre_res
 
         # 2. Tier 1 (_followup_queue): 真正追加攻击队列
-        # 若场上已无任何存活敌方且存在高优补怪动作 (MonsterSummon: immediate_priority < 10)，
-        # 先补齐新怪再执行我方追击，避免追击对空挥空 (如 Pure Fiction 团灭波次)
+        # 若场上已无任何存活可选敌方且存在怪物侧插队动作 (rank <= MONSTER_INSERT_ABILITY_MAX_RANK=247, 如 MonsterSummon),
+        # 先结算亡语与补怪再执行我方追击，避免追击对空挥空 (如 Pure Fiction 团灭波次)
         if self._followup_queue:
             if (
                 self._immediate_queue
-                and self._immediate_queue[0].immediate_priority < 10
+                and self.resolve_priority_rank(self._immediate_queue[0]) <= MONSTER_INSERT_ABILITY_MAX_RANK
                 and self._followup_queue[0].actor_id != "__LEVEL__"
             ):
                 fu_ent = self.sim.get_entity(self._followup_queue[0].actor_id)
@@ -488,12 +582,17 @@ class ActionScheduler:
                         for e in getattr(self.sim, "entities", ())
                     )
                     if not has_living_enemy:
-                        return self._immediate_queue.popleft()
+                        mon_res = self._pop_immediate_with_deathrattle_fence(
+                            max_rank=MONSTER_INSERT_ABILITY_MAX_RANK + 1
+                        )
+                        if mon_res is not _EMPTY:
+                            return mon_res
             return self._followup_queue.popleft()
 
-        # 3. Tier 0 (preempt_follow_up=False, 如乱破大招、风堇小伊卡): _followup_queue 排空后立即抢占 _reserved_queue
-        if self._immediate_queue:
-            return self._immediate_queue.popleft()
+        # 3. 追击后置即时插队带 (rank >= 95): MonsterBuffSelf / MonsterBuffOthers / MonsterDeathRattle* / MonsterSummon / AutoUseUltraSkill / Character_ChainSkill
+        post_res = self._pop_immediate_with_deathrattle_fence()
+        if post_res is not _EMPTY:
+            return post_res
 
         # 4. Tier 2 (_reserved_queue): 统一预约动作队列 (ULTIMATE / AUTO_SKILL / ELATION_SKILL / RESERVED_EXTRA_TURN)
         if self._reserved_queue:

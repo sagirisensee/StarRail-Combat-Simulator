@@ -1537,7 +1537,7 @@ class TaskExecutor(
         "RPG.GameCore.SetDynamicValueByElationTimeSkillCount": DynamicOpsMixin._op_set_dynamic_value_by_elation_time_skill_count,
         "RPG.GameCore.SetDynamicString": DynamicOpsMixin._op_set_dynamic_string,
         "RPG.GameCore.SetDynamicValueBySkillProperty": DynamicOpsMixin._op_set_dynamic_value_by_skill_property,
-        "RPG.GameCore.GlobalModifyInsertAbilityPriority": _op_noop,
+        "RPG.GameCore.GlobalModifyInsertAbilityPriority": TurnOpsMixin._op_global_modify_insert_ability_priority,
         "ELLFLJKDCAE": TurnOpsMixin._execute_start_elation_time,
         "LAJIKDENEOO": DynamicOpsMixin._op_modify_dynamic_value_clamped,
         "RPG.GameCore.ModifyEntityBoostPoint": ModifierOpsMixin._op_modify_entity_boost_point,

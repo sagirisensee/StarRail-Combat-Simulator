@@ -9,6 +9,7 @@ from ...actions import AbilityDefinition, ActionKind, ActionScheduleCategory, Re
 from ...entity import Entity
 from ...events import ActionExecuteEvent
 from ...lifecycle import AbilityFrameSpec, emit_sim_event, increment_deathrattle_actions
+from ...priority_table import classify_insert_ability_category
 from ...status import StatType
 from ..expr import dotnet_hash
 from ..loader import CompiledCharacterSpec
@@ -18,6 +19,20 @@ from .predicates import _get_stage_runner, _str_val
 
 class TurnOpsMixin:
     """TurnInsertAbility / CreateServant / CreateBattleEvent / AttachAvatarChange 算子实现。"""
+
+    def _op_global_modify_insert_ability_priority(
+        self, task: Mapping[str, Any], ctx: ExecutionContext
+    ) -> None:
+        """执行官方 `RPG.GameCore.GlobalModifyInsertAbilityPriority`：切换或重置全局插队优先级重映射表。"""
+        sched = getattr(self.rt.sim, "scheduler", None)
+        if sched is None:
+            return
+        if bool(task.get("ResetToDefault", False)):
+            sched.reset_priority_overrides()
+            return
+        raw_map = task.get("PriorityKeyMapping")
+        if isinstance(raw_map, Mapping):
+            sched.set_priority_overrides({str(k): str(v) for k, v in raw_map.items()})
 
     def _op_set_current_turn_action_entity(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         targets = self._resolve_targets(task.get("TargetType"), ctx)
@@ -153,15 +168,14 @@ class TurnOpsMixin:
                 continue
             if ab_name:
                 pre_check = task.get("PreCheck")
-                if isinstance(pre_check, Mapping) and pre_check.get("Type") == "AbilityOwnerInsertUnusedCount":
+                if isinstance(pre_check, Mapping) and pre_check.get("Type") in (
+                    "AbilityOwnerInsertUnusedCount",
+                    "AbilityOwnerInsertCount",
+                ):
                     max_unused = int(round(self._eval_num(pre_check.get("Count"), ctx, 1.0)))
                     if sim.scheduler.count_pending_actions(tid, ab_name) >= max_unused:
                         continue
-                cat = (
-                    ActionScheduleCategory.FOLLOW_UP
-                    if prio in ("Character_ChainSkill", "AvatarInsertAttackSelf", "MonsterBuffOthers")
-                    else ActionScheduleCategory.IMMEDIATE_EXTRA_TURN
-                )
+                cat = classify_insert_ability_category(prio)
                 act_kind = ActionKind.FOLLOW_UP if cat == ActionScheduleCategory.FOLLOW_UP else ActionKind.TALENT
                 ins_skill_id, ins_sp_base = (0, 0.0) if is_level_caster else self._resolve_insert_skill_meta(tid, ab_name)
                 preset_targets = tuple(self._resolve_targets(ability_tgt_spec, ctx)) if ability_tgt_spec is not None else ()
@@ -309,25 +323,6 @@ class TurnOpsMixin:
                         if active_it is not None and getattr(active_it, "publish_execute_event", False):
                             rt.lifecycle.mark_action_end_handled(int(getattr(sim, "_action_seq", 0) or 0))
 
-                imm_prio = (
-                    2 if prio.startswith("MonsterBuffOthers")
-                    else (
-                        3 if prio == "MonsterDeathRattle"
-                        else (
-                            4 if prio in ("MonsterForceKill", "MonsterDeathRattleTogether")
-                            else (
-                                5 if prio == "MonsterSummon"
-                                else (
-                                    6 if prio in ("MonsterChangePhase", "MonsterChangeState")
-                                    else (
-                                        7 if prio == "MonsterBattleCry"
-                                        else (9 if prio == "MonsterBuffSelf" else 10)
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
                 sim.scheduler.enqueue(
                     tid,
                     _run_insert,
@@ -335,18 +330,7 @@ class TurnOpsMixin:
                     category=cat,
                     action_kind=act_kind,
                     skill_id=ins_skill_id,
-                    preempt_follow_up=(
-                        prio in (
-                            "AvatarBuffSelf",
-                            "MonsterBattleCry",
-                            "MonsterChangeState",
-                            "MonsterChangePhase",
-                            "MonsterBuffSelf",
-                            "MonsterForceKill",
-                            "MonsterBuffOthers_Elation",
-                        )
-                    ),
-                    immediate_priority=imm_prio,
+                    priority_key=prio,
                     allow_limbo=allow_limbo,
                 )
                 if (
@@ -375,7 +359,6 @@ class TurnOpsMixin:
                 insert_strs = self._resolve_dynamic_strings(task.get("DynamicStrings"), ctx)
                 active_pred = task.get("ActivePredicate")
                 pred_ctx = ctx.clone(param_entity_id=tid)
-                imm_prio = 1 if prio in ("StartElationTime", "RestartElationTime") else 10
 
                 def _run_insert_skill_index(
                     a_id: str = tid,
@@ -421,11 +404,7 @@ class TurnOpsMixin:
                 sk_cat = (
                     ActionScheduleCategory.ELATION_SKILL
                     if (sk_type == "Elation" and prio not in ("StartElationTime", "RestartElationTime"))
-                    else (
-                        ActionScheduleCategory.FOLLOW_UP
-                        if prio in ("Character_ChainSkill", "AvatarInsertAttackSelf", "MonsterBuffOthers")
-                        else ActionScheduleCategory.IMMEDIATE_EXTRA_TURN
-                    )
+                    else classify_insert_ability_category(prio)
                 )
                 sim.scheduler.enqueue(
                     tid,
@@ -435,8 +414,7 @@ class TurnOpsMixin:
                     action_kind=ActionKind.TALENT,
                     skill_id=0,
                     publish_execute_event=False,
-                    preempt_follow_up=(prio in ("StartElationTime", "RestartElationTime")),
-                    immediate_priority=imm_prio,
+                    priority_key=prio,
                     allow_limbo=allow_limbo,
                 )
             elif getattr(ent, "is_memosprite", False):
@@ -723,7 +701,7 @@ class TurnOpsMixin:
                     category=ins_cat,
                     action_kind=ActionKind.BASIC,
                     skill_id=ins_skill_id,
-                    immediate_priority=(9 if raw_action_prio == "Character_ChainSkill" else 10),
+                    priority_key=(raw_action_prio or None),
                 )
 
     def _execute_use_skill_one_more(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
@@ -920,7 +898,7 @@ class TurnOpsMixin:
                 action_kind=ActionKind.TALENT,
                 skill_id=sk_id,
                 publish_execute_event=False,
-                immediate_priority=5,
+                priority_key="AutoUseUltraSkill",
             )
 
         for tid in targets:
@@ -1108,8 +1086,7 @@ class TurnOpsMixin:
                 action_kind=ActionKind.TALENT,
                 skill_id=u["skill_id"],
                 publish_execute_event=False,
-                preempt_follow_up=True,
-                immediate_priority=8,
+                priority_key="UseElationSkill",
             )
 
         be_id = ctx.caster_id
@@ -1130,8 +1107,7 @@ class TurnOpsMixin:
             action_kind=ActionKind.TALENT,
             skill_id=0,
             publish_execute_event=False,
-            preempt_follow_up=True,
-            immediate_priority=9,
+            priority_key="EndElationTime",
             allow_limbo=True,
         )
 

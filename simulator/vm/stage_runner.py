@@ -391,10 +391,22 @@ class StageRunner:
     # ------------------------------------------------------------------
     # 波次切换与无尽波次补怪
     # ------------------------------------------------------------------
+    def is_infinite_wave_pool_exhausted(self) -> bool:
+        """检查当前无限波次刷怪池是否已真正耗尽；非无限波关卡恒返回 True。"""
+        if self.built_stage.source_spec.stage_infinite_group_id is None:
+            return True
+        wave_bp = self.built_stage.waves[self.state.wave_index]
+        limit = min(len(wave_bp.enemies), self.state.infinite_wave_max_count)
+        return self.state.infinite_wave_cursor >= limit
+
     def advance_wave_if_cleared(self, *, current_av: Optional[float] = None) -> Optional[List[Entity]]:
-        """Advance to the next wave when all living enemies are defeated."""
+        """Advance to the next wave when all living enemies are defeated and none remain in deathrattle limbo."""
         if any(
-            mrs.entity.current_hp > 0.0 and not getattr(mrs.entity, "_is_stage_controller", False)
+            (
+                mrs.entity.current_hp > 0.0
+                or getattr(mrs.entity, "_in_deathrattle_limbo", False)
+            )
+            and not getattr(mrs.entity, "_is_stage_controller", False)
             for mrs in self.state.enemies
         ):
             return None
