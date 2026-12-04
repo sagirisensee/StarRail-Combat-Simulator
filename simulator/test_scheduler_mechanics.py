@@ -828,6 +828,66 @@ class TestSchedulerMechanics(unittest.TestCase):
         self.assertEqual(seen[0][0], 2)
         self.assertGreater(seen[0][1], 0)
 
+    def test_cleared_wave_aborts_turn_insert_action_while_pausing_cross_wave_ult(self) -> None:
+        """清屏待切波时，TurnInsertAction (abort_on_wave_clear=True) 须在旧波弹出执行 OnInsertAbort，而 ULTIMATE 应让位至新波再放。"""
+        from simulator.vm.executor import ExecutionContext
+        from simulator.vm.expr import dotnet_hash
+        from simulator.vm.runtime import VMRuntime
+        from simulator.vm.stage_sim_adapter import build_data_driven_stage
+
+        ally = _make_dummy_entity("我方", speed=140.0)
+        sim, director = build_data_driven_stage(30326043, [ally])
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        director.init_stage_abilities()
+        self.assertEqual(director.wave, 1)
+
+        ult_waves: List[int] = []
+        sim.scheduler.enqueue(
+            "我方",
+            lambda: ult_waves.append(director.wave),
+            name="TestQueuedUlt",
+            category=ActionScheduleCategory.ULTIMATE,
+            publish_execute_event=False,
+        )
+        ctx = ExecutionContext(runtime=rt, caster_id="我方", ability_name="TestE2", modifier_owner_id="我方")
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.TurnInsertAction",
+                    "TargetType": {"Alias": "Caster"},
+                    "CustomTags": [{"Value": "E2BonusTag"}],
+                    "OnInsertAbort": [
+                        {
+                            "$type": "RPG.GameCore.DefineDynamicValue",
+                            "TargetType": {"Alias": "Caster"},
+                            "DynamicKey": {"Value": "_e2_aborted"},
+                            "ResetValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                        }
+                    ],
+                }
+            ],
+            ctx,
+        )
+
+        # 清空 Wave 1 活敌并耗尽无限池，使切波条件就绪，此时 _reserved_queue 同时含 ULTIMATE 与 TurnInsertAction
+        director.runner.state.infinite_wave_max_count = 0
+        for ent in sim.entities:
+            if getattr(ent, "is_enemy", False):
+                ent.current_hp = 0.0
+        self.assertTrue(director.is_next_wave_ready_for_transition())
+
+        res = sim.scheduler.drain_with_status()
+        self.assertTrue(res.blocked)
+        self.assertEqual(director.wave, 1)
+        self.assertAlmostEqual(rt.get_dynamic_value("我方", dotnet_hash("_e2_aborted")), 1.0)
+        self.assertEqual(ult_waves, [])
+        self.assertEqual(sim.scheduler.count_pending_actions("我方", "E2BonusTag"), 0)
+
+        director.after_step()
+        self.assertEqual(director.wave, 2)
+        self.assertEqual(ult_waves, [2])
+
     def test_turn_begin_skips_allow_action_for_action_state_false_or_wave_transition(self) -> None:
         """BattleEvent/ActionStateFalse 实体或待切波边界的 on_turn_begin 不应派发 OnListenAllowAction；正常可行动实体则应派发。"""
         from simulator.events import TurnBeginEvent

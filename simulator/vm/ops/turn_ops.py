@@ -759,6 +759,7 @@ class TurnOpsMixin:
                     action_kind=ActionKind.BASIC,
                     skill_id=ins_skill_id,
                     priority_key=(raw_action_prio or None),
+                    abort_on_wave_clear=(not bool(task.get("CanRunAfterFightFinish"))),
                 )
 
     def _execute_use_skill_one_more(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:

@@ -378,6 +378,7 @@ class ActionScheduler:
         immediate_priority: int = 10,
         priority_key: Optional[str] = None,
         allow_limbo: bool = False,
+        abort_on_wave_clear: bool = False,
         on_dead_abort: Optional[Callable[[], None]] = None,
     ) -> ScheduledActionIntent:
         """将一个派生动作意图挂入当前介入波次的暂存列表 (`_staging_intents`)。"""
@@ -433,6 +434,7 @@ class ActionScheduler:
             immediate_priority=immediate_priority,
             priority_key=priority_key,
             allow_limbo=allow_limbo,
+            abort_on_wave_clear=abort_on_wave_clear,
             on_dead_abort=on_dead_abort,
             owner_turn_id=owner_turn_id,
             owner_turn_actor_id=owner_turn_actor,
@@ -618,8 +620,10 @@ class ActionScheduler:
             return post_res
 
         # 4. Tier 2 (_reserved_queue) 与 Tier 3 (_voyage_queue):
-        # 若当前波次已全灭且满足切波栅栏、正等待外层动作边界切换到下一波，暂停在此，
-        # 避免跨波预约行动/终结技在旧波空场上提前执行或被误中止。
+        # 若当前波次已全灭且满足切波栅栏、正等待外层动作边界切换到下一波：
+        # - 带 `abort_on_wave_clear=True` 的同波插动（如 TurnInsertAction / OnInsertAbort）须在切波前弹出并触发中止回调，不得跨波偷跑；
+        # - 其余跨波预约行动/终结技（ULTIMATE / AUTO_SKILL / ELATION_SKILL / VOYAGE 等）暂停在此 (`_BLOCKED`)，
+        #   等待外层动作边界切换到下一波后再在新波执行，避免在旧波空场上提前执行或被误中止。
         if self._reserved_queue or self._voyage_queue:
             director = getattr(self.sim, "_stage_director", None)
             if (
@@ -627,6 +631,15 @@ class ActionScheduler:
                 and hasattr(director, "is_next_wave_ready_for_transition")
                 and director.is_next_wave_ready_for_transition()
             ):
+                for idx, it in enumerate(self._reserved_queue):
+                    if it.abort_on_wave_clear:
+                        if (
+                            self.continuous_action_hold
+                            and it.category != ActionScheduleCategory.ULTIMATE
+                        ):
+                            return _BLOCKED
+                        del self._reserved_queue[idx]
+                        return it
                 return _BLOCKED
 
         # 统一预约动作队列 (ULTIMATE / AUTO_SKILL / ELATION_SKILL / RESERVED_EXTRA_TURN)
