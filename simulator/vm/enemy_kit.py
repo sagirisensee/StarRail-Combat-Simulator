@@ -834,6 +834,9 @@ class DataDrivenEnemyKit(EnemyKit):
                 cur = list(pool)
                 for sub in sel.get("SelectorList") or ():
                     cur = _apply_selector(cur, sub)
+                if inv:
+                    cur_set = set(cur)
+                    return [cid for cid in pool if cid not in cur_set]
                 return cur
             if st == "RPG.GameCore.AITaskTargetTypeSelector":
                 t_ids = set(rt.executor._resolve_targets(sel.get("TargetType"), ai_ctx))

@@ -338,7 +338,6 @@ class TurnOpsMixin:
                     preempt_follow_up=(
                         prio in (
                             "AvatarBuffSelf",
-                            "MonsterSummon",
                             "MonsterBattleCry",
                             "MonsterChangeState",
                             "MonsterChangePhase",
@@ -1672,6 +1671,13 @@ class TurnOpsMixin:
                     return "Skill02"
                 if kind == ActionKind.BASIC and "Skill01" in skill_meta_by_key:
                     return "Skill01"
+                if kind == ActionKind.SKILL:
+                    mapped_01 = rt.control_skill_mapping.get((self.owner_id, "ControlSkill01"))
+                    if mapped_01 and mapped_01 in skill_meta_by_key:
+                        return mapped_01
+                    for k_alt, m_alt in skill_meta_by_key.items():
+                        if str(m_alt.get("attack_type", "")) == "BPSkill":
+                            return k_alt
                 return default_skill_key
 
             def definition(self, kind: Any) -> Any:

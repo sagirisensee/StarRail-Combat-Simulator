@@ -494,6 +494,8 @@ def attach_auto_rng_plugin(
             return rec.sub_records[min(sub_offset, len(rec.sub_records) - 1)], True
         return rec, False
 
+    used_be_action_indices: Set[int] = set()
+
     def _target_provider(attacker: Any, living: List[Any], hit_idx: int) -> Optional[Any]:
         att_name = str(getattr(attacker, "name", "") or "")
         av = float(getattr(sim, "current_av", 0.0))
@@ -514,6 +516,16 @@ def attach_auto_rng_plugin(
                         if found is not None:
                             return found
                 return None
+            if getattr(attacker, "is_battle_event", False) and getattr(meta, "battle_event_actions", ()):
+                be_aid = int(getattr(attacker, "avatar_id", 0) or 0)
+                for b_idx, (b_av, b_id, _b_sid, b_tgt) in enumerate(meta.battle_event_actions):
+                    if b_idx in used_be_action_indices:
+                        continue
+                    if b_id == be_aid and abs(av - b_av) <= 0.25 and b_tgt:
+                        found = _find_ally(living, b_tgt)
+                        if found is not None:
+                            used_be_action_indices.add(b_idx)
+                            return found
             for (p_av, p_name), enames in meta.player_enemy_targets.items():
                 if p_name == att_name and abs(p_av - key_av) <= 0.05 and enames:
                     if len(enames) > 1 and (att_name.startswith("BattleEvent_") or hit_idx == 0):
@@ -1111,7 +1123,6 @@ def attach_auto_rng_plugin(
     if getattr(meta, "battle_event_actions", ()):
         from simulator.actions import ActionKind
 
-        used_be_action_indices: Set[int] = set()
         prev_insert_dec = getattr(sim, "insert_action_decision_provider", None)
 
         def _insert_action_decision_provider(actor_name: str) -> Tuple[Optional[Any], Optional[Tuple[str, ...]]]:

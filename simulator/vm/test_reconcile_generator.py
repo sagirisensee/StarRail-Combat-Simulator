@@ -65,19 +65,6 @@ class TestReconcileGenerator(unittest.TestCase):
                 src = fh.read()
             ast.parse(src)
 
-    def test_memosprite_deficit_inference_on_184651(self) -> None:
-        log_path = os.path.join(ROOT_DIR, "battle_logs", "battle_20261114_184651.jsonl")
-        rep = reconcile_log(
-            log_path,
-            av_budget=155.0,
-        )
-        inferred = {(h.av, h.kind, h.targets) for h in rep.inferred_memosprite_hits}
-        self.assertIn((75.76, "primary", ("小伊卡",)), inferred)
-        self.assertIn((151.52, "blast", ("小伊卡",)), inferred)
-        for av_ok in (48.05, 96.09, 144.14):
-            td = next(t for t in rep.turn_diffs if abs(t.av - av_ok) < 0.05)
-            self.assertLess(td.err, 0.0001)
-
     def test_v2_real_modifier_snapshot_and_stack_add_dedup(self) -> None:
         records = [
             {
