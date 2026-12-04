@@ -13,11 +13,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+import warnings
 
 from ..lifecycle import emit_sim_event
 from ..status import ModifierOp, StatType, StatusTag
 from .expr import dotnet_hash, eval_dynamic_float
 from .target_alias import ExecutionContext, resolve_target_type
+
+SUPPORTED_STACKING_TYPES: frozenset[str] = frozenset({
+    "Unique",
+    "EntityUnique",
+    "Replace",
+    "ReplaceByCaster",
+    "Refresh",
+    "Merge",
+    "Stack",
+    "Multiple",
+    "ReplaceButKeepLifeTime",
+    "RetainGlobalLatest",
+    "RetainGlobalLatestUnique",
+    "Prolong",
+})
 
 # 官方 Property 名 -> (StatType, ModifierOp, is_convert)
 PROPERTY_TO_STAT: Dict[str, Tuple[StatType, ModifierOp, bool]] = {
@@ -231,6 +247,7 @@ class ModifierEngine:
         self._apc_defer_depth: int = 0
         self._dirty_apc_entities: Set[str] = set()
         self._deferred_prev_props_by_uid: Dict[int, Dict[str, float]] = {}
+        self._warned_stacking_types: Set[str] = set()
         self._active_listener_events: Set[Tuple[int, str]] = set()
         self._pending_prop_deltas: Dict[str, Dict[str, Tuple[float, float, bool]]] = {}
         self._one_more_per_turn_owners: Set[str] = set()
@@ -857,7 +874,27 @@ class ModifierEngine:
                     replaced_existing = True
                 else:
                     return existing_list[0]
-        elif stacking in ("Replace", "Refresh", "Merge"):
+        elif stacking == "RetainGlobalLatest":
+            for other_owner, owner_mods in list(self.by_owner.items()):
+                if other_owner == owner_id:
+                    continue
+                for m in list(owner_mods):
+                    if not m._destroyed and m.name == mod_name:
+                        self.destroy_modifier(m, reason="EXPLICIT")
+            existing_list = self.get_modifiers(owner_id, mod_name)
+            if existing_list:
+                target_existing = existing_list[0]
+        elif stacking == "RetainGlobalLatestUnique":
+            for other_owner, owner_mods in list(self.by_owner.items()):
+                if other_owner == owner_id:
+                    continue
+                for m in list(owner_mods):
+                    if not m._destroyed and m.name == mod_name:
+                        self.destroy_modifier(m, reason="EXPLICIT")
+            existing_list = self.get_modifiers(owner_id, mod_name)
+            if existing_list:
+                return existing_list[0]
+        elif stacking in ("Replace", "Refresh", "Merge", "ReplaceButKeepLifeTime", "Prolong"):
             if existing_list:
                 target_existing = existing_list[0]
         elif stacking == "Stack":
@@ -865,6 +902,16 @@ class ModifierEngine:
                 if m.caster_id == caster_id:
                     target_existing = m
                     break
+        elif stacking == "Multiple":
+            pass
+        elif stacking not in SUPPORTED_STACKING_TYPES:
+            if stacking not in self._warned_stacking_types:
+                self._warned_stacking_types.add(stacking)
+                warnings.warn(
+                    f"Modifier {mod_name!r} 使用了尚未实现的 Stacking={stacking!r}，将按独立多实例回退处理",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
         is_new = target_existing is None
         prev_props = {} if is_new else dict(target_existing.properties)
@@ -890,12 +937,12 @@ class ModifierEngine:
                     lambda h: self.rt.resolve_hash(caster_id, h, ability_name=ability_name, local_ctx=ctx),
                     1.0,
                 )))
-            elif cfg_count is not None and stacking in ("Replace", "ReplaceByCaster", "Refresh"):
+            elif cfg_count is not None and stacking in ("Replace", "ReplaceByCaster", "Refresh", "RetainGlobalLatest"):
                 eff_count = cfg_count
             else:
                 eff_count = 1
             is_replace_count = (
-                stacking in ("Replace", "ReplaceByCaster", "Refresh")
+                stacking in ("Replace", "ReplaceByCaster", "Refresh", "RetainGlobalLatest")
                 and not is_layer_add
                 and cfg.get("LayerAddWhenStack") is None
                 and max_layer is None
@@ -906,7 +953,7 @@ class ModifierEngine:
             elif eff_count == 0 and (is_layer_add or cfg.get("LayerAddWhenStack") is not None):
                 mod.layer = min(eff_max_layer, mod.layer)
             elif (
-                (cfg_count is not None and count is None and stacking in ("Replace", "ReplaceByCaster", "Refresh"))
+                (cfg_count is not None and count is None and stacking in ("Replace", "ReplaceByCaster", "Refresh", "RetainGlobalLatest"))
                 or (count is not None and is_replace_count)
             ):
                 mod.layer = min(eff_max_layer, max(1, eff_count))
@@ -915,9 +962,17 @@ class ModifierEngine:
             else:
                 mod.layer = max(1, eff_count)
             mod.max_layer = eff_max_layer
-            if eff_life is not None:
+            if stacking == "ReplaceButKeepLifeTime":
+                pass
+            elif stacking == "Prolong":
+                if eff_life is not None:
+                    if mod.life_time is not None:
+                        mod.life_time = mod.life_time + eff_life
+                    else:
+                        mod.life_time = eff_life
+            elif eff_life is not None:
                 mod.life_time = eff_life
-            elif stacking in ("Replace", "ReplaceByCaster") and is_replace_count and "LifeTime" not in cfg:
+            elif stacking in ("Replace", "ReplaceByCaster", "RetainGlobalLatest") and is_replace_count and "LifeTime" not in cfg:
                 mod.life_time = None
             mod.dynamic_values.update(parsed_dyn)
             if parsed_strs:
@@ -994,7 +1049,7 @@ class ModifierEngine:
                 if isinstance(nat_due, set):
                     nat_due.discard(owner_id)
 
-            if mod.life_time is not None and mod.life_step_moment == "TurnEnd":
+            if mod.life_time is not None and mod.life_step_moment == "TurnEnd" and (is_new or stacking not in ("ReplaceButKeepLifeTime", "Prolong")):
                 sim = getattr(self.rt, "sim", None)
                 cur = getattr(sim, "_current_turn_entity", None)
                 if cur is not None and getattr(cur, "name", None) == owner_id:

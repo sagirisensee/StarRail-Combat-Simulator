@@ -189,6 +189,26 @@ class TestSchedulerMechanics(unittest.TestCase):
         sched.commit_staging_wave()
         self.assertTrue(sched.has_pending_ahead_of_staging_ult())
 
+        # _immediate_queue 非空时不阻断暂存区终结技入队，且 drain 严格保持 IMMEDIATE -> ULTIMATE -> RESERVED_EXTRA_TURN 顺序
+        sched._staging_intents.clear()
+        sched._followup_queue.clear()
+        sched._reserved_queue.clear()
+        sched._voyage_queue.clear()
+        sched._immediate_queue.clear()
+        exec_order: List[str] = []
+        sched.enqueue(
+            "__LEVEL__",
+            lambda: exec_order.append("imm"),
+            category=ActionScheduleCategory.IMMEDIATE_EXTRA_TURN,
+            priority_key="MonsterSummon",
+        )
+        sched.commit_staging_wave()
+        sched.enqueue("角色A", lambda: exec_order.append("res_et"), category=ActionScheduleCategory.RESERVED_EXTRA_TURN)
+        self.assertFalse(sched.has_pending_ahead_of_staging_ult())
+        sched.enqueue("角色A", lambda: exec_order.append("ult"), category=ActionScheduleCategory.ULTIMATE)
+        sched.drain()
+        self.assertEqual(exec_order, ["imm", "ult", "res_et"])
+
     def test_official_priority_table_matches_priority_config_json(self) -> None:
         """校验单一事实源 INSERT_ABILITY_PRIORITY_TABLE 与官方 PriorityConfig.json 完全一致，并支持动态重映射。"""
         root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1041,6 +1061,309 @@ class TestSchedulerMechanics(unittest.TestCase):
         self.assertEqual(rt.modifier_engine.get_modifiers("我方", "MTest_SparxieStyleSave")[0].layer, 0)
         rt.modifier_engine.dispatch_event("OnEnterBattle")
         self.assertEqual(sim.scheduler.count_pending_actions("我方", "SavedExtraAction"), 1)
+
+    def test_skip_dead_trigger_and_fallback_order(self) -> None:
+        """验证合并攻击窗口中 TriggerSkipDeadHandler 显式排空与退出 depth==0 兜底排空的死亡顺序。"""
+        from simulator.vm.runtime import VMRuntime
+
+        ally = _make_dummy_entity("角色A", speed=120.0)
+        enemy_a = _make_dummy_entity("怪A", speed=90.0, is_enemy=True)
+        enemy_b = _make_dummy_entity("怪B", speed=90.0, is_enemy=True)
+        enemy_c = _make_dummy_entity("怪C", speed=90.0, is_enemy=True)
+        enemy_d = _make_dummy_entity("怪D", speed=90.0, is_enemy=True)
+        sim = TurnSimulator(
+            entities=[ally, enemy_a, enemy_b, enemy_c, enemy_d],
+            use_techniques=False,
+            auto_ult=False,
+        )
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        lc = rt.lifecycle
+
+        recorded: List[tuple[str, str]] = []
+        orig_dispatch = rt.modifier_engine.dispatch_event
+
+        def _spy_dispatch(event_name: str, **kwargs):
+            if event_name in ("OnBeforeDying", "OnDeathrattle"):
+                recorded.append((event_name, str(kwargs.get("owner_id") or "")))
+            return orig_dispatch(event_name, **kwargs)
+
+        rt.modifier_engine.dispatch_event = _spy_dispatch  # type: ignore[method-assign]
+
+        # 场景 A：子技能 1 击杀怪 A（进入 pending_skip_dead_enemies），子技能 2 击杀怪 B 并先走 DamagePerformFinish 再走 TriggerSkipDeadHandler
+        lc.begin_merged_attack_scope(1)
+        with lc.attack_scope():
+            enemy_a.current_hp = 0.0
+            lc.enqueue_or_process_dying("怪A", "角色A")
+        self.assertEqual(recorded, [])
+        self.assertEqual(lc.pending_skip_dead_enemies, [("怪A", "角色A")])
+
+        with lc.attack_scope():
+            enemy_b.current_hp = 0.0
+            lc.enqueue_or_process_dying("怪B", "角色A")
+            lc.settle_attack_boundary()  # depth >= 1：仅结算怪 B，怪 A 仍等待 TriggerSkipDeadHandler
+            self.assertEqual(
+                recorded,
+                [("OnBeforeDying", "怪B"), ("OnDeathrattle", "怪B")],
+            )
+            self.assertEqual(lc.pending_skip_dead_enemies, [("怪A", "角色A")])
+
+            lc.flush_skip_dead()  # TriggerSkipDeadHandler
+            self.assertEqual(
+                recorded,
+                [
+                    ("OnBeforeDying", "怪B"),
+                    ("OnDeathrattle", "怪B"),
+                    ("OnBeforeDying", "怪A"),
+                    ("OnDeathrattle", "怪A"),
+                ],
+            )
+            self.assertEqual(lc.pending_skip_dead_enemies, [])
+        lc.finish_merged_attack_scope()
+        lc.assert_clean()
+
+        # 场景 B：未配置 TriggerSkipDeadHandler，退出 merged scope 到 depth == 0 时兜底按 [怪C, 怪D] 先后顺序结算
+        recorded.clear()
+        lc.begin_merged_attack_scope(2)
+        with lc.attack_scope():
+            enemy_c.current_hp = 0.0
+            lc.enqueue_or_process_dying("怪C", "角色A")
+        with lc.attack_scope():
+            enemy_d.current_hp = 0.0
+            lc.enqueue_or_process_dying("怪D", "角色A")
+            lc.finish_merged_attack_scope()
+        self.assertEqual(
+            recorded,
+            [
+                ("OnBeforeDying", "怪C"),
+                ("OnDeathrattle", "怪C"),
+                ("OnBeforeDying", "怪D"),
+                ("OnDeathrattle", "怪D"),
+            ],
+        )
+        lc.assert_clean()
+
+    def test_monster_custom_values_readable_in_on_listen_character_create(self) -> None:
+        """验证新入场怪物在 add_entity 触发 OnListenCharacterCreate 时即可读到官方 CustomValues 且不被覆盖。"""
+        from simulator.vm.expr import dotnet_hash
+        from simulator.vm.runtime import VMRuntime
+        from simulator.vm.stage_sim_adapter import build_data_driven_stage
+
+        ally = _make_dummy_entity("测试角色", speed=140.0)
+        sim, director = build_data_driven_stage(30326043, [ally])
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        director.init_stage_abilities()
+        sim.battle_started = True
+
+        seen_dyn: List[tuple[str, float]] = []
+        test_mod = {
+            "_CallbackList": [
+                {
+                    "Event": "OnListenCharacterCreate",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {
+                                "$type": "RPG.GameCore.ByCompareDynamicValue",
+                                "TargetType": {"Alias": "ParamEntity"},
+                                "DynamicKey": {"Value": "Buff_LifeTime"},
+                                "ContextScope": "TargetEntity",
+                                "CompareType": "Equal",
+                                "CompareValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                            },
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": {"Alias": "Caster"},
+                                    "DynamicKey": {"Value": "_SeenRipperPartCustomVal"},
+                                    "AddValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        orig_on_created = rt.modifier_engine.on_entity_created
+
+        def _spy_created(new_entity_id: str) -> None:
+            seen_dyn.append(
+                (new_entity_id, rt.get_dynamic_value(new_entity_id, dotnet_hash("Buff_LifeTime")))
+            )
+            orig_on_created(new_entity_id)
+
+        rt.modifier_engine.on_entity_created = _spy_created  # type: ignore[method-assign]
+        rt.loader._global_mod_by_name["MTest_CheckCustomValCreate"] = test_mod
+        waves_2 = director.runner.built_stage.waves[2]
+        bp = next(b for b in waves_2.enemies if b.monster_template_id == 5022010)
+        added_summon_key: int | None = None
+        if bp.monster_id not in waves_2.summon_blueprints and not any(
+            sb.monster_template_id == 5022010 for sb in waves_2.summon_blueprints.values()
+        ):
+            if isinstance(waves_2.summon_blueprints, dict):
+                waves_2.summon_blueprints[bp.monster_id] = bp
+                added_summon_key = bp.monster_id
+        try:
+            rt.modifier_engine.add_modifier(
+                owner_id="__LEVEL__",
+                caster_id="__LEVEL__",
+                mod_name="MTest_CheckCustomValCreate",
+                ability_name="TestCustomValCreate",
+            )
+            # 1. 波次切换 after_step() 路径：推进至 Wave 2 (director.wave == 3)，验证入场 5022010 在 on_entity_created 时可读到 CustomValues
+            for _ in range(2):
+                for ent in sim.entities:
+                    if getattr(ent, "is_enemy", False) and not getattr(ent, "_is_stage_controller", False):
+                        ent.current_hp = 0.0
+                w_bp = director.runner.built_stage.waves[director.runner.state.wave_index]
+                director.runner.state.infinite_wave_cursor = min(
+                    len(w_bp.enemies), director.runner.state.infinite_wave_max_count
+                )
+                director.after_step()
+            self.assertEqual(director.wave, 3)
+
+            wave2_ripper_parts = [
+                mrs.entity.name
+                for mrs in director.runner.state.enemies
+                if mrs.blueprint.monster_template_id == 5022010
+            ]
+            self.assertTrue(wave2_ripper_parts)
+            for pname in wave2_ripper_parts:
+                self.assertIn((pname, 1.0), seen_dyn)
+                self.assertEqual(rt.get_dynamic_value(pname, dotnet_hash("Buff_LifeTime")), 1.0)
+            seen_after_wave = rt.get_dynamic_value("__LEVEL__", dotnet_hash("_SeenRipperPartCustomVal"))
+            self.assertGreaterEqual(seen_after_wave, float(len(wave2_ripper_parts)))
+
+            # 2. sync_spawned_entities() 路径
+            seen_dyn.clear()
+            ent2 = bp.to_entity(name=director.runner._alloc_infinite_name(bp.name))
+            director.runner._register_enemy(ent2, bp)
+            synced = director.sync_spawned_entities()
+            self.assertEqual([e.name for e in synced], [ent2.name])
+            self.assertIn((ent2.name, 1.0), seen_dyn)
+            self.assertEqual(
+                rt.get_dynamic_value("__LEVEL__", dotnet_hash("_SeenRipperPartCustomVal")),
+                seen_after_wave + 1.0,
+            )
+            self.assertEqual(rt.get_dynamic_value(ent2.name, dotnet_hash("Buff_LifeTime")), 1.0)
+
+            # 3. summon_enemy() 路径：腾出空位至场上在编敌方 < 5 后召唤
+            seen_dyn.clear()
+            caster_enemy = next(
+                e for e in sim.entities if getattr(e, "is_enemy", False) and not getattr(e, "_is_stage_controller", False) and e.current_hp > 0.0
+            )
+            living_in_fmt = [
+                e
+                for e in director.runner.living_enemies()
+                if not getattr(e, "_not_in_formation", False) and e is not caster_enemy
+            ]
+            while len(living_in_fmt) + 1 >= 5:
+                living_in_fmt.pop().current_hp = 0.0
+            spawned = director.summon_enemy(
+                caster_enemy.name,
+                {"SummonMonsterDataList": [{"MonsterID": bp.monster_id}]},
+            )
+            self.assertEqual(len(spawned), 1)
+            new_ent = spawned[0]
+            self.assertIn((new_ent.name, 1.0), seen_dyn)
+            self.assertEqual(
+                rt.get_dynamic_value("__LEVEL__", dotnet_hash("_SeenRipperPartCustomVal")),
+                seen_after_wave + 2.0,
+            )
+            self.assertEqual(rt.get_dynamic_value(new_ent.name, dotnet_hash("Buff_LifeTime")), 1.0)
+        finally:
+            if added_summon_key is not None and isinstance(waves_2.summon_blueprints, dict):
+                waves_2.summon_blueprints.pop(added_summon_key, None)
+            rt.loader._global_mod_by_name.pop("MTest_CheckCustomValCreate", None)
+
+    def test_record_entity_formation_index_pure_read_and_refill(self) -> None:
+        """验证 RecordEntityFormationIndex 纯记录不摘除名册，且与 refill_next_infinite_monster / ClearRecordEntityFormation 配合正确。"""
+        from simulator.vm.executor import ExecutionContext
+        from simulator.vm.runtime import VMRuntime
+        from simulator.vm.stage_sim_adapter import build_data_driven_stage
+
+        ally = _make_dummy_entity("测试角色", speed=140.0)
+        sim, director = build_data_driven_stage(30326043, [ally])
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        director.init_stage_abilities()
+        runner = director.runner
+
+        def _in_fmt_enemies():
+            return [
+                mrs.entity
+                for mrs in runner.state.enemies
+                if not getattr(mrs.entity, "_not_in_formation", False)
+                and not getattr(mrs.entity, "_is_stage_controller", False)
+            ]
+
+        fmt_before = _in_fmt_enemies()
+        self.assertGreaterEqual(len(fmt_before), 3)
+        living_before = [e.name for e in runner.living_enemies()]
+
+        # 1. 对存活怪执行 RecordEntityFormationIndex：纯记录槽位，不摘除名册、不置 _not_in_formation
+        ctx = ExecutionContext(
+            runtime=rt,
+            caster_id="__LEVEL__",
+            ability_name="TestRecordFmt",
+            ability_target_ids=(fmt_before[0].name,),
+        )
+        rt.execute_tasks(
+            [{"$type": "RPG.GameCore.RecordEntityFormationIndex", "TargetType": {"Alias": "AbilityTargetEntity"}}],
+            ctx,
+        )
+        self.assertEqual([e.name for e in runner.living_enemies()], living_before)
+        self.assertFalse(getattr(fmt_before[0], "_not_in_formation", False))
+        self.assertEqual(runner.state.recorded_formation_slots, [0])
+
+        # 2. 击杀 0 号与 2 号位后依次记录 [0, 2]，再按 LIFO (先 2 后 0) 补怪：新怪准确占位至原 0、2 号槽位
+        runner.state.recorded_formation_slots.clear()
+        fmt_before[0].current_hp = 0.0
+        fmt_before[2].current_hp = 0.0
+        for tid in (fmt_before[0].name, fmt_before[2].name):
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.RecordEntityFormationIndex", "TargetType": {"Alias": "AbilityTargetEntity"}}],
+                ExecutionContext(
+                    runtime=rt,
+                    caster_id="__LEVEL__",
+                    ability_name="TestRecordFmt",
+                    ability_target_ids=(tid,),
+                ),
+            )
+        self.assertEqual(runner.state.recorded_formation_slots, [0, 2])
+
+        slot_first = runner.state.recorded_formation_slots.pop()
+        slot_second = runner.state.recorded_formation_slots.pop()
+        self.assertEqual((slot_first, slot_second), (2, 0))
+        refill_2 = runner.refill_next_infinite_monster(formation_slot=slot_first)
+        refill_0 = runner.refill_next_infinite_monster(formation_slot=slot_second)
+        self.assertIsNotNone(refill_2)
+        self.assertIsNotNone(refill_0)
+
+        fmt_after = _in_fmt_enemies()
+        self.assertEqual(fmt_after[0].name, refill_0.name)  # type: ignore[union-attr]
+        self.assertEqual(fmt_after[1].name, fmt_before[1].name)
+        self.assertEqual(fmt_after[2].name, refill_2.name)  # type: ignore[union-attr]
+
+        # 3. ClearRecordEntityFormation 清理未补满的阵亡尸体，保留活怪与控制器
+        fmt_after[1].current_hp = 0.0
+        rt.execute_tasks(
+            [{"$type": "RPG.GameCore.RecordEntityFormationIndex", "TargetType": {"Alias": "AbilityTargetEntity"}}],
+            ExecutionContext(
+                runtime=rt,
+                caster_id="__LEVEL__",
+                ability_name="TestRecordFmt",
+                ability_target_ids=(fmt_after[1].name,),
+            ),
+        )
+        self.assertEqual(runner.state.recorded_formation_slots, [1])
+        rt.execute_tasks([{"$type": "RPG.GameCore.ClearRecordEntityFormation", "Team": "TeamDark"}], ctx)
+        self.assertEqual(runner.state.recorded_formation_slots, [])
+        remaining_names = {mrs.entity.name for mrs in runner.state.enemies}
+        self.assertNotIn(fmt_after[1].name, remaining_names)
+        self.assertIn(refill_0.name, remaining_names)  # type: ignore[union-attr]
+        self.assertTrue(any(getattr(mrs.entity, "_is_stage_controller", False) for mrs in runner.state.enemies))
 
 
 if __name__ == "__main__":

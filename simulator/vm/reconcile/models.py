@@ -422,6 +422,7 @@ class EnemyHitRecord:
     sub_records: List["EnemyHitRecord"] = field(default_factory=list, repr=False)
     v2_hit_targets: List[str] = field(default_factory=list)
     v2_selected_target: Optional[str] = None
+    v2_skill_id: int = 0
 
 
 @dataclass

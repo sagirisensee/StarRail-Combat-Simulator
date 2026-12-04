@@ -2080,6 +2080,10 @@ class CombatOpsMixin:
                             else:
                                 if not getattr(ent, "_in_deathrattle_limbo", False) and float(getattr(ent, "current_hp", 0.0)) <= 0.0:
                                     me.destroy_all_for_entity(tid)
-                                    if runner is not None:
+                                    is_inf_stage = bool(
+                                        runner is not None
+                                        and getattr(getattr(runner.built_stage, "source_spec", None), "stage_infinite_group_id", None) is not None
+                                    )
+                                    if runner is not None and not is_inf_stage:
                                         runner.state.enemies[:] = [m for m in runner.state.enemies if m.entity.name != tid]
                                     sim.entities[:] = [e for e in sim.entities if e.name != tid]

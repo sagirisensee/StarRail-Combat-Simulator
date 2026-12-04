@@ -268,6 +268,7 @@ class ExecutionLifecycle:
         self.merged_atk_seq: Optional[int] = None
 
         self.pending_dying_enemies: List[Tuple[str, str]] = []
+        self.pending_skip_dead_enemies: List[Tuple[str, str]] = []
         self.pending_limbo_after_dying: List[Tuple[str, Optional[str]]] = []
         self.pending_level_kills: List[Tuple[str, str]] = []
         self.pending_dead_enemies: List[str] = []
@@ -322,6 +323,8 @@ class ExecutionLifecycle:
             reasons.append(f"attack_blocked_targets={sorted(self.attack_blocked_targets)}")
         if self.pending_dying_enemies:
             reasons.append(f"pending_dying_enemies={self.pending_dying_enemies}")
+        if self.pending_skip_dead_enemies:
+            reasons.append(f"pending_skip_dead_enemies={self.pending_skip_dead_enemies}")
         if self.pending_limbo_after_dying:
             reasons.append(f"pending_limbo_after_dying={self.pending_limbo_after_dying}")
         if self.pending_level_kills:
@@ -370,6 +373,15 @@ class ExecutionLifecycle:
         self.attack_scope_depth = max(0, self.attack_scope_depth - 1)
         if self.attack_scope_depth == 0:
             self.settle_attack_boundary()
+        elif (
+            self.merged_attack_scope_active
+            and self.attack_scope_depth == 1
+            and self.pending_dying_enemies
+        ):
+            for item in self.pending_dying_enemies:
+                if not any(x[0] == item[0] for x in self.pending_skip_dead_enemies):
+                    self.pending_skip_dead_enemies.append(item)
+            self.pending_dying_enemies.clear()
 
     def begin_merged_attack_scope(self, atk_seq: int) -> None:
         """进入跨 UseSkillOneMore 子技能的合并攻击作用域，延后 OnAfterAttack/OnAfterBeingAttacked 收口。"""
@@ -553,6 +565,17 @@ class ExecutionLifecycle:
             fallback = len(dying_batch)
             self.pending_listen_die.sort(key=lambda item: dying_rank.get(item[0], fallback))
 
+    def flush_skip_dead(self) -> None:
+        """执行官方 `TriggerSkipDeadHandler`：排空合并攻击窗口内前序子技能跳过的濒死队列。"""
+        if not self.pending_skip_dead_enemies:
+            return
+        for item in self.pending_skip_dead_enemies:
+            if not any(x[0] == item[0] for x in self.pending_dying_enemies):
+                self.pending_dying_enemies.append(item)
+        self.pending_skip_dead_enemies.clear()
+        self.drain_dying_batch()
+        self.flush_listen_die()
+
     def flush_listen_die(self) -> None:
         """排空延后登记的 `OnListenCharacterDie` 监听回调。"""
         if not self.pending_listen_die:
@@ -636,6 +659,19 @@ class ExecutionLifecycle:
             self.merged_atk_seq = None
 
         # Stage 2
+        if self.attack_scope_depth == 0 and self.pending_skip_dead_enemies:
+            merged_dying: List[Tuple[str, str]] = []
+            seen_dying: Set[str] = set()
+            for item in self.pending_skip_dead_enemies:
+                if item[0] not in seen_dying:
+                    seen_dying.add(item[0])
+                    merged_dying.append(item)
+            for item in self.pending_dying_enemies:
+                if item[0] not in seen_dying:
+                    seen_dying.add(item[0])
+                    merged_dying.append(item)
+            self.pending_dying_enemies = merged_dying
+            self.pending_skip_dead_enemies.clear()
         self.drain_dying_batch()
 
         # Stage 3

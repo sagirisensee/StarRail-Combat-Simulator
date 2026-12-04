@@ -873,11 +873,11 @@ class DataDrivenStageDirector:
             self.attach_kits_to_entities(new_entities, self.runner.state.wave_index)
             rt = getattr(self.sim, "vm_runtime", None)
             for ent in new_entities:
-                self.sim.add_entity(ent, trigger_battle_start=True)
                 if getattr(ent, "kit", None) is not None:
                     ent.kit.port = self.port
                     if rt is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
                         ent.kit._ensure_monster_dynamic_values(rt)
+                self.sim.add_entity(ent, trigger_battle_start=True)
                 if rt is not None:
                     if not getattr(self.sim, "battle_started", False):
                         rt.modifier_engine.dispatch_event(
@@ -887,9 +887,6 @@ class DataDrivenStageDirector:
                         )
                     if getattr(ent, "is_enemy", False) and hasattr(self.sim, "port"):
                         _sync_entity_full_hp(self.sim, ent, was_full=True)
-                    kit = getattr(ent, "kit", None)
-                    if kit is not None and hasattr(kit, "_ensure_monster_dynamic_values"):
-                        kit._ensure_monster_dynamic_values(rt)
                     self._trigger_monster_passive_abilities(ent, rt)
             self._sync_enemy_order()
         return new_entities
@@ -925,9 +922,11 @@ class DataDrivenStageDirector:
         self.attach_kits_to_entities(spawned, widx)
         rt = getattr(self.sim, "vm_runtime", None)
         for ent in spawned:
+            if getattr(ent, "kit", None) is not None:
+                ent.kit.port = self.port
+                if rt is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
+                    ent.kit._ensure_monster_dynamic_values(rt)
             self.sim.add_entity(ent, trigger_battle_start=True)
-            if rt is not None and getattr(ent, "kit", None) is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
-                ent.kit._ensure_monster_dynamic_values(rt)
             if rt is not None:
                 self._trigger_monster_passive_abilities(ent, rt)
         self._sync_enemy_order()
@@ -1385,11 +1384,14 @@ class DataDrivenStageDirector:
                             ent.distance_remaining = 10000.0
                     if hasattr(self.sim, "_ready_queue"):
                         self.sim._ready_queue.clear()
+                rt_wave = getattr(self.sim, "vm_runtime", None)
                 self.attach_kits_to_entities(next_wave_entities, self.runner.state.wave_index)
                 for ent in next_wave_entities:
-                    self.sim.add_entity(ent, trigger_battle_start=True)
                     if getattr(ent, "kit", None) is not None:
                         ent.kit.port = self.port
+                        if rt_wave is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
+                            ent.kit._ensure_monster_dynamic_values(rt_wave)
+                    self.sim.add_entity(ent, trigger_battle_start=True)
                 self._apply_wave_ability(self.runner.state.wave_index)
                 self._init_wave_monster_battle_events(
                     next_wave_entities,

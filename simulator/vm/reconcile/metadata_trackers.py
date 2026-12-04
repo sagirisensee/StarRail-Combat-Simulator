@@ -346,7 +346,7 @@ class EnemyTurnTracker:
         self.cur_sub_sp_gains: Dict[str, int] = {}
         self.cur_sub_first_memo: Optional[str] = None
         self.cur_sub_pending_sp_owner: Optional[str] = None
-        self.cur_sub_action_details: List[Tuple[List[str], Dict[str, int], Optional[str], List[str], Optional[str]]] = []
+        self.cur_sub_action_details: List[Tuple[List[str], Dict[str, int], Optional[str], List[str], Optional[str], int]] = []
         self.cur_small_heal_uids: Set[int] = set()
         self.cur_sp_gain_counts: Dict[str, int] = {}
         self.cur_first_memo_owner: Optional[str] = None
@@ -357,8 +357,10 @@ class EnemyTurnTracker:
         self.enemy_hits: List[EnemyHitRecord] = []
         self.cur_v2_hit_targets: List[str] = []
         self.cur_v2_selected_target: Optional[str] = None
+        self.cur_v2_skill_id: int = 0
         self.cur_sub_v2_targets: List[str] = []
         self.cur_sub_v2_selected: Optional[str] = None
+        self.cur_sub_v2_skill_id: int = 0
         self.has_v2_enemy_events: bool = False
         self.v2_enemy_friend_targets: List[Tuple[float, int, int, int]] = []
 
@@ -386,8 +388,10 @@ class EnemyTurnTracker:
         self.last_enemy_hit_sp = 0.0
         self.cur_v2_hit_targets = []
         self.cur_v2_selected_target = None
+        self.cur_v2_skill_id = 0
         self.cur_sub_v2_targets = []
         self.cur_sub_v2_selected = None
+        self.cur_sub_v2_skill_id = 0
         self.has_v2_enemy_events = False
 
     @staticmethod
@@ -431,6 +435,7 @@ class EnemyTurnTracker:
                 self.cur_sub_first_memo,
                 list(self.cur_sub_v2_targets),
                 self.cur_sub_v2_selected,
+                self.cur_sub_v2_skill_id,
             ))
         self.cur_sub_hits = []
         self.cur_sub_sp_gains = {}
@@ -439,6 +444,7 @@ class EnemyTurnTracker:
         self.cur_small_hp_drops = {}
         self.cur_sub_v2_targets = []
         self.cur_sub_v2_selected = None
+        self.cur_sub_v2_skill_id = 0
 
     def flush_turn(self, cur_av: float) -> bool:
         """若存在活跃敌方回合则结算并记录 EnemyHitRecord；返回是否为敌方回合。"""
@@ -468,7 +474,7 @@ class EnemyTurnTracker:
             sub_recs: List[EnemyHitRecord] = []
             if len(self.cur_sub_action_details) >= 2:
                 had_pheal = len(self.cur_small_heal_uids) >= 2
-                for sub_hits, sub_sp, sub_fm, sub_v2_tgts, sub_v2_sel in self.cur_sub_action_details:
+                for sub_hits, sub_sp, sub_fm, sub_v2_tgts, sub_v2_sel, sub_v2_sk_id in self.cur_sub_action_details:
                     sub_order: List[str] = []
                     sub_seen: Set[str] = set()
                     sub_counts: Dict[str, int] = {}
@@ -489,6 +495,7 @@ class EnemyTurnTracker:
                             first_memo_owner=sub_fm,
                             v2_hit_targets=list(sub_v2_tgts),
                             v2_selected_target=sub_v2_sel,
+                            v2_skill_id=sub_v2_sk_id,
                         )
                     )
             self.enemy_hits.append(
@@ -504,6 +511,7 @@ class EnemyTurnTracker:
                     sub_records=sub_recs,
                     v2_hit_targets=list(self.cur_v2_hit_targets),
                     v2_selected_target=self.cur_v2_selected_target,
+                    v2_skill_id=self.cur_v2_skill_id,
                 )
             )
         self.reset_turn_state()
@@ -527,6 +535,7 @@ class EnemyTurnTracker:
                     sub_fm,
                     list(self.cur_sub_v2_targets),
                     self.cur_sub_v2_selected,
+                    self.cur_sub_v2_skill_id,
                 ))
             snap: Dict[str, Any] = {
                 "av": round(cur_av, 2),
@@ -544,6 +553,7 @@ class EnemyTurnTracker:
                 "last_sp": self.last_enemy_hit_sp,
                 "v2_hit_targets": list(self.cur_v2_hit_targets),
                 "v2_selected_target": self.cur_v2_selected_target,
+                "v2_skill_id": self.cur_v2_skill_id,
                 "has_v2_enemy_events": self.has_v2_enemy_events,
             }
             self.flush_turn(cur_av)
@@ -579,8 +589,10 @@ class EnemyTurnTracker:
             self.last_enemy_hit_sp = float(ctx["last_sp"])
             self.cur_v2_hit_targets = list(ctx.get("v2_hit_targets") or [])
             self.cur_v2_selected_target = ctx.get("v2_selected_target")
+            self.cur_v2_skill_id = int(ctx.get("v2_skill_id") or 0)
             self.cur_sub_v2_targets = []
             self.cur_sub_v2_selected = None
+            self.cur_sub_v2_skill_id = 0
             self.has_v2_enemy_events = bool(ctx.get("has_v2_enemy_events", False))
             self.paused_enemy_ctx = None
 
@@ -623,16 +635,24 @@ class EnemyTurnTracker:
         if self.cur_sub_hits or self.cur_sub_v2_targets or self.cur_sub_v2_selected is not None:
             self.flush_sub_action()
         self.has_v2_enemy_events = True
+        sk_id = int((data.get("skill") or {}).get("skill_config_id") or 0)
         sel_name = self._resolve_v2_player_target_name(v2_sel, char_db)
         if sel_name:
             self.cur_sub_v2_selected = sel_name
             if self.cur_v2_selected_target is None:
                 self.cur_v2_selected_target = sel_name
+            if sk_id > 0:
+                self.cur_sub_v2_skill_id = sk_id
+                if self.cur_v2_skill_id == 0:
+                    self.cur_v2_skill_id = sk_id
         elif isinstance(v2_sel, Mapping) and v2_sel.get("team") == "Enemy":
             tgt_euid = int(v2_sel.get("uid") or 0)
-            sk_id = int((data.get("skill") or {}).get("skill_config_id") or 0)
             if tgt_euid > 0:
                 self.v2_enemy_friend_targets.append((round(cur_av, 2), euid, sk_id, tgt_euid))
+        elif sk_id > 0:
+            self.cur_sub_v2_skill_id = sk_id
+            if self.cur_v2_skill_id == 0:
+                self.cur_v2_skill_id = sk_id
 
     def on_v2_enemy_damage(
         self,

@@ -1600,7 +1600,7 @@ class TaskExecutor(
         "ELLFLJKDCAE": TurnOpsMixin._execute_start_elation_time,
         "LAJIKDENEOO": DynamicOpsMixin._op_modify_dynamic_value_clamped,
         "RPG.GameCore.ModifyEntityBoostPoint": ModifierOpsMixin._op_modify_entity_boost_point,
-        "RPG.GameCore.TriggerSkipDeadHandler": _op_noop,
+        "RPG.GameCore.TriggerSkipDeadHandler": StageOpsMixin._op_trigger_skip_dead_handler,
         "RPG.GameCore.SetResilience": _op_noop,
         "RPG.GameCore.StackRedStance": StageOpsMixin._op_stack_red_stance,
         "RPG.GameCore.SetCurrentTurnActionEntity": TurnOpsMixin._op_set_current_turn_action_entity,

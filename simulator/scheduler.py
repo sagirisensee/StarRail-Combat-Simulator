@@ -213,10 +213,14 @@ class ActionScheduler:
         )
 
     def has_pending_ahead_of_staging_ult(self) -> bool:
-        """判断是否存在已提交队列动作或同波次中顺位不低于终结技的暂存意图。"""
+        """判断是否存在已提交追击/预约/旅姬队列动作或同波次中顺位不低于终结技的暂存意图。
+
+        注：`_immediate_queue` (Tier 0) 始终严格先于 `_reserved_queue` (Tier 2) 执行，
+        在 `_immediate_queue` 非空时允许就绪终结技入暂存波次不会抢占即时队列，
+        反而能保证其在同一边界内按官方规则排在同波次 `RESERVED_EXTRA_TURN` 之前。
+        """
         if (
-            self._immediate_queue
-            or self._followup_queue
+            self._followup_queue
             or self._reserved_queue
             or self._voyage_queue
         ):

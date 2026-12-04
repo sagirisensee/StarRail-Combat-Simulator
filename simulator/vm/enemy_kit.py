@@ -611,13 +611,16 @@ class DataDrivenEnemyKit(EnemyKit):
                 if callable(target_provider):
                     prev_is_blast = getattr(sim, "_current_enemy_skill_is_blast", False)
                     prev_sim_has_dmg = getattr(sim, "_current_enemy_skill_has_damage", True)
+                    prev_sim_skill_id = getattr(sim, "_current_enemy_skill_id", 0)
                     sim._current_enemy_skill_is_blast = bool(getattr(sk, "is_blast", False))
                     sim._current_enemy_skill_has_damage = bool(has_dmg)
+                    sim._current_enemy_skill_id = int(getattr(sk, "skill_id", 0) or 0)
                     try:
                         chosen = target_provider(attacker, cand_allies or living_allies, 0)
                     finally:
                         sim._current_enemy_skill_is_blast = prev_is_blast
                         sim._current_enemy_skill_has_damage = prev_sim_has_dmg
+                        sim._current_enemy_skill_id = prev_sim_skill_id
                     if chosen is not None and (not cand_allies or chosen in cand_allies):
                         picked = [chosen]
                 diag_cb_t = getattr(sim, "timeline_diag_cb", None)

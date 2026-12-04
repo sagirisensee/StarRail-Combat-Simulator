@@ -169,6 +169,9 @@ class StageOpsMixin:
     def _op_damage_perform_finish(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         self.rt.lifecycle.settle_attack_boundary()
 
+    def _op_trigger_skip_dead_handler(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        self.rt.lifecycle.flush_skip_dead()
+
     def _op_summon_monster(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt
         sim = rt.sim
@@ -880,11 +883,7 @@ class StageOpsMixin:
         runner = _get_stage_runner(sim)
         if runner is not None:
             for tid in targets:
-                for idx, mrs in enumerate(runner.state.enemies):
-                    if mrs.entity.name == tid:
-                        if idx not in runner.state.recorded_formation_slots:
-                            runner.state.recorded_formation_slots.append(idx)
-                        break
+                runner.record_formation_slot(tid)
 
     def _op_infinite_wave_next_monster_id(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt
@@ -916,7 +915,7 @@ class StageOpsMixin:
         sim = self.rt.sim
         runner = _get_stage_runner(sim)
         if runner is not None:
-            runner.state.recorded_formation_slots.clear()
+            runner.clear_recorded_formation_slots()
 
     def _op_set_level_challenge_turn_limit(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim

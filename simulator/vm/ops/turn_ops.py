@@ -164,7 +164,7 @@ class TurnOpsMixin:
                 continue
             is_enemy_caster = bool(ent is not None and getattr(ent, "is_enemy", False))
             can_run_unselectable = bool(task.get("CanRunOnUnselectableTarget", False))
-            if not is_level_caster and not is_enemy_caster and not can_run_unselectable and not sim.port.enemies(tid):
+            if not is_level_caster and not is_enemy_caster and not can_run_unselectable and not sim.port.selectable_enemies(tid):
                 on_abort = task.get("OnInsertAbort")
                 if on_abort:
                     self.execute_tasks(on_abort, ctx.clone(caster_id=tid))
@@ -688,7 +688,7 @@ class TurnOpsMixin:
                         return
                     if a_ent.current_hp <= 0.0 and not getattr(a_ent, "is_infinite_hp", False):
                         return
-                    if not getattr(a_ent, "is_enemy", False) and not sim.port.enemies(a_id):
+                    if not getattr(a_ent, "is_enemy", False) and not sim.port.selectable_enemies(a_id):
                         if _on_abort:
                             self.execute_tasks(_on_abort, _pred_ctx.clone(caster_id=a_id))
                         return

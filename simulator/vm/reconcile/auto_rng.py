@@ -360,6 +360,7 @@ def attach_auto_rng_plugin(
     active_turn_seq_by_key: Dict[Any, int] = {}
     active_action_seq_by_key: Dict[Any, int] = {}
     sub_hit_offset_by_key: Dict[Any, int] = {}
+    used_sub_indices_by_key: Dict[Any, Set[int]] = {}
     turn_seq = [0]
     from simulator.events import BattleEvent as _BE, TurnBeginEvent as _TBE
 
@@ -554,6 +555,7 @@ def attach_auto_rng_plugin(
         cursor_key = (av_key, att_name) if name_matched else av_key
         cur_act_seq = int(getattr(sim, "_action_seq", 0))
         skill_has_dmg = bool(getattr(sim, "_current_enemy_skill_has_damage", True))
+        cur_skill_id = int(getattr(sim, "_current_enemy_skill_id", 0) or 0)
         if not skill_has_dmg:
             if (
                 hit_idx == 0
@@ -570,7 +572,40 @@ def attach_auto_rng_plugin(
                 cand_rec = pool[idx]
                 cand_sub_offset = 0
                 same_turn = False
-            cand_active, _ = _resolve_sub_rec(cand_rec, cand_sub_offset)
+            matched_sub_idx: Optional[int] = None
+            if len(cand_rec.sub_records) >= 2:
+                used_subs = used_sub_indices_by_key.get(cursor_key, set()) if same_turn else set()
+                has_v2_skill_ids = any(sr.v2_skill_id > 0 for sr in cand_rec.sub_records)
+                cand_active: Optional[EnemyHitRecord] = None
+                if cur_skill_id > 0 and has_v2_skill_ids:
+                    for sr_idx, sr in enumerate(cand_rec.sub_records):
+                        if sr_idx not in used_subs and sr.v2_skill_id == cur_skill_id:
+                            cand_active = sr
+                            matched_sub_idx = sr_idx
+                            break
+                else:
+                    for sr_idx, sr in enumerate(cand_rec.sub_records):
+                        if (
+                            sr_idx not in used_subs
+                            and sr.v2_selected_target
+                            and not sr.hit_allies
+                            and not sr.v2_hit_targets
+                            and not sr.had_hp_drop
+                        ):
+                            cand_active = sr
+                            matched_sub_idx = sr_idx
+                            break
+                if cand_active is None:
+                    diag_cb = getattr(sim, "timeline_diag_cb", None)
+                    if callable(diag_cb):
+                        diag_cb(
+                            "RNG_WARN",
+                            f"{att_name} av={av:.2f} skill_id={cur_skill_id} 未匹配到未消费无伤子记录 "
+                            f"(used={sorted(used_subs)}, sub_skills={[sr.v2_skill_id for sr in cand_rec.sub_records]})",
+                        )
+                    return None
+            else:
+                cand_active, _ = _resolve_sub_rec(cand_rec, cand_sub_offset)
             if not cand_active.v2_selected_target:
                 return None
             v2_ent = _find_ally(living, cand_active.v2_selected_target)
@@ -579,6 +614,8 @@ def attach_auto_rng_plugin(
             if same_turn:
                 sub_hit_offset_by_key[cursor_key] = cand_sub_offset
                 active_action_seq_by_key[cursor_key] = cur_act_seq
+                if matched_sub_idx is not None:
+                    used_sub_indices_by_key.setdefault(cursor_key, set()).add(matched_sub_idx)
             else:
                 cursor_by_av[cursor_key] = cursor_by_av.get(cursor_key, 0) + 1
                 active_rec_by_av[cursor_key] = cand_rec
@@ -586,6 +623,9 @@ def attach_auto_rng_plugin(
                 active_turn_seq_by_key[cursor_key] = turn_seq[0]
                 active_action_seq_by_key[cursor_key] = cur_act_seq
                 sub_hit_offset_by_key[cursor_key] = 0
+                used_sub_indices_by_key[cursor_key] = (
+                    {matched_sub_idx} if matched_sub_idx is not None else set()
+                )
             return v2_ent
         if hit_idx == 0:
             if (
@@ -606,6 +646,7 @@ def attach_auto_rng_plugin(
                 active_turn_seq_by_key[cursor_key] = turn_seq[0]
                 active_action_seq_by_key[cursor_key] = cur_act_seq
                 sub_hit_offset_by_key[cursor_key] = 0
+                used_sub_indices_by_key[cursor_key] = set()
         else:
             rec = active_rec_by_av.get(cursor_key) or active_rec_by_av.get(av_key) or pool[min(max(0, cursor_by_av.get(cursor_key, 1) - 1), len(pool) - 1)]
 
