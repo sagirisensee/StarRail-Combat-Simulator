@@ -85,6 +85,7 @@ class CombatPort(Protocol):
     def is_attack_action(self, actor_id: str, action_kind: Any = None, action_type: str = "") -> bool: ...
     def allies(self, actor_id: str) -> Tuple[str, ...]: ...
     def enemies(self, actor_id: str) -> Tuple[str, ...]: ...
+    def selectable_enemies(self, actor_id: str) -> Tuple[str, ...]: ...
     def count_allies_by_path(self, actor_id: str, path_name: str) -> int: ...
     def entity_path(self, entity_id: str) -> str: ...
     def relic_set_pieces(self, entity_id: str, set_key: Any) -> int: ...
@@ -398,6 +399,27 @@ class SimulatorCombatPort:
             if e.is_enemy != actor.is_enemy
             and not getattr(e, "unspawned", False)
             and (e.current_hp > 0 or getattr(e, "is_infinite_hp", False) or getattr(e, "_in_deathrattle_limbo", False))
+        )
+
+    def selectable_enemies(self, actor_id: str) -> Tuple[str, ...]:
+        """返回指定行动者对立阵营中当前可被选中、未退场且处于存活/锁血/亡语悬停态的实体名称列表。"""
+        actor = self._get_entity(actor_id)
+        if not actor:
+            return ()
+        return tuple(
+            e.name
+            for e in self.sim.entities
+            if e.is_enemy != actor.is_enemy
+            and not getattr(e, "unspawned", False)
+            and not getattr(e, "is_countdown", False)
+            and not getattr(e, "is_battle_event", False)
+            and not getattr(e, "_is_stage_controller", False)
+            and not getattr(e, "is_unselectable", False)
+            and (
+                e.current_hp > 0
+                or getattr(e, "is_infinite_hp", False)
+                or getattr(e, "_in_deathrattle_limbo", False)
+            )
         )
 
     def count_allies_by_path(self, actor_id: str, path_name: str) -> int:

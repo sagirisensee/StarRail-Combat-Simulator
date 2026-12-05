@@ -296,7 +296,7 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
     sprout_cnt = 0
     current: Optional[TurnRecord] = None
     battle_started = False
-    schema_version = 1
+    schema_version = 2
 
     def open_turn(av: float, owner: str) -> TurnRecord:
         nonlocal current
@@ -318,7 +318,7 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
                 seq.schema_version = schema_version
             elif ev == "OnBattleBegin":
                 battle_started = True
-                schema_version = max(schema_version, int(data.get("schema_version") or 1))
+                schema_version = max(schema_version, int(data.get("schema_version") or 2))
                 seq.schema_version = schema_version
                 for w0 in data.get("wave0_enemies") or ():
                     if not isinstance(w0, dict):
@@ -348,7 +348,7 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
                 skill = data.get("skill") or {}
                 sk_type = str(skill.get("type") or "Unknown")
                 sk_id = int(skill.get("skill_config_id") or 0)
-                if sk_type in ("Maze", "MazeNormal") or sk_id <= 0 or (schema_version >= 2 and not battle_started):
+                if sk_type in ("Maze", "MazeNormal") or sk_id <= 0 or not battle_started:
                     continue
                 avatar = data.get("avatar") or {}
                 if avatar.get("team") == "Enemy":
@@ -363,7 +363,7 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
                     config_id=sk_id,
                 ))
             elif ev == "OnDamage":
-                if schema_version >= 2 and not battle_started:
+                if not battle_started:
                     continue
                 attacker = data.get("attacker") or {}
                 atk_team = attacker.get("team", "")
@@ -640,7 +640,6 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
         events = [json.loads(line) for line in f if line.strip()]
 
     stage_id = 0
-    schema_version = 1
     battle_started = False
     initial_enemy_uids: List[int] = []
     seen_init_uids: Set[int] = set()
@@ -651,7 +650,6 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
         data = e.get("data") or {}
         if ev == "OnBattleBegin":
             battle_started = True
-            schema_version = int(data.get("schema_version") or 1)
             stage_id = int(data.get("stage_id") or 0)
             for w0 in data.get("wave0_enemies") or ():
                 if not isinstance(w0, dict):
@@ -673,13 +671,6 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
                 if uid and name:
                     spawn_events_raw.append((uid, name))
         elif ev == "OnStatChange" and not battle_started and not saw_first_init_enemy:
-            ent = data.get("entity") or {}
-            if ent.get("team") == "Enemy":
-                uid = int(ent.get("uid") or 0)
-                if uid and uid not in seen_init_uids:
-                    seen_init_uids.add(uid)
-                    initial_enemy_uids.append(uid)
-        elif ev == "OnStatChange" and schema_version == 1 and not saw_first_init_enemy:
             ent = data.get("entity") or {}
             if ent.get("team") == "Enemy":
                 uid = int(ent.get("uid") or 0)
@@ -713,7 +704,7 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
             s = d.get("skill", {})
             stype = s.get("type")
             sid = int(s.get("skill_config_id") or 0)
-            if sid <= 0 or stype in ("Maze", "MazeNormal") or (schema_version >= 2 and not seen_battle_begin):
+            if sid <= 0 or stype in ("Maze", "MazeNormal") or not seen_battle_begin:
                 continue
             if av.get("team") == "Player" and stype in ("Normal", "BPSkill", "Ultra"):
                 if sid in SPIRIT_TRAJECTORY_SKILLS:

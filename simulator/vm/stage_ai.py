@@ -110,6 +110,8 @@ class AISkillActionSpec:
     hit_count: int = 1
     has_mark_target: bool = False
     delay_ratio: float = 1.0
+    target_type: Optional[str] = None
+    target_filter: Optional[Mapping[str, Any]] = None
 
     @classmethod
     def from_compiled_skill(
@@ -133,6 +135,8 @@ class AISkillActionSpec:
             hit_count=sk.hit_count,
             has_mark_target=sk.has_mark_target,
             delay_ratio=sk.delay_ratio,
+            target_type=sk.target_type,
+            target_filter=sk.target_filter,
         )
 
     def param(self, index: int, default: float = 0.0) -> float:

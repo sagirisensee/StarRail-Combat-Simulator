@@ -126,6 +126,8 @@ class CompiledMonsterSkillSpec:
     hit_count: int = 1
     has_mark_target: bool = False
     delay_ratio: float = 1.0
+    target_type: Optional[str] = None
+    target_filter: Optional[Mapping[str, Any]] = None
 
     def param(self, index: int, default: float = 0.0) -> float:
         """Return effective skill parameter at ``index`` (0-based)."""
@@ -928,12 +930,16 @@ class StageDataLoader:
 
         blast_trigger_keys: set[str] = set()
         aoe_trigger_keys: set[str] = set()
+        tinfo_by_key: dict[str, tuple[Optional[str], Optional[Mapping[str, Any]]]] = {}
         for sk_cfg in char_cfg.get("SkillList", []):
             if not isinstance(sk_cfg, Mapping):
                 continue
             sk_name = str(sk_cfg.get("Name", ""))
             t_info = sk_cfg.get("TargetInfo")
             if isinstance(t_info, Mapping):
+                tt_str = str(t_info.get("TargetType") or "") or None
+                t_flt = t_info.get("TargetFilter") if isinstance(t_info.get("TargetFilter"), Mapping) else None
+                tinfo_by_key[sk_name] = (tt_str, t_flt)
                 if t_info.get("SubTargetType") == "TargetAdjoinEntity":
                     blast_trigger_keys.add(sk_name)
                 if t_info.get("TargetType") == "AllEnemy":
@@ -961,6 +967,7 @@ class StageDataLoader:
             tkey = str(srow.get("SkillTriggerKey", ""))
             ab_hits, ab_blast, ab_mark, ab_aoe = ab_skill_meta.get(tkey, (1, False, False, False))
             is_aoe_sk = (tkey in aoe_trigger_keys) or ab_aoe
+            sk_tt, sk_tf = tinfo_by_key.get(tkey, (None, None))
             spec = CompiledMonsterSkillSpec(
                 skill_id=sid,
                 name=self.resolve_text(srow.get("SkillName")),
@@ -977,6 +984,8 @@ class StageDataLoader:
                 hit_count=(ab_hits if not is_aoe_sk else 1),
                 has_mark_target=(not is_aoe_sk) and ab_mark,
                 delay_ratio=_unwrap_value(srow.get("DelayRatio"), 1.0),
+                target_type=sk_tt,
+                target_filter=sk_tf,
             )
             skills[sid] = spec
             if tkey:

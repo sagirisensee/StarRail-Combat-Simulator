@@ -193,7 +193,7 @@ def _detect_non_crits_from_trace(
     """将 SIM 暴击命中与 GT 同 AV 同攻击者同类型伤害逐段比对，精确识别实机未暴击的 (act_idx, hit_idx)。
 
     V2 日志若携带精确的 ``is_crit`` 真值，直接依据真值判定并防止误判；
-    V1 日志保持仅检查有效暴击率 < 99.9% 且比值与 1 + CritDMG 偏差 < 6% 的防呆规则。
+    未提供 ``is_crit`` 字段时，保持仅检查有效暴击率 < 99.9% 且比值与 1 + CritDMG 偏差 < 6% 的防呆规则。
     """
     detected: Set[Tuple[int, int]] = set()
     for key, s_list, g_list, same_len in _group_gt_and_sim_hits(g, crit_records):
@@ -315,7 +315,7 @@ def _run_single_pass(
 ) -> Tuple[ReconcileReport, List[AmbiguousMemospriteSlot], List[Tuple[float, int, int, str, float, float, float]]]:
     effective_loadouts = loadouts
     v2_snap_by_uid: Dict[int, Mapping[str, Any]] = {}
-    if meta.schema_version >= 2 and meta.v2_team_snapshots:
+    if meta.v2_team_snapshots:
         for snap in meta.v2_team_snapshots:
             su = int(snap.get("uid") or 0)
             if su > 0:
@@ -425,7 +425,7 @@ def _run_single_pass(
         pre_battle_hook=_pre_battle_rng_hook,
     )
 
-    if meta.schema_version >= 2 and v2_snap_by_uid:
+    if v2_snap_by_uid:
         rt_inst = getattr(sim, "vm_runtime", None)
         # 多轮差值校准：以日志头部 OnBattleBegin.team 实机快照为准精确收敛全队面板（覆盖 DB 过期或副词条差异）
         for _calib_round in range(4):
@@ -836,10 +836,8 @@ def reconcile_log(
     )
     if technique_users is not None:
         effective_tech_users: Optional[Sequence[str]] = technique_users
-    elif getattr(meta, "schema_version", 1) >= 2:
-        effective_tech_users = tuple(getattr(meta, "technique_users_from_log", ()) or ())
     else:
-        effective_tech_users = None
+        effective_tech_users = tuple(getattr(meta, "technique_users_from_log", ()) or ())
     effective_initial_energies = (
         initial_energies
         if initial_energies is not None

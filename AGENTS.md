@@ -137,6 +137,10 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
 2. **落地正式对齐测试**：
    在 `simulator/vm/test_vm_<stage_id>_alignment.py` 中新增用例，必须包含 `self.assertEqual(rep.enemy_hit_mismatches, [])` 与误差断言。
 3. **回归验证（仅在整场对账彻底收口后统一执行，调试中间批次严禁运行）**：
+   - 改动调度器、`turn_ops.py`、`stage_director.py` 或生命周期边界后，**先用 1 秒跑通调度与阶段栅栏构造单测**：
+     ```powershell
+     python -m pytest simulator/test_scheduler_mechanics.py -v
+     ```
    - 快速回归核心用例：
      ```powershell
      python -m pytest -v
@@ -161,11 +165,12 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
   - **单状态账本**：`simulator/status.py` 直接实时聚合 `ModifierEngine.iter_stat_modifiers()` / `iter_snapshot_buffs()`，严禁再引入 `VMMod::*` 镜像同步壳。
   - **统一动作生命周期帧**：所有技能、插队、欢愉技与敌方行动统一经 `simulator/lifecycle.py` 的 `AbilityLifecycleRunner.run_ability_frame()` 执行，禁止旁路手动拼装钩子。
   - **纯 VM 击破与多动**：弱点击破状态（`MCommon_Element_*`、`FormulaType == "ByBreakDamage"`）与敌方快速再动（`MCommon_FastAction`、`ByCompareSkillUsageLimit`）均由官方配置驱动，严禁新增类似旧 `BreakStatusHelper` / `windwalk` 的混合兼容壳。
+  - **官方 `PriorityConfig.json` 单一优先级全序表 (`simulator/priority_table.py`)**：所有 `TurnInsertAbility` / `TurnInsertAction` 与调度器内部插队动作统一收敛到 `INSERT_ABILITY_PRIORITY_TABLE` + `INTERNAL_SCHEDULER_PRIORITY_TABLE` 全序轴，并经 `GlobalModifyInsertAbilityPriority`（`ActionScheduler.set_priority_overrides()`）动态重映射；严禁新增或回退到散落的 `imm_prio` 魔数或零散 `preempt_follow_up` 特判。
 - **四层职责绝对隔离**：
   1. **数据驱动敌方套件 (`simulator/vm/enemy_kit.py`)**：仅执行官方 `ConfigAI` 与 `ConfigAbility` 确定的机制（多动、召唤、阶段切换、印记/Debuff、护盾/锁血拦截）。严禁硬编码我方角色名、中文怪名、玩家 UID 或随机点名序列。
   2. **数据驱动关卡导演 (`simulator/vm/stage_director.py` & `wave_modes.py`)**：仅处理通用关卡事实：波次切换（`MoCWaveMode` / `AnomalyWaveMode`）、轮次边界、`BattleEvent` 调度与通用钩子。严禁写入单场随机命中序列。
-  3. **通用回放与对账框架 (`simulator/golden/` & `simulator/vm/reconcile/runner.py`)**：负责解析 Veritas JSONL、动态加载角色、注入暴击先知并驱动全自动对账（`reconcile_log(..., force_data_driven=True, use_existing_plugin=False)`）。严禁写入 `if "<log_id>" in str(log_path)` 单场分支。
-  4. **机械随机真值提取 (`simulator/vm/reconcile/auto_rng.py` & `metadata.py`)**：集中从单场实机日志自动提取随机真值（非暴击账本、敌方点名、召唤 ID 与随机弹射命中）；不再维护手写 `simulator/plugins/log_<tag>.py`。
+  3. **纯 V2 通用回放与对账框架 (`simulator/golden/` & `simulator/vm/reconcile/runner.py`)**：全仓统一消费 `schema_version == 2` Veritas JSONL（V1 `schema_version == 1` 兼容分支与旧插件机制已退役），负责动态加载角色、注入暴击先知并驱动全自动对账（`reconcile_log(..., force_data_driven=True, use_existing_plugin=False)`）。严禁写入 `if "<log_id>" in str(log_path)` 单场分支。
+  4. **纯 V2 机械随机真值提取 (`simulator/vm/reconcile/auto_rng.py` & `metadata.py`)**：集中从单场 V2 实机日志自动提取随机真值（非暴击账本、敌方点名、召唤 ID 与随机弹射命中）；不再存在手写 `simulator/plugins/log_<tag>.py`。
 
 ---
 
@@ -193,6 +198,12 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
 - **`OnEnterBattle` 全局升序**：`TurnSimulator.__init__` 在实体初始化后调用 `sim.vm_runtime.enter_battle()`，按 `_CallbackList.Priority` 升序（如 `-92 → -80 → 0`）执行，随后刷新实体 `OnAbilityPropertyChange` 区间监听。
 - **Modifier 衰减时钟 (`LifeStepMoment`)**：`ModifierPhase1End` 在 `TurnBeginEvent` 扣减；`TurnEnd` 在 `TurnEndEvent` 扣减；`SetModifierValue` 在 `ModifyFunction == "Set"` 将层数置 0 时不自动销毁 Modifier（供 `MCommon_FastAction` 等官方状态使用）。
 - **新实体入场光环补发**：通过 `CreateServant` 或波次切换创建新实体时，触发 `modifier_engine.on_entity_created()` / `attach_halos_to_new_entity()`，确保 `IsHaloStatus` 自动覆盖新入场忆灵或敌方。
+- **三条不可逾越的调度阶段栅栏（Phase Fences，`simulator/scheduler.py` + `simulator/vm/stage_director.py`）**：
+  1. **亡语栅栏**：只要存在待执行亡语动作（`DEATHRATTLE_PRIORITY_KEYS` / `has_pending_deathrattle_or_limbo()`）或处于 `_in_deathrattle_limbo` / `_pending_deathrattle_actions` / `pending_deathrattle_together` / `_deferred_insert_death_killer` 的实体，禁止 `MonsterSummon` / `DuringElationTime_MonsterSummon`（`SUMMON_PRIORITY_KEYS`）抢跑执行，且严禁清屏切波。
+  2. **无限波切波栅栏**：`DataDrivenStageDirector.can_advance_cleared_wave()` 切入下一波必须**同时满足**：非控场敌方全灭 + 无亡语/limbo + 无限补怪池真正耗尽（`runner.is_infinite_wave_pool_exhausted()`）+ 无挂起 `MonsterSummon`（`not sched.has_pending_summon()`）+ 处于原子动作帧外部（`_action_frame_depth == 0` 且 `not lc.in_after_attack`），缺一不可；当只读校验 `is_next_wave_ready_for_transition()` 为真时，`_pop_next_intent()` 在 `_reserved_queue` / `_voyage_queue` 前让位（返回 `_BLOCKED`），等待外层动作边界切换到新波次后再释放预约行动。
+  3. **单一排空入口**：所有波次推进与场地事件刷新统一在动作边界经 `drain_window()` / `drain_at_boundary()` 外层完成，严禁在 `drain_with_status()` 循环体内重入 `director.after_step()`。
+- **1 秒级构造单测防线 (`simulator/test_scheduler_mechanics.py`)**：
+  - 每修复或新增一组关键调度/插队/切波/阿哈时刻时序（如亡语 vs 补怪、补怪 vs 我方追击、无限波池未耗尽 vs 已耗尽切波、清屏中止追加回合 `OnInsertAbort`、`EndElationTime` 与补怪相对序），必须同步在 [`simulator/test_scheduler_mechanics.py`](simulator/test_scheduler_mechanics.py) 沉淀最小构造单测，确保改动调度器时 **1 秒内**即可回归验证全部时序红线。
 
 ---
 

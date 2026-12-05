@@ -342,13 +342,12 @@ def extract_log_metadata(
                         _flush_turn()
                     aha_tracker.cur_none_had_skill = True
                 if av_ent.get("team") == "Enemy":
-                    if roster_tracker.schema_version >= 2:
-                        enemy_tracker.on_v2_enemy_use_skill(
-                            int(av_ent.get("uid") or 0),
-                            data,
-                            sctx.cur_av,
-                            char_db,
-                        )
+                    enemy_tracker.on_v2_enemy_use_skill(
+                        int(av_ent.get("uid") or 0),
+                        data,
+                        sctx.cur_av,
+                        char_db,
+                    )
                 elif av_ent.get("team") == "Player":
                     in_enemy_action_ad_window = False
                     enemy_tracker.pause_if_active(sctx.cur_av)
@@ -380,10 +379,7 @@ def extract_log_metadata(
                 atk_ent = data.get("attacker") or {}
                 atk_detail = data.get("attacker_detail") or {}
                 atk_team = atk_ent.get("team")
-                if (
-                    roster_tracker.schema_version >= 2
-                    and atk_detail.get("entity_type") == "BattleEvent"
-                ):
+                if atk_detail.get("entity_type") == "BattleEvent":
                     tgt_ent = data.get("target") or {}
                     if tgt_ent.get("team") == "Enemy":
                         v2_aha_dmgs_raw.append(
@@ -391,8 +387,7 @@ def extract_log_metadata(
                         )
                     continue
                 if atk_team == "Enemy":
-                    if roster_tracker.schema_version >= 2:
-                        enemy_tracker.on_v2_enemy_damage(data, sctx.cur_av, char_db)
+                    enemy_tracker.on_v2_enemy_damage(data, sctx.cur_av, char_db)
                 elif atk_team != "Neutral":
                     roster_tracker.on_damage_for_init_hp(data)
                     player_tracker.on_damage(data, sctx.cur_av, _parse_log_time_ms(obj.get("time")), sctx.last_enemy_hp, sctx=sctx)
@@ -583,7 +578,7 @@ def extract_log_metadata(
         enemy_uid_map,
         stage_spec,
     )
-    if roster_tracker.schema_version >= 2 and roster_tracker.v2_lineup_uids and not team_override:
+    if roster_tracker.v2_lineup_uids and not team_override:
         snap_profiles: Dict[int, str] = {}
         for snap in roster_tracker.v2_team_snapshots:
             su = int(snap.get("uid") or 0)
@@ -602,19 +597,14 @@ def extract_log_metadata(
             roster_tracker.robin_s_init_ad,
             team_override,
         )
-    auto_extra_maze_buff_ids: Tuple[int, ...] = ()
-    v2_entry_elem: Optional[str] = None
-    v2_entry_toughness: float = 10.0
-    v2_entry_actor_uid: Optional[int] = None
-    if roster_tracker.schema_version >= 2:
-        auto_extra_maze_buff_ids, v2_entry_elem, v2_entry_toughness, v2_entry_actor_uid = (
-            resolve_v2_maze_buffs_and_entry(
-                roster_tracker.v2_maze_buff_ids,
-                team_uids,
-                roster_tracker.v2_wave0_max_stance,
-                roster_tracker.v2_pre_battle_stance,
-            )
+    auto_extra_maze_buff_ids, v2_entry_elem, v2_entry_toughness, v2_entry_actor_uid = (
+        resolve_v2_maze_buffs_and_entry(
+            roster_tracker.v2_maze_buff_ids,
+            team_uids,
+            roster_tracker.v2_wave0_max_stance,
+            roster_tracker.v2_pre_battle_stance,
         )
+    )
     from simulator.vm.loader import GameDataLoader
 
     enh_skill_map = GameDataLoader().get_enhanced_skill_ids()
@@ -668,7 +658,7 @@ def extract_log_metadata(
             if nm and nm not in tech_names:
                 tech_names.append(nm)
         technique_users_from_log = tuple(tech_names)
-    elif roster_tracker.schema_version >= 2:
+    else:
         mb_set = set(roster_tracker.v2_maze_buff_ids)
         skill_uid_set = set(roster_tracker.v2_maze_skill_uids)
         tech_names = []
@@ -787,8 +777,7 @@ def extract_log_metadata(
         if "pre_tech_initial_sp" in snap and snap["pre_tech_initial_sp"] is not None:
             v2_pre_tech_initial_energies[su] = float(snap["pre_tech_initial_sp"])
         elif (
-            roster_tracker.schema_version >= 2
-            and roster_tracker.max_cycles == 0
+            roster_tracker.max_cycles == 0
             and not technique_users_from_log
             and not roster_tracker.v2_maze_skill_uids
             and snap.get("initial_sp") is not None

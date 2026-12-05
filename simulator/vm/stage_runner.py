@@ -391,10 +391,22 @@ class StageRunner:
     # ------------------------------------------------------------------
     # 波次切换与无尽波次补怪
     # ------------------------------------------------------------------
+    def is_infinite_wave_pool_exhausted(self) -> bool:
+        """检查当前无限波次刷怪池是否已真正耗尽；非无限波关卡恒返回 True。"""
+        if self.built_stage.source_spec.stage_infinite_group_id is None:
+            return True
+        wave_bp = self.built_stage.waves[self.state.wave_index]
+        limit = min(len(wave_bp.enemies), self.state.infinite_wave_max_count)
+        return self.state.infinite_wave_cursor >= limit
+
     def advance_wave_if_cleared(self, *, current_av: Optional[float] = None) -> Optional[List[Entity]]:
-        """Advance to the next wave when all living enemies are defeated."""
+        """Advance to the next wave when all living enemies are defeated and none remain in deathrattle limbo."""
         if any(
-            mrs.entity.current_hp > 0.0 and not getattr(mrs.entity, "_is_stage_controller", False)
+            (
+                mrs.entity.current_hp > 0.0
+                or getattr(mrs.entity, "_in_deathrattle_limbo", False)
+            )
+            and not getattr(mrs.entity, "_is_stage_controller", False)
             for mrs in self.state.enemies
         ):
             return None
@@ -409,6 +421,31 @@ class StageRunner:
         for cb in self._wave_transition_handlers:
             cb(next_idx, self.state)
         return entities
+
+    def record_formation_slot(self, entity_name: str) -> Optional[int]:
+        """纯读取并记录指定实体当前在队形中的 0-based 槽位号，不改写名册或 `_not_in_formation`。"""
+        formation_idx = 0
+        for mrs in self.state.enemies:
+            ent = mrs.entity
+            if getattr(ent, "_not_in_formation", False) or getattr(ent, "_is_stage_controller", False):
+                continue
+            if ent.name == entity_name:
+                if formation_idx not in self.state.recorded_formation_slots:
+                    self.state.recorded_formation_slots.append(formation_idx)
+                return formation_idx
+            formation_idx += 1
+        return None
+
+    def clear_recorded_formation_slots(self) -> None:
+        """清空已记录的队形槽位，并清理未补满且已结束亡语悬停的阵亡非控制器实体。"""
+        self.state.recorded_formation_slots.clear()
+        self.state.enemies[:] = [
+            mrs
+            for mrs in self.state.enemies
+            if mrs.entity.current_hp > 0.0
+            or getattr(mrs.entity, "_in_deathrattle_limbo", False)
+            or getattr(mrs.entity, "_is_stage_controller", False)
+        ]
 
     def refill_next_infinite_monster(
         self,
@@ -437,26 +474,46 @@ class StageRunner:
         self._spawn_counter = getattr(self, "_spawn_counter", 0) + 1
         setattr(ent, "_runner_spawn_order", self._spawn_counter)
         mrs = self._register_enemy(ent, bp)
-        # Replace the recorded dead formation slot (or first dead non-controller slot) in-place to preserve spatial order
-        target_slot: Optional[int] = None
-        if (
-            formation_slot is not None
-            and 0 <= formation_slot < len(self.state.enemies) - 1
-            and self.state.enemies[formation_slot].entity.current_hp <= 0.0
-            and not getattr(self.state.enemies[formation_slot].entity, "_is_stage_controller", False)
-        ):
-            target_slot = formation_slot
+        self.state.enemies.pop()
+        in_formation_indices = [
+            idx
+            for idx, existing in enumerate(self.state.enemies)
+            if not getattr(existing.entity, "_not_in_formation", False)
+            and not getattr(existing.entity, "_is_stage_controller", False)
+        ]
+        if formation_slot is not None and formation_slot >= 0:
+            if (
+                formation_slot < len(in_formation_indices)
+                and self.state.enemies[in_formation_indices[formation_slot]].entity.current_hp <= 0.0
+            ):
+                self.state.enemies[in_formation_indices[formation_slot]] = mrs
+            else:
+                living_fmt = [
+                    idx
+                    for idx in in_formation_indices
+                    if self.state.enemies[idx].entity.current_hp > 0.0
+                ]
+                slot = min(int(formation_slot), len(living_fmt))
+                if slot < len(living_fmt):
+                    insert_idx = living_fmt[slot]
+                elif living_fmt:
+                    insert_idx = living_fmt[-1] + 1
+                else:
+                    insert_idx = len(self.state.enemies)
+                self.state.enemies.insert(insert_idx, mrs)
         else:
-            for idx, existing in enumerate(self.state.enemies[:-1]):
-                if (
-                    existing.entity.current_hp <= 0.0
-                    and not getattr(existing.entity, "_is_stage_controller", False)
-                ):
-                    target_slot = idx
-                    break
-        if target_slot is not None:
-            self.state.enemies.pop()
-            self.state.enemies[target_slot] = mrs
+            dead_slot = next(
+                (
+                    idx
+                    for idx in in_formation_indices
+                    if self.state.enemies[idx].entity.current_hp <= 0.0
+                ),
+                None,
+            )
+            if dead_slot is not None:
+                self.state.enemies[dead_slot] = mrs
+            else:
+                self.state.enemies.append(mrs)
         return ent
 
     def refill_infinite_wave_slot(self, max_slots: Optional[int] = None) -> List[Entity]:

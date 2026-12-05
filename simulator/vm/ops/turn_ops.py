@@ -9,6 +9,7 @@ from ...actions import AbilityDefinition, ActionKind, ActionScheduleCategory, Re
 from ...entity import Entity
 from ...events import ActionExecuteEvent
 from ...lifecycle import AbilityFrameSpec, emit_sim_event, increment_deathrattle_actions
+from ...priority_table import classify_insert_ability_category
 from ...status import StatType
 from ..expr import dotnet_hash
 from ..loader import CompiledCharacterSpec
@@ -18,6 +19,20 @@ from .predicates import _get_stage_runner, _str_val
 
 class TurnOpsMixin:
     """TurnInsertAbility / CreateServant / CreateBattleEvent / AttachAvatarChange 算子实现。"""
+
+    def _op_global_modify_insert_ability_priority(
+        self, task: Mapping[str, Any], ctx: ExecutionContext
+    ) -> None:
+        """执行官方 `RPG.GameCore.GlobalModifyInsertAbilityPriority`：切换或重置全局插队优先级重映射表。"""
+        sched = getattr(self.rt.sim, "scheduler", None)
+        if sched is None:
+            return
+        if bool(task.get("ResetToDefault", False)):
+            sched.reset_priority_overrides()
+            return
+        raw_map = task.get("PriorityKeyMapping")
+        if isinstance(raw_map, Mapping):
+            sched.set_priority_overrides({str(k): str(v) for k, v in raw_map.items()})
 
     def _op_set_current_turn_action_entity(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         targets = self._resolve_targets(task.get("TargetType"), ctx)
@@ -149,19 +164,33 @@ class TurnOpsMixin:
                 continue
             is_enemy_caster = bool(ent is not None and getattr(ent, "is_enemy", False))
             can_run_unselectable = bool(task.get("CanRunOnUnselectableTarget", False))
-            if not is_level_caster and not is_enemy_caster and not can_run_unselectable and not sim.port.enemies(tid):
+            if not is_level_caster and not is_enemy_caster and not can_run_unselectable and not sim.port.selectable_enemies(tid):
+                on_abort = task.get("OnInsertAbort")
+                if on_abort:
+                    self.execute_tasks(on_abort, ctx.clone(caster_id=tid))
+                elif ab_name:
+                    ab_doc = rt.loader.get_ability(ab_name)
+                    if ab_doc and ab_doc.get("OnInsertAbort"):
+                        rt.modifier_engine.dispatch_event(
+                            "OnInsertAbilityAbort",
+                            owner_id=tid,
+                            param_strings=(ab_name,),
+                        )
+                        self.execute_tasks(
+                            ab_doc["OnInsertAbort"],
+                            ctx.clone(caster_id=tid, ability_name=ab_name),
+                        )
                 continue
             if ab_name:
                 pre_check = task.get("PreCheck")
-                if isinstance(pre_check, Mapping) and pre_check.get("Type") == "AbilityOwnerInsertUnusedCount":
+                if isinstance(pre_check, Mapping) and pre_check.get("Type") in (
+                    "AbilityOwnerInsertUnusedCount",
+                    "AbilityOwnerInsertCount",
+                ):
                     max_unused = int(round(self._eval_num(pre_check.get("Count"), ctx, 1.0)))
                     if sim.scheduler.count_pending_actions(tid, ab_name) >= max_unused:
                         continue
-                cat = (
-                    ActionScheduleCategory.FOLLOW_UP
-                    if prio in ("Character_ChainSkill", "AvatarInsertAttackSelf", "MonsterBuffOthers")
-                    else ActionScheduleCategory.IMMEDIATE_EXTRA_TURN
-                )
+                cat = classify_insert_ability_category(prio)
                 act_kind = ActionKind.FOLLOW_UP if cat == ActionScheduleCategory.FOLLOW_UP else ActionKind.TALENT
                 ins_skill_id, ins_sp_base = (0, 0.0) if is_level_caster else self._resolve_insert_skill_meta(tid, ab_name)
                 preset_targets = tuple(self._resolve_targets(ability_tgt_spec, ctx)) if ability_tgt_spec is not None else ()
@@ -172,6 +201,7 @@ class TurnOpsMixin:
                     else {}
                 )
                 active_pred = task.get("ActivePredicate")
+                abort_flags = tuple(str(f) for f in (task.get("AbortBehaviorFlags") or ()) if f)
                 pred_ctx = ctx.clone(param_entity_id=tid)
 
                 _is_limbo_insert = ent is not None and (
@@ -186,6 +216,30 @@ class TurnOpsMixin:
                 if prio == "MonsterDeathRattleTogether":
                     rt.lifecycle.pending_deathrattle_together += 1
 
+                def _abort_on_dead_owner(
+                    a_id: str = tid,
+                    ab: str = ab_name,
+                    _pred_ctx: ExecutionContext = pred_ctx,
+                ) -> None:
+                    ab_doc = rt.loader.get_ability(ab)
+                    rt.modifier_engine.dispatch_event(
+                        "OnInsertAbilityAbort",
+                        owner_id=a_id,
+                        param_strings=(ab,),
+                    )
+                    if ab_doc and ab_doc.get("OnInsertAbort"):
+                        self.execute_tasks(
+                            ab_doc["OnInsertAbort"],
+                            _pred_ctx.clone(caster_id=a_id, ability_name=ab),
+                        )
+                    rt.lifecycle.finalize_deferred_insert_death(a_id)
+
+                _dead_abort_cb = (
+                    _abort_on_dead_owner
+                    if (is_enemy_caster and not allow_limbo and not is_level_caster)
+                    else None
+                )
+
                 def _run_insert(
                     a_id: str = tid,
                     ab: str = ab_name,
@@ -197,9 +251,25 @@ class TurnOpsMixin:
                     _prio: str = prio,
                     _dyn: Dict[int, float] = insert_dyn,
                     _active_pred: Any = active_pred,
+                    _abort_flags: Tuple[str, ...] = abort_flags,
                     _pred_ctx: ExecutionContext = pred_ctx,
                 ) -> None:
                     try:
+                        if _abort_flags and any(
+                            rt.modifier_engine.has_behavior_flag(a_id, flg) for flg in _abort_flags
+                        ):
+                            rt.modifier_engine.dispatch_event(
+                                "OnInsertAbilityAbort",
+                                owner_id=a_id,
+                                param_strings=(ab,),
+                            )
+                            ab_doc = rt.loader.get_ability(ab)
+                            if ab_doc and ab_doc.get("OnInsertAbort"):
+                                self.execute_tasks(
+                                    ab_doc["OnInsertAbort"],
+                                    _pred_ctx.clone(caster_id=a_id, ability_name=ab),
+                                )
+                            return
                         if isinstance(_active_pred, Mapping) and not self.eval_predicate(_active_pred, _pred_ctx):
                             ab_doc = rt.loader.get_ability(ab)
                             if ab_doc and ab_doc.get("OnInsertAbort"):
@@ -309,25 +379,6 @@ class TurnOpsMixin:
                         if active_it is not None and getattr(active_it, "publish_execute_event", False):
                             rt.lifecycle.mark_action_end_handled(int(getattr(sim, "_action_seq", 0) or 0))
 
-                imm_prio = (
-                    2 if prio.startswith("MonsterBuffOthers")
-                    else (
-                        3 if prio == "MonsterDeathRattle"
-                        else (
-                            4 if prio in ("MonsterForceKill", "MonsterDeathRattleTogether")
-                            else (
-                                5 if prio == "MonsterSummon"
-                                else (
-                                    6 if prio in ("MonsterChangePhase", "MonsterChangeState")
-                                    else (
-                                        7 if prio == "MonsterBattleCry"
-                                        else (9 if prio == "MonsterBuffSelf" else 10)
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
                 sim.scheduler.enqueue(
                     tid,
                     _run_insert,
@@ -335,19 +386,9 @@ class TurnOpsMixin:
                     category=cat,
                     action_kind=act_kind,
                     skill_id=ins_skill_id,
-                    preempt_follow_up=(
-                        prio in (
-                            "AvatarBuffSelf",
-                            "MonsterBattleCry",
-                            "MonsterChangeState",
-                            "MonsterChangePhase",
-                            "MonsterBuffSelf",
-                            "MonsterForceKill",
-                            "MonsterBuffOthers_Elation",
-                        )
-                    ),
-                    immediate_priority=imm_prio,
+                    priority_key=prio,
                     allow_limbo=allow_limbo,
+                    on_dead_abort=_dead_abort_cb,
                 )
                 if (
                     prio == "MonsterChangePhase"
@@ -375,7 +416,6 @@ class TurnOpsMixin:
                 insert_strs = self._resolve_dynamic_strings(task.get("DynamicStrings"), ctx)
                 active_pred = task.get("ActivePredicate")
                 pred_ctx = ctx.clone(param_entity_id=tid)
-                imm_prio = 1 if prio in ("StartElationTime", "RestartElationTime") else 10
 
                 def _run_insert_skill_index(
                     a_id: str = tid,
@@ -421,11 +461,7 @@ class TurnOpsMixin:
                 sk_cat = (
                     ActionScheduleCategory.ELATION_SKILL
                     if (sk_type == "Elation" and prio not in ("StartElationTime", "RestartElationTime"))
-                    else (
-                        ActionScheduleCategory.FOLLOW_UP
-                        if prio in ("Character_ChainSkill", "AvatarInsertAttackSelf", "MonsterBuffOthers")
-                        else ActionScheduleCategory.IMMEDIATE_EXTRA_TURN
-                    )
+                    else classify_insert_ability_category(prio)
                 )
                 sim.scheduler.enqueue(
                     tid,
@@ -435,8 +471,7 @@ class TurnOpsMixin:
                     action_kind=ActionKind.TALENT,
                     skill_id=0,
                     publish_execute_event=False,
-                    preempt_follow_up=(prio in ("StartElationTime", "RestartElationTime")),
-                    immediate_priority=imm_prio,
+                    priority_key=prio,
                     allow_limbo=allow_limbo,
                 )
             elif getattr(ent, "is_memosprite", False):
@@ -653,7 +688,7 @@ class TurnOpsMixin:
                         return
                     if a_ent.current_hp <= 0.0 and not getattr(a_ent, "is_infinite_hp", False):
                         return
-                    if not getattr(a_ent, "is_enemy", False) and not sim.port.enemies(a_id):
+                    if not getattr(a_ent, "is_enemy", False) and not sim.port.selectable_enemies(a_id):
                         if _on_abort:
                             self.execute_tasks(_on_abort, _pred_ctx.clone(caster_id=a_id))
                         return
@@ -723,7 +758,8 @@ class TurnOpsMixin:
                     category=ins_cat,
                     action_kind=ActionKind.BASIC,
                     skill_id=ins_skill_id,
-                    immediate_priority=(9 if raw_action_prio == "Character_ChainSkill" else 10),
+                    priority_key=(raw_action_prio or None),
+                    abort_on_wave_clear=(not bool(task.get("CanRunAfterFightFinish"))),
                 )
 
     def _execute_use_skill_one_more(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
@@ -920,7 +956,7 @@ class TurnOpsMixin:
                 action_kind=ActionKind.TALENT,
                 skill_id=sk_id,
                 publish_execute_event=False,
-                immediate_priority=5,
+                priority_key="AutoUseUltraSkill",
             )
 
         for tid in targets:
@@ -1032,73 +1068,106 @@ class TurnOpsMixin:
         p_strs = (custom_tag,) if custom_tag and custom_tag != "-1" else ()
         me.dispatch_event("OnListenElationTimeStart", param_entity_id=ctx.caster_id, param_strings=p_strs)
 
+        be_id = ctx.caster_id
+        wait_end_fired = [False]
+        remaining_units = [len(candidates)]
+
+        def _finish_elation_time(_be_id: str = be_id, _p_strs: Tuple[str, ...] = p_strs) -> None:
+            me.dispatch_event("OnListenElationTimeEnd", param_entity_id=_be_id, param_strings=_p_strs)
+            rt.in_elation_time = False
+            rt.elation_time_override_points = 0.0
+            rt.elation_time_custom_tag = ""
+            rt.elation_time_units = []
+
+        def _trigger_elation_wait_end(_be_id: str = be_id, _p_strs: Tuple[str, ...] = p_strs) -> None:
+            if wait_end_fired[0]:
+                return
+            wait_end_fired[0] = True
+            me.dispatch_event("OnListenElationTimeWaitEnd", param_entity_id=_be_id, param_strings=_p_strs)
+            sim.scheduler.enqueue(
+                _be_id,
+                _finish_elation_time,
+                name="EndElationTime",
+                category=ActionScheduleCategory.IMMEDIATE_EXTRA_TURN,
+                action_kind=ActionKind.TALENT,
+                skill_id=0,
+                publish_execute_event=False,
+                priority_key="LevelPerformAvatarInsert",
+                allow_limbo=True,
+            )
+
         for u in candidates:
             def _run_elation_unit(_u: Dict[str, Any] = u) -> None:
-                a_id = _u["tid"]
-                a_ent = sim.get_entity(a_id)
-                if a_ent is None or (float(getattr(a_ent, "current_hp", 0.0)) <= 0.0 and not getattr(a_ent, "is_infinite_hp", False)):
-                    return
-                t_type = _u["target_type"]
-                if t_type in ("Caster", "Self"):
-                    eff_tgts = (a_id,)
-                elif t_type in ("AllTeamMember", "AllLightTeam", "AllLightMember"):
-                    eff_tgts = tuple(
-                        e.name
-                        for e in sim.entities
-                        if not getattr(e, "is_enemy", False)
-                        and not getattr(e, "is_countdown", False)
-                        and not getattr(e, "is_battle_event", False)
-                        and not getattr(e, "is_unselectable", False)
-                        and float(getattr(e, "current_hp", 0.0)) > 0.0
-                    )
-                else:
-                    eff_tgts = tuple(
-                        e.name
-                        for e in sorted(
-                            (
-                                e for e in sim.entities
-                                if getattr(e, "is_enemy", False)
-                                and not getattr(e, "is_countdown", False)
-                                and not getattr(e, "is_unselectable", False)
-                                and float(getattr(e, "current_hp", 0.0)) > 0.0
-                            ),
-                            key=lambda x: getattr(x, "_spawn_seq", 0),
+                try:
+                    a_id = _u["tid"]
+                    a_ent = sim.get_entity(a_id)
+                    if a_ent is None or (float(getattr(a_ent, "current_hp", 0.0)) <= 0.0 and not getattr(a_ent, "is_infinite_hp", False)):
+                        return
+                    t_type = _u["target_type"]
+                    if t_type in ("Caster", "Self"):
+                        eff_tgts = (a_id,)
+                    elif t_type in ("AllTeamMember", "AllLightTeam", "AllLightMember"):
+                        eff_tgts = tuple(
+                            e.name
+                            for e in sim.entities
+                            if not getattr(e, "is_enemy", False)
+                            and not getattr(e, "is_countdown", False)
+                            and not getattr(e, "is_battle_event", False)
+                            and not getattr(e, "is_unselectable", False)
+                            and float(getattr(e, "current_hp", 0.0)) > 0.0
+                        )
+                    else:
+                        eff_tgts = tuple(
+                            e.name
+                            for e in sorted(
+                                (
+                                    e for e in sim.entities
+                                    if getattr(e, "is_enemy", False)
+                                    and not getattr(e, "is_countdown", False)
+                                    and not getattr(e, "is_unselectable", False)
+                                    and float(getattr(e, "current_hp", 0.0)) > 0.0
+                                ),
+                                key=lambda x: getattr(x, "_spawn_seq", 0),
+                            )
+                        )
+                        if not eff_tgts:
+                            return
+                    sim._action_seq += 1
+                    sim._av_batch_seq += 1
+                    emit_sim_event(sim, ActionExecuteEvent(
+                        av=round(sim.current_av, 2),
+                        cycle=sim.current_cycle,
+                        actor_id=a_id,
+                        actor_name=a_id,
+                        action_type=_u["entry_ab"],
+                        description=f"施放欢愉技【{_u['entry_ab']}】",
+                        action_kind=ActionKind.TALENT,
+                        skill_config_id=_u["skill_id"],
+                        action_id=sim._action_seq,
+                    ))
+                    rt.lifecycle.run_ability_frame(
+                        AbilityFrameSpec(
+                            caster_id=a_id,
+                            ability_name=_u["entry_ab"],
+                            target_ids=eff_tgts,
+                            skill_target_ids=eff_tgts,
+                            skill_type="Elation",
+                            attack_type=_u["attack_type"],
+                            skill_name=_u["sk_name"],
+                            sp_base=_u["sp_base"],
+                            energy_cause=f"欢愉技回能 {_u['entry_ab']}",
+                            emit_before_skill=True,
+                            emit_listen_before_skill=True,
+                            pass_skill_targets_to_before_hooks=True,
+                            emit_after_skill=True,
+                            emit_action_end_hooks=True,
+                            emit_settle_callback=True,
                         )
                     )
-                    if not eff_tgts:
-                        return
-                sim._action_seq += 1
-                sim._av_batch_seq += 1
-                emit_sim_event(sim, ActionExecuteEvent(
-                    av=round(sim.current_av, 2),
-                    cycle=sim.current_cycle,
-                    actor_id=a_id,
-                    actor_name=a_id,
-                    action_type=_u["entry_ab"],
-                    description=f"施放欢愉技【{_u['entry_ab']}】",
-                    action_kind=ActionKind.TALENT,
-                    skill_config_id=_u["skill_id"],
-                    action_id=sim._action_seq,
-                ))
-                rt.lifecycle.run_ability_frame(
-                    AbilityFrameSpec(
-                        caster_id=a_id,
-                        ability_name=_u["entry_ab"],
-                        target_ids=eff_tgts,
-                        skill_target_ids=eff_tgts,
-                        skill_type="Elation",
-                        attack_type=_u["attack_type"],
-                        skill_name=_u["sk_name"],
-                        sp_base=_u["sp_base"],
-                        energy_cause=f"欢愉技回能 {_u['entry_ab']}",
-                        emit_before_skill=True,
-                        emit_listen_before_skill=True,
-                        pass_skill_targets_to_before_hooks=True,
-                        emit_after_skill=True,
-                        emit_action_end_hooks=True,
-                        emit_settle_callback=True,
-                    )
-                )
+                finally:
+                    remaining_units[0] -= 1
+                    if remaining_units[0] == 0:
+                        _trigger_elation_wait_end()
 
             sim.scheduler.enqueue(
                 u["tid"],
@@ -1108,35 +1177,12 @@ class TurnOpsMixin:
                 action_kind=ActionKind.TALENT,
                 skill_id=u["skill_id"],
                 publish_execute_event=False,
-                preempt_follow_up=True,
-                immediate_priority=8,
+                priority_key="UseElationSkill",
+                allow_limbo=True,
             )
 
-        be_id = ctx.caster_id
-        def _finish_elation_time(_be_id: str = be_id, _p_strs: Tuple[str, ...] = p_strs) -> None:
-            me.dispatch_event("OnListenElationTimeWaitEnd", param_entity_id=_be_id, param_strings=_p_strs)
-            sim.scheduler.commit_reserved_wave()
-            me.dispatch_event("OnListenElationTimeEnd", param_entity_id=_be_id, param_strings=_p_strs)
-            rt.in_elation_time = False
-            rt.elation_time_override_points = 0.0
-            rt.elation_time_custom_tag = ""
-            rt.elation_time_units = []
-            for _ent in list(sim.entities):
-                if getattr(_ent, "_elation_insert_limbo", False) and getattr(_ent, "_in_deathrattle_limbo", False):
-                    rt.lifecycle._finalize_limbo_entity(_ent, immediate_listen_die=True)
-
-        sim.scheduler.enqueue(
-            be_id,
-            _finish_elation_time,
-            name="EndElationTime",
-            category=ActionScheduleCategory.IMMEDIATE_EXTRA_TURN,
-            action_kind=ActionKind.TALENT,
-            skill_id=0,
-            publish_execute_event=False,
-            preempt_follow_up=True,
-            immediate_priority=9,
-            allow_limbo=True,
-        )
+        if not candidates:
+            _trigger_elation_wait_end()
 
     def _execute_create_servant(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt
@@ -1672,12 +1718,15 @@ class TurnOpsMixin:
                     return "Skill03"
                 if kind == ActionKind.SKILL and "Skill02" in skill_meta_by_key:
                     return "Skill02"
-                if kind == ActionKind.SKILL:
-                    mapped_c1 = rt.control_skill_mapping.get((self.owner_id, "ControlSkill01"))
-                    if mapped_c1 and mapped_c1 in skill_meta_by_key:
-                        return mapped_c1
                 if kind == ActionKind.BASIC and "Skill01" in skill_meta_by_key:
                     return "Skill01"
+                if kind == ActionKind.SKILL:
+                    mapped_01 = rt.control_skill_mapping.get((self.owner_id, "ControlSkill01"))
+                    if mapped_01 and mapped_01 in skill_meta_by_key:
+                        return mapped_01
+                    for k_alt, m_alt in skill_meta_by_key.items():
+                        if str(m_alt.get("attack_type", "")) == "BPSkill":
+                            return k_alt
                 return default_skill_key
 
             def definition(self, kind: Any) -> Any:

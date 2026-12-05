@@ -9,8 +9,8 @@
 - ``codegen.py``: 诊断报告格式化、插件脚本与单测脚本代码生成
 
 用法示例：
-  python -m simulator.vm.reconcile_generator battle_logs/battle_20261114_212554.jsonl --data-driven
-  python -m simulator.vm.reconcile_generator battle_logs/battle_20261114_212554.jsonl --emit-test
+  python -m simulator.vm.reconcile_generator battle_logs/battle_20261203_031656.jsonl --data-driven
+  python -m simulator.vm.reconcile_generator battle_logs/battle_20261203_031656.jsonl --emit-test
 """
 
 from __future__ import annotations

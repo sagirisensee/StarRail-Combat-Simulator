@@ -192,6 +192,11 @@ class EffectResolver:
                 if scheduler is not None:
                     scheduler.commit_reserved_wave()
                 return
+        scheduler = getattr(self.simulator, "scheduler", None)
+        if vm_rt is not None and scheduler is not None and scheduler.has_pending_non_limbo_insert(target.name):
+            setattr(target, "_deferred_insert_death_killer", actual_killer_name)
+            scheduler.commit_reserved_wave()
+            return
         vm_handles_kill_sp = bool(
             vm_rt is not None
             and (

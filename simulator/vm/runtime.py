@@ -466,19 +466,6 @@ class VMRuntime:
         if callable(diag_cb):
             src_s = f" ab={source}" if source else ""
             diag_cb("EP", f"mode={mode} val={float(value):g} {old_val:g}->{new_val:g}{src_s}")
-        if (
-            (new_val > 0.0 or abs(actual_delta) > 1e-9)
-            and not str(source or "").startswith((
-                "BattleEventAbility_Challenge_",
-                "StrongChallengeEX_",
-                "Avatar_W5_PamPart_",
-                "Monster_",
-            ))
-            and not self.modifier_engine.get_modifiers("__LEVEL__", "MLevel_Elation_Common")
-        ):
-            director = getattr(self.sim, "_stage_director", None)
-            if director is not None and hasattr(director, "mount_stage_ability_elation_if_needed"):
-                director.mount_stage_ability_elation_if_needed(phase="runtime", reason="elation_point")
         self.modifier_engine.check_elation_point_changes(old_val, new_val, actual_delta)
 
     def get_elation_points_for_query(self, owner_id: str, query_type: Optional[str] = None) -> float:
@@ -799,7 +786,28 @@ class VMRuntime:
                 director = getattr(self.sim, "_stage_director", None)
                 if director is not None and hasattr(director, "sync_spawned_entities"):
                     director.sync_spawned_entities()
-        self.modifier_engine.dispatch_event("OnListenAllowAction", param_entity_id=evt.actor_name)
+        director_allow = getattr(self.sim, "_stage_director", None)
+        _wave_transition_pending = bool(
+            director_allow is not None
+            and hasattr(director_allow, "is_next_wave_ready_for_transition")
+            and director_allow.is_next_wave_ready_for_transition()
+        )
+        _can_allow_action = (
+            actor_ent is not None
+            and (
+                float(getattr(actor_ent, "current_hp", 0.0)) > 0.0
+                or getattr(actor_ent, "is_infinite_hp", False)
+            )
+            and not bool(getattr(actor_ent, "_action_state_false_keys", None))
+            and not self.modifier_engine.has_behavior_flag(evt.actor_name, "DisableAction")
+            and not (
+                getattr(actor_ent, "is_countdown", False)
+                and not getattr(actor_ent, "is_dummy", False)
+            )
+            and not _wave_transition_pending
+        )
+        if _can_allow_action:
+            self.modifier_engine.dispatch_event("OnListenAllowAction", param_entity_id=evt.actor_name)
 
     def on_turn_end(self, evt: TurnEndEvent) -> None:
         self.turn_control_skill_snapshot.pop(evt.actor_name, None)
@@ -1349,6 +1357,8 @@ class ConfigAbilityKitAdapter(KitHandler):
                 sp_val = int(round(float(bp_need["Value"])))
             elif isinstance(bp_add, dict) and float(bp_add.get("Value", 0.0)) > 0:
                 sp_val = -int(round(float(bp_add["Value"])))
+            elif isinstance(bp_need, dict) and float(bp_need.get("Value", 0.0)) < 0 and not row.get("HideInUI", False):
+                sp_val = int(round(float(bp_need["Value"])))
             else:
                 sp_val = 0
         rt = self._runtime or (

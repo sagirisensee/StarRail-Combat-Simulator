@@ -79,7 +79,7 @@ class RosterAndSpawnTracker:
         self._cur_turn_owner_team: Optional[str] = None
         self._cur_turn_owner_uid: int = 0
         self._turn_ad_recorded_uids: Set[int] = set()
-        self.schema_version: int = 1
+        self.schema_version: int = 2
         self.max_cycles: int = -1
         self.v2_lineup_uids: List[int] = []
         self.v2_maze_buff_ids: List[int] = []
@@ -133,7 +133,7 @@ class RosterAndSpawnTracker:
 
     def on_battle_begin(self, data: Mapping[str, Any]) -> None:
         self.stage_id = int(data.get("stage_id") or 0)
-        self.schema_version = max(self.schema_version, int(data.get("schema_version") or 1))
+        self.schema_version = max(self.schema_version, int(data.get("schema_version") or 2))
         if data.get("max_cycles") is not None:
             self.max_cycles = int(data["max_cycles"])
         self._merge_maze_buff_ids(data.get("maze_buff_ids"))
@@ -346,7 +346,7 @@ class EnemyTurnTracker:
         self.cur_sub_sp_gains: Dict[str, int] = {}
         self.cur_sub_first_memo: Optional[str] = None
         self.cur_sub_pending_sp_owner: Optional[str] = None
-        self.cur_sub_action_details: List[Tuple[List[str], Dict[str, int], Optional[str], List[str], Optional[str]]] = []
+        self.cur_sub_action_details: List[Tuple[List[str], Dict[str, int], Optional[str], List[str], Optional[str], int]] = []
         self.cur_small_heal_uids: Set[int] = set()
         self.cur_sp_gain_counts: Dict[str, int] = {}
         self.cur_first_memo_owner: Optional[str] = None
@@ -357,8 +357,10 @@ class EnemyTurnTracker:
         self.enemy_hits: List[EnemyHitRecord] = []
         self.cur_v2_hit_targets: List[str] = []
         self.cur_v2_selected_target: Optional[str] = None
+        self.cur_v2_skill_id: int = 0
         self.cur_sub_v2_targets: List[str] = []
         self.cur_sub_v2_selected: Optional[str] = None
+        self.cur_sub_v2_skill_id: int = 0
         self.has_v2_enemy_events: bool = False
         self.v2_enemy_friend_targets: List[Tuple[float, int, int, int]] = []
 
@@ -386,8 +388,10 @@ class EnemyTurnTracker:
         self.last_enemy_hit_sp = 0.0
         self.cur_v2_hit_targets = []
         self.cur_v2_selected_target = None
+        self.cur_v2_skill_id = 0
         self.cur_sub_v2_targets = []
         self.cur_sub_v2_selected = None
+        self.cur_sub_v2_skill_id = 0
         self.has_v2_enemy_events = False
 
     @staticmethod
@@ -431,6 +435,7 @@ class EnemyTurnTracker:
                 self.cur_sub_first_memo,
                 list(self.cur_sub_v2_targets),
                 self.cur_sub_v2_selected,
+                self.cur_sub_v2_skill_id,
             ))
         self.cur_sub_hits = []
         self.cur_sub_sp_gains = {}
@@ -439,6 +444,7 @@ class EnemyTurnTracker:
         self.cur_small_hp_drops = {}
         self.cur_sub_v2_targets = []
         self.cur_sub_v2_selected = None
+        self.cur_sub_v2_skill_id = 0
 
     def flush_turn(self, cur_av: float) -> bool:
         """若存在活跃敌方回合则结算并记录 EnemyHitRecord；返回是否为敌方回合。"""
@@ -468,7 +474,7 @@ class EnemyTurnTracker:
             sub_recs: List[EnemyHitRecord] = []
             if len(self.cur_sub_action_details) >= 2:
                 had_pheal = len(self.cur_small_heal_uids) >= 2
-                for sub_hits, sub_sp, sub_fm, sub_v2_tgts, sub_v2_sel in self.cur_sub_action_details:
+                for sub_hits, sub_sp, sub_fm, sub_v2_tgts, sub_v2_sel, sub_v2_sk_id in self.cur_sub_action_details:
                     sub_order: List[str] = []
                     sub_seen: Set[str] = set()
                     sub_counts: Dict[str, int] = {}
@@ -489,6 +495,7 @@ class EnemyTurnTracker:
                             first_memo_owner=sub_fm,
                             v2_hit_targets=list(sub_v2_tgts),
                             v2_selected_target=sub_v2_sel,
+                            v2_skill_id=sub_v2_sk_id,
                         )
                     )
             self.enemy_hits.append(
@@ -504,6 +511,7 @@ class EnemyTurnTracker:
                     sub_records=sub_recs,
                     v2_hit_targets=list(self.cur_v2_hit_targets),
                     v2_selected_target=self.cur_v2_selected_target,
+                    v2_skill_id=self.cur_v2_skill_id,
                 )
             )
         self.reset_turn_state()
@@ -527,6 +535,7 @@ class EnemyTurnTracker:
                     sub_fm,
                     list(self.cur_sub_v2_targets),
                     self.cur_sub_v2_selected,
+                    self.cur_sub_v2_skill_id,
                 ))
             snap: Dict[str, Any] = {
                 "av": round(cur_av, 2),
@@ -544,6 +553,7 @@ class EnemyTurnTracker:
                 "last_sp": self.last_enemy_hit_sp,
                 "v2_hit_targets": list(self.cur_v2_hit_targets),
                 "v2_selected_target": self.cur_v2_selected_target,
+                "v2_skill_id": self.cur_v2_skill_id,
                 "has_v2_enemy_events": self.has_v2_enemy_events,
             }
             self.flush_turn(cur_av)
@@ -579,8 +589,10 @@ class EnemyTurnTracker:
             self.last_enemy_hit_sp = float(ctx["last_sp"])
             self.cur_v2_hit_targets = list(ctx.get("v2_hit_targets") or [])
             self.cur_v2_selected_target = ctx.get("v2_selected_target")
+            self.cur_v2_skill_id = int(ctx.get("v2_skill_id") or 0)
             self.cur_sub_v2_targets = []
             self.cur_sub_v2_selected = None
+            self.cur_sub_v2_skill_id = 0
             self.has_v2_enemy_events = bool(ctx.get("has_v2_enemy_events", False))
             self.paused_enemy_ctx = None
 
@@ -623,16 +635,24 @@ class EnemyTurnTracker:
         if self.cur_sub_hits or self.cur_sub_v2_targets or self.cur_sub_v2_selected is not None:
             self.flush_sub_action()
         self.has_v2_enemy_events = True
+        sk_id = int((data.get("skill") or {}).get("skill_config_id") or 0)
         sel_name = self._resolve_v2_player_target_name(v2_sel, char_db)
         if sel_name:
             self.cur_sub_v2_selected = sel_name
             if self.cur_v2_selected_target is None:
                 self.cur_v2_selected_target = sel_name
+            if sk_id > 0:
+                self.cur_sub_v2_skill_id = sk_id
+                if self.cur_v2_skill_id == 0:
+                    self.cur_v2_skill_id = sk_id
         elif isinstance(v2_sel, Mapping) and v2_sel.get("team") == "Enemy":
             tgt_euid = int(v2_sel.get("uid") or 0)
-            sk_id = int((data.get("skill") or {}).get("skill_config_id") or 0)
             if tgt_euid > 0:
                 self.v2_enemy_friend_targets.append((round(cur_av, 2), euid, sk_id, tgt_euid))
+        elif sk_id > 0:
+            self.cur_sub_v2_skill_id = sk_id
+            if self.cur_v2_skill_id == 0:
+                self.cur_v2_skill_id = sk_id
 
     def on_v2_enemy_damage(
         self,
@@ -865,6 +885,7 @@ class PlayerTargetTracker:
         self._seen_turn_begin: bool = False
         self._cur_use_skill_uid: int = 0
         self._pending_hit_had_stance: bool = False
+        self._pending_hit_had_break: bool = False
         self._last_special_sp_by_uid: Dict[int, float] = {}
         self._pending_insert_extra_ssp: Optional[Tuple[int, Optional[float]]] = None
         self._active_elation_insert: Optional[List[Any]] = None
@@ -891,11 +912,12 @@ class PlayerTargetTracker:
         self._pre_turn_fua_seen_euids: Dict[int, Set[int]] = {}
         self.pending_player_primary_dmg_hits: int = 0
         self.pending_player_is_servant: bool = False
+        self.pending_player_skill_uid: int = 0
         self.pending_player_skill_id: int = 0
         self.pending_player_skill_type: str = ""
         self.pending_v2_selected_euid: Optional[int] = None
         self.pending_player_primary_euids: List[int] = []
-        self.pending_player_elation_hits: List[Tuple[int, int, Optional[float], FrozenSet[int], float, bool]] = []
+        self.pending_player_elation_hits: List[Tuple[int, int, Optional[float], FrozenSet[int], float, bool, bool]] = []
         self.pending_player_atk_records: List[PlayerAttackRecord] = []
 
         self.cur_player_sk_info: Optional[Tuple[int, int, int]] = None
@@ -937,7 +959,8 @@ class PlayerTargetTracker:
                         return 0
                     for j in range(k - 1):
                         t0, t1 = seg[j][2], seg[j + 1][2]
-                        if t0 is None or t1 is None or not (0.0 <= t1 - t0 <= max_gap_ms):
+                        step_max = 150.0 if seg[j + 1][6] else max_gap_ms
+                        if t0 is None or t1 is None or not (0.0 <= t1 - t0 <= step_max):
                             return 0
                     return k
 
@@ -951,7 +974,11 @@ class PlayerTargetTracker:
                     k = _matches_aoe_wave_strict(idx, 4.0)
                     if k >= 2:
                         return k
-                    if idx == 0 and cur_sk_eff != "Bounce":
+                    is_foreign = (
+                        self.pending_player_skill_uid > 0
+                        and hits[idx][0] != self.pending_player_skill_uid
+                    )
+                    if idx == 0 and not is_foreign and cur_sk_eff != "Bounce":
                         k_open = _matches_aoe_wave_strict(0, 150.0)
                         if k_open >= 2:
                             return k_open
@@ -1075,7 +1102,11 @@ class PlayerTargetTracker:
                 solo_seen_attackers: Set[int] = set()
                 i = 0
                 while i < len(hits):
-                    if len(pri) >= 2 and cur_sk_eff != "Bounce":
+                    is_foreign_atk = (
+                        self.pending_player_skill_uid > 0
+                        and hits[i][0] != self.pending_player_skill_uid
+                    )
+                    if not is_foreign_atk and len(pri) >= 2 and cur_sk_eff != "Bounce":
                         alive_s = hits[i][3]
                         pri_cur = [e for e in pri if e in alive_s] if alive_s else pri
                         n_pri = len(pri_cur)
@@ -1089,18 +1120,21 @@ class PlayerTargetTracker:
                             skip_pri = True
                             if self.pending_player_skill_type == "ElationDamage":
                                 rs, re = _contiguous_run_bounds(i)
-                                if re - rs + 1 >= n_pri + 2 and (i != rs or i != 0):
-                                    prev_d = hits[i - 1][4] if i > 0 else 0.0
-                                    wave_ds = [h[4] for h in hits[i:i + n_pri] if h[4] > 0.0]
-                                    is_tail_aoe = (
-                                        i + n_pri == len(hits)
-                                        and (
-                                            n_pri >= 3
-                                            or (prev_d > 0.0 and wave_ds and prev_d < 0.75 * max(wave_ds))
-                                        )
+                                prev_d = hits[i - 1][4] if i > 0 else 0.0
+                                wave_ds = [h[4] for h in hits[i:i + n_pri] if h[4] > 0.0]
+                                is_tail_aoe = (
+                                    i + n_pri == len(hits)
+                                    and (
+                                        n_pri >= 3
+                                        or (prev_d > 0.0 and wave_ds and prev_d < 0.75 * max(wave_ds))
                                     )
-                                    if not is_tail_aoe:
-                                        skip_pri = False
+                                )
+                                a_atk = hits[i][0]
+                                if (
+                                    a_atk in solo_seen_attackers
+                                    or (re - rs + 1 >= n_pri + 2 and (i != rs or i != 0))
+                                ) and not is_tail_aoe:
+                                    skip_pri = False
                             else:
                                 rs, re = _contiguous_run_bounds(i)
                                 if re - rs + 1 >= n_pri + 2 and (i != rs or i != 0) and not _is_multi_wave_aoe_run(rs, re):
@@ -1110,7 +1144,7 @@ class PlayerTargetTracker:
                                 rt_skips.append(f"pri@{i}:{n_pri}+{sp_skip}")
                                 i += n_pri + sp_skip
                                 continue
-                    elif cur_sk_eff != "Bounce":
+                    if is_foreign_atk or (cur_sk_eff != "Bounce" and (len(pri) < 2 or cur_sk_eff == "AoEAttack")):
                         k_aoe = _matches_aoe_wave(i)
                         if k_aoe >= 2:
                             a_atk = hits[i][0]
@@ -1186,11 +1220,13 @@ class PlayerTargetTracker:
         self.last_player_hit_euid = None
         self.pending_player_primary_dmg_hits = 0
         self.pending_player_is_servant = False
+        self.pending_player_skill_uid = 0
         self.pending_player_skill_id = 0
         self.pending_player_skill_type = ""
         self.pending_v2_selected_euid = None
         self.pending_player_primary_euids = []
         self.pending_player_elation_hits = []
+        self._pending_hit_had_break = False
 
     def flush_pending_q_break(self) -> None:
         if self.pending_q_break is not None:
@@ -1253,21 +1289,20 @@ class PlayerTargetTracker:
         t_ms: Optional[float] = None,
     ) -> None:
         if ptype == "CurrentSpecialSP":
-            delta = round(val - self._last_special_sp) if self._last_special_sp is not None else 0
-            self._last_special_sp = val
             prev_u = self._last_special_sp_by_uid.get(uid)
             delta_u = round(val - prev_u) if prev_u is not None else 0
             self._last_special_sp_by_uid[uid] = val
+            self._last_special_sp = val
             if delta_u == 3 and uid != self._bp_draw_caster_uid:
                 self._pending_insert_extra_ssp = (uid, t_ms)
-            if self._bp_draw_caster_uid and delta > 0:
+            if self._bp_draw_caster_uid and delta_u > 0:
                 if val < 59.999:
-                    if delta in (1, 2, 14):
+                    if delta_u in (1, 2, 14):
                         self.random_config_draws.append(
-                            (round(cur_av, 2), self._bp_draw_caster_uid, 0 if delta >= 2 else 1)
+                            (round(cur_av, 2), self._bp_draw_caster_uid, 0 if delta_u >= 2 else 1)
                         )
                 else:
-                    self._bp_draw_cap_carry += delta
+                    self._bp_draw_cap_carry += delta_u
                     self._bp_draw_av = round(cur_av, 2)
         elif ptype == "CurExtraSpecialSP":
             extra = round(val)
@@ -1419,6 +1454,7 @@ class PlayerTargetTracker:
         self._neutral_last_hit_player_uid = 0
         self._cur_use_skill_uid = uid
         self._pending_hit_had_stance = False
+        self._pending_hit_had_break = False
         self._pending_insert_extra_ssp = None
         self._pre_turn_fua_seen_euids.clear()
         if uid == 0 and sk_id >= 1000000:
@@ -1481,6 +1517,7 @@ class PlayerTargetTracker:
             # 忆灵技（Servant）的施法者 UID 是召唤师本体，主目标仍需按官方日志锁定
             self.pending_player_atk = (round(cur_av, 2), cname)
             self.pending_player_is_servant = sk_type == "Servant"
+            self.pending_player_skill_uid = uid
             self.pending_player_skill_id = sk_id
             self.pending_player_skill_type = sk_type
             v2_euid: Optional[int] = None
@@ -1525,6 +1562,11 @@ class PlayerTargetTracker:
         hit_had_stance = self._pending_hit_had_stance
         if dtype != "Break":
             self._pending_hit_had_stance = False
+        hit_had_break = self._pending_hit_had_break
+        if dtype == "Break":
+            self._pending_hit_had_break = True
+        elif dtype not in ("Additional", "True"):
+            self._pending_hit_had_break = False
         if dtype in ("Ultimate", "Ultra") and self.pending_ally_ult_caster is not None:
             self._clear_pending_ally_ult()
         atk_ent = data.get("attacker") or {}
@@ -1677,6 +1719,7 @@ class PlayerTargetTracker:
                             alive_set,
                             float(data.get("damage") or 0.0),
                             self.pending_hit_direct_euid is not None,
+                            hit_had_break,
                         )
                     )
             if confirmed_euid is not None and dtype not in ("Break", "Additional", "True"):

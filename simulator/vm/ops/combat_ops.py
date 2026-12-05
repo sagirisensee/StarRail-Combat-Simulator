@@ -698,6 +698,23 @@ class CombatOpsMixin:
                         break
         return sp_base
 
+    def _defer_insert_death_if_needed(self, tid: str, ent: Any, killer_id: str) -> bool:
+        """若阵亡敌方存在非亡语悬停态的待执行 TurnInsertAbility，标记延后死亡收口并返回 True。"""
+        if (
+            ent is None
+            or not getattr(ent, "is_enemy", False)
+            or getattr(ent, "_in_deathrattle_limbo", False)
+        ):
+            return False
+        sched = getattr(self.rt.sim, "scheduler", None)
+        if getattr(ent, "_deferred_insert_death_killer", "") or (
+            sched is not None and sched.has_pending_non_limbo_insert(tid)
+        ):
+            if not getattr(ent, "_deferred_insert_death_killer", ""):
+                setattr(ent, "_deferred_insert_death_killer", str(killer_id or "__LEVEL__"))
+            return True
+        return False
+
     def _try_execute_break_damage(self, spec: _DamageSpec, ctx: ExecutionContext) -> bool:
         """执行官方 `FormulaType == 'ByBreakDamage'` 击破持续伤害/纠缠/冻结结算。"""
         if spec.formula_type != "ByBreakDamage":
@@ -927,17 +944,18 @@ class CombatOpsMixin:
                     summoner_id = getattr(tgt_ent, "summoner_name", None)
                     if not summoner_id or not me.has_behavior_flag(summoner_id, "Break"):
                         enter_deathrattle_limbo(tgt_ent)
-                if atk_ent.name and atk_ent.name != "__LEVEL__":
-                    rt._last_enemy_killer_id = atk_ent.name
-                deferred = rt.lifecycle.enqueue_or_process_dying(
-                    tid,
-                    atk_ent.name,
-                    defer_in_after_attack=True,
-                )
-                if deferred or rt.lifecycle.in_attack_scope or rt.lifecycle.in_after_attack:
-                    rt.lifecycle.enqueue_pending_dead(tid)
-                elif not getattr(tgt_ent, "_in_deathrattle_limbo", False) and float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0:
-                    rt.lifecycle.finalize_dead_enemy(tid)
+                if not self._defer_insert_death_if_needed(tid, tgt_ent, atk_ent.name):
+                    if atk_ent.name and atk_ent.name != "__LEVEL__":
+                        rt._last_enemy_killer_id = atk_ent.name
+                    deferred = rt.lifecycle.enqueue_or_process_dying(
+                        tid,
+                        atk_ent.name,
+                        defer_in_after_attack=True,
+                    )
+                    if deferred or rt.lifecycle.in_attack_scope or rt.lifecycle.in_after_attack:
+                        rt.lifecycle.enqueue_pending_dead(tid)
+                    elif not getattr(tgt_ent, "_in_deathrattle_limbo", False) and float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0:
+                        rt.lifecycle.finalize_dead_enemy(tid)
         return True
 
     def _try_execute_base_damage_fastpath(
@@ -1649,6 +1667,12 @@ class CombatOpsMixin:
                             summoner_id = getattr(dead_cand_ent, "summoner_name", None)
                             if not summoner_id or not me.has_behavior_flag(summoner_id, "Break"):
                                 enter_deathrattle_limbo(dead_cand_ent)
+                        if (
+                            dead_cand_ent is not None
+                            and not getattr(dead_cand_ent, "_in_deathrattle_limbo", False)
+                            and self._defer_insert_death_if_needed(dead_id_cand, dead_cand_ent, spec.eff_attacker_id)
+                        ):
+                            continue
                         if dead_id_cand not in pending_dying:
                             pending_dying.append(dead_id_cand)
                         rt.lifecycle.enqueue_pending_dead(dead_id_cand)
@@ -1763,9 +1787,14 @@ class CombatOpsMixin:
                                         s_sum = getattr(st_ent, "summoner_name", None)
                                         if not s_sum or not me.has_behavior_flag(s_sum, "Break"):
                                             enter_deathrattle_limbo(st_ent)
-                                if st_id not in pending_dying:
-                                    pending_dying.append(st_id)
-                                rt.lifecycle.enqueue_pending_dead(st_id)
+                                if not (
+                                    getattr(st_ent, "is_enemy", False)
+                                    and not getattr(st_ent, "_in_deathrattle_limbo", False)
+                                    and self._defer_insert_death_if_needed(st_id, st_ent, spec.eff_attacker_id)
+                                ):
+                                    if st_id not in pending_dying:
+                                        pending_dying.append(st_id)
+                                    rt.lifecycle.enqueue_pending_dead(st_id)
                 finally:
                     sim._diag_last_dmg_ability = prev_diag_ab_sp
             sim.resolver.resolve_all()
@@ -2035,21 +2064,26 @@ class CombatOpsMixin:
                             summoner_id = getattr(ent, "summoner_name", None)
                             if not summoner_id or not me.has_behavior_flag(summoner_id, "Break"):
                                 enter_deathrattle_limbo(ent)
-                        from simulator.events import EnemyDefeatedEvent
-                        emit_sim_event(
-                            sim,
-                            EnemyDefeatedEvent(
-                                av=float(sim.current_av),
-                                cycle=int(sim.current_cycle),
-                                attacker_name=eff_killer or "",
-                                target_name=tid,
-                            ),
-                        )
-                        if rt.lifecycle.enqueue_or_process_dying(tid, eff_killer, defer_in_after_attack=False):
-                            rt.lifecycle.enqueue_pending_dead(tid)
-                        else:
-                            if not getattr(ent, "_in_deathrattle_limbo", False) and float(getattr(ent, "current_hp", 0.0)) <= 0.0:
-                                me.destroy_all_for_entity(tid)
-                                if runner is not None:
-                                    runner.state.enemies[:] = [m for m in runner.state.enemies if m.entity.name != tid]
-                                sim.entities[:] = [e for e in sim.entities if e.name != tid]
+                        if not self._defer_insert_death_if_needed(tid, ent, eff_killer or ""):
+                            from simulator.events import EnemyDefeatedEvent
+                            emit_sim_event(
+                                sim,
+                                EnemyDefeatedEvent(
+                                    av=float(sim.current_av),
+                                    cycle=int(sim.current_cycle),
+                                    attacker_name=eff_killer or "",
+                                    target_name=tid,
+                                ),
+                            )
+                            if rt.lifecycle.enqueue_or_process_dying(tid, eff_killer, defer_in_after_attack=False):
+                                rt.lifecycle.enqueue_pending_dead(tid)
+                            else:
+                                if not getattr(ent, "_in_deathrattle_limbo", False) and float(getattr(ent, "current_hp", 0.0)) <= 0.0:
+                                    me.destroy_all_for_entity(tid)
+                                    is_inf_stage = bool(
+                                        runner is not None
+                                        and getattr(getattr(runner.built_stage, "source_spec", None), "stage_infinite_group_id", None) is not None
+                                    )
+                                    if runner is not None and not is_inf_stage:
+                                        runner.state.enemies[:] = [m for m in runner.state.enemies if m.entity.name != tid]
+                                    sim.entities[:] = [e for e in sim.entities if e.name != tid]

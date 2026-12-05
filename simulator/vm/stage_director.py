@@ -873,11 +873,11 @@ class DataDrivenStageDirector:
             self.attach_kits_to_entities(new_entities, self.runner.state.wave_index)
             rt = getattr(self.sim, "vm_runtime", None)
             for ent in new_entities:
-                self.sim.add_entity(ent, trigger_battle_start=True)
                 if getattr(ent, "kit", None) is not None:
                     ent.kit.port = self.port
                     if rt is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
                         ent.kit._ensure_monster_dynamic_values(rt)
+                self.sim.add_entity(ent, trigger_battle_start=True)
                 if rt is not None:
                     if not getattr(self.sim, "battle_started", False):
                         rt.modifier_engine.dispatch_event(
@@ -887,9 +887,6 @@ class DataDrivenStageDirector:
                         )
                     if getattr(ent, "is_enemy", False) and hasattr(self.sim, "port"):
                         _sync_entity_full_hp(self.sim, ent, was_full=True)
-                    kit = getattr(ent, "kit", None)
-                    if kit is not None and hasattr(kit, "_ensure_monster_dynamic_values"):
-                        kit._ensure_monster_dynamic_values(rt)
                     self._trigger_monster_passive_abilities(ent, rt)
             self._sync_enemy_order()
         return new_entities
@@ -925,9 +922,11 @@ class DataDrivenStageDirector:
         self.attach_kits_to_entities(spawned, widx)
         rt = getattr(self.sim, "vm_runtime", None)
         for ent in spawned:
+            if getattr(ent, "kit", None) is not None:
+                ent.kit.port = self.port
+                if rt is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
+                    ent.kit._ensure_monster_dynamic_values(rt)
             self.sim.add_entity(ent, trigger_battle_start=True)
-            if rt is not None and getattr(ent, "kit", None) is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
-                ent.kit._ensure_monster_dynamic_values(rt)
             if rt is not None:
                 self._trigger_monster_passive_abilities(ent, rt)
         self._sync_enemy_order()
@@ -1240,6 +1239,93 @@ class DataDrivenStageDirector:
                 )
         return new_phase
 
+    def _has_vm_infinite_summon(self) -> bool:
+        """检查关卡是否启用了 VM 无限波次补怪监听 Modifier。"""
+        rt_inf = getattr(self.sim, "vm_runtime", None)
+        return bool(
+            rt_inf is not None
+            and (
+                rt_inf.modifier_engine.has_modifier(
+                    "__LEVEL__", "BattleEventAbility_SummonMonsterInfinite_Modifier"
+                )
+                or any(
+                    rt_inf.modifier_engine.has_modifier(
+                        e.name, "BattleEventAbility_SummonMonsterInfinite_Modifier"
+                    )
+                    for e in self.sim.entities
+                    if getattr(e, "is_battle_event", False)
+                )
+            )
+        )
+
+    def can_advance_cleared_wave(
+        self,
+        *,
+        has_vm_infinite_summon: bool,
+        ignore_draining: bool = False,
+    ) -> bool:
+        """切波三栅栏联合校验：全灭 + 无亡语/limbo + 无限波池真正耗尽 + 当前原子动作帧已结束。"""
+        living_formation_enemies = [
+            e for e in self.runner.living_enemies() if not getattr(e, "_is_stage_controller", False)
+        ]
+        if living_formation_enemies:
+            return False
+
+        rt = getattr(self.sim, "vm_runtime", None)
+        lc = getattr(rt, "lifecycle", None) if rt is not None else None
+        sched = getattr(self.sim, "scheduler", None)
+
+        # 栅栏 1：亡语/limbo 悬停态、待执行亡语动作或延后插入死亡未清空时，严禁切波
+        for ent in getattr(self.sim, "entities", ()):
+            if (
+                getattr(ent, "_in_deathrattle_limbo", False)
+                or int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0
+                or getattr(ent, "_deferred_insert_death_killer", "")
+            ):
+                return False
+        for mrs in self.runner.state.enemies:
+            m_ent = mrs.entity
+            if (
+                getattr(m_ent, "_in_deathrattle_limbo", False)
+                or int(getattr(m_ent, "_pending_deathrattle_actions", 0) or 0) > 0
+                or getattr(m_ent, "_deferred_insert_death_killer", "")
+            ):
+                return False
+        if lc is not None and int(getattr(lc, "pending_deathrattle_together", 0) or 0) > 0:
+            return False
+        if sched is not None and sched.has_pending_deathrattle_or_limbo():
+            return False
+
+        # 栅栏 2：无限波次切波必须等待补怪池真正耗尽且无待执行 MonsterSummon
+        if (
+            self.runner.built_stage.source_spec.stage_infinite_group_id is not None
+            and has_vm_infinite_summon
+        ):
+            if not self.runner.is_infinite_wave_pool_exhausted():
+                return False
+            if sched is not None and sched.has_pending_summon():
+                return False
+
+        # 栅栏 3：必须处于原子动作帧外部且未在 drain / after_attack 循环内部
+        if sched is not None and (
+            (not ignore_draining and getattr(sched, "_draining", False))
+            or getattr(sched, "_action_frame_depth", 0) > 0
+        ):
+            return False
+        if lc is not None and getattr(lc, "in_after_attack", False):
+            return False
+
+        return True
+
+    def is_next_wave_ready_for_transition(self) -> bool:
+        """只读校验：当前波次是否已满足切波条件且仍有下一波等待生成（供调度器在 drain 边界让位，不触发重入）。"""
+        if self.runner.state.wave_index + 1 >= self.runner.built_stage.num_waves:
+            return False
+        return self.can_advance_cleared_wave(
+            has_vm_infinite_summon=self._has_vm_infinite_summon(),
+            ignore_draining=True,
+        )
+
     def after_step(self) -> None:
         # 0. Aha cycle check & special damage check
         self._check_cycle_aha_extra_turn()
@@ -1258,22 +1344,7 @@ class DataDrivenStageDirector:
 
         # 3. Infinite wave slot refill if wave not yet cleared (legacy fallback when VM SummonMonsterInfinite is not active)
         src_wave = self.runner.built_stage.source_spec.waves[self.runner.state.wave_index]
-        rt_inf = getattr(self.sim, "vm_runtime", None)
-        has_vm_infinite_summon = bool(
-            rt_inf is not None
-            and (
-                rt_inf.modifier_engine.has_modifier(
-                    "__LEVEL__", "BattleEventAbility_SummonMonsterInfinite_Modifier"
-                )
-                or any(
-                    rt_inf.modifier_engine.has_modifier(
-                        e.name, "BattleEventAbility_SummonMonsterInfinite_Modifier"
-                    )
-                    for e in self.sim.entities
-                    if getattr(e, "is_battle_event", False)
-                )
-            )
-        )
+        has_vm_infinite_summon = self._has_vm_infinite_summon()
         if (
             self.runner.built_stage.source_spec.stage_infinite_group_id is not None
             and not has_vm_infinite_summon
@@ -1286,10 +1357,7 @@ class DataDrivenStageDirector:
                 self.sim.add_entity(ent, trigger_battle_start=True)
 
         # 4. Wave clearance & transition
-        living_formation_enemies = [
-            e for e in self.runner.living_enemies() if not getattr(e, "_is_stage_controller", False)
-        ]
-        if not living_formation_enemies:
+        if self.can_advance_cleared_wave(has_vm_infinite_summon=has_vm_infinite_summon):
             # 清理非参战控制器实体（如 8003060 虚构集合体）
             rt_clr = getattr(self.sim, "vm_runtime", None)
             for mrs in list(self.runner.state.enemies):
@@ -1316,11 +1384,14 @@ class DataDrivenStageDirector:
                             ent.distance_remaining = 10000.0
                     if hasattr(self.sim, "_ready_queue"):
                         self.sim._ready_queue.clear()
+                rt_wave = getattr(self.sim, "vm_runtime", None)
                 self.attach_kits_to_entities(next_wave_entities, self.runner.state.wave_index)
                 for ent in next_wave_entities:
-                    self.sim.add_entity(ent, trigger_battle_start=True)
                     if getattr(ent, "kit", None) is not None:
                         ent.kit.port = self.port
+                        if rt_wave is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
+                            ent.kit._ensure_monster_dynamic_values(rt_wave)
+                    self.sim.add_entity(ent, trigger_battle_start=True)
                 self._apply_wave_ability(self.runner.state.wave_index)
                 self._init_wave_monster_battle_events(
                     next_wave_entities,

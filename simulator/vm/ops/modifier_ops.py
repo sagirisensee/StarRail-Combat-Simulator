@@ -993,17 +993,20 @@ class ModifierOpsMixin:
             if keys is None:
                 keys = set()
                 setattr(ent, "_action_state_false_keys", keys)
+            is_cur_turn = ent is getattr(sim, "_current_turn_entity", None)
             if not active:
-                if not keys and float(getattr(ent, "distance_remaining", 10000.0)) < 1e11:
+                # 实体处于自身自然回合期间 distance_remaining 暂为 0，不可保存为 ActionState 解除后的恢复距离（交由回合结束重置）
+                if not keys and not is_cur_turn and float(getattr(ent, "distance_remaining", 10000.0)) < 1e11:
                     setattr(ent, "_saved_distance_before_action_state_false", float(ent.distance_remaining))
                 keys.add(uname)
                 ent.distance_remaining = 1e12
-                ready_q = getattr(sim, "_ready_queue", None)
-                if isinstance(ready_q, list) and tid in ready_q:
-                    ready_q.remove(tid)
-                nat_due = getattr(sim, "_natural_due_names", None)
-                if isinstance(nat_due, set):
-                    nat_due.discard(tid)
+                if not is_cur_turn:
+                    ready_q = getattr(sim, "_ready_queue", None)
+                    if isinstance(ready_q, list) and tid in ready_q:
+                        ready_q.remove(tid)
+                    nat_due = getattr(sim, "_natural_due_names", None)
+                    if isinstance(nat_due, set):
+                        nat_due.discard(tid)
             else:
                 keys.discard(uname)
                 if not keys and float(getattr(ent, "distance_remaining", 0.0)) >= 1e11:

@@ -29,6 +29,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 from simulator.vm.expr import BUILTIN_FUNC_HASHES
 from simulator.vm.ir_compiler import KNOWN_OBFUSCATED_OPS
 from simulator.vm.loader import DEFAULT_TBGD_ROOT, GameDataLoader, PRUNABLE_PRESENTATION_TYPES
+from simulator.vm.modifier_engine import SUPPORTED_STACKING_TYPES
 from simulator.vm.stage_prunable_types import (
     ALL_SAFE_PRUNABLE_TYPES,
     STAGE_MECHANICAL_PREDICATE_TYPES,
@@ -134,6 +135,7 @@ def _walk_config_ability(
     predicate_counts: Counter[str],
     expr_opcode_counts: Counter[Tuple[str, int]],
     unknown_func_hashes: Counter[int],
+    stacking_counts: Optional[Counter[str]] = None,
     in_predicate: bool = False,
 ) -> None:
     """Recursively inspect Tasks, Predicates, and PostfixExprs in a ConfigAbility JSON subtree."""
@@ -145,6 +147,7 @@ def _walk_config_ability(
                 predicate_counts=predicate_counts,
                 expr_opcode_counts=expr_opcode_counts,
                 unknown_func_hashes=unknown_func_hashes,
+                stacking_counts=stacking_counts,
                 in_predicate=in_predicate,
             )
         return
@@ -200,6 +203,9 @@ def _walk_config_ability(
                         stack_refs[-1] = None
                     i += 1
 
+    if stacking_counts is not None and isinstance(obj.get("Stacking"), str) and obj["Stacking"]:
+        stacking_counts[obj["Stacking"]] += 1
+
     node_type = obj.get("$type")
     if isinstance(node_type, str) and node_type and node_type not in STRUCTURAL_DATA_TYPES:
         if in_predicate or node_type.startswith("RPG.GameCore.By"):
@@ -217,6 +223,7 @@ def _walk_config_ability(
                 predicate_counts=predicate_counts,
                 expr_opcode_counts=expr_opcode_counts,
                 unknown_func_hashes=unknown_func_hashes,
+                stacking_counts=stacking_counts,
                 in_predicate=True,
             )
         else:
@@ -226,6 +233,7 @@ def _walk_config_ability(
                 predicate_counts=predicate_counts,
                 expr_opcode_counts=expr_opcode_counts,
                 unknown_func_hashes=unknown_func_hashes,
+                stacking_counts=stacking_counts,
                 in_predicate=False,
             )
 
@@ -253,6 +261,7 @@ class DomainCoverageStats:
     missing_predicates: Mapping[str, int]
     unsupported_opcodes: Mapping[Tuple[str, int], int]
     unknown_expr_func_hashes: Mapping[int, int]
+    missing_stacking_types: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def task_occurrence_coverage(self) -> float:
@@ -322,6 +331,18 @@ class CoverageAuditReport:
                 lines.append("### 未知 PostfixExpr Call Hash")
                 for h, cnt in st.unknown_expr_func_hashes.items():
                     lines.append(f"- `{h}`: {cnt}")
+            if st.missing_stacking_types:
+                lines.append("### 未支持 Modifier Stacking 枚举")
+                for sk_name, cnt in st.missing_stacking_types.items():
+                    lines.append(f"- `{sk_name}`: {cnt}")
+
+        all_missing_stacking: Counter[str] = Counter()
+        for st in self.domains.values():
+            all_missing_stacking.update(st.missing_stacking_types)
+        if all_missing_stacking:
+            lines.extend(["", "## 未支持的 Modifier Stacking 枚举汇总"])
+            for sk_name, cnt in all_missing_stacking.most_common():
+                lines.append(f"- `{sk_name}`: {cnt}")
 
         return "\n".join(lines)
 
@@ -361,6 +382,7 @@ class VMCoverageAuditor:
         predicate_counts: Counter[str] = Counter()
         expr_opcode_counts: Counter[Tuple[str, int]] = Counter()
         unknown_func_hashes: Counter[int] = Counter()
+        stacking_counts: Counter[str] = Counter()
         abilities_scanned = 0
         files_seen: Set[Path] = set()
 
@@ -373,6 +395,7 @@ class VMCoverageAuditor:
                 predicate_counts=predicate_counts,
                 expr_opcode_counts=expr_opcode_counts,
                 unknown_func_hashes=unknown_func_hashes,
+                stacking_counts=stacking_counts,
             )
 
         task_total = sum(task_counts.values())
@@ -414,6 +437,10 @@ class VMCoverageAuditor:
             if op not in allowed:
                 unsupported_opcodes[(mode, op)] = cnt
 
+        missing_stacking = {
+            k: cnt for k, cnt in stacking_counts.most_common() if k not in SUPPORTED_STACKING_TYPES
+        }
+
         return DomainCoverageStats(
             domain=domain,
             files_scanned=len(files_seen),
@@ -434,6 +461,7 @@ class VMCoverageAuditor:
             missing_predicates=missing_preds,
             unsupported_opcodes=unsupported_opcodes,
             unknown_expr_func_hashes=dict(unknown_func_hashes.most_common()),
+            missing_stacking_types=missing_stacking,
         )
 
     def _load_json_files(self, paths: Iterable[Path]) -> List[Tuple[Path, Mapping[str, Any]]]:
