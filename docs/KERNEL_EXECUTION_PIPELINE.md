@@ -98,4 +98,22 @@ TurnFrame (core.py)
 4. **废弃兼容空壳移除**：清理 `BloodDevourMechanicPlugin` 与 `GenericKit` 等零业务空壳。
 
 ### 后续演进建议（机制族横向扩充）
-- **极简探针日志（Probe Log）优先原则**：后续扩展全新角色/敌方/环境机制族（如 DoT 引爆、超击破、反击、特定混淆 `$type` 时序）时，优先录制 **1~2 名角色、1~3 动** 的单机制探针日志钉死内核铁律，同时用 `test_free_run_invariants.py` 与 `audit_vm_coverage.py` 做自动化泛化回归；全量深渊/末日/虚构日志仅作端到端回归防线。
+- **极简探针日志（Probe Log）优先原则**：后续扩展全新角色/敌方/环境机制族（如 DoT 引爆、超击破、反击、特定混淆 `$type` 时序）时，优先录制 **1~2 名角色、1~3 动** 的单机制探针日志钉死内核铁律，同时用 `test_free_run_invariants.py`、`test_scheduler_mechanics.py` 与 `audit_vm_coverage.py` 做自动化泛化回归；全量深渊/末日/虚构日志仅作端到端回归防线。
+
+---
+
+## 五、Phase 5 收口：`PriorityConfig.json` 全序轴、三条阶段栅栏与纯 V2 契约
+
+为消除早期外层四条手工队列与内层 `TurnInsertAction.Priority` 靠零散 `preempt_follow_up` / `imm_prio` 魔数硬映射的双套坐标系冲突，Phase 5 已完成调度正交收口与 V1 退役：
+
+1. **官方 `PriorityConfig.json` 全序表单一真相源 ([`simulator/priority_table.py`](../simulator/priority_table.py))**：
+   - 将 `data/TurnBasedGameData/Config/GlobalConfig/PriorityConfig.json` 的 `InsertAbilityPriority` 与 `InsertActionPriority` 映射至同一数值全序轴（`< 95` `FOLLOW_UP_PRIORITY_BAND_START` 为追击前置即时带、`95~136` 为我方追击组 `_followup_queue`、`145~247` `<= MONSTER_INSERT_ABILITY_MAX_RANK` 为追击后置敌方插队带、`250~310` 为超必杀与连携行动）；
+   - 通过 `resolve_priority_rank()` 与 `GlobalModifyInsertAbilityPriority`（`ActionScheduler.set_priority_overrides()`）支持运行期动态优先级重映射，彻底消灭散落的 `imm_prio` 魔数与 `preempt_follow_up` 特判。
+2. **三条不可逾越的阶段栅栏（Phase Fences）**：
+   - **亡语栅栏**：`_pop_immediate_with_deathrattle_fence()` 在检测到存在待执行 `DEATHRATTLE_PRIORITY_KEYS` 或 `_in_deathrattle_limbo` 实体时，阻塞并允许亡语越过挂起的 `SUMMON_PRIORITY_KEYS`（`MonsterSummon` / `DuringElationTime_MonsterSummon`）先行结算，禁止补怪与清屏切波抢跑；
+   - **无限波切波栅栏**：`DataDrivenStageDirector.can_advance_cleared_wave()` 与只读 `is_next_wave_ready_for_transition()` 联合校验「非控场敌方全灭 + 无亡语/limbo + `runner.is_infinite_wave_pool_exhausted()` + 无 `has_pending_summon()` + 非原子动作帧内」全部条件；切波就绪时 `_pop_next_intent()` 在 `_reserved_queue` / `_voyage_queue` 前返回 `_BLOCKED` 让位至新波次生成之后；
+   - **单一排空入口**：所有波次推进与场地事件刷新仅在动作边界经 `drain_window()` / `drain_at_boundary()` 外层执行，严禁在 `drain_with_status()` 循环体内重入 `director.after_step()`。
+3. **1 秒级构造单测防线 ([`simulator/test_scheduler_mechanics.py`](../simulator/test_scheduler_mechanics.py))**：
+   - 固化「`PriorityConfig` 全序表对齐」「亡语 vs 补怪」「补怪 vs 我方追击」「无限波切波栅栏」「清屏 `OnInsertAbort`（含 `save_layer`）」「阿哈时刻 `EndElationTime` 与延后死亡」等 18 项 1 秒级构造单测，作为调度器改动前置门禁。
+4. **纯 V2 日志契约（`schema_version == 2`）**：
+   - `simulator/golden/models.py`、`simulator/golden/parser.py`、`simulator/vm/reconcile/` 与 `scripts/diff_log_turn.py` 全面收敛为纯 V2（`schema_version == 2`），移除 `schema_version == 1` 兼容分支与旧插件引用，仅保留面向旧升级日志缺失事件字段时的字段级兜底。
