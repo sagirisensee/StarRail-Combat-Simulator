@@ -59,6 +59,23 @@ python scripts/inspect_ability.py --battle-event <id>
 python scripts/inspect_ability.py --monster <id>
 ```
 
+### 2.3 历史 V2 日志回填与空缺字段审计（`scripts/backfill_v2_pre_battle.py`）
+
+旧版 dll 录制的 V2 日志缺少战前面板与事件遥测时，统一用该工具离线回填，**禁止手写脚本改日志**：
+
+```powershell
+# 1) 只读审计：战前面板/拆分词条完整性 + OnDamage 技能名与遥测空缺
+python scripts/backfill_v2_pre_battle.py --audit [--filter <case-key>]
+
+# 2) 试运行校验（不改文件），可打印未匹配 OnDamage / SimHitRecord 明细
+python scripts/backfill_v2_pre_battle.py --force --dry-run --show-unmatched --filter <case-key>
+
+# 3) 正式回填（team_pre_battle/pre_battle_team、relic_sets 与 action/attack/hit 遥测）
+python scripts/backfill_v2_pre_battle.py --force --filter <case-key>
+```
+
+`reconcile_log` 要求 V2 日志必须含完整战前面板（`OnSetBattleLineup.team_pre_battle` / `OnBattleBegin.pre_battle_team`），缺失时直接抛 `ValueError` 而不是静默降级；旧 dll 录制必须先运行本工具回填后再对账。
+
 ---
 
 ## 3. 实机日志对齐标准排障 SOP（五步法）
@@ -178,7 +195,7 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
 - **四层职责绝对隔离**：
   1. **数据驱动敌方套件 (`simulator/vm/enemy_kit.py`)**：仅执行官方 `ConfigAI` 与 `ConfigAbility` 确定的机制（多动、召唤、阶段切换、印记/Debuff、护盾/锁血拦截）。严禁硬编码我方角色名、中文怪名、玩家 UID 或随机点名序列。
   2. **数据驱动关卡导演 (`simulator/vm/stage_director.py` & `wave_modes.py`)**：仅处理通用关卡事实：波次切换（`MoCWaveMode` / `AnomalyWaveMode`）、轮次边界、`BattleEvent` 调度与通用钩子。严禁写入单场随机命中序列。
-  3. **纯 V2 通用回放与对账框架 (`simulator/golden/` & `simulator/vm/reconcile/runner.py`)**：全仓统一消费 `schema_version == 2` Veritas JSONL（V1 `schema_version == 1` 兼容分支与旧插件机制已退役），负责动态加载角色、注入暴击先知并驱动全自动对账（`reconcile_log(..., force_data_driven=True, use_existing_plugin=False)`）。严禁写入 `if "<log_id>" in str(log_path)` 单场分支。
+  3. **纯 V2 通用回放与对账框架 (`simulator/golden/` & `simulator/vm/reconcile/runner.py`)**：全仓统一消费 `schema_version == 2` Veritas JSONL（V1 `schema_version == 1` 兼容分支与旧插件机制已退役），负责动态加载角色、注入暴击先知并驱动全自动对账（`reconcile_log(..., force_data_driven=True, use_existing_plugin=False)`）。严禁写入 `if "<log_id>" in str(log_path)` 单场分支。V2 日志必须携带完整战前面板（`OnSetBattleLineup.team_pre_battle` / `OnBattleBegin.pre_battle_team`）；`reconcile_log` 对缺失面板的旧 dll 录制直接抛 `ValueError`，需先运行 [`scripts/backfill_v2_pre_battle.py`](scripts/backfill_v2_pre_battle.py) 回填（见 2.3）。
   4. **纯 V2 机械随机真值提取 (`simulator/vm/reconcile/auto_rng.py` & `metadata.py`)**：集中从单场 V2 实机日志自动提取随机真值（非暴击账本、敌方点名、召唤 ID 与随机弹射命中）；不再存在手写 `simulator/plugins/log_<tag>.py`。
 
 ---
