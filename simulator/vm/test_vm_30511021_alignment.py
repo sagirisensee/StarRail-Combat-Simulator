@@ -10,6 +10,7 @@ import pytest
 
 from simulator.db.character_db import CharacterDB
 from simulator.vm.loader import GameDataLoader
+from simulator.vm.reconcile.golden_cases import assert_golden_alignment, get_golden_case
 from simulator.vm.reconcile.runner import reconcile_log
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -23,12 +24,8 @@ class TestVMStage30511021Alignment(unittest.TestCase):
         cls.db = CharacterDB().load(os.path.join(ROOT_DIR, "data", "character_db_export.json"))
         cls.loader = GameDataLoader()
 
-    def _run_alignment(
-        self,
-        log_filename: str,
-        *,
-        turn_limit: float = 1e-6,
-    ) -> None:
+    def _run_alignment(self, log_filename: str) -> None:
+        case = get_golden_case(log_filename)
         log_path = os.path.join(ROOT_DIR, "battle_logs", log_filename)
         if not os.path.exists(log_path):
             self.skipTest(f"未找到实机日志文件: {log_path}")
@@ -37,25 +34,10 @@ class TestVMStage30511021Alignment(unittest.TestCase):
             log_path,
             db=self.db,
             loader=self.loader,
+            loadouts=case.loadouts,
             force_data_driven=True,
-            threshold=turn_limit,
         )
-        self.assertEqual(rep.turn_matched, rep.turn_total)
-        self.assertEqual(rep.ult_matched, rep.ult_total)
-        self.assertEqual(rep.sp_granted, 0)
-        self.assertEqual(rep.ult_energy_granted, 0.0)
-        self.assertEqual(rep.memoria_granted, 0.0)
-        self.assertEqual(rep.presence_grants, 0)
-        self.assertEqual(rep.forced_or_failed, 0)
-        self.assertEqual(rep.enemy_hit_mismatches, [])
-        self.assertLess(rep.total_err, turn_limit)
-        self.assertLess(rep.max_turn_err, turn_limit)
-        for td in rep.turn_diffs:
-            self.assertLess(
-                td.err,
-                turn_limit,
-                f"av={td.av} 偏差超限: gt={td.gt_total} sim={td.sim_total} err={td.err}",
-            )
+        assert_golden_alignment(self, rep, case)
 
     @pytest.mark.slow
     def test_30511021_nihilux_sparxie_sw999_pearl(self) -> None:
@@ -63,10 +45,7 @@ class TestVMStage30511021Alignment(unittest.TestCase):
 
     @pytest.mark.slow
     def test_30511021_dahlia_fugue_firefly_lingsha(self) -> None:
-        self._run_alignment(
-            "battle_20261128_032529.jsonl",
-            turn_limit=2e-5,
-        )
+        self._run_alignment("battle_20261128_032529.jsonl")
 
 
 if __name__ == "__main__":

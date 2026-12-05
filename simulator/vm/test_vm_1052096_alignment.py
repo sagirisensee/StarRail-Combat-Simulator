@@ -8,6 +8,7 @@ import pytest
 
 from simulator.db.character_db import CharacterDB
 from simulator.vm.loader import GameDataLoader
+from simulator.vm.reconcile.golden_cases import assert_golden_alignment, get_golden_case
 from simulator.vm.reconcile.models import DEFAULT_CHAR_DB_PATH
 from simulator.vm.reconcile.runner import reconcile_log
 
@@ -24,41 +25,13 @@ class TestVM1052096Alignment(unittest.TestCase):
 
     @pytest.mark.slow
     def test_vm_log_20261126_060855_alignment(self) -> None:
-        log_path = os.path.join(ROOT_DIR, "battle_logs", "battle_20261126_060855.jsonl")
+        case = get_golden_case("battle_20261126_060855.jsonl")
+        log_path = os.path.join(ROOT_DIR, "battle_logs", case.log_file)
         rep = reconcile_log(
             log_path,
             db=self.db,
             loader=self.loader,
+            loadouts=case.loadouts,
             force_data_driven=True,
-            threshold=1e-6,
         )
-
-        self.assertEqual(rep.turn_matched, rep.turn_total)
-        self.assertEqual(rep.ult_matched, rep.ult_total)
-        self.assertEqual(rep.sp_granted, 0)
-        self.assertEqual(rep.ult_energy_granted, 0.0)
-        self.assertEqual(rep.memoria_granted, 0.0)
-        self.assertEqual(rep.presence_grants, 0)
-        self.assertEqual(rep.forced_or_failed, 0)
-        self.assertEqual(
-            rep.enemy_hit_mismatches,
-            [],
-            f"1052096 存在敌方三方命中审计错配: {rep.enemy_hit_mismatches}",
-        )
-        self.assertLess(
-            rep.total_err,
-            1e-6,
-            f"1052096 总伤误差过大: {rep.total_err:.6%} (GT={rep.golden_total_damage:.2f}, SIM={rep.sim_total_damage:.2f})",
-        )
-        self.assertLess(
-            rep.max_turn_err,
-            1e-6,
-            f"1052096 最大单动误差过大: {rep.max_turn_err:.6%}",
-        )
-        self.assertTrue(rep.dot_diffs, "1052096 应产出逐 AV DoT 对比摘要")
-        for d in rep.dot_diffs:
-            self.assertLess(
-                d.err,
-                1e-6,
-                f"1052096 AV={d.av:.2f} DoT 偏差过大: {d.err:.6%} (GT={d.gt_total:.2f}, SIM={d.sim_total:.2f})",
-            )
+        assert_golden_alignment(self, rep, case, tag="1052096")

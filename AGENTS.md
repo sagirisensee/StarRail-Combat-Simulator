@@ -135,12 +135,21 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
    - `forced_or_failed == 0`、`sp_granted == 0`、`memoria_granted == 0.0`；
    - `enemy_hit_mismatches == []`。
 2. **落地正式对齐测试**：
-   在 `simulator/vm/test_vm_<stage_id>_alignment.py` 中新增用例，必须包含 `self.assertEqual(rep.enemy_hit_mismatches, [])` 与误差断言。
+   在 `simulator/vm/reconcile/golden_cases.py` 登记用例限额与配装，并在 `simulator/vm/test_vm_<stage_id>_alignment.py` 中复用 `get_golden_case` / `assert_golden_alignment`（保证矩阵与单测口径一致，包含 `enemy_hit_mismatches == []` 与误差断言）。
 3. **回归验证（仅在整场对账彻底收口后统一执行，调试中间批次严禁运行）**：
    - 改动调度器、`turn_ops.py`、`stage_director.py` 或生命周期边界后，**先用 1 秒跑通调度与阶段栅栏构造单测**：
      ```powershell
      python -m pytest simulator/test_scheduler_mechanics.py -v
      ```
+   - 改动底层后优先跑**全量实机日志回归矩阵**（快速并行预检：一条命令跑完全部 11 组关卡 / 23 份 V2 日志，并与 `battle_logs/regression_baseline.json` 逐格比对，定位哪一格退化及首处分叉 AV；受限沙箱环境可显式加 `--serial`，默认并行建池失败时也会自动回退串行；**`pytest -m "slow"` 仍是最终验收权威**）：
+     ```powershell
+     python scripts/regression_matrix.py
+     # 受限环境串行: python scripts/regression_matrix.py --serial
+     # 仅跑部分关卡: python scripts/regression_matrix.py --filter 30325 --filter 30510021
+     # 仅看差异/失败: python scripts/regression_matrix.py --only-diff
+     # 收口后更新基线: python scripts/regression_matrix.py --update-baseline
+     ```
+     > 基线刷新须在**提交后的干净工作区**执行，否则 `git_commit` 会记录为 `<hash>-dirty`；矩阵与单测的限额/断言口径统一由 `simulator/vm/reconcile/golden_cases.py` 维护。
    - 快速回归核心用例：
      ```powershell
      python -m pytest -v

@@ -9,6 +9,7 @@ import pytest
 
 from simulator.db.character_db import CharacterDB
 from simulator.vm.loader import GameDataLoader
+from simulator.vm.reconcile.golden_cases import assert_golden_alignment, get_golden_case
 from simulator.vm.reconcile.runner import reconcile_log
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -28,37 +29,18 @@ class TestVMStage30126121Alignment(unittest.TestCase):
         filename: str,
         *,
         av_budget: Optional[float] = None,
-        turn_limit: float = 1e-6,
     ) -> None:
+        case = get_golden_case(filename)
         log_path = os.path.join(ROOT_DIR, "battle_logs", filename)
         rep = reconcile_log(
             log_path,
             db=self.db,
             loader=self.loader,
+            loadouts=case.loadouts,
             force_data_driven=True,
             av_budget=av_budget,
-            threshold=turn_limit,
         )
-
-        self.assertEqual(rep.turn_matched, rep.turn_total)
-        self.assertEqual(rep.ult_matched, rep.ult_total)
-        self.assertEqual(rep.sp_granted, 0)
-        self.assertEqual(rep.memoria_granted, 0.0)
-        self.assertEqual(rep.presence_grants, 0)
-        self.assertEqual(rep.forced_or_failed, 0)
-        self.assertEqual(
-            rep.enemy_hit_mismatches,
-            [],
-            f"{tag} 存在敌方三方命中审计错配: {rep.enemy_hit_mismatches}",
-        )
-
-        for td in rep.turn_diffs:
-            self.assertLess(
-                td.err,
-                turn_limit,
-                f"{tag} VM AV={td.av:.2f} 单动伤害偏差过大: {td.err:.6%} "
-                f"(limit={turn_limit:.4%}, GT={td.gt_total:.2f}, SIM={td.sim_total:.2f})",
-            )
+        assert_golden_alignment(self, rep, case, tag=tag)
 
     @pytest.mark.slow
     def test_vm_20261122_023506(self) -> None:
