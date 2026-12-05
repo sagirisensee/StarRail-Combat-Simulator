@@ -7,7 +7,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from simulator.db.character_db import CharacterDB
 
@@ -520,7 +520,10 @@ class LogMetadata:
     maze_buff_ids: Tuple[int, ...] = ()
     auto_extra_maze_buff_ids: Tuple[int, ...] = ()
     technique_users_from_log: Tuple[str, ...] = ()
+    v2_avatar_names: Dict[int, str] = field(default_factory=dict)
     v2_team_snapshots: Tuple[Mapping[str, Any], ...] = ()
+    v2_pre_battle_team: Tuple[Mapping[str, Any], ...] = ()
+    v2_relic_sets_by_uid: Dict[int, List[Tuple[int, int]]] = field(default_factory=dict)
     v2_modifier_resists: Tuple[Tuple[float, str, str], ...] = ()
     v2_has_modifier_stream: bool = False
     v2_modifier_events: Tuple[Tuple[float, str, str, str, int, bool, Tuple[str, ...]], ...] = ()
@@ -586,8 +589,25 @@ def _extract_tag(log_path: str) -> str:
     return os.path.splitext(base)[0]
 
 
-def _resolve_uid_name(uid: int, db: CharacterDB) -> str:
-    rp = db.get(uid)
-    if rp is not None:
-        return rp.name
+def load_optional_char_db(path: str = DEFAULT_CHAR_DB_PATH) -> CharacterDB:
+    """加载可选本地角色数据库；若文件不存在则返回空库以便纯日志模式正常运行。"""
+    db = CharacterDB()
+    if path and os.path.exists(path):
+        db.load(path)
+    return db
+
+
+def _resolve_uid_name(
+    uid: int,
+    db: Optional[CharacterDB],
+    avatar_names: Optional[Mapping[int, str]] = None,
+) -> str:
+    if avatar_names and uid in avatar_names:
+        nm = str(avatar_names[uid] or "").strip()
+        if nm:
+            return nm
+    if db is not None:
+        rp = db.get(uid)
+        if rp is not None:
+            return rp.name
     return f"UID_{uid}"

@@ -885,8 +885,9 @@ def attach_auto_rng_plugin(
 
         return known_blasts
 
+    v2_avatar_names = getattr(meta, "v2_avatar_names", None) or {}
     team_uid_map: Dict[int, str] = {
-        uid: name.split("_", 1)[0]
+        uid: v2_avatar_names.get(uid) or (name if name.startswith("UID_") else name.split("_", 1)[0])
         for uid, name in zip(meta.team_uids, meta.team_names)
     }
 

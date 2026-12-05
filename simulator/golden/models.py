@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from simulator.actions import ActionKind
 
@@ -129,6 +129,7 @@ class SkillCast:
     name: str
     skill_type: str = "Unknown"
     config_id: Optional[int] = None
+    action_id: Optional[int] = None
 
 
 @dataclass
@@ -141,6 +142,12 @@ class DamageHit:
     target_name: Optional[str] = None
     ability_name: Optional[str] = None
     formula_type: Optional[str] = None
+    modifier_name: Optional[str] = None
+    action_id: Optional[int] = None
+    attack_id: Optional[int] = None
+    hit_id: Optional[int] = None
+    hit_depth: Optional[int] = None
+    parent_hit_id: Optional[int] = None
 
 
 @dataclass
@@ -163,6 +170,7 @@ class BattleSequence:
     total_damage: float = 0.0
     final_av: float = 0.0
     enemy_names: Dict[int, str] = field(default_factory=dict)
+    avatar_names: Dict[int, str] = field(default_factory=dict)
     schema_version: int = 2
 
     def damage_by_attacker(self) -> Dict[str, float]:
@@ -290,9 +298,24 @@ class TrajectoryResult:
     sunk_turns: int = 0
 
 
-def _golden_actor_display(uid: Any, team: str, enemy_names: Dict[int, str], dmg_type: str = "") -> str:
+def _golden_actor_display(
+    uid: Any,
+    team: str,
+    enemy_names: Dict[int, str],
+    dmg_type: str = "",
+    avatar_names: Optional[Mapping[int, str]] = None,
+) -> str:
     if team == "Enemy":
         return enemy_names.get(uid, f"敌人#{uid}")
+    if avatar_names and uid is not None:
+        try:
+            uid_i = int(uid)
+        except (TypeError, ValueError):
+            uid_i = 0
+        if uid_i > 0:
+            nm = str(avatar_names.get(uid_i) or "").strip()
+            if nm:
+                return nm
     return KNOWN_AVATAR_NAMES.get(uid, f"UID_{uid}")
 
 

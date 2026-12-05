@@ -40,6 +40,7 @@ class StreamContext:
     last_player_spd: Dict[int, float] = field(default_factory=dict)
     enemy_hp_at_turn_end_raw: Dict[Tuple[float, int], float] = field(default_factory=dict)
     v2_enemy_formation: Optional[Set[int]] = None
+    avatar_names: Dict[int, str] = field(default_factory=dict)
 
 
 class RosterAndSpawnTracker:
@@ -85,6 +86,10 @@ class RosterAndSpawnTracker:
         self.v2_maze_buff_ids: List[int] = []
         self.v2_maze_skill_uids: List[int] = []
         self.v2_team_snapshots: List[Mapping[str, Any]] = []
+        self.v2_pre_battle_team: List[Dict[str, Any]] = []
+        self.v2_relics_by_avatar: Dict[int, Mapping[str, Any]] = {}
+        self.v2_enhanced_ids: Set[int] = set()
+        self.v2_avatar_names: Dict[int, str] = {}
         self.v2_wave0_enemies: List[Mapping[str, Any]] = []
         self.v2_wave0_max_stance: Dict[int, float] = {}
         self.v2_pre_battle_stance: Dict[int, float] = {}
@@ -105,15 +110,62 @@ class RosterAndSpawnTracker:
             if bid > 0 and bid not in self.v2_maze_buff_ids:
                 self.v2_maze_buff_ids.append(bid)
 
+    def _record_v2_avatar_name(self, raw_uid: Any, raw_name: Any) -> None:
+        try:
+            u_i = int(raw_uid or 0)
+        except (TypeError, ValueError):
+            return
+        nm = str(raw_name or "").strip()
+        if u_i > 0 and nm and u_i not in self.v2_avatar_names:
+            self.v2_avatar_names[u_i] = nm
+
+    def _record_v2_enhanced_id(self, raw_uid: Any, raw_enh_id: Any) -> None:
+        try:
+            u_i = int(raw_uid or 0)
+            ev_i = int(raw_enh_id or 0)
+        except (TypeError, ValueError):
+            return
+        if u_i > 0 and ev_i > 0:
+            self.v2_enhanced_ids.add(u_i)
+
     def on_set_battle_lineup(self, data: Mapping[str, Any]) -> None:
         avatars = [a for a in (data.get("avatars") or ()) if isinstance(a, Mapping)]
         if avatars:
             self.v2_lineup_uids = []
             for a in avatars:
                 uid = int(a.get("id") or 0)
+                self._record_v2_avatar_name(uid, a.get("name"))
                 if uid > 0 and uid not in self.v2_lineup_uids:
                     self.v2_lineup_uids.append(uid)
                     self._record_seen_uid(uid)
+        raw_enh = data.get("enhanced_ids")
+        if isinstance(raw_enh, Mapping):
+            for raw_u, raw_ev in raw_enh.items():
+                self._record_v2_enhanced_id(raw_u, raw_ev)
+        raw_rba = data.get("relics_by_avatar")
+        if isinstance(raw_rba, Mapping):
+            for raw_u, raw_rinfo in raw_rba.items():
+                if not isinstance(raw_rinfo, Mapping):
+                    continue
+                try:
+                    u_i = int(raw_u or 0)
+                except (TypeError, ValueError):
+                    continue
+                if u_i > 0:
+                    self.v2_relics_by_avatar[u_i] = dict(raw_rinfo)
+        pb_team = [dict(t) for t in (data.get("team_pre_battle") or ()) if isinstance(t, Mapping)]
+        if pb_team:
+            pb_team.sort(key=lambda t: int(t.get("slot") or 0))
+            self.v2_pre_battle_team = pb_team
+            for t in pb_team:
+                self._record_v2_avatar_name(t.get("uid"), t.get("name"))
+                self._record_v2_enhanced_id(t.get("uid"), t.get("enhanced_id"))
+            if not self.v2_lineup_uids:
+                for t in pb_team:
+                    uid = int(t.get("uid") or 0)
+                    if uid > 0 and uid not in self.v2_lineup_uids:
+                        self.v2_lineup_uids.append(uid)
+                        self._record_seen_uid(uid)
         self._merge_maze_buff_ids(data.get("maze_buff_ids"))
 
     def on_wave0_initialize_enemy(self, data: Mapping[str, Any], sctx: StreamContext) -> None:
@@ -144,11 +196,47 @@ class RosterAndSpawnTracker:
             lineup_uids: List[int] = []
             for t in team:
                 uid = int(t.get("uid") or 0)
+                self._record_v2_avatar_name(uid, t.get("name"))
+                self._record_v2_enhanced_id(uid, t.get("enhanced_id"))
                 if uid > 0 and uid not in lineup_uids:
                     lineup_uids.append(uid)
                     self._record_seen_uid(uid)
             if lineup_uids:
                 self.v2_lineup_uids = lineup_uids
+        pb_team = [dict(t) for t in (data.get("pre_battle_team") or ()) if isinstance(t, Mapping)]
+        if pb_team:
+            pb_team.sort(key=lambda t: int(t.get("slot") or 0))
+            self.v2_pre_battle_team = pb_team
+            for t in pb_team:
+                self._record_v2_avatar_name(t.get("uid"), t.get("name"))
+                self._record_v2_enhanced_id(t.get("uid"), t.get("enhanced_id"))
+        elif (
+            not self.v2_pre_battle_team
+            and team
+            and any(isinstance(t.get("panel_stats"), Mapping) and bool(t.get("panel_stats")) for t in team)
+        ):
+            synth_pb: List[Dict[str, Any]] = []
+            for t in team:
+                entry: Dict[str, Any] = {}
+                for k in (
+                    "slot",
+                    "uid",
+                    "name",
+                    "level",
+                    "promotion",
+                    "rank",
+                    "enhanced_id",
+                    "light_cone_id",
+                    "light_cone_rank",
+                    "panel_stats",
+                    "relic_sets",
+                    "relic_set_stats",
+                    "relics",
+                ):
+                    if k in t:
+                        entry[k] = t[k]
+                synth_pb.append(entry)
+            self.v2_pre_battle_team = synth_pb
         wave0 = [dict(w) for w in (data.get("wave0_enemies") or ()) if isinstance(w, Mapping)]
         if wave0:
             self.v2_wave0_enemies = wave0
@@ -321,7 +409,7 @@ class RosterAndSpawnTracker:
             ptype == "CurrentHP"
             and self.in_aoe_heal_window
             and not self.inferred_slot_uids
-            and char_db.get(uid) is not None
+            and (uid in self.v2_avatar_names or char_db.get(uid) is not None)
             and uid not in self.aoe_heal_slot_uids
         ):
             self.aoe_heal_slot_uids.append(uid)
@@ -395,7 +483,11 @@ class EnemyTurnTracker:
         self.has_v2_enemy_events = False
 
     @staticmethod
-    def _resolve_v2_player_target_name(ref: Any, char_db: CharacterDB) -> Optional[str]:
+    def _resolve_v2_player_target_name(
+        ref: Any,
+        char_db: CharacterDB,
+        avatar_names: Optional[Mapping[int, str]] = None,
+    ) -> Optional[str]:
         if not isinstance(ref, Mapping) or ref.get("team") != "Player":
             return None
         if bool(ref.get("is_servant")):
@@ -405,7 +497,7 @@ class EnemyTurnTracker:
             nm = str(ref.get("name") or SERVANT_NAMES.get(sv_id) or "")
             return nm or None
         uid = int(ref.get("uid") or 0)
-        return _resolve_uid_name(uid, char_db) if uid > 0 else None
+        return _resolve_uid_name(uid, char_db, avatar_names=avatar_names) if uid > 0 else None
 
     def _record_confirmed_hit(self, name: str, dmg_delta: float) -> None:
         if self.pending_first_sp_owner is not None:
@@ -622,6 +714,7 @@ class EnemyTurnTracker:
         data: Mapping[str, Any],
         cur_av: float,
         char_db: CharacterDB,
+        avatar_names: Optional[Mapping[int, str]] = None,
     ) -> None:
         if euid <= 0:
             return
@@ -636,7 +729,7 @@ class EnemyTurnTracker:
             self.flush_sub_action()
         self.has_v2_enemy_events = True
         sk_id = int((data.get("skill") or {}).get("skill_config_id") or 0)
-        sel_name = self._resolve_v2_player_target_name(v2_sel, char_db)
+        sel_name = self._resolve_v2_player_target_name(v2_sel, char_db, avatar_names=avatar_names)
         if sel_name:
             self.cur_sub_v2_selected = sel_name
             if self.cur_v2_selected_target is None:
@@ -659,6 +752,7 @@ class EnemyTurnTracker:
         data: Mapping[str, Any],
         cur_av: float,
         char_db: CharacterDB,
+        avatar_names: Optional[Mapping[int, str]] = None,
     ) -> None:
         atk = data.get("attacker") or {}
         euid = int(atk.get("uid") or 0)
@@ -671,7 +765,7 @@ class EnemyTurnTracker:
         if dmg_type in ("DoT", "Break"):
             return
         tgt = data.get("target") or {}
-        tname = self._resolve_v2_player_target_name(tgt, char_db)
+        tname = self._resolve_v2_player_target_name(tgt, char_db, avatar_names=avatar_names)
         if not tname:
             return
         self.has_v2_enemy_events = True
@@ -687,7 +781,7 @@ class EnemyTurnTracker:
                 self.cur_hit_counts[tname] = 1
         else:
             suid = int(tgt.get("summoner_uid") or 0)
-            master_name = _resolve_uid_name(suid, char_db) if suid > 0 else None
+            master_name = _resolve_uid_name(suid, char_db, avatar_names=avatar_names) if suid > 0 else None
             if master_name:
                 if not self.cur_hit_order and self.cur_first_memo_owner is None:
                     self.cur_first_memo_owner = master_name
@@ -738,9 +832,10 @@ class EnemyTurnTracker:
         prev_spd: Optional[float],
         cur_av: float,
         char_db: CharacterDB,
+        avatar_names: Optional[Mapping[int, str]] = None,
     ) -> None:
         if self.cur_enemy_uid is not None and prev_spd is not None and val < prev_spd - 1.0:
-            self.slow_hits.add((round(cur_av, 2), _resolve_uid_name(uid, char_db)))
+            self.slow_hits.add((round(cur_av, 2), _resolve_uid_name(uid, char_db, avatar_names=avatar_names)))
 
     def on_player_hp_change(
         self,
@@ -748,12 +843,13 @@ class EnemyTurnTracker:
         val: float,
         prev: Optional[float],
         char_db: CharacterDB,
+        avatar_names: Optional[Mapping[int, str]] = None,
     ) -> None:
         if self.has_v2_enemy_events:
             return
         if prev is None:
             if val > 550.0:
-                name = _resolve_uid_name(uid, char_db)
+                name = _resolve_uid_name(uid, char_db, avatar_names=avatar_names)
                 if name not in self.cur_hit_set:
                     self.cur_hit_set.add(name)
                     self.cur_hit_order.append(name)
@@ -766,17 +862,17 @@ class EnemyTurnTracker:
             delta = prev - val
             # 过滤敌方回合结束时的 1% 伴生微伤/DoT，避免误将未受直接攻击的队友计入受击/扩散目标
             if delta >= 200.0 or delta >= prev * 0.02:
-                name = _resolve_uid_name(uid, char_db)
+                name = _resolve_uid_name(uid, char_db, avatar_names=avatar_names)
                 self._record_confirmed_hit(name, delta)
             elif delta >= 10.0:
-                name = _resolve_uid_name(uid, char_db)
+                name = _resolve_uid_name(uid, char_db, avatar_names=avatar_names)
                 self.cur_small_hp_drops.setdefault(name, []).append(delta)
         elif abs(val - 1.0) <= 1e-2:
-            name = _resolve_uid_name(uid, char_db)
+            name = _resolve_uid_name(uid, char_db, avatar_names=avatar_names)
             self.cur_clamped_hp_names.add(name)
             self.cur_small_hp_drops.setdefault(name, []).append(max(1.0, prev - val))
         elif val < prev - 1e-3:
-            name = _resolve_uid_name(uid, char_db)
+            name = _resolve_uid_name(uid, char_db, avatar_names=avatar_names)
             self.cur_small_hp_drops.setdefault(name, []).append(prev - val)
 
 
@@ -852,11 +948,18 @@ class AhaTurnTracker:
         elif (1.8 <= sp_delta <= 2.9) or (prev_sp is not None and val >= 100.0 and abs(val - prev_sp) < 1e-4 and val > 0.0):
             self.cur_none_ally_sp_counts[cname] = self.cur_none_ally_sp_counts.get(cname, 0) + 1
 
-    def on_player_hp_change(self, uid: int, val: float, prev: float, char_db: CharacterDB) -> None:
+    def on_player_hp_change(
+        self,
+        uid: int,
+        val: float,
+        prev: float,
+        char_db: CharacterDB,
+        avatar_names: Optional[Mapping[int, str]] = None,
+    ) -> None:
         # 阿哈回合我方伴生微伤（通常 0.1~5.0 点 HP）
         delta = prev - val
         if 0.05 <= delta <= 10.0:
-            self.cur_none_ally_chips.append(_resolve_uid_name(uid, char_db))
+            self.cur_none_ally_chips.append(_resolve_uid_name(uid, char_db, avatar_names=avatar_names))
             self.cur_none_pending_hp_chip_uid = uid
 
 
@@ -1442,6 +1545,7 @@ class PlayerTargetTracker:
         v2_selected_target: Any = None,
         v2_targets: Any = None,
         char_db: Optional[CharacterDB] = None,
+        avatar_names: Optional[Mapping[int, str]] = None,
     ) -> None:
         self.flush_bp_draw_carry()
         self.flush_active_elation_insert()
@@ -1506,11 +1610,10 @@ class PlayerTargetTracker:
                         else int(sel_player_ref.get("uid") or 0)
                     )
                     if tgt_uid > 0:
-                        tgt_name = (
-                            _resolve_uid_name(tgt_uid, char_db)
-                            if char_db is not None
-                            else str(sel_player_ref.get("name") or f"UID_{tgt_uid}")
-                        )
+                        if (avatar_names and tgt_uid in avatar_names) or char_db is not None:
+                            tgt_name = _resolve_uid_name(tgt_uid, char_db, avatar_names=avatar_names)
+                        else:
+                            tgt_name = str(sel_player_ref.get("name") or f"UID_{tgt_uid}")
                         self.ally_ult_targets.setdefault(cname, []).append(tgt_name)
                         self._clear_pending_ally_ult()
         if sk_type in ("Normal", "BPSkill", "Ultra", "Servant", "ElationDamage"):
@@ -1858,10 +1961,17 @@ class PlayerTargetTracker:
     def record_enemy_retarget_pick(self, cur_av: float, cur_enemy_uid: int, dead_uid: int) -> None:
         self.enemy_retarget_picks.append((round(cur_av, 2), cur_enemy_uid, dead_uid))
 
-    def on_player_stat_change_ult(self, uid: int, ptype: Any, val: float, char_db: CharacterDB) -> None:
+    def on_player_stat_change_ult(
+        self,
+        uid: int,
+        ptype: Any,
+        val: float,
+        char_db: CharacterDB,
+        avatar_names: Optional[Mapping[int, str]] = None,
+    ) -> None:
         if self.pending_ally_ult_caster is not None:
             if ptype == "ActionDelay" and val < -1.0:
-                tgt_name = _resolve_uid_name(uid, char_db)
+                tgt_name = _resolve_uid_name(uid, char_db, avatar_names=avatar_names)
                 self.ally_ult_targets.setdefault(self.pending_ally_ult_caster, []).append(tgt_name)
                 self._clear_pending_ally_ult()
             elif (
@@ -1872,4 +1982,4 @@ class PlayerTargetTracker:
                 and uid != self.pending_ally_ult_uid
                 and val > 0.0
             ):
-                self.pending_ally_ult_sp_fallback = _resolve_uid_name(uid, char_db)
+                self.pending_ally_ult_sp_fallback = _resolve_uid_name(uid, char_db, avatar_names=avatar_names)

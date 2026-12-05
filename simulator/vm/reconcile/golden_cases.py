@@ -18,11 +18,6 @@ if TYPE_CHECKING:
 LoadoutSpec = Tuple[int, int, int, int, Tuple[Tuple[int, int], ...]]
 LoadoutsMap = Dict[int, Tuple[int, int, int, int, List[Tuple[int, int]]]]
 
-# 10 月 30510021 录屏中「缇宝_旧」档案导出缺失 4 件套外圈遗器 124（哀歌覆国的诗人），显式补齐
-OCT_30510021_LOADOUTS_SPEC: Tuple[LoadoutSpec, ...] = (
-    (1403, 6, 23038, 5, ((124, 4), (319, 2))),
-)
-
 
 def loadouts_spec_to_dict(spec: Optional[Tuple[LoadoutSpec, ...]]) -> Optional[LoadoutsMap]:
     if not spec:
@@ -129,24 +124,9 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
     ),
     GoldenCase("30326041_43", 30326043, "battle_20261203_031656.jsonl"),
     # 8. 30510021
-    GoldenCase(
-        "30510021",
-        30510021,
-        "battle_20261025_131019.jsonl",
-        loadouts_spec=OCT_30510021_LOADOUTS_SPEC,
-    ),
-    GoldenCase(
-        "30510021",
-        30510021,
-        "battle_20261026_062503.jsonl",
-        loadouts_spec=OCT_30510021_LOADOUTS_SPEC,
-    ),
-    GoldenCase(
-        "30510021",
-        30510021,
-        "battle_20261101_171232.jsonl",
-        loadouts_spec=OCT_30510021_LOADOUTS_SPEC,
-    ),
+    GoldenCase("30510021", 30510021, "battle_20261025_131019.jsonl"),
+    GoldenCase("30510021", 30510021, "battle_20261026_062503.jsonl"),
+    GoldenCase("30510021", 30510021, "battle_20261101_171232.jsonl"),
     GoldenCase("30510021", 30510021, "battle_20261027_012050.jsonl"),
     # 9. 30511012
     GoldenCase(

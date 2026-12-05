@@ -8,7 +8,7 @@ import collections
 from datetime import datetime
 import json
 import pathlib
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 from simulator.actions import ActionKind
 from simulator.golden.models import (
@@ -28,6 +28,48 @@ from simulator.golden.models import (
 
 _FRIEND_SELECT_ULTRA_SKILL_IDS: Optional[FrozenSet[int]] = None
 _COMMON_ULTRA_SKILL_IDS: Optional[FrozenSet[int]] = None
+
+
+def _collect_avatar_names_from_event(
+    ev: Optional[str],
+    data: Mapping[str, Any],
+    out: Dict[int, str],
+) -> None:
+    """从 OnSetBattleLineup / OnBattleBegin 事件中提取 {uid: name}，保留首次出现的非空名称。"""
+    if ev == "OnSetBattleLineup":
+        for a in data.get("avatars") or ():
+            if not isinstance(a, Mapping):
+                continue
+            uid = int(a.get("id") or 0)
+            name = str(a.get("name") or "").strip()
+            if uid > 0 and name and uid not in out:
+                out[uid] = name
+        for pb in data.get("team_pre_battle") or ():
+            if not isinstance(pb, Mapping):
+                continue
+            uid = int(pb.get("uid") or 0)
+            name = str(pb.get("name") or "").strip()
+            if uid > 0 and name and uid not in out:
+                out[uid] = name
+    elif ev == "OnBattleBegin":
+        for key in ("pre_battle_team", "team"):
+            for m in data.get(key) or ():
+                if not isinstance(m, Mapping):
+                    continue
+                uid = int(m.get("uid") or 0)
+                name = str(m.get("name") or "").strip()
+                if uid > 0 and name and uid not in out:
+                    out[uid] = name
+
+
+def _extract_log_avatar_names(events: Sequence[Mapping[str, Any]]) -> Dict[int, str]:
+    """从整份事件流提取 {uid: name}（不依赖 character_db_export.json）。"""
+    out: Dict[int, str] = {}
+    for e in events:
+        ev = e.get("event")
+        if ev in ("OnSetBattleLineup", "OnBattleBegin"):
+            _collect_avatar_names_from_event(ev, e.get("data") or {}, out)
+    return out
 
 
 def _get_common_ultra_skill_ids() -> FrozenSet[int]:
@@ -293,6 +335,7 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
     """解析 Veritas 官方 JSONL, 归纳为标准时序。"""
     seq = BattleSequence(source=path)
     enemy_names: Dict[int, str] = {}
+    avatar_names: Dict[int, str] = {}
     sprout_cnt = 0
     current: Optional[TurnRecord] = None
     battle_started = False
@@ -316,10 +359,12 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
             if ev == "OnSetBattleLineup":
                 schema_version = max(schema_version, 2)
                 seq.schema_version = schema_version
+                _collect_avatar_names_from_event(ev, data, avatar_names)
             elif ev == "OnBattleBegin":
                 battle_started = True
                 schema_version = max(schema_version, int(data.get("schema_version") or 2))
                 seq.schema_version = schema_version
+                _collect_avatar_names_from_event(ev, data, avatar_names)
                 for w0 in data.get("wave0_enemies") or ():
                     if not isinstance(w0, dict):
                         continue
@@ -340,7 +385,12 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
             elif ev == "OnTurnBegin":
                 owner_ref = data.get("turn_owner")
                 if owner_ref:
-                    owner = _golden_actor_display(owner_ref.get("uid"), owner_ref.get("team", ""), enemy_names)
+                    owner = _golden_actor_display(
+                        owner_ref.get("uid"),
+                        owner_ref.get("team", ""),
+                        enemy_names,
+                        avatar_names=avatar_names,
+                    )
                 else:
                     owner = "环境/插队"
                 open_turn(float(data.get("action_value", 0.0)), owner)
@@ -355,12 +405,19 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
                     continue
                 if current is None:
                     open_turn(0.0, "环境/插队")
-                actor = _golden_actor_display(avatar.get("uid"), avatar.get("team", ""), enemy_names)
+                actor = _golden_actor_display(
+                    avatar.get("uid"),
+                    avatar.get("team", ""),
+                    enemy_names,
+                    avatar_names=avatar_names,
+                )
+                raw_act_id = data.get("action_id")
                 current.skills.append(SkillCast(
                     actor=actor,
                     name=skill.get("name", ""),
                     skill_type=sk_type,
                     config_id=sk_id,
+                    action_id=int(raw_act_id) if raw_act_id is not None else None,
                 ))
             elif ev == "OnDamage":
                 if not battle_started:
@@ -374,12 +431,22 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
                     continue
                 if current is None:
                     open_turn(0.0, "环境/插队")
-                actor = _golden_actor_display(attacker.get("uid"), atk_team, enemy_names)
+                actor = _golden_actor_display(
+                    attacker.get("uid"),
+                    atk_team,
+                    enemy_names,
+                    avatar_names=avatar_names,
+                )
                 dmg_type = data.get("type", "")
                 if atk_team == "Player" and (dmg_type == "Servant" or bool(atk_detail.get("is_servant"))):
                     actor = f"{actor} (忆灵)"
                 tgt = data.get("target") or {}
                 tgt_uid_raw = tgt.get("uid")
+                raw_aid = data.get("action_id")
+                raw_atk_id = data.get("attack_id")
+                raw_hit_id = data.get("hit_id")
+                raw_depth = data.get("hit_depth")
+                raw_parent = data.get("parent_hit_id")
                 current.damages.append(DamageHit(
                     attacker=actor,
                     damage_type=dmg_type,
@@ -389,6 +456,12 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
                     target_name=tgt.get("name"),
                     ability_name=data.get("ability_name"),
                     formula_type=data.get("formula_type"),
+                    modifier_name=data.get("modifier_name"),
+                    action_id=int(raw_aid) if raw_aid is not None else None,
+                    attack_id=int(raw_atk_id) if raw_atk_id is not None else None,
+                    hit_id=int(raw_hit_id) if raw_hit_id is not None else None,
+                    hit_depth=int(raw_depth) if raw_depth is not None else None,
+                    parent_hit_id=int(raw_parent) if raw_parent is not None else None,
                 ))
             elif ev == "OnBattleEnd":
                 seq.final_av = float(data.get("action_value", 0.0))
@@ -399,6 +472,7 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
         seq.turns = [t for t in seq.turns if t.av <= seq.final_av]
     seq.total_damage = sum(t.total_damage for t in seq.turns)
     seq.enemy_names = enemy_names
+    seq.avatar_names = dict(avatar_names)
     return seq
 
 
@@ -535,20 +609,28 @@ def export_sim_sequence(sim: Any, av_budget: float, max_turns: int = 400, direct
 def extract_decisions(path: str) -> List[Decision]:
     """从官方 JSONL 提取玩家决策脚本 (按日志顺序)。"""
     decisions: List[Decision] = []
+    avatar_names: Dict[int, str] = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             entry = json.loads(line)
-            if entry.get("event") != "OnUseSkill":
-                continue
+            ev = entry.get("event")
             data = entry.get("data") or {}
+            if ev in ("OnSetBattleLineup", "OnBattleBegin"):
+                _collect_avatar_names_from_event(ev, data, avatar_names)
+                continue
+            if ev != "OnUseSkill":
+                continue
             avatar = data.get("avatar") or {}
             skill = data.get("skill") or {}
             if avatar.get("team") != "Player":
                 continue
-            actor = KNOWN_AVATAR_NAMES.get(avatar.get("uid"))
+            auid = avatar.get("uid")
+            actor = avatar_names.get(int(auid or 0)) if auid is not None else None
+            if not actor:
+                actor = KNOWN_AVATAR_NAMES.get(auid)
             kind = _DECISION_KIND_BY_TYPE.get(skill.get("type"))
             if actor and kind:
                 decisions.append(Decision(
@@ -691,6 +773,7 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
         return int(ref.get("uid") or 0)
 
     friend_select_skills = _get_friend_select_skill_ids()
+    avatar_uid_to_name = {**KNOWN_AVATAR_NAMES, **_extract_log_avatar_names(events)}
     player_skill_targets = []
     seen_battle_begin = False
     for i, e in enumerate(events):
@@ -730,7 +813,7 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
                         sel_uid = _infer_friend_select_target_uid(events, i, av.get("uid"))
                     if sel_uid is not None:
                         hit_uids.append(sel_uid)
-                    named_targets = tuple(KNOWN_AVATAR_NAMES[u] for u in hit_uids if u in KNOWN_AVATAR_NAMES)
+                    named_targets = tuple(avatar_uid_to_name[u] for u in hit_uids if u in avatar_uid_to_name)
                     player_skill_targets.append((sid, named_targets, tuple(hit_uids)))
                     continue
                 if isinstance(v2_sel, dict) or v2_tgts or v2_subs:
@@ -766,6 +849,7 @@ def _extract_servant_friend_select_targets(path: str) -> Dict[int, collections.d
         return out
     with open(path, encoding="utf-8") as f:
         events = [json.loads(line) for line in f if line.strip()]
+    avatar_uid_to_name = {**KNOWN_AVATAR_NAMES, **_extract_log_avatar_names(events)}
     for i, e in enumerate(events):
         if e.get("event") != "OnUseSkill":
             continue
@@ -791,7 +875,7 @@ def _extract_servant_friend_select_targets(path: str) -> Dict[int, collections.d
                 if sel_uid is None:
                     sel_uid = _infer_friend_select_target_uid(events, i, av.get("uid"))
                 hit_uids = (sel_uid,) if sel_uid is not None else ()
-                named_targets = tuple(KNOWN_AVATAR_NAMES[u] for u in hit_uids if u in KNOWN_AVATAR_NAMES)
+                named_targets = tuple(avatar_uid_to_name[u] for u in hit_uids if u in avatar_uid_to_name)
                 out[sid].append((named_targets, hit_uids))
     return out
 
@@ -837,6 +921,7 @@ def extract_timeline(path: str) -> List[TimelineItem]:
     except Exception:
         pass
     target_idx = 0
+    known_actor_names = set(KNOWN_AVATAR_NAMES.values()) | set(seq.avatar_names.values())
     items: List[TimelineItem] = []
     for turn_seq, t in enumerate(seq.turns):
         for s in t.skills:
@@ -851,7 +936,7 @@ def extract_timeline(path: str) -> List[TimelineItem]:
                     if p_uids:
                         s_t_uids = p_uids
                 items.append(TimelineItem(float(t.av), "spirit", SPIRIT_TRAJECTORY_SKILLS[s.config_id], s.config_id, s.name, target_ids=s_t_ids, turn_owner=t.owner, turn_seq=turn_seq, target_uids=s_t_uids))
-            elif s.actor in KNOWN_AVATAR_NAMES.values():
+            elif s.actor in known_actor_names:
                 kind = _DECISION_KIND_BY_TYPE.get(s.skill_type)
                 if kind:
                     t_ids = None
@@ -884,7 +969,7 @@ def extract_enemy_target_plan(path: str) -> List[Dict[str, Any]]:
     with open(path, "r", encoding="utf-8") as f:
         events = [json.loads(line) for line in f if line.strip()]
 
-    uid_to_name = KNOWN_AVATAR_NAMES
+    uid_to_name = {**KNOWN_AVATAR_NAMES, **_extract_log_avatar_names(events)}
     plan = []
     cur_turn = None
     last_hp: Dict[int, float] = {}

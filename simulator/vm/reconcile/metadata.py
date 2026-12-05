@@ -9,7 +9,9 @@ from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from simulator.db.character_db import CharacterDB
+from simulator.db.tables import AVATAR_STATS
 from simulator.golden.models import SERVANT_NAMES
+from simulator.vm.factory import _infer_loadout_from_profile, extract_relic_set_pairs
 from simulator.vm.reconcile.metadata_post import (
     build_enemy_uid_map,
     infer_entry_technique_stance,
@@ -30,6 +32,7 @@ from simulator.vm.reconcile.models import (
     LogMetadata,
     _extract_tag,
     _resolve_uid_name,
+    load_optional_char_db,
 )
 
 
@@ -42,26 +45,52 @@ def _parse_log_time_ms(ts: Any) -> Optional[float]:
         return None
 
 
-def _match_v2_team_profile(snap: Mapping[str, Any], char_db: CharacterDB) -> str:
-    """从 V2 OnBattleBegin.team 快照（光锥/星魂/静态面板词条）匹配 CharacterDB 档案名。"""
-    pnm = str(snap.get("profile_name") or "").strip()
+def _match_v2_team_profile(
+    snap: Mapping[str, Any],
+    char_db: CharacterDB,
+    *,
+    pre_battle: Optional[Mapping[str, Any]] = None,
+    avatar_names: Optional[Mapping[int, str]] = None,
+) -> str:
+    """从 V2 战前/开局快照（光锥/星魂/遗器套装/静态面板词条）匹配 CharacterDB 档案名。"""
+    pb = pre_battle if isinstance(pre_battle, Mapping) else {}
+    pnm = str(snap.get("profile_name") or pb.get("profile_name") or "").strip()
     if pnm:
         return pnm
-    su = int(snap.get("uid") or 0)
+    su = int(snap.get("uid") or pb.get("uid") or 0)
     if su <= 0:
-        return str(snap.get("name") or "")
+        return str(snap.get("name") or pb.get("name") or "")
     cands = char_db.list_profiles_for_id(su)
     if not cands:
-        return _resolve_uid_name(su, char_db)
+        return _resolve_uid_name(su, char_db, avatar_names=avatar_names)
     if len(cands) == 1:
         return cands[0].name
 
     canonical = char_db.get(su)
     canonical_name = canonical.name if canonical is not None else ""
-    obs_lc_id = int(snap["light_cone_id"]) if snap.get("light_cone_id") is not None else None
-    obs_lc_rank = int(snap["light_cone_rank"]) if snap.get("light_cone_rank") is not None else None
-    obs_rank = int(snap["rank"]) if snap.get("rank") is not None else None
+    raw_lc = snap.get("light_cone_id") if snap.get("light_cone_id") is not None else pb.get("light_cone_id")
+    raw_lc_rank = (
+        snap.get("light_cone_rank") if snap.get("light_cone_rank") is not None else pb.get("light_cone_rank")
+    )
+    raw_rank = snap.get("rank") if snap.get("rank") is not None else pb.get("rank")
+    obs_lc_id = int(raw_lc) if raw_lc is not None else None
+    obs_lc_rank = int(raw_lc_rank) if raw_lc_rank is not None else None
+    obs_rank = int(raw_rank) if raw_rank is not None else None
+
+    ps = (
+        pb.get("panel_stats")
+        if isinstance(pb.get("panel_stats"), Mapping) and pb.get("panel_stats")
+        else (
+            snap.get("panel_stats")
+            if isinstance(snap.get("panel_stats"), Mapping) and snap.get("panel_stats")
+            else {}
+        )
+    )
     extra = snap.get("extra_stats") if isinstance(snap.get("extra_stats"), Mapping) else {}
+    stat_src: Mapping[str, Any] = ps if ps else extra
+
+    raw_obs_relic_sets = pb.get("relic_sets") if "relic_sets" in pb else snap.get("relic_sets")
+    obs_relic_set_ids: Set[int] = {sid for sid, _pc in extract_relic_set_pairs(raw_obs_relic_sets)}
 
     def _score_profile(prof: Any) -> float:
         score = 0.0
@@ -100,43 +129,53 @@ def _match_v2_team_profile(snap: Mapping[str, Any], char_db: CharacterDB) -> str
             ("CriticalDamageBase", float(getattr(panel, "crit_dmg", 0.0)) if panel is not None else None, 0.1),
         ]
         for stat_key, expected, weight in comparisons:
-            if expected is None or stat_key not in extra or extra[stat_key] is None:
+            if expected is None or stat_key not in stat_src or stat_src[stat_key] is None:
                 continue
-            obs = float(extra[stat_key])
+            obs = float(stat_src[stat_key])
             denom = max(abs(expected), abs(obs), 1.0)
             score -= weight * abs(obs - expected) / denom
 
-        # 依据 V2 开局快照的遗器特征（翁瓦克开局拉条/充能、魔术师/朋克洛德词条）辅助区分同角色不同配装
-        relic_set_ids = {int(s_id) for s_id, _cnt in (getattr(prof, "relic_set_counts", None) or ())}
-        if not relic_set_ids:
-            for r_desc in (getattr(prof, "relic_sets", None) or ()):
-                m_id = None
-                if isinstance(r_desc, str) and "(ID " in r_desc:
-                    try:
-                        m_id = int(r_desc.split("(ID ", 1)[1].split(")", 1)[0])
-                    except ValueError:
-                        m_id = None
-                if m_id:
-                    relic_set_ids.add(m_id)
-        if relic_set_ids:
-            obs_spd = float(snap.get("speed") or 0.0)
-            obs_ad = extra.get("ActionDelay")
-            if obs_spd >= 120.0 and obs_ad is not None:
-                init_dist = float(obs_ad) * obs_spd
-                has_vonwacq = 308 in relic_set_ids
-                # 翁瓦克开局提前 40% (dist <= 6001)
-                if has_vonwacq and init_dist <= 6050.0:
-                    score += 50.0
-                elif has_vonwacq and init_dist > 9000.0:
-                    score -= 50.0
-                elif (not has_vonwacq) and abs(init_dist - 6000.0) < 50.0 and float(extra.get("SPRatioBase") or 0.0) >= 0.049:
-                    score -= 50.0
-            if 325 in relic_set_ids:
-                obs_el_base = float(extra.get("ElationDamageAddedRatioBase") or 0.0)
-                score += 20.0 if obs_el_base >= 0.075 else -20.0
-            if 130 in relic_set_ids:
-                obs_spd_pct = float(extra.get("SpeedAddedRatio") or 0.0)
-                score += 20.0 if obs_spd_pct >= 0.055 else -20.0
+        # 依据 V2 遗器套装（优先精确套装匹配，无套装信息时回退旧 ActionDelay/翁瓦克启发式）辅助区分同角色不同配装
+        prof_relic_set_ids: Set[int] = (
+            {int(s_id) for s_id, _pc in _infer_loadout_from_profile(prof)[4]}
+            if obs_relic_set_ids
+            else set()
+        )
+        if obs_relic_set_ids and prof_relic_set_ids:
+            matched = len(obs_relic_set_ids & prof_relic_set_ids)
+            unmatched = len(obs_relic_set_ids ^ prof_relic_set_ids)
+            score += 200.0 * matched - 200.0 * unmatched
+        else:
+            relic_set_ids = {int(s_id) for s_id, _cnt in (getattr(prof, "relic_set_counts", None) or ())}
+            if not relic_set_ids:
+                for r_desc in (getattr(prof, "relic_sets", None) or ()):
+                    m_id = None
+                    if isinstance(r_desc, str) and "(ID " in r_desc:
+                        try:
+                            m_id = int(r_desc.split("(ID ", 1)[1].split(")", 1)[0])
+                        except ValueError:
+                            m_id = None
+                    if m_id:
+                        relic_set_ids.add(m_id)
+            if relic_set_ids:
+                obs_spd = float(snap.get("speed") or 0.0)
+                obs_ad = extra.get("ActionDelay")
+                if obs_spd >= 120.0 and obs_ad is not None:
+                    init_dist = float(obs_ad) * obs_spd
+                    has_vonwacq = 308 in relic_set_ids
+                    # 翁瓦克开局提前 40% (dist <= 6001)
+                    if has_vonwacq and init_dist <= 6050.0:
+                        score += 50.0
+                    elif has_vonwacq and init_dist > 9000.0:
+                        score -= 50.0
+                    elif (not has_vonwacq) and abs(init_dist - 6000.0) < 50.0 and float(extra.get("SPRatioBase") or 0.0) >= 0.049:
+                        score -= 50.0
+                if 325 in relic_set_ids:
+                    obs_el_base = float(extra.get("ElationDamageAddedRatioBase") or 0.0)
+                    score += 20.0 if obs_el_base >= 0.075 else -20.0
+                if 130 in relic_set_ids:
+                    obs_spd_pct = float(extra.get("SpeedAddedRatio") or 0.0)
+                    score += 20.0 if obs_spd_pct >= 0.055 else -20.0
 
         if prof.name == canonical_name:
             score += 1e-6
@@ -152,7 +191,7 @@ def extract_log_metadata(
     team_override: Optional[Sequence[str]] = None,
 ) -> LogMetadata:
     """扫描实机 JSONL，自动提取 stage_id、参战阵容、敌方 UID 映射、受击/阿哈/拉条目标与风行再动。"""
-    char_db = db if db is not None else CharacterDB().load(DEFAULT_CHAR_DB_PATH)
+    char_db = db if db is not None else load_optional_char_db(DEFAULT_CHAR_DB_PATH)
     sctx = StreamContext(char_db=char_db)
     roster_tracker = RosterAndSpawnTracker()
     enemy_tracker = EnemyTurnTracker()
@@ -239,9 +278,11 @@ def extract_log_metadata(
 
             if ev == "OnSetBattleLineup":
                 roster_tracker.on_set_battle_lineup(data)
+                sctx.avatar_names = roster_tracker.v2_avatar_names
             elif ev == "OnBattleBegin":
                 battle_started = True
                 roster_tracker.on_battle_begin(data)
+                sctx.avatar_names = roster_tracker.v2_avatar_names
             elif ev == "OnUpdateWave":
                 player_tracker.on_update_wave()
             elif ev == "OnUpdateTeamFormation":
@@ -347,6 +388,7 @@ def extract_log_metadata(
                         data,
                         sctx.cur_av,
                         char_db,
+                        avatar_names=roster_tracker.v2_avatar_names,
                     )
                 elif av_ent.get("team") == "Player":
                     in_enemy_action_ad_window = False
@@ -360,7 +402,7 @@ def extract_log_metadata(
                     cname = (
                         f"BattleEvent_{sk_id // 100}"
                         if (uid == 0 and sk_id >= 1000000)
-                        else _resolve_uid_name(uid, char_db)
+                        else _resolve_uid_name(uid, char_db, avatar_names=roster_tracker.v2_avatar_names)
                     )
                     player_tracker.on_player_use_skill(
                         sctx.cur_av,
@@ -371,6 +413,7 @@ def extract_log_metadata(
                         v2_selected_target=data.get("selected_target"),
                         v2_targets=data.get("targets"),
                         char_db=char_db,
+                        avatar_names=roster_tracker.v2_avatar_names,
                     )
             elif ev == "OnDamage":
                 if not battle_started:
@@ -387,7 +430,12 @@ def extract_log_metadata(
                         )
                     continue
                 if atk_team == "Enemy":
-                    enemy_tracker.on_v2_enemy_damage(data, sctx.cur_av, char_db)
+                    enemy_tracker.on_v2_enemy_damage(
+                        data,
+                        sctx.cur_av,
+                        char_db,
+                        avatar_names=roster_tracker.v2_avatar_names,
+                    )
                 elif atk_team != "Neutral":
                     roster_tracker.on_damage_for_init_hp(data)
                     player_tracker.on_damage(data, sctx.cur_av, _parse_log_time_ms(obj.get("time")), sctx.last_enemy_hp, sctx=sctx)
@@ -506,7 +554,13 @@ def extract_log_metadata(
                         player_tracker._last_enemy_max_hp_uid = 0
                 elif team_tag == "Player" and uid:
                     roster_tracker.on_player_stat_change(uid, ptype, val, char_db)
-                    player_tracker.on_player_stat_change_ult(uid, ptype, val, char_db)
+                    player_tracker.on_player_stat_change_ult(
+                        uid,
+                        ptype,
+                        val,
+                        char_db,
+                        avatar_names=roster_tracker.v2_avatar_names,
+                    )
                     player_tracker.on_player_special_sp_change(
                         uid,
                         ptype,
@@ -518,13 +572,32 @@ def extract_log_metadata(
                         if uid not in sctx.last_player_hp:
                             sctx.last_player_hp[uid] = val
                     elif ptype == "CurrentSP":
-                        prof = char_db.get(uid)
-                        max_sp = float(getattr(prof, "max_sp", 0) or 0) if prof is not None else 0.0
+                        max_sp = 0.0
+                        for pb in roster_tracker.v2_pre_battle_team:
+                            if int(pb.get("uid") or 0) == uid:
+                                ps_pb = pb.get("panel_stats")
+                                if isinstance(ps_pb, Mapping):
+                                    raw_msp = ps_pb.get("MaxSP") or ps_pb.get("MaxSpecialSP")
+                                    if raw_msp is not None and float(raw_msp) > 0.0:
+                                        max_sp = float(raw_msp)
+                                        break
+                        if max_sp <= 0.0:
+                            for sn in roster_tracker.v2_team_snapshots:
+                                if int(sn.get("uid") or 0) == uid and sn.get("max_sp") is not None:
+                                    max_sp = float(sn["max_sp"] or 0.0)
+                                    if max_sp > 0.0:
+                                        break
+                        if max_sp <= 0.0:
+                            max_sp = float((AVATAR_STATS.get(uid) or {}).get("max_energy") or 0.0)
+                        if max_sp <= 0.0:
+                            prof = char_db.get(uid)
+                            if prof is not None:
+                                max_sp = float(getattr(prof, "max_sp", 0) or 0)
                         min_ult_spend = (max_sp * 0.8) if max_sp > 0.0 else 50.0
                         if val < -max(1.0, min_ult_spend):
                             in_enemy_action_ad_window = False
                             enemy_tracker.pause_if_active(sctx.cur_av)
-                        cname = _resolve_uid_name(uid, char_db)
+                        cname = _resolve_uid_name(uid, char_db, avatar_names=roster_tracker.v2_avatar_names)
                         prev_sp = sctx.last_player_sp.get(uid)
                         player_tracker.on_player_sp_retarget_and_neutral(uid, val, prev_sp, sctx.cur_av)
                         is_enemy_hit_sp = enemy_tracker.on_player_sp_change(val, prev_sp, cname)
@@ -540,7 +613,14 @@ def extract_log_metadata(
                             sctx.last_player_sp[uid] = val
                     elif ptype == "Speed":
                         prev_spd = sctx.last_player_spd.get(uid)
-                        enemy_tracker.on_player_speed_change(uid, val, prev_spd, sctx.cur_av, char_db)
+                        enemy_tracker.on_player_speed_change(
+                            uid,
+                            val,
+                            prev_spd,
+                            sctx.cur_av,
+                            char_db,
+                            avatar_names=roster_tracker.v2_avatar_names,
+                        )
                         sctx.last_player_spd[uid] = val
                     elif ptype == "CurrentHP":
                         prev = sctx.last_player_hp.get(uid)
@@ -548,9 +628,21 @@ def extract_log_metadata(
                             _commit_pending_bomb_shake()
                         player_tracker.on_player_hp_neutral(uid, val, prev)
                         if enemy_tracker.cur_enemy_uid is not None:
-                            enemy_tracker.on_player_hp_change(uid, val, prev, char_db)
+                            enemy_tracker.on_player_hp_change(
+                                uid,
+                                val,
+                                prev,
+                                char_db,
+                                avatar_names=roster_tracker.v2_avatar_names,
+                            )
                         elif aha_tracker.is_active(sctx.cur_turn_owner_team) and prev is not None:
-                            aha_tracker.on_player_hp_change(uid, val, prev, char_db)
+                            aha_tracker.on_player_hp_change(
+                                uid,
+                                val,
+                                prev,
+                                char_db,
+                                avatar_names=roster_tracker.v2_avatar_names,
+                            )
                         if prev is None or val >= prev * 0.40 or val <= 1.0 + 1e-2:
                             sctx.last_player_hp[uid] = val
 
@@ -578,16 +670,45 @@ def extract_log_metadata(
         enemy_uid_map,
         stage_spec,
     )
+    pre_battle_by_uid: Dict[int, Mapping[str, Any]] = {}
+    for pb in roster_tracker.v2_pre_battle_team:
+        pu = int(pb.get("uid") or 0)
+        if pu > 0:
+            pre_battle_by_uid[pu] = pb
+    snap_by_uid: Dict[int, Mapping[str, Any]] = {
+        int(s.get("uid") or 0): s
+        for s in roster_tracker.v2_team_snapshots
+        if int(s.get("uid") or 0) > 0
+    }
+
     if roster_tracker.v2_lineup_uids and not team_override:
         snap_profiles: Dict[int, str] = {}
         for snap in roster_tracker.v2_team_snapshots:
             su = int(snap.get("uid") or 0)
             if su > 0:
-                pnm = _match_v2_team_profile(snap, char_db)
+                pnm = _match_v2_team_profile(
+                    snap,
+                    char_db,
+                    pre_battle=pre_battle_by_uid.get(su),
+                    avatar_names=roster_tracker.v2_avatar_names,
+                )
+                if pnm:
+                    snap_profiles[su] = pnm
+        for su, pb in pre_battle_by_uid.items():
+            if su not in snap_profiles:
+                pnm = _match_v2_team_profile(
+                    pb,
+                    char_db,
+                    pre_battle=pb,
+                    avatar_names=roster_tracker.v2_avatar_names,
+                )
                 if pnm:
                     snap_profiles[su] = pnm
         team_uids = list(roster_tracker.v2_lineup_uids)
-        team_names = [snap_profiles.get(u) or _resolve_uid_name(u, char_db) for u in team_uids]
+        team_names = [
+            snap_profiles.get(u) or _resolve_uid_name(u, char_db, avatar_names=roster_tracker.v2_avatar_names)
+            for u in team_uids
+        ]
     else:
         team_uids, team_names = resolve_team_roster(
             char_db,
@@ -597,6 +718,30 @@ def extract_log_metadata(
             roster_tracker.robin_s_init_ad,
             team_override,
         )
+
+    v2_relic_sets_by_uid: Dict[int, List[Tuple[int, int]]] = {}
+    for u in team_uids:
+        pb = pre_battle_by_uid.get(u) or {}
+        sn = snap_by_uid.get(u) or {}
+        rba = roster_tracker.v2_relics_by_avatar.get(u) or {}
+        has_explicit_relics = (
+            ("relic_sets" in pb)
+            or ("relics" in pb)
+            or ("relic_sets" in sn)
+            or ("relics" in sn)
+            or ("sets" in rba)
+            or ("pieces" in rba)
+        )
+        if not has_explicit_relics:
+            continue
+        if "relic_sets" in pb:
+            raw_sets = pb.get("relic_sets")
+        elif "relic_sets" in sn:
+            raw_sets = sn.get("relic_sets")
+        else:
+            raw_sets = rba.get("sets")
+        v2_relic_sets_by_uid[u] = extract_relic_set_pairs(raw_sets)
+
     auto_extra_maze_buff_ids, v2_entry_elem, v2_entry_toughness, v2_entry_actor_uid = (
         resolve_v2_maze_buffs_and_entry(
             roster_tracker.v2_maze_buff_ids,
@@ -612,7 +757,7 @@ def extract_log_metadata(
         int(uid)
         for uid, sks in roster_tracker.observed_skill_ids.items()
         if sks & enh_skill_map.get(int(uid), set())
-    }
+    } | set(roster_tracker.v2_enhanced_ids)
     entry_element, entry_toughness, entry_actor_uid = infer_entry_technique_stance(
         stage_spec,
         enemy_uid_map,
@@ -654,7 +799,7 @@ def extract_log_metadata(
         assert roster_tracker.v2_explicit_technique_uids is not None
         tech_names: List[str] = []
         for u in roster_tracker.v2_explicit_technique_uids:
-            nm = _resolve_uid_name(u, char_db)
+            nm = _resolve_uid_name(u, char_db, avatar_names=roster_tracker.v2_avatar_names)
             if nm and nm not in tech_names:
                 tech_names.append(nm)
         technique_users_from_log = tuple(tech_names)
@@ -664,7 +809,7 @@ def extract_log_metadata(
         tech_names = []
         for u in team_uids:
             if u in skill_uid_set or (u * 100 + 1) in mb_set:
-                nm = _resolve_uid_name(u, char_db)
+                nm = _resolve_uid_name(u, char_db, avatar_names=roster_tracker.v2_avatar_names)
                 if nm and nm not in tech_names:
                     tech_names.append(nm)
         technique_users_from_log = tuple(tech_names)
@@ -681,7 +826,7 @@ def extract_log_metadata(
         if team_tag == "Player":
             if bool(ent.get("is_servant")) or u >= 10000:
                 return SERVANT_NAMES.get(u, str(ent.get("name") or ""))
-            return _resolve_uid_name(u, char_db)
+            return _resolve_uid_name(u, char_db, avatar_names=roster_tracker.v2_avatar_names)
         return str(ent.get("name") or "")
 
     v2_modifier_resists: Tuple[Tuple[float, str, str], ...] = tuple(
@@ -774,8 +919,18 @@ def extract_log_metadata(
         su = int(snap.get("uid") or 0)
         if su <= 0:
             continue
+        ps = (pre_battle_by_uid.get(su) or {}).get("panel_stats")
         if "pre_tech_initial_sp" in snap and snap["pre_tech_initial_sp"] is not None:
             v2_pre_tech_initial_energies[su] = float(snap["pre_tech_initial_sp"])
+        elif isinstance(ps, Mapping) and "CurrentSP" in ps and ps["CurrentSP"] is not None:
+            v2_pre_tech_initial_energies[su] = float(ps["CurrentSP"])
+        elif (
+            isinstance(ps, Mapping)
+            and roster_tracker.max_cycles == 0
+            and float(ps.get("MaxSP") or 0.0) > 0.0
+            and "CurrentSP" not in ps
+        ):
+            v2_pre_tech_initial_energies[su] = 0.0
         elif (
             roster_tracker.max_cycles == 0
             and not technique_users_from_log
@@ -783,13 +938,26 @@ def extract_log_metadata(
             and snap.get("initial_sp") is not None
         ):
             v2_pre_tech_initial_energies[su] = float(snap["initial_sp"])
+    for su, pb in pre_battle_by_uid.items():
+        if su in v2_pre_tech_initial_energies:
+            continue
+        ps = pb.get("panel_stats")
+        if isinstance(ps, Mapping) and "CurrentSP" in ps and ps["CurrentSP"] is not None:
+            v2_pre_tech_initial_energies[su] = float(ps["CurrentSP"])
+        elif (
+            isinstance(ps, Mapping)
+            and roster_tracker.max_cycles == 0
+            and float(ps.get("MaxSP") or 0.0) > 0.0
+            and "CurrentSP" not in ps
+        ):
+            v2_pre_tech_initial_energies[su] = 0.0
     v2_aha_damages: Dict[float, List[Tuple[str, float]]] = {}
     for a_av, a_tgt, a_dmg in v2_aha_dmgs_raw:
         tname = _resolve_resist_name(a_tgt)
         if tname:
             v2_aha_damages.setdefault(a_av, []).append((tname, a_dmg))
     team_leader_name = (
-        _resolve_uid_name(entry_actor_uid, char_db)
+        _resolve_uid_name(entry_actor_uid, char_db, avatar_names=roster_tracker.v2_avatar_names)
         if (entry_actor_uid and entry_actor_uid in team_uids)
         else None
     )
@@ -859,7 +1027,10 @@ def extract_log_metadata(
         maze_buff_ids=tuple(roster_tracker.v2_maze_buff_ids),
         auto_extra_maze_buff_ids=auto_extra_maze_buff_ids,
         technique_users_from_log=technique_users_from_log,
+        v2_avatar_names=dict(roster_tracker.v2_avatar_names),
         v2_team_snapshots=tuple(roster_tracker.v2_team_snapshots),
+        v2_pre_battle_team=tuple(roster_tracker.v2_pre_battle_team),
+        v2_relic_sets_by_uid=v2_relic_sets_by_uid,
         v2_modifier_resists=v2_modifier_resists,
         v2_has_modifier_stream=v2_has_modifier_stream,
         v2_modifier_events=v2_modifier_events,

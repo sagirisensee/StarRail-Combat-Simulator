@@ -116,6 +116,39 @@ def _print_event(event_name: str, now_str: str, data: Any) -> None:
             f"\n[{now_str}] ⚔️ 【战斗开始 (OnBattleBegin)】: "
             f"Stage={stage_id}, Waves={max_waves}, Cycles={max_cycles}"
         )
+        pre_team = d.get("pre_battle_team")
+        if isinstance(pre_team, list) and pre_team:
+            print(f"[{now_str}] 📋 【战前角色面板 & 遗器套装】:")
+            for member in pre_team:
+                if not isinstance(member, dict):
+                    continue
+                m_name = member.get("name", "?")
+                m_uid = member.get("uid", "?")
+                hp = float(member.get("max_hp") or 0.0)
+                atk = float(member.get("attack") or 0.0)
+                defn = float(member.get("defence") or 0.0)
+                spd = float(member.get("speed") or 0.0)
+                cr = float(member.get("crit_rate") or 0.0) * 100.0
+                cd = float(member.get("crit_dmg") or 0.0) * 100.0
+                be = float(member.get("break_effect") or 0.0) * 100.0
+                el = float(member.get("elation") or 0.0) * 100.0
+                set_parts = []
+                for rs in member.get("relic_sets") or ():
+                    if not isinstance(rs, dict):
+                        continue
+                    eff_names = [
+                        str(ef.get("ability_name"))
+                        for ef in (rs.get("effects") or ())
+                        if isinstance(ef, dict) and ef.get("ability_name")
+                    ]
+                    eff_tag = f"[{','.join(eff_names)}]" if eff_names else ""
+                    set_parts.append(f"{rs.get('set_id')}x{rs.get('count')}{eff_tag}")
+                sets_str = " + ".join(set_parts) if set_parts else "-"
+                el_note = f" 欢愉={el:.1f}%" if el > 1e-6 else ""
+                print(
+                    f"    • {m_name}({m_uid}) HP={hp:.0f} ATK={atk:.0f} DEF={defn:.0f} "
+                    f"SPD={spd:.2f} CR={cr:.1f}% CD={cd:.1f}% 击破={be:.1f}%{el_note} | 遗器: {sets_str}"
+                )
     elif event_name == "OnSetBattleLineup":
         avatars = d.get("avatars", [])
         if isinstance(avatars, list):
@@ -187,8 +220,14 @@ def _print_event(event_name: str, now_str: str, data: Any) -> None:
         except (TypeError, ValueError):
             dmg_str = str(dmg)
             shield_note = ""
+        act_id = d.get("action_id")
+        if act_id:
+            parent_note = f"↩{d['parent_hit_id']}" if d.get("parent_hit_id") is not None else ""
+            hid_prefix = f"[{act_id}.{d.get('attack_id', 0)}.{d.get('hit_id', 0)}{parent_note}] "
+        else:
+            hid_prefix = ""
         print(
-            f"[{now_str}] {crit_str} {attacker} ➔ {target}: {dmg_str} 伤害 "
+            f"[{now_str}] {crit_str} {hid_prefix}{attacker} ➔ {target}: {dmg_str} 伤害 "
             f"(类型: {dmg_type}{shield_note})"
         )
     elif event_name == "OnStatChange":
@@ -286,6 +325,15 @@ def on_any_event(event_name: str, *args):
         print(f"\n📂 已创建战斗日志录制文件: {current_file}")
 
         if pre_battle_buffer:
+            if (
+                pre_battle_buffer[0][0] == "OnSetBattleLineup"
+                and isinstance(pre_battle_buffer[0][2], dict)
+                and isinstance(data, dict)
+                and isinstance(data.get("pre_battle_team"), list)
+                and data["pre_battle_team"]
+            ):
+                pre_battle_buffer[0][2]["team_pre_battle"] = data["pre_battle_team"]
+                pre_battle_buffer[0][2].pop("relics_by_avatar", None)
             buffered = pre_battle_buffer
             pre_battle_buffer = []
             for buf_event, buf_time, buf_data in buffered:
