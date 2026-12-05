@@ -1420,6 +1420,94 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
                 )
                 self.assertEqual(res["skill_action_missing"], placeholders)
 
+    def test_reconcile_rejects_missing_pre_battle_panel(self) -> None:
+        import tempfile
+        from simulator.db.character_db import CharacterDB
+        from simulator.vm.reconcile.runner import reconcile_log
+
+        # 模拟旧版 dll 录制：只有 OnBattleBegin.team 快照，没有 team_pre_battle / pre_battle_team
+        events = [
+            {
+                "index": 1,
+                "event": "OnSetBattleLineup",
+                "data": {"avatars": [{"id": 8006, "name": "旧版开拓者"}], "maze_buff_ids": [], "seq": 1},
+            },
+            {
+                "index": 2,
+                "event": "OnInitializeEnemy",
+                "data": {
+                    "enemy": {
+                        "id": 402302001,
+                        "name": "月夜天马",
+                        "uid": 100009,
+                        "base_stats": {
+                            "properties": {
+                                "ActionDelay": 75.7575,
+                                "Attack": 625.5,
+                                "CurrentHP": 1000000.0,
+                                "CurrentStance": 480.0,
+                                "Defence": 1150.0,
+                                "Level": 95.0,
+                                "MaxHP": 1000000.0,
+                                "MaxStance": 480.0,
+                                "Speed": 132.0,
+                            }
+                        },
+                    },
+                    "monster_id": 402302001,
+                    "wave": 0,
+                    "slot": 0,
+                    "seq": 2,
+                },
+            },
+            {
+                "index": 3,
+                "event": "OnBattleBegin",
+                "data": {
+                    "max_cycles": 3,
+                    "max_waves": 1,
+                    "stage_id": 30126122,
+                    "schema_version": 2,
+                    "maze_buff_ids": [],
+                    "team": [
+                        {
+                            "slot": 0,
+                            "uid": 8006,
+                            "name": "旧版开拓者",
+                            "level": 80,
+                            "promotion": 6,
+                            "rank": 6,
+                            "light_cone_id": 0,
+                            "light_cone_rank": 1,
+                            "initial_sp": 80.0,
+                            "max_sp": 160.0,
+                            "max_hp": 3000.0,
+                            "attack": 2000.0,
+                            "defence": 1000.0,
+                            "speed": 120.0,
+                            "crit_rate": 0.5,
+                            "crit_dmg": 1.0,
+                        }
+                    ],
+                    "seq": 3,
+                },
+            },
+            {"index": 4, "event": "OnBattleEnd", "data": {"action_value": 10.0, "seq": 4}},
+        ]
+
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl", delete=False) as tf:
+            for item in events:
+                tf.write(json.dumps(item, ensure_ascii=False) + "\n")
+            tmp_path = tf.name
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                reconcile_log(tmp_path, db=CharacterDB())
+            self.assertIn("战前面板", str(ctx.exception))
+            self.assertIn("backfill_v2_pre_battle", str(ctx.exception))
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
 
 if __name__ == "__main__":
     unittest.main()

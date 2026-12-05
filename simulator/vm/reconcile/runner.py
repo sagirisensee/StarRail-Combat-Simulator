@@ -6,7 +6,6 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from simulator.db.character_db import CharacterDB
-from simulator.status import StatType
 from simulator.golden import (
     attach_exact_crit_oracle,
     diff_sequences,
@@ -71,127 +70,30 @@ def build_stage_for_id(
     return sim, director, f"data_driven({stage_id})"
 
 
-def calibrate_sim_from_v2_snapshots(
-    sim: Any,
-    v2_snap_by_uid: Mapping[int, Mapping[str, Any]],
-    *,
-    skip_uids: Union[Sequence[int], Set[int]] = (),
-) -> None:
-    """多轮差值校准：以日志头部 OnBattleBegin.team 实机快照为准精确收敛全队面板。"""
-    if not v2_snap_by_uid:
-        return
-    skip_uid_set = {int(u) for u in skip_uids}
-    rt_inst = getattr(sim, "vm_runtime", None)
-    for _calib_round in range(4):
-        any_changed = False
-        for ent in sim.entities:
-            if getattr(ent, "is_enemy", False) or getattr(ent, "is_memosprite", False) or getattr(ent, "is_countdown", False):
-                continue
-            uid_i = int(getattr(ent, "avatar_id", 0) or 0)
-            if uid_i in skip_uid_set:
-                continue
-            snap = v2_snap_by_uid.get(uid_i)
-            if not snap:
-                continue
-            extra = snap.get("extra_stats") if isinstance(snap.get("extra_stats"), Mapping) else {}
-            ent_changed = False
+def _require_complete_pre_battle_panels(meta: LogMetadata, log_path: str) -> None:
+    """V2 日志必须携带完整战前面板（新版 Veritas 录制或已回填），否则明确报错而非静默降级。
 
-            if float(snap.get("speed") or 0.0) > 0.0:
-                obs_spd = float(snap["speed"])
-                sim_spd = float(sim.port.stat(ent.name, StatType.SPEED))
-                if 1e-6 < abs(obs_spd - sim_spd) < 100.0:
-                    ent.base_speed += (obs_spd - sim_spd)
-                    ent_changed = True
-
-            if extra.get("BreakDamageAddedRatio") is not None:
-                obs_be = float(extra["BreakDamageAddedRatio"])
-                sim_be = float(sim.port.stat(ent.name, StatType.BREAK_EFFECT))
-                if 1e-6 < abs(obs_be - sim_be) < 10.0:
-                    ent.base_break_effect += (obs_be - sim_be)
-                    ent_changed = True
-
-            if float(snap.get("attack") or 0.0) > 0.0:
-                obs_atk = float(snap["attack"])
-                sim_atk = float(sim.port.stat(ent.name, StatType.ATK))
-                if 1e-4 < abs(obs_atk - sim_atk) < 5000.0:
-                    ent.base_atk += (obs_atk - sim_atk)
-                    ent_changed = True
-
-            if float(snap.get("defence") or 0.0) > 0.0:
-                obs_def = float(snap["defence"])
-                sim_def = float(sim.port.stat(ent.name, StatType.DEF))
-                if 1e-4 < abs(obs_def - sim_def) < 5000.0:
-                    ent.base_def += (obs_def - sim_def)
-                    ent_changed = True
-
-            if float(snap.get("max_hp") or 0.0) > 0.0:
-                obs_hp = float(snap["max_hp"])
-                sim_hp = float(sim.status_mgr._calc_entity_max_hp(ent))
-                if 1e-4 < abs(obs_hp - sim_hp) < 15000.0:
-                    ent.base_max_hp += (obs_hp - sim_hp)
-                    if extra.get("CurrentHP") is not None and float(extra["CurrentHP"]) > 0.0:
-                        ent.current_hp = float(extra["CurrentHP"])
-                    ent_changed = True
-
-            if snap.get("crit_rate") is not None:
-                obs_cr = float(snap["crit_rate"])
-                sim_cr = float(sim.port.stat(ent.name, StatType.CRIT_RATE))
-                if 1e-6 < abs(obs_cr - sim_cr) < 2.0:
-                    ent.base_crit_rate += (obs_cr - sim_cr)
-                    ent_changed = True
-
-            if snap.get("crit_dmg") is not None:
-                obs_cd = float(snap["crit_dmg"])
-                sim_cd = float(sim.port.stat(ent.name, StatType.CRIT_DMG))
-                if 1e-6 < abs(obs_cd - sim_cd) < 5.0:
-                    ent.base_crit_dmg += (obs_cd - sim_cd)
-                    ent_changed = True
-
-            if extra.get("SPRatio") is not None:
-                obs_err = float(extra["SPRatio"])
-                sim_err = float(sim.port.stat(ent.name, StatType.ERR))
-                if 1e-6 < abs(obs_err - sim_err) < 2.0:
-                    ent.base_err += (obs_err - sim_err)
-                    ent_changed = True
-
-            if extra.get("AllDamageTypeAddedRatio") is not None:
-                obs_dmg = float(extra["AllDamageTypeAddedRatio"])
-                sim_dmg = float(sim.port.stat(ent.name, StatType.DMG_BOOST))
-                if 1e-6 < abs(obs_dmg - sim_dmg) < 5.0:
-                    ent.base_dmg_boost += (obs_dmg - sim_dmg)
-                    ent_changed = True
-
-            elem_obj = getattr(ent, "element", None)
-            raw_elem = str(getattr(elem_obj, "name", elem_obj) or "").strip().capitalize()
-            elem_key = {"Lightning": "Thunder"}.get(raw_elem, raw_elem)
-            elem_prop = f"{elem_key}AddedRatio" if elem_key else ""
-            if elem_prop and extra.get(elem_prop) is not None:
-                obs_elem = float(extra[elem_prop])
-                mod_elem = 0.0
-                if rt_inst is not None:
-                    for _m in rt_inst.modifier_engine.get_modifiers(ent.name):
-                        mod_elem += float(_m.properties.get(elem_prop, 0.0) or 0.0)
-                sim_elem = float(getattr(ent, "base_elem_dmg_boost", 0.0) or 0.0) + mod_elem
-                if 1e-6 < abs(obs_elem - sim_elem) < 5.0:
-                    ent.base_elem_dmg_boost = float(getattr(ent, "base_elem_dmg_boost", 0.0) or 0.0) + (
-                        obs_elem - sim_elem
-                    )
-                    ent_changed = True
-
-            if extra.get("ElationDamageAddedRatio") is not None and rt_inst is not None:
-                obs_elat = float(extra["ElationDamageAddedRatio"])
-                sim_elat = float(rt_inst.modifier_engine.get_entity_property(ent.name, "ElationDamageAddedRatio") or 0.0)
-                if 1e-6 < abs(obs_elat - sim_elat) < 10.0:
-                    ent.base_elation = float(getattr(ent, "base_elation", 0.0) or 0.0) + (obs_elat - sim_elat)
-                    ent_changed = True
-
-            if ent_changed:
-                any_changed = True
-                if rt_inst is not None:
-                    rt_inst.modifier_engine._invalidate_stat_cache(ent.name)
-                    rt_inst.modifier_engine.check_property_changes(ent.name)
-        if not any_changed:
-            break
+    旧版 dll 录制缺失 `team_pre_battle` / `pre_battle_team.panel_stats` 时，必须先运行
+    `python scripts/backfill_v2_pre_battle.py --force --filter <case>` 回填，再参与对账。
+    """
+    pb_by_uid: Dict[int, Mapping[str, Any]] = {}
+    for pb in getattr(meta, "v2_pre_battle_team", ()) or ():
+        if not isinstance(pb, Mapping):
+            continue
+        uid = int(pb.get("uid") or 0)
+        if uid > 0:
+            pb_by_uid[uid] = pb
+    missing = [
+        int(uid)
+        for uid in (getattr(meta, "team_uids", ()) or ())
+        if not has_complete_pre_battle_panel(pb_by_uid.get(int(uid)))
+    ]
+    if missing:
+        raise ValueError(
+            f"V2 日志缺少完整战前面板: {log_path} (uid={missing})；"
+            "请使用新版 Veritas 重新录制，或先运行 "
+            "`python scripts/backfill_v2_pre_battle.py --force --filter <case>` 回填后再对账。"
+        )
 
 
 def _attach_crit_hit_recorder(sim: Any) -> List[Tuple[float, int, int, str, float, float, float]]:
@@ -514,64 +416,6 @@ def _run_single_pass(
         pre_battle_panels=v2_pre_battle_by_uid or None,
         display_names=getattr(meta, "v2_avatar_names", None) or None,
     )
-    if v2_snap_by_uid:
-        for ent in team:
-            uid_i = int(getattr(ent, "avatar_id", 0) or 0)
-            if uid_i in complete_pre_battle_uids:
-                continue
-            snap = v2_snap_by_uid.get(uid_i)
-            if not snap:
-                continue
-            if snap.get("rank") is not None:
-                ent.eidolon = int(snap["rank"])
-            extra = snap.get("extra_stats") if isinstance(snap.get("extra_stats"), Mapping) else {}
-            if extra.get("BaseHP") is not None:
-                ent.base_white_hp = float(extra["BaseHP"])
-            if extra.get("BaseAttack") is not None:
-                ent.base_white_atk = float(extra["BaseAttack"])
-            if extra.get("BaseDefence") is not None:
-                ent.base_white_def = float(extra["BaseDefence"])
-            if extra.get("BaseSpeed") is not None:
-                ent.base_white_speed = float(extra["BaseSpeed"])
-            # 若角色在 DB 中缺失，则直接用日志头部快照初始化基础面板
-            if char_db.get(uid_i) is None:
-                if snap.get("max_hp") is not None:
-                    ent.base_max_hp = float(snap["max_hp"])
-                    ent.current_hp = float(extra.get("CurrentHP", ent.base_max_hp))
-                if snap.get("attack") is not None:
-                    ent.base_atk = float(snap["attack"])
-                if snap.get("defence") is not None:
-                    ent.base_def = float(snap["defence"])
-                if snap.get("speed") is not None:
-                    ent.base_speed = float(snap["speed"])
-                if snap.get("crit_rate") is not None:
-                    ent.base_crit_rate = float(snap["crit_rate"])
-                if snap.get("crit_dmg") is not None:
-                    ent.base_crit_dmg = float(snap["crit_dmg"])
-                ent.base_effect_hit_rate = float(extra.get("StatusProbabilityBase", extra.get("StatusProbability", 0.0)) or 0.0)
-                ent.base_effect_res = float(extra.get("StatusResistanceBase", extra.get("StatusResistance", 0.0)) or 0.0)
-                ent.base_err = 1.0 + float(extra.get("SPRatioBase", 0.0) or 0.0) if "SPRatioBase" in extra else float(extra.get("SPRatio", 1.0) or 1.0)
-                ent.base_outgoing_healing = float(extra.get("HealRatioBase", extra.get("HealRatio", 0.0)) or 0.0)
-                elem_obj = getattr(ent, "element", None)
-                raw_elem = str(getattr(elem_obj, "name", elem_obj) or "Physical").strip()
-                cap_elem = raw_elem.capitalize()
-                elem_key = {"Lightning": "Thunder"}.get(cap_elem, cap_elem)
-                ent.base_elem_dmg_boost = float(extra.get(f"{elem_key}AddedRatio", 0.0) or 0.0)
-                ent.base_dmg_boost = 0.0
-
-    if meta.player_obs_speeds:
-        for ent in team:
-            uid_i = int(getattr(ent, "avatar_id", 0) or 0)
-            if uid_i in complete_pre_battle_uids:
-                continue
-            cands = meta.player_obs_speeds.get(uid_i)
-            if not cands:
-                continue
-            for obs_spd in cands:
-                if int(obs_spd) == int(ent.base_speed) and 1e-4 < abs(obs_spd - ent.base_speed) < 0.999:
-                    ent.base_speed = float(obs_spd)
-                    break
-
     ambiguous_slots: List[AmbiguousMemospriteSlot] = []
     inferred_hits: List[InferredMemospriteHit] = []
 
@@ -599,9 +443,6 @@ def _run_single_pass(
         stage_factory=stage_factory,
         pre_battle_hook=_pre_battle_rng_hook,
     )
-
-    if v2_snap_by_uid:
-        calibrate_sim_from_v2_snapshots(sim, v2_snap_by_uid, skip_uids=complete_pre_battle_uids)
 
     attach_exact_crit_oracle(sim, log_path=log_path, non_crits=non_crits)
     crit_records = _attach_crit_hit_recorder(sim) if record_crits else []
@@ -888,6 +729,7 @@ def reconcile_log(
 
     if meta is None or (team_override and list(team_override) != list(meta.team_names)):
         meta = extract_log_metadata(log_path, db=char_db, team_override=team_override)
+    _require_complete_pre_battle_panels(meta, log_path)
     g = golden if golden is not None else parse_golden_jsonl(log_path)
     tl = list(timeline) if timeline is not None else extract_timeline(log_path)
     if max_tl_av is not None:
