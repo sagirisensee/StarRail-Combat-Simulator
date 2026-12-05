@@ -57,13 +57,13 @@ _WORKER_DB: Any = None
 _WORKER_LOADER: Any = None
 
 
-def _init_worker() -> None:
+def _init_worker(no_char_db: bool = False) -> None:
     global _WORKER_DB, _WORKER_LOADER
     from simulator.db.character_db import CharacterDB
     from simulator.vm.loader import GameDataLoader
-    from simulator.vm.reconcile.models import DEFAULT_CHAR_DB_PATH
+    from simulator.vm.reconcile.models import DEFAULT_CHAR_DB_PATH, load_optional_char_db
 
-    _WORKER_DB = CharacterDB().load(DEFAULT_CHAR_DB_PATH)
+    _WORKER_DB = CharacterDB() if no_char_db else load_optional_char_db(DEFAULT_CHAR_DB_PATH)
     _WORKER_LOADER = GameDataLoader()
 
 
@@ -439,8 +439,12 @@ def _render_table(rows: Sequence[Dict[str, Any]], headers: Sequence[str], alignm
     return "\n".join(lines)
 
 
-def _run_serial(payloads: Sequence[Tuple[GoldenCase, Optional[float]]]) -> Dict[str, Dict[str, Any]]:
-    _init_worker()
+def _run_serial(
+    payloads: Sequence[Tuple[GoldenCase, Optional[float]]],
+    *,
+    no_char_db: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    _init_worker(no_char_db=no_char_db)
     results: Dict[str, Dict[str, Any]] = {}
     for payload in payloads:
         res = _run_single_case(payload)
@@ -469,9 +473,15 @@ def _run_parallel(
     payloads: Sequence[Tuple[GoldenCase, Optional[float]]],
     workers: int,
     case_timeout: float,
+    *,
+    no_char_db: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     results: Dict[str, Dict[str, Any]] = {}
-    pool = concurrent.futures.ProcessPoolExecutor(max_workers=workers, initializer=_init_worker)
+    pool = concurrent.futures.ProcessPoolExecutor(
+        max_workers=workers,
+        initializer=_init_worker,
+        initargs=(no_char_db,),
+    )
     timed_out = False
     try:
         future_to_case: Dict[concurrent.futures.Future[Dict[str, Any]], GoldenCase] = {}
@@ -575,6 +585,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help=f"基线 JSON 路径（默认: {DEFAULT_BASELINE_PATH.relative_to(ROOT)}）",
     )
     parser.add_argument("--no-baseline", action="store_true", help="跳过与基线比对")
+    parser.add_argument("--no-char-db", action="store_true", help="使用空 CharacterDB 运行（验证纯日志对账零 DB 依赖）")
     parser.add_argument("--update-baseline", action="store_true", help="将本次全量结果写入基线文件")
     parser.add_argument("--force", action="store_true", help="与 --update-baseline 连用，允许在存在非 PASS 条目时强制覆盖基线")
     parser.add_argument("--only-diff", action="store_true", help="表格仅显示失败或相对基线有变化的条目")
@@ -624,10 +635,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     payloads = [(c, args.av_budget) for c in dispatch_order]
 
     if workers <= 1:
-        results_by_key = _run_serial(payloads)
+        results_by_key = _run_serial(payloads, no_char_db=bool(args.no_char_db))
     else:
         try:
-            results_by_key = _run_parallel(payloads, workers=workers, case_timeout=args.timeout)
+            results_by_key = _run_parallel(
+                payloads,
+                workers=workers,
+                case_timeout=args.timeout,
+                no_char_db=bool(args.no_char_db),
+            )
         except (OSError, BrokenProcessPool) as exc:
             print(
                 f"[WARN] 多进程池不可用或已崩溃 ({type(exc).__name__}: {exc})，"
@@ -635,7 +651,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 file=sys.stderr,
             )
             workers = 1
-            results_by_key = _run_serial([(c, args.av_budget) for c in selected])
+            results_by_key = _run_serial(
+                [(c, args.av_budget) for c in selected],
+                no_char_db=bool(args.no_char_db),
+            )
 
     case_by_key = {c.key: c for c in selected}
     rows = [results_by_key[c.key] for c in selected]

@@ -34,7 +34,7 @@ from simulator.events import (
 )
 from simulator.vm.loader import GameDataLoader
 from simulator.vm.reconcile.metadata import extract_log_metadata
-from simulator.vm.reconcile.models import DEFAULT_CHAR_DB_PATH, LogMetadata, ReconcileReport
+from simulator.vm.reconcile.models import DEFAULT_CHAR_DB_PATH, load_optional_char_db, LogMetadata, ReconcileReport
 from simulator.vm.reconcile.runner import reconcile_log
 
 
@@ -625,7 +625,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if eff_budget is None and args.av is not None and not args.full:
         eff_budget = args.av + max(args.av_window, 0.2) + 0.3
 
-    char_db = CharacterDB().load(DEFAULT_CHAR_DB_PATH)
+    char_db = load_optional_char_db(DEFAULT_CHAR_DB_PATH)
     vm_loader = GameDataLoader()
 
     for lp in args.logs:
