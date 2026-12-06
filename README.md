@@ -114,7 +114,7 @@ flowchart LR
 6. **官方优先级全序表与三条阶段栅栏 ([`simulator/priority_table.py`](simulator/priority_table.py), [`simulator/scheduler.py`](simulator/scheduler.py), [`simulator/vm/stage_director.py`](simulator/vm/stage_director.py))**：
    - **PriorityConfig SSOT 全序轴**：将 `PriorityConfig.json` 的 `InsertAbilityPriority` / `InsertActionPriority` 统一映射至单一全序数值轴（`< 95` 追击前置带、`95~136` 我方追击组、`145~247` 追击后置敌方插队带、`250~310` 超必杀与连携行动），并支持 `GlobalModifyInsertAbilityPriority` 动态重映射，消灭零散手写优先级开关；
    - **三条不可逾越的阶段栅栏**：(1) **亡语栅栏**（存在未结算亡语或 `_in_deathrattle_limbo` 时禁止 `MonsterSummon` 抢跑或切波）；(2) **无限波切波栅栏**（切下一波必须同时满足非控场敌方全灭、无亡语/limbo、无限补怪池真正耗尽、无挂起 `MonsterSummon` 且处于原子帧外）；(3) **单一排空入口**（波次推进仅在动作边界经 `drain_window()` / `drain_at_boundary()` 外层执行，严禁在 `drain_with_status()` 内重入 `director.after_step()`）；
-   - **纯 V2 日志契约 (`schema_version == 2`)**：全仓录制、解析（`simulator/golden/parser.py`）与对账（`simulator/vm/reconcile/`）统一采用 Veritas V2 事件流，已正式退役 V1 (`schema_version == 1`) 兼容分支与旧插件目录。V2 日志必须携带完整战前面板（`OnSetBattleLineup.team_pre_battle` / `OnBattleBegin.pre_battle_team`）；旧 dll 录制需先用 [`scripts/backfill_v2_pre_battle.py`](scripts/backfill_v2_pre_battle.py) 回填，否则 `reconcile_log` 直接报错。
+   - **纯 V2 日志契约 (`schema_version == 2`)**：全仓录制、解析（`simulator/golden/parser.py`）与对账（`simulator/vm/reconcile/`）统一采用 Veritas V2 事件流，已正式退役 V1 (`schema_version == 1`) 兼容分支与旧插件目录。V2 日志必须携带最新版 Veritas 录制的完整战前面板（`OnSetBattleLineup.team_pre_battle` / `OnBattleBegin.pre_battle_team`），缺失时 `reconcile_log` 直接抛 `ValueError` 报错。
 
 ---
 
@@ -147,11 +147,6 @@ python scripts/diff_log_turn.py battle_logs/<battle_log>.jsonl [--extra-maze-buf
 
 # 单动 AV 截断聚焦全乘区输出 (0.5秒输出 base/dmg%/def/res/vuln/crit/red)
 python scripts/diff_log_turn.py battle_logs/<battle_log>.jsonl --av <av> --av-budget <av+1> --timeline
-
-# 3. 历史 V2 日志回填与空缺字段审计
-python scripts/backfill_v2_pre_battle.py --audit
-python scripts/backfill_v2_pre_battle.py --force --dry-run --show-unmatched --filter <case>
-python scripts/backfill_v2_pre_battle.py --force --filter <case>
 ```
 
 ### 3. 导入个人游戏角色配装数据 (可选)
