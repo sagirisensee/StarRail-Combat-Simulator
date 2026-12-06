@@ -361,6 +361,13 @@ class TurnSimulator:
         if ent:
             ent.distance_remaining = 10000.0
 
+    @staticmethod
+    def _is_action_bar_frozen(entity: Entity) -> bool:
+        return bool(
+            getattr(entity, "_target_action_delay_locked", False)
+            or getattr(entity, "is_departed", False)
+        )
+
     def _scan_due_turns(self, alive: List[Entity]) -> None:
         """扫描已自然到达终点 (remaining_av <= 0) 的实体并入队。"""
         current_name = self._current_turn_entity.name if self._current_turn_entity is not None else None
@@ -368,6 +375,7 @@ class TurnSimulator:
             e for e in alive
             if e.name != current_name
             and e.speed > 0.0
+            and not self._is_action_bar_frozen(e)
             and round(e.remaining_av, 4) <= 0.0
             and e.name not in self._ready_queue
         ]
@@ -400,6 +408,8 @@ class TurnSimulator:
         if delta_av <= 0:
             return
         for entity in self.entities:
+            if self._is_action_bar_frozen(entity):
+                continue
             entity.distance_remaining = max(0.0, entity.distance_remaining - entity.speed * delta_av)
         self.current_av += delta_av
         self._notify_global_action_delay_changed(delta_av)
@@ -412,14 +422,17 @@ class TurnSimulator:
         alive = [e for e in self.entities if e.current_hp > 0 or getattr(e, "is_infinite_hp", False)]
         if not alive:
             return self.current_av
-        alive_names = {e.name for e in alive}
-        self._ready_queue = [name for name in self._ready_queue if name in alive_names]
-        self._natural_due_names &= alive_names
+        active_queue_names = {e.name for e in alive if not self._is_action_bar_frozen(e)}
+        self._ready_queue = [name for name in self._ready_queue if name in active_queue_names]
+        self._natural_due_names &= active_queue_names
         if not self._ready_queue:
             self._scan_due_turns(alive)
         if self._ready_queue:
             return self.current_av
-        return self.current_av + min(e.remaining_av for e in alive)
+        candidates = [e for e in alive if e.speed > 0.0 and not self._is_action_bar_frozen(e)]
+        if not candidates:
+            return self.current_av
+        return self.current_av + min(e.remaining_av for e in candidates)
 
     def peek_next_actor(self) -> Optional[Entity]:
         """预览下一行动者: 当前回合进行中则为当前实体; 否则为就绪队首; 队列为空时为距离最近的存活实体。"""
@@ -428,15 +441,18 @@ class TurnSimulator:
         alive = [e for e in self.entities if e.current_hp > 0 or getattr(e, "is_infinite_hp", False)]
         if not alive:
             return None
-        alive_names = {e.name for e in alive}
-        self._ready_queue = [name for name in self._ready_queue if name in alive_names]
-        self._natural_due_names &= alive_names
+        active_queue_names = {e.name for e in alive if not self._is_action_bar_frozen(e)}
+        self._ready_queue = [name for name in self._ready_queue if name in active_queue_names]
+        self._natural_due_names &= active_queue_names
         if not self._ready_queue:
             self._scan_due_turns(alive)
         if self._ready_queue:
             return self.get_entity(self._ready_queue[0])
+        candidates = [e for e in alive if e.speed > 0.0 and not self._is_action_bar_frozen(e)]
+        if not candidates:
+            return None
         return min(
-            alive,
+            candidates,
             key=lambda e: (
                 round(e.remaining_av, 4),
                 -e.speed,
@@ -457,9 +473,9 @@ class TurnSimulator:
         if not alive:
             return None
 
-        alive_names = {e.name for e in alive}
-        self._ready_queue = [name for name in self._ready_queue if name in alive_names]
-        self._natural_due_names &= alive_names
+        active_queue_names = {e.name for e in alive if not self._is_action_bar_frozen(e)}
+        self._ready_queue = [name for name in self._ready_queue if name in active_queue_names]
+        self._natural_due_names &= active_queue_names
 
         # 始终扫描已就绪 (remaining_av <= 0) 的存活实体补充到队列末尾
         self._scan_due_turns(alive)
@@ -468,11 +484,13 @@ class TurnSimulator:
         if not self._ready_queue:
             turn_candidates = [
                 e for e in alive
-                if e.speed > 0.0
+                if e.speed > 0.0 and not self._is_action_bar_frozen(e)
             ]
             delta_av = min((e.remaining_av for e in turn_candidates), default=0.0)
             if delta_av > 0 and delta_av != float("inf"):
                 for entity in self.entities:
+                    if self._is_action_bar_frozen(entity):
+                        continue
                     travel_distance = entity.speed * delta_av
                     entity.distance_remaining = max(0.0, entity.distance_remaining - travel_distance)
                 self.current_av += delta_av

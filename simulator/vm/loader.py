@@ -94,6 +94,7 @@ STAGE_PRUNABLE_META_SCORING_TYPES: Set[str] = {
     "RPG.GameCore.SetBattleScoringItem",
     "RPG.GameCore.SetBattleTargetProgress",
     "RPG.GameCore.ShowEvolveBuildGearSelectInBattle",
+    "RPG.GameCore.ToggleSpecialSkillMark",
 }
 
 _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {

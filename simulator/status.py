@@ -74,6 +74,17 @@ _ADDITIVE_STATS = frozenset((
     StatType.EHR, StatType.ERR, StatType.ELATION, StatType.ELATION_EXTRA,
 ))
 
+BREAK_EFFECT_SNAP_STEP = 1e-3
+BREAK_EFFECT_SNAP_TOL = 1e-4
+
+
+def snap_break_effect(val: float) -> float:
+    """星铁实机对最终 BreakDamageAddedRatio 的 0.1% 网格对称吸附（±1e-4 内吸附到最近 0.001 倍数）。"""
+    nearest = round(val, 3)
+    if abs(val - nearest) < BREAK_EFFECT_SNAP_TOL:
+        return nearest
+    return val
+
 
 class ModifierOp(Enum):
     __hash__ = object.__hash__
@@ -499,7 +510,8 @@ class StatusManager:
         white_base: float = 0.0,
         *,
         exclude_tags: Tuple[str, ...] = (),
-        category: Optional[str] = None
+        category: Optional[str] = None,
+        snap: bool = True,
     ) -> float:
         """动态计算指定属性的加成总值（支持按语义标签 StatusTag 排除以防自循环转化）。
         
@@ -582,7 +594,14 @@ class StatusManager:
             eff_base = white_base if white_base > 0 else base_val
             return base_val + (eff_base * pct_sum) + flat_sum
         elif stat_type in _ADDITIVE_STATS:
-            return base_val + flat_sum + pct_sum
+            val = base_val + flat_sum + pct_sum
+            if (
+                snap
+                and stat_type == StatType.BREAK_EFFECT
+                and StatusTag.EXCLUDE_FROM_STAT_TRANSFERS not in exclude_tags
+            ):
+                return snap_break_effect(val)
+            return val
 
         return (base_val + flat_sum) * (1.0 + pct_sum)
 

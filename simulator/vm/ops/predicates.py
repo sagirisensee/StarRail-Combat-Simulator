@@ -1188,20 +1188,28 @@ class PredicateOpsMixin:
 
         if t == "RPG.GameCore.ByTargetRelationGroupMemberType":
             targets = self._resolve_targets(pred.get("Target") or pred.get("TargetType"), ctx)
-            rel = str(pred.get("Relation", ""))
+            rel = str(pred.get("Relation", "") or "HPShare")
             mtype = str(pred.get("MemberType", ""))
-            if rel != "HPShare":
+            rel_groups = getattr(rt, "relation_groups", None) or {}
+            rel_map = rel_groups.get(rel)
+            if rel_map is None and rel == "HPShare":
+                rel_map = getattr(rt, "hp_shared_groups", None) or {}
+            if not rel_map:
                 return False
-            hp_map = getattr(rt, "hp_shared_groups", None) or {}
-            mains = set(hp_map.values())
+            mains = set(rel_map.values())
             if mtype == "Main":
                 return any(tid in mains for tid in targets)
             if mtype == "Sub":
-                return any(tid in hp_map for tid in targets)
+                return any(tid in rel_map for tid in targets)
             return False
 
         if t == "RPG.GameCore.ByRelationGroupType":
-            return str(pred.get("Relation", "")) == "HPShare" and bool(getattr(rt, "hp_shared_groups", None))
+            rel = str(pred.get("Relation", "") or "HPShare")
+            rel_groups = getattr(rt, "relation_groups", None) or {}
+            rel_map = rel_groups.get(rel)
+            if rel_map is None and rel == "HPShare":
+                rel_map = getattr(rt, "hp_shared_groups", None)
+            return bool(rel_map)
 
         if t == "RPG.GameCore.ByCompareModifierCustomEvent":
             ev = pred.get("EventType") or {}

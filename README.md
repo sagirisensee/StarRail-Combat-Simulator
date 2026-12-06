@@ -9,6 +9,7 @@
 > - **微内核统一执行管线与阶段栅栏蓝图**：[《微内核统一执行管线架构蓝图 (docs/KERNEL_EXECUTION_PIPELINE.md)》](docs/KERNEL_EXECUTION_PIPELINE.md)
 > - **代码索引与架构速查表**：[《代码索引与架构速查表 (CODEBASE_INDEX.md)》](CODEBASE_INDEX.md)
 > - **V2 迁移与当前对齐台账**：[《新版 V2 Veritas DLL 与模拟器改造进度台账 (docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)》](docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)
+> - **引擎补全里程碑与全量归零进度台账**：[《引擎补全里程碑与全量归零进度台账 (docs/ENGINE_COMPLETION_PROGRESS_20261206.md)》](docs/ENGINE_COMPLETION_PROGRESS_20261206.md)
 
 ---
 

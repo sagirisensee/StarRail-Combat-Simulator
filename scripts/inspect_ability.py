@@ -342,6 +342,64 @@ def _cmd_stage(loader: GameDataLoader, stage_id: int, *, max_chars: int, full: b
     return 0
 
 
+def _cmd_node_type(
+    loader: GameDataLoader,
+    node_type: str,
+    *,
+    limit: int,
+    max_chars: int,
+    full: bool,
+) -> int:
+    loader.ensure_ability_index()
+    suffix = f".{node_type}"
+    total_matches = 0
+    matched_types: Set[str] = set()
+    observed_fields: Set[str] = set()
+    samples: List[Tuple[str, str, str, Mapping[str, Any]]] = []
+
+    def _matches(t: Any) -> bool:
+        return isinstance(t, str) and (t == node_type or t.endswith(suffix))
+
+    def _walk(node: Any, owner_kind: str, owner_name: str, src: str) -> None:
+        nonlocal total_matches
+        if isinstance(node, dict):
+            ntype = node.get("$type")
+            if _matches(ntype):
+                total_matches += 1
+                matched_types.add(str(ntype))
+                observed_fields.update(str(k) for k in node.keys() if k != "$type")
+                if limit <= 0 or len(samples) < limit:
+                    samples.append((owner_kind, owner_name, src, node))
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    _walk(val, owner_kind, owner_name, src)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    _walk(item, owner_kind, owner_name, src)
+
+    for name, ab in loader._ability_by_name.items():
+        _walk(ab, "Ability", name, loader._symbol_sources.get(name, ""))
+    for name, mod in loader._global_mod_by_name.items():
+        _walk(mod, "GlobalMod", name, loader._symbol_sources.get(name, ""))
+    for name, tpl in loader._global_tpl_by_name.items():
+        _walk(tpl, "GlobalTpl", name, loader._symbol_sources.get(name, ""))
+
+    if total_matches == 0:
+        print(f"No ConfigAbility node found with $type matching {node_type!r}.")
+        return 1
+
+    print(f"=== NodeType: {node_type} ===")
+    print(f"Total occurrences: {total_matches}")
+    print(f"Matched $type name(s): {sorted(matched_types)}")
+    print(f"Observed field keys ({len(observed_fields)}): {sorted(observed_fields)}")
+    print(f"Showing {len(samples)} sample(s):")
+    for idx, (kind, owner_name, src, node) in enumerate(samples, start=1):
+        print(f"\n--- Sample {idx}: [{kind}] {owner_name} (source: {src}) ---")
+        print(_dump_json(node, max_chars=max_chars, full=full))
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="官方 HSR ConfigAbility / Hash / Excel 配置秒查工具")
     parser.add_argument("query", nargs="?", default=None, help="Ability / Modifier / Template 名称或子串")
@@ -351,6 +409,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--battle-event", type=int, default=None, help="查询 BattleEvent ID / SkillID 配置")
     parser.add_argument("--monster", type=int, default=None, help="查询 MonsterID 与 JsonConfig")
     parser.add_argument("--stage", type=int, default=None, help="查询 StageID 波次、环境词条与 StageInvasion")
+    parser.add_argument("--node-type", default=None, help="按节点 $type 名称或末段短名搜索样本及字段集合")
     parser.add_argument("--list", action="store_true", help="仅列出匹配符号名和源路径")
     parser.add_argument("--limit", type=int, default=20, help="多条结果最大展示数量（默认 20，0 为不限）")
     parser.add_argument("--max-chars", type=int, default=4000, help="每段 JSON 输出字符上限（默认 4000）")
@@ -370,6 +429,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_monster(loader, args.monster, max_chars=args.max_chars, full=args.full)
     if args.stage is not None:
         return _cmd_stage(loader, args.stage, max_chars=args.max_chars, full=args.full)
+    if args.node_type:
+        return _cmd_node_type(
+            loader,
+            args.node_type,
+            limit=args.limit,
+            max_chars=args.max_chars,
+            full=args.full,
+        )
     if args.query:
         return _cmd_query(
             loader,

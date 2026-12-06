@@ -18,6 +18,7 @@ Read-only tool: never modifies any existing simulator or game data files.
 
 from __future__ import annotations
 
+import argparse
 import ast
 import base64
 from collections import Counter
@@ -63,6 +64,17 @@ STRUCTURAL_DATA_TYPES: Set[str] = {
     "RPG.GameCore.TargetSortByElationPriority",
     "RPG.GameCore.TargetFilterAliveState",
     "RPG.GameCore.TargetMapTeamFormation",
+    "RPG.GameCore.TargetFetchCaster",
+    "RPG.GameCore.TargetFetchUniqueNameEntity",
+    "RPG.GameCore.TargetFetchPartner",
+    "RPG.GameCore.TargetFetchElationTimeAllTargets",
+    "RPG.GameCore.TargetFetchCurrentInsertTurnSource",
+    "RPG.GameCore.TargetReverse",
+    "RPG.GameCore.TargetFetchMonsterByID",
+    "RPG.GameCore.TargetFetchParamEntityByIndex",
+    "RPG.GameCore.TargetMapActionBarAdjoinEntityList",
+    "RPG.GameCore.TargetMapAllTeamMember",
+    "RPG.GameCore.TargetMapDynamicEntityParam",
     "RPG.GameCore.SortByModifierDynamicFloat",
     "RPG.GameCore.LinearProjectileData",
     "RPG.GameCore.HalfBoomerangProjectileData",
@@ -289,7 +301,7 @@ class CoverageAuditReport:
     prunable_types_count: int
     domains: Mapping[str, DomainCoverageStats]
 
-    def to_markdown(self, top_n: int = 25) -> str:
+    def to_markdown(self, top_n: int = 25, domains: Optional[Sequence[str]] = None) -> str:
         """Render a concise Markdown summary highlighting missing tasks & predicates."""
         lines: List[str] = [
             "# VM ConfigAbility 静态覆盖率审计报告",
@@ -310,10 +322,20 @@ class CoverageAuditReport:
                 f"{len(st.unsupported_opcodes)} |"
             )
 
-        for dom_name in ("BattleEvent", "Monster"):
+        detail_domains = tuple(domains) if domains else ("BattleEvent", "Monster", "5StarAvatar")
+        for dom_name in detail_domains:
             if dom_name not in self.domains:
                 continue
             st = self.domains[dom_name]
+            has_gaps = bool(
+                st.missing_tasks
+                or st.missing_predicates
+                or st.unsupported_opcodes
+                or st.unknown_expr_func_hashes
+                or st.missing_stacking_types
+            )
+            if not domains and dom_name == "5StarAvatar" and not has_gaps:
+                continue
             lines.extend(["", f"## {dom_name} 高频缺失清单 (Top {top_n})"])
             if st.missing_tasks:
                 lines.append("### 缺失 Task `$type`")
@@ -581,9 +603,23 @@ class VMCoverageAuditor:
         )
 
 
-def main() -> None:
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="Audit official TurnBasedGameData ConfigAbility VM coverage.")
+    parser.add_argument(
+        "--domain",
+        action="append",
+        default=None,
+        help="Show detailed missing-node list for specific domain(s) (repeatable).",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=25,
+        help="Maximum missing entries to list per domain (default: 25).",
+    )
+    args = parser.parse_args(argv)
     report = VMCoverageAuditor().audit_all()
-    print(report.to_markdown())
+    print(report.to_markdown(top_n=args.top, domains=args.domain))
 
 
 if __name__ == "__main__":

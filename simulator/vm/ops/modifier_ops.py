@@ -149,7 +149,15 @@ class ModifierOpsMixin:
                 else:
                     caster_ent = sim.get_entity(eff_caster)
                     tgt_ent = sim.get_entity(tid)
-                    if (
+                    m_cfg = me._lookup_modifier_config(mname, ctx.ability_name)
+                    m_flags = set(m_cfg.get("BehaviorFlagList") or ())
+                    debuff_res_map = getattr(tgt_ent, "debuff_resist", None) if tgt_ent is not None else None
+                    debuff_res = 0.0
+                    if isinstance(debuff_res_map, Mapping) and m_flags:
+                        debuff_res = min(1.0, sum(float(debuff_res_map.get(fl, 0.0) or 0.0) for fl in m_flags))
+                    if debuff_res >= 1.0 - 1e-9:
+                        hit_ok = False
+                    elif (
                         caster_ent is not None
                         and tgt_ent is not None
                         and getattr(caster_ent, "is_enemy", False)
@@ -167,7 +175,7 @@ class ModifierOpsMixin:
                                 else float(getattr(tgt_ent, "base_effect_res", 0.0))
                             )
                             atk_ehr = float(getattr(caster_ent, "base_effect_hit_rate", 0.0))
-                            if chance_val * (1.0 + atk_ehr) * max(0.0, 1.0 - eff_res) < 0.5:
+                            if chance_val * (1.0 + atk_ehr) * max(0.0, 1.0 - eff_res) * max(0.0, 1.0 - debuff_res) < 0.5:
                                 hit_ok = False
                     elif (
                         caster_ent is not None
@@ -193,7 +201,7 @@ class ModifierOpsMixin:
                             if sm is not None
                             else float(getattr(tgt_ent, "base_effect_res", 0.0))
                         )
-                        eff_prob = chance_val * (1.0 + atk_ehr) * max(0.0, 1.0 - eff_res)
+                        eff_prob = chance_val * (1.0 + atk_ehr) * max(0.0, 1.0 - eff_res) * max(0.0, 1.0 - debuff_res)
                         if eff_prob <= 1e-9:
                             hit_ok = False
                         elif eff_prob < 1.0 - 1e-9:
@@ -842,6 +850,11 @@ class ModifierOpsMixin:
                         sim.port.delay(ctx.caster_id, tid, val)
                 self._emit_delay_diag(tid, old_dist, old_av, f"mod_delay({val:+.4g})", ctx)
             _sort_newly_ready_batch()
+        links = getattr(self.rt, "action_delay_links", None)
+        if links:
+            for tid in targets:
+                if tid in links:
+                    self._sync_action_delay_links(tid)
 
     def _op_reset_action_delay(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
@@ -849,6 +862,7 @@ class ModifierOpsMixin:
         targets = self._filter_action_delay_unlocked(self._resolve_targets(task.get("TargetType"), ctx), ctx)
         skip_turn = bool(task.get("SkipTargetTurn", False))
         cur_turn = getattr(sim, "_current_turn_entity", None)
+        links = getattr(self.rt, "action_delay_links", None)
         for tid in targets:
             if me.has_behavior_flag(tid, "MuteResetActionDelay"):
                 continue
@@ -859,6 +873,8 @@ class ModifierOpsMixin:
                 sim._pending_turn_reset_distance = None
                 setattr(cur_turn, "_vm_skip_current_turn", True)
                 setattr(cur_turn, "_vm_skip_reset_dist_on_turn_end", True)
+            if links and tid in links:
+                self._sync_action_delay_links(tid)
 
     def _op_set_action_delay(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
@@ -935,6 +951,11 @@ class ModifierOpsMixin:
                     dist = val * 10.0 * spd if spd > 0.0 else val * 10000.0
                     sim.port.set_distance(tid, max(0.0, dist))
             self._emit_delay_diag(tid, old_dist, old_av, f"set({val:.4g})", ctx)
+        links = getattr(self.rt, "action_delay_links", None)
+        if links:
+            for tid in targets:
+                if tid in links:
+                    self._sync_action_delay_links(tid)
 
     def _op_modify_current_skill_delay_cost(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
@@ -1658,44 +1679,69 @@ class ModifierOpsMixin:
             for k in [k for k in reg if k[0] == tid and (not orig_t or k[1] == orig_t) and (not uname or k[2] == uname)]:
                 reg.pop(k, None)
 
-    def _op_set_action_delay_near_target(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+    def _place_entity_near_target(self, tid: str, near_id: str, near_type: str) -> None:
+        if not tid or not near_id or tid == near_id:
+            return
         sim = self.rt.sim
+        ent = sim.get_entity(tid)
+        near_ent = sim.get_entity(near_id)
+        if ent is None or near_ent is None:
+            return
+        near_spd = float(getattr(near_ent, "speed", 0.0) or 0.0)
+        near_dist = float(getattr(near_ent, "distance_remaining", 0.0) or 0.0)
+        near_av = (near_dist / near_spd) if near_spd > 0.0 else 0.0
+        rq = getattr(sim, "_ready_queue", None)
+        spd = float(getattr(ent, "speed", 0.0) or 0.0)
+        if near_dist <= 1e-6:
+            ent.distance_remaining = 0.0
+            if isinstance(rq, list):
+                if tid in rq:
+                    rq.remove(tid)
+                if near_id in rq:
+                    idx = rq.index(near_id)
+                    rq.insert(idx + 1 if near_type == "After" else idx, tid)
+                else:
+                    sim.notify_entity_ready(tid, allow_jump_natural=(near_type == "Before"))
+            else:
+                sim.port.set_distance(tid, 0.0)
+        else:
+            eps_av = 1e-4 if near_type == "After" else -1e-4
+            target_dist = (
+                max(0.0, (near_av + eps_av) * spd)
+                if spd > 0.0
+                else max(0.0, near_dist + (1e-2 if near_type == "After" else -1e-2))
+            )
+            sim.port.set_distance(tid, target_dist)
+
+    def _sync_action_delay_links(self, owner_id: str) -> None:
+        links = (getattr(self.rt, "action_delay_links", None) or {}).get(owner_id)
+        if not links:
+            return
+        sim = self.rt.sim
+        if sim.get_entity(owner_id) is None:
+            return
+        for rec in sorted(links, key=lambda r: int(r.get("order", 1))):
+            fid = rec.get("follower_id")
+            if not fid or fid == owner_id:
+                continue
+            f_ent = sim.get_entity(fid)
+            if f_ent is None or (
+                float(getattr(f_ent, "current_hp", 0.0) or 0.0) <= 0.0
+                and not getattr(f_ent, "is_infinite_hp", False)
+            ):
+                continue
+            near_type = "Before" if int(rec.get("order", 1)) < 0 else "After"
+            self._place_entity_near_target(fid, owner_id, near_type)
+
+    def _op_set_action_delay_near_target(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         targets = self._filter_action_delay_unlocked(self._resolve_targets(task.get("TargetType"), ctx), ctx)
         near_targets = self._resolve_targets(task.get("NearTargetType"), ctx)
         if not targets or not near_targets:
             return
         near_id = near_targets[0]
-        near_ent = sim.get_entity(near_id)
-        if near_ent is None:
-            return
         near_type = str(task.get("NearType") or "After")
-        near_spd = float(getattr(near_ent, "speed", 0.0) or 0.0)
-        near_dist = float(getattr(near_ent, "distance_remaining", 0.0) or 0.0)
-        near_av = (near_dist / near_spd) if near_spd > 0.0 else 0.0
-        rq = getattr(sim, "_ready_queue", None)
         for tid in targets:
-            if tid == near_id:
-                continue
-            ent = sim.get_entity(tid)
-            if ent is None:
-                continue
-            spd = float(getattr(ent, "speed", 0.0) or 0.0)
-            if near_dist <= 1e-6:
-                ent.distance_remaining = 0.0
-                if isinstance(rq, list):
-                    if tid in rq:
-                        rq.remove(tid)
-                    if near_id in rq:
-                        idx = rq.index(near_id)
-                        rq.insert(idx + 1 if near_type == "After" else idx, tid)
-                    else:
-                        sim.notify_entity_ready(tid, allow_jump_natural=(near_type == "Before"))
-                else:
-                    sim.port.set_distance(tid, 0.0)
-            else:
-                eps_av = 1e-4 if near_type == "After" else -1e-4
-                target_dist = max(0.0, (near_av + eps_av) * spd) if spd > 0.0 else max(0.0, near_dist + (1e-2 if near_type == "After" else -1e-2))
-                sim.port.set_distance(tid, target_dist)
+            self._place_entity_near_target(tid, near_id, near_type)
 
     def _op_redirect_action_delay_change(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         from_t = self._resolve_targets(task.get("FromTargetType"), ctx)
@@ -1842,3 +1888,190 @@ class ModifierOpsMixin:
             states = {}
             setattr(self.rt, "_avatar_global_buff_states", states)
         states[buff_id] = {"is_active": is_active, "left_count": left_cnt}
+
+    def _op_stack_status_resistance(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        me = self.rt.modifier_engine
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        targets = targets or [ctx.modifier_owner_id or ctx.caster_id]
+        flag = str(task.get("BehaviorFlag") or "")
+        val = self._eval_num(task.get("Resistance"), ctx, 0.0)
+        if not flag:
+            return
+        if ctx.modifier_instance is not None:
+            for tid in targets:
+                if not tid or tid == "__LEVEL__":
+                    continue
+                ctx.modifier_instance.stacked_status_resistance.setdefault(tid, []).append((flag, val))
+                me.recompute_entity_debuff_resist(tid)
+        else:
+            for tid in targets:
+                ent = sim.get_entity(tid) if tid and tid != "__LEVEL__" else None
+                if ent is None:
+                    continue
+                dres = dict(getattr(ent, "debuff_resist", {}) or {})
+                dres[flag] = float(dres.get(flag, 0.0)) + float(val)
+                ent.debuff_resist = dres
+                if hasattr(ent, "_base_debuff_resist"):
+                    ent._base_debuff_resist[flag] = float(ent._base_debuff_resist.get(flag, 0.0)) + float(val)
+
+    def _op_attach_entity_departed(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        cur_turn = getattr(sim, "_current_turn_entity", None)
+        rq = getattr(sim, "_ready_queue", None)
+        nat = getattr(sim, "_natural_due_names", None)
+        for tid in targets:
+            ent = sim.get_entity(tid) if tid and tid != "__LEVEL__" else None
+            if ent is None:
+                continue
+            is_cur_turn = ent is cur_turn
+            if (
+                not getattr(ent, "is_departed", False)
+                and not is_cur_turn
+                and float(getattr(ent, "distance_remaining", 10000.0)) < 1e11
+            ):
+                setattr(ent, "_saved_distance_before_departed", float(ent.distance_remaining))
+            ent.is_departed = True
+            if not is_cur_turn:
+                if isinstance(rq, list) and tid in rq:
+                    rq.remove(tid)
+                if isinstance(nat, set):
+                    nat.discard(tid)
+            if ctx.modifier_instance is not None:
+                ctx.modifier_instance._attached_departed = True
+                ctx.modifier_instance._attached_departed_targets.add(tid)
+            else:
+                setattr(ent, "_static_departed", True)
+
+    def _op_lock_target_action_delay(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        lock = bool(task.get("Lock", True))
+        rq = getattr(sim, "_ready_queue", None)
+        nat = getattr(sim, "_natural_due_names", None)
+        for tid in targets:
+            ent = sim.get_entity(tid) if tid and tid != "__LEVEL__" else None
+            if ent is None:
+                continue
+            setattr(ent, "_target_action_delay_locked", lock)
+            if lock:
+                if isinstance(rq, list) and tid in rq:
+                    rq.remove(tid)
+                if isinstance(nat, set):
+                    nat.discard(tid)
+
+    def _op_set_entity_relation_group(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        rel = str(task.get("Relation") or "HPShare")
+        mains = self._resolve_targets(task.get("MainTargets") or task.get("MainTarget"), ctx)
+        subs = self._resolve_targets(task.get("SubTargets") or task.get("SubTarget"), ctx)
+        if not mains:
+            return
+        me = self.rt.modifier_engine
+        rel_groups = getattr(self.rt, "relation_groups", None)
+        if rel_groups is None:
+            rel_groups = {"HPShare": self.rt.hp_shared_groups}
+            setattr(self.rt, "relation_groups", rel_groups)
+        rel_map = rel_groups.setdefault(rel, self.rt.hp_shared_groups if rel == "HPShare" else {})
+        main_id = mains[0]
+        valid_subs = [sid for sid in subs if sid and sid != main_id]
+        for sid in valid_subs:
+            rel_map[sid] = main_id
+        for sid in valid_subs:
+            me.dispatch_event("OnRelationGroupMemberChange", owner_id=sid, param_entity_id=main_id)
+        for sid in valid_subs:
+            me.dispatch_event("OnRelationGroupMemberChange", owner_id=main_id, param_entity_id=sid)
+        if rel == "HPShare":
+            main_ent = self.rt.sim.get_entity(main_id)
+            if main_ent is not None:
+                from simulator.effects import sync_hp_shared_subtargets
+
+                sync_hp_shared_subtargets(self.rt.sim, main_ent)
+
+    def _op_remove_entity_from_relation_group(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        rel = str(task.get("Relation") or "HPShare")
+        targets = set(self._resolve_targets(task.get("Target") or task.get("TargetType"), ctx))
+        if not targets:
+            return
+        me = self.rt.modifier_engine
+        rel_groups = getattr(self.rt, "relation_groups", None) or {}
+        rel_map = rel_groups.get(rel)
+        if rel_map is None and rel == "HPShare":
+            rel_map = self.rt.hp_shared_groups
+        if not rel_map:
+            return
+        removed = [
+            (sid, mid)
+            for sid, mid in list(rel_map.items())
+            if sid in targets or mid in targets
+        ]
+        for sid, _mid in removed:
+            rel_map.pop(sid, None)
+        for sid, mid in removed:
+            me.dispatch_event("OnRelationGroupMemberChange", owner_id=sid, param_entity_id=mid)
+        for sid, mid in removed:
+            me.dispatch_event("OnRelationGroupMemberChange", owner_id=mid, param_entity_id=sid)
+
+    def _op_switch_by_command_type(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        me = self.rt.modifier_engine
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        cmd_type = str(task.get("CommandType") or "ModifySP")
+        is_block = not bool(task.get("Enable", False))
+        for tid in targets:
+            ent = sim.get_entity(tid) if tid and tid != "__LEVEL__" else None
+            if ent is None:
+                continue
+            if ctx.modifier_instance is not None:
+                cmd_set = ctx.modifier_instance._attached_blocked_commands.setdefault(tid, set())
+                if is_block:
+                    cmd_set.add(cmd_type)
+                else:
+                    cmd_set.discard(cmd_type)
+            else:
+                stat_set = getattr(ent, "_static_blocked_command_types", None)
+                if stat_set is None:
+                    stat_set = set()
+                    setattr(ent, "_static_blocked_command_types", stat_set)
+                if is_block:
+                    stat_set.add(cmd_type)
+                else:
+                    stat_set.discard(cmd_type)
+            me.recompute_entity_blocked_commands(tid)
+
+    def _op_setup_action_delay_link(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        owners = self._resolve_targets(task.get("LinkOwner"), ctx)
+        followers = self._resolve_targets(task.get("Follower"), ctx)
+        if not owners or not followers:
+            return
+        owner_id = owners[0]
+        order = int(round(self._eval_num(task.get("OrderInLink"), ctx, 1.0)))
+        is_init = bool(task.get("IsInit", True))
+        links = getattr(self.rt, "action_delay_links", None)
+        if links is None:
+            links = {}
+            setattr(self.rt, "action_delay_links", links)
+        bucket = links.setdefault(owner_id, [])
+        for fid in followers:
+            if not fid or fid == owner_id:
+                continue
+            bucket[:] = [rec for rec in bucket if rec.get("follower_id") != fid]
+            bucket.append({"follower_id": fid, "order": order})
+        if is_init:
+            self._sync_action_delay_links(owner_id)

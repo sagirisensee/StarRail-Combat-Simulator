@@ -2344,6 +2344,791 @@ class TestVMOpcodeSemantics(unittest.TestCase):
             for nm in mod_names:
                 rt.loader._global_mod_by_name.pop(nm, None)
 
+    def test_milestone_1b_target_selectors_and_param_stack(self) -> None:
+        """验证 TargetFetchMonsterByID / TargetFetchParamEntityByIndex / TargetMapAllTeamMember / TargetMapDynamicEntityParam / TargetMapActionBarAdjoinEntityList。"""
+        ally_a = Entity(name="我方A", base_speed=150.0, base_atk=1000.0, max_hp=4000.0, current_hp=4000.0)
+        ally_dead = Entity(name="我方阵亡", base_speed=110.0, base_atk=1000.0, max_hp=4000.0, current_hp=0.0)
+        enemy_boss = Entity(name="首领1", base_speed=120.0, base_atk=800.0, max_hp=50000.0, current_hp=50000.0, is_enemy=True)
+        enemy_boss.monster_id = 900101  # type: ignore[attr-defined]
+        enemy_mob = Entity(name="小怪2", base_speed=100.0, base_atk=600.0, max_hp=20000.0, current_hp=20000.0, is_enemy=True)
+        enemy_mob.monster_id = 900102  # type: ignore[attr-defined]
+        enemy_mob2 = Entity(name="小怪3", base_speed=95.0, base_atk=600.0, max_hp=20000.0, current_hp=20000.0, is_enemy=True)
+        enemy_mob2.monster_id = 900102  # type: ignore[attr-defined]
+
+        sim = TurnSimulator(
+            entities=[ally_a, ally_dead, enemy_boss, enemy_mob, enemy_mob2],
+            use_techniques=False,
+            auto_ult=False,
+        )
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        ex = rt.executor
+        ctx = ExecutionContext(
+            runtime=rt,
+            caster_id=ally_a.name,
+            modifier_owner_id=ally_a.name,
+            param_entity_id=enemy_boss.name,
+            ability_name="Test1BSelectors",
+        )
+
+        # 1. TargetFetchMonsterByID (含 AliveOnly True/False)
+        self.assertEqual(
+            ex._resolve_targets({"$type": "RPG.GameCore.TargetFetchMonsterByID", "MonsterID": 900102}, ctx),
+            [enemy_mob.name, enemy_mob2.name],
+        )
+        enemy_mob.current_hp = 0.0
+        self.assertEqual(
+            ex._resolve_targets({"$type": "RPG.GameCore.TargetFetchMonsterByID", "MonsterID": 900102}, ctx),
+            [enemy_mob2.name],
+        )
+        self.assertEqual(
+            ex._resolve_targets(
+                {"$type": "RPG.GameCore.TargetFetchMonsterByID", "MonsterID": 900102, "AliveOnly": False},
+                ctx,
+            ),
+            [enemy_mob.name, enemy_mob2.name],
+        )
+        enemy_mob.current_hp = 20000.0
+
+        # 2. TargetFetchParamEntityByIndex + ExecutionContext.param_entity_stack (保留外层 ParamEntity)
+        filtered = ex._resolve_targets(
+            {
+                "$type": "RPG.GameCore.TargetSequence",
+                "Sequence": [
+                    {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                    {
+                        "$type": "RPG.GameCore.TargetFilter",
+                        "Predicate": {
+                            "$type": "RPG.GameCore.ByNot",
+                            "Predicate": {
+                                "$type": "RPG.GameCore.ByTargetListIntersects",
+                                "FirstTargetType": {"$type": "RPG.GameCore.TargetFetchParamEntityByIndex", "Index": 1},
+                                "FirstTargetAliveOnly": False,
+                                "SecondTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                                "SecondTargetAliveOnly": False,
+                            },
+                        },
+                    },
+                ],
+            },
+            ctx,
+        )
+        self.assertEqual(filtered, [enemy_mob.name, enemy_mob2.name])
+
+        # 3. TargetMapAllTeamMember + TargetFilterAliveState("Mask_DiedButNotDispose")
+        died_allies = ex._resolve_targets(
+            {
+                "$type": "RPG.GameCore.TargetSequence",
+                "Sequence": [
+                    {"$type": "RPG.GameCore.TargetAlias", "Alias": "LightTeamEntity"},
+                    {"$type": "RPG.GameCore.TargetMapAllTeamMember"},
+                    {"$type": "RPG.GameCore.TargetFilterAliveState", "Mask": "Mask_DiedButNotDispose"},
+                ],
+            },
+            ctx,
+        )
+        self.assertEqual(died_allies, [ally_dead.name])
+
+        # 4. TargetMapDynamicEntityParam
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.SetDynamicEntityParam",
+                    "ReadTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                    "DynamicKey": "MissileTargets",
+                    "ParamTargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllDarkTeam"},
+                }
+            ],
+            ctx,
+        )
+        self.assertEqual(
+            ex._resolve_targets(
+                {
+                    "$type": "RPG.GameCore.TargetSequence",
+                    "Sequence": [
+                        {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        {"$type": "RPG.GameCore.TargetMapDynamicEntityParam", "DynamicKey": "MissileTargets"},
+                    ],
+                },
+                ctx,
+            ),
+            [enemy_boss.name, enemy_mob.name, enemy_mob2.name],
+        )
+
+        # 5. TargetMapActionBarAdjoinEntityList: action order is [ally_a(150), boss(120), mob(100), mob2(95)]
+        adjoin_dark = ex._resolve_targets(
+            {
+                "$type": "RPG.GameCore.TargetSequence",
+                "Sequence": [
+                    {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    {
+                        "$type": "RPG.GameCore.TargetMapActionBarAdjoinEntityList",
+                        "LoopCondition": {
+                            "$type": "RPG.GameCore.ByTargetTeam",
+                            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                            "Team": "TeamDark",
+                        },
+                        "ContainsSource": False,
+                        "LessMaxCount": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                        "GreaterMaxCount": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                    },
+                ],
+            },
+            ctx,
+        )
+        # Before boss is ally_a (fails TeamDark LoopCondition), after boss is mob (passes TeamDark)
+        self.assertEqual(adjoin_dark, [enemy_mob.name])
+
+        adjoin_with_src = ex._resolve_targets(
+            {
+                "$type": "RPG.GameCore.TargetSequence",
+                "Sequence": [
+                    {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                    {
+                        "$type": "RPG.GameCore.TargetMapActionBarAdjoinEntityList",
+                        "ContainsSource": True,
+                        "LessMaxCount": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                        "GreaterMaxCount": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                    },
+                ],
+            },
+            ctx,
+        )
+        self.assertEqual(adjoin_with_src, [ally_a.name, enemy_boss.name, enemy_mob.name])
+
+    def test_milestone_1b_mechanical_opcodes_and_unwinds(self) -> None:
+        """验证 Milestone 1B 14 个新注册 Task 算子语义与 Modifier 销毁回退闭环。"""
+        ally_a = Entity(
+            name="角色A",
+            base_speed=150.0,
+            base_atk=1200.0,
+            max_hp=5000.0,
+            current_hp=5000.0,
+            max_energy=100.0,
+            energy=20.0,
+            element="Quantum",
+        )
+        ally_b = Entity(
+            name="角色B",
+            base_speed=100.0,
+            base_atk=1000.0,
+            max_hp=4000.0,
+            current_hp=4000.0,
+            max_energy=100.0,
+            energy=10.0,
+        )
+        enemy_a = Entity(
+            name="木桩A",
+            base_speed=120.0,
+            base_atk=800.0,
+            max_hp=30000.0,
+            current_hp=30000.0,
+            max_toughness=60.0,
+            current_toughness=60.0,
+            weaknesses=["Fire"],
+            is_enemy=True,
+        )
+        enemy_a.monster_id = 88001  # type: ignore[attr-defined]
+        enemy_a.phase_max_hps = (30000.0, 45000.0)  # type: ignore[attr-defined]
+        enemy_b = Entity(
+            name="木桩B",
+            base_speed=90.0,
+            base_atk=700.0,
+            max_hp=20000.0,
+            current_hp=20000.0,
+            max_toughness=30.0,
+            current_toughness=30.0,
+            weaknesses=["Ice"],
+            is_enemy=True,
+        )
+        enemy_b.monster_id = 88002  # type: ignore[attr-defined]
+
+        sim = TurnSimulator(
+            entities=[ally_a, ally_b, enemy_a, enemy_b],
+            use_techniques=False,
+            auto_ult=False,
+        )
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        me = rt.modifier_engine
+        ex = rt.executor
+        ctx = ExecutionContext(
+            runtime=rt,
+            caster_id=ally_a.name,
+            modifier_owner_id=ally_a.name,
+            param_entity_id=enemy_a.name,
+            ability_target_ids=(enemy_a.name,),
+            ability_name="Test1BOps",
+        )
+
+        rt.loader._global_mod_by_name.update(
+            {
+                "MSynth_CtrlImmune": {
+                    "_CallbackList": [
+                        {
+                            "Event": "OnStack",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.StackStatusResistance",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                    "BehaviorFlag": "STAT_CTRL",
+                                    "Resistance": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "MSynth_FreezeDebuff": {"BehaviorFlagList": ["STAT_CTRL"]},
+                "MSynth_Depart": {
+                    "_CallbackList": [
+                        {
+                            "Event": "OnStack",
+                            "CallbackConfig": [{"$type": "RPG.GameCore.AttachEntityDeparted"}],
+                        }
+                    ]
+                },
+                "MSynth_BlockSP": {
+                    "_CallbackList": [
+                        {
+                            "Event": "OnStack",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.SwitchByCommandType",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "MSynth_WeakPlusRes": {
+                    "_CallbackList": [
+                        {
+                            "Event": "OnStack",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.AddWeakness",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                    "DamageType": "Quantum",
+                                    "ResistanceDeltaValue": {"IsDynamic": False, "FixedValue": {"Value": -0.2}},
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "MSynth_StageTemp": {"StatusType": "Buff"},
+            }
+        )
+        try:
+            # 1. StackStatusResistance + AddModifier STAT_CTRL 免疫与卸载回退
+            imm_mod = me.add_modifier(owner_id=enemy_a.name, caster_id=enemy_a.name, mod_name="MSynth_CtrlImmune")
+            self.assertIsNotNone(imm_mod)
+            self.assertAlmostEqual(enemy_a.debuff_resist.get("STAT_CTRL", 0.0), 1.0)
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.AddModifier",
+                        "TargetType": {"Alias": "ParamEntity"},
+                        "ModifierName": "MSynth_FreezeDebuff",
+                        "Chance": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                    }
+                ],
+                ctx,
+            )
+            self.assertFalse(me.has_modifier(enemy_a.name, "MSynth_FreezeDebuff"))
+            me.destroy_modifier(imm_mod)  # type: ignore[arg-type]
+            self.assertAlmostEqual(enemy_a.debuff_resist.get("STAT_CTRL", 0.0), 0.0)
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.AddModifier",
+                        "TargetType": {"Alias": "ParamEntity"},
+                        "ModifierName": "MSynth_FreezeDebuff",
+                        "Chance": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                    }
+                ],
+                ctx,
+            )
+            self.assertTrue(me.has_modifier(enemy_a.name, "MSynth_FreezeDebuff"))
+            me.remove_modifier(enemy_a.name, "MSynth_FreezeDebuff")
+
+            # 2. AttachEntityDeparted: 不可选中 + 冻结跑道，销毁时恢复原距离与可选中
+            dep_mod = me.add_modifier(owner_id=ally_b.name, caster_id=ally_a.name, mod_name="MSynth_Depart")
+            self.assertTrue(ally_b.is_departed)  # type: ignore[attr-defined]
+            self.assertNotIn(ally_b.name, ex._resolve_targets({"Alias": "AllLightTeam"}, ctx))
+            saved_dist_b = ally_b.distance_remaining
+            sim.advance_clock(10.0)
+            self.assertAlmostEqual(ally_b.distance_remaining, saved_dist_b)
+            me.destroy_modifier(dep_mod)  # type: ignore[arg-type]
+            self.assertFalse(ally_b.is_departed)  # type: ignore[attr-defined]
+            self.assertAlmostEqual(ally_b.distance_remaining, saved_dist_b)
+            self.assertIn(ally_b.name, ex._resolve_targets({"Alias": "AllLightTeam"}, ctx))
+
+            # 3. LockTargetActionDelay: 冻结/恢复行动条
+            dist_eb_before = enemy_b.distance_remaining
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.LockTargetActionDelay", "TargetType": {"Alias": enemy_b.name}, "Lock": True}],
+                ctx,
+            )
+            sim.advance_clock(5.0)
+            self.assertAlmostEqual(enemy_b.distance_remaining, dist_eb_before)
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.LockTargetActionDelay", "TargetType": {"Alias": enemy_b.name}, "Lock": False}],
+                ctx,
+            )
+            sim.advance_clock(5.0)
+            self.assertAlmostEqual(enemy_b.distance_remaining, dist_eb_before - enemy_b.speed * 5.0)
+
+            # 4. SetStanceCount & TriggerBreak (尊重锁定并支持 IgnoreMuteBreak)
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.SetStanceCount",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                        "StanceCount": 3,
+                    }
+                ],
+                ctx,
+            )
+            self.assertEqual(enemy_a.current_stance_count, 3)  # type: ignore[attr-defined]
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.SetStanceCount", "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"}}],
+                ctx,
+            )
+            self.assertEqual(enemy_a.current_stance_count, 3)  # type: ignore[attr-defined]
+
+            enemy_b.toughness_locked = True
+            rt.execute_tasks(
+                [{"$type": "RPG.GameCore.TriggerBreak", "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": enemy_b.name}}],
+                ctx,
+            )
+            self.assertFalse(enemy_b.is_broken)
+            breaks: list[WeaknessBreakEvent] = []
+            sim.event_bus.subscribe(WeaknessBreakEvent, lambda e: breaks.append(e))
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.TriggerBreak",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": enemy_b.name},
+                        "IgnoreMuteBreak": True,
+                    }
+                ],
+                ctx,
+            )
+            self.assertTrue(enemy_b.is_broken)
+            self.assertGreaterEqual(len(breaks), 1)
+            self.assertTrue(enemy_b.toughness_locked)
+
+            # 5. AddWeakness (+ ResistanceDeltaValue 与 destroy_modifier 回退)
+            w_mod = me.add_modifier(owner_id=enemy_a.name, caster_id=ally_a.name, mod_name="MSynth_WeakPlusRes")
+            self.assertIn("Quantum", enemy_a.weaknesses)
+            self.assertAlmostEqual(enemy_a.damage_res.get("Quantum", 0.0), -0.2)
+            me.destroy_modifier(w_mod)  # type: ignore[arg-type]
+            self.assertNotIn("Quantum", enemy_a.weaknesses)
+            self.assertAlmostEqual(enemy_a.damage_res.get("Quantum", 0.0), 0.0)
+
+            # 6. SetEntityRelationGroup / RemoveEntityFromRelationGroup ("HPParentChild")
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.SetEntityRelationGroup",
+                        "Relation": "HPParentChild",
+                        "MainTargets": {"$type": "RPG.GameCore.TargetAlias", "Alias": enemy_a.name},
+                        "SubTargets": {"$type": "RPG.GameCore.TargetAlias", "Alias": enemy_b.name},
+                    }
+                ],
+                ctx,
+            )
+            self.assertTrue(
+                ex.eval_predicate({"$type": "RPG.GameCore.ByRelationGroupType", "Relation": "HPParentChild"}, ctx)
+            )
+            self.assertTrue(
+                ex.eval_predicate(
+                    {
+                        "$type": "RPG.GameCore.ByTargetRelationGroupMemberType",
+                        "Relation": "HPParentChild",
+                        "MemberType": "Sub",
+                        "Target": {"$type": "RPG.GameCore.TargetAlias", "Alias": enemy_b.name},
+                    },
+                    ctx,
+                )
+            )
+            self.assertEqual(
+                ex._resolve_targets(
+                    {"$type": "RPG.GameCore.TargetFetchRelationGroupMember", "Relation": "HPParentChild", "MemberType": "Sub"},
+                    ctx.clone(modifier_owner_id=enemy_a.name),
+                ),
+                [enemy_b.name],
+            )
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.RemoveEntityFromRelationGroup",
+                        "Relation": "HPParentChild",
+                        "Target": {"$type": "RPG.GameCore.TargetAlias", "Alias": enemy_b.name},
+                    }
+                ],
+                ctx,
+            )
+            self.assertFalse(
+                ex.eval_predicate({"$type": "RPG.GameCore.ByRelationGroupType", "Relation": "HPParentChild"}, ctx)
+            )
+
+            # 7. TriggerCustomString & RemoveStageAbilityByName
+            class _FakeRunner:
+                def __init__(self) -> None:
+                    self.events: list[str] = []
+                    self.state = type("_St", (), {"stage_abilities": ["SynthStageAb"]})()
+
+                def emit_custom_event(self, ev: str) -> None:
+                    self.events.append(ev)
+
+            fake_runner = _FakeRunner()
+            sim._stage_runner = fake_runner  # type: ignore[attr-defined]
+            rt._added_abilities.add(("__LEVEL__", "SynthStageAb"))
+            rt.equip_dynamics[("__LEVEL__", "SynthStageAb")] = {123: 1.0}
+            me.add_modifier(owner_id="__LEVEL__", caster_id="__LEVEL__", mod_name="MSynth_StageTemp", ability_name="SynthStageAb")
+            rt.execute_tasks(
+                [
+                    {"$type": "RPG.GameCore.TriggerCustomString", "CustomString": {"Value": "CustomWaveDone"}},
+                    {"$type": "RPG.GameCore.RemoveStageAbilityByName", "StageAbilityName": {"Value": "SynthStageAb"}},
+                ],
+                ctx,
+            )
+            self.assertIn("CustomWaveDone", rt.triggered_custom_strings)
+            self.assertEqual(fake_runner.events, ["CustomWaveDone"])
+            self.assertNotIn(("__LEVEL__", "SynthStageAb"), rt._added_abilities)
+            self.assertNotIn(("__LEVEL__", "SynthStageAb"), rt.equip_dynamics)
+            self.assertEqual(me.get_modifiers("__LEVEL__", "MSynth_StageTemp"), [])
+            self.assertEqual(fake_runner.state.stage_abilities, [])
+
+            # 8. SwitchByCommandType: 屏蔽常规充能，放行 IgnoreBlock=True，卸载后恢复充能
+            blk_mod = me.add_modifier(owner_id=ally_a.name, caster_id=ally_a.name, mod_name="MSynth_BlockSP")
+            e_before = ally_a.energy
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.ModifySP",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        "ModifyFunction": "Add",
+                        "ModifyValue": {"IsDynamic": False, "FixedValue": {"Value": 15}},
+                    },
+                    {
+                        "$type": "RPG.GameCore.ModifySPNew",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        "AddValue": {"IsDynamic": False, "FixedValue": {"Value": 15}},
+                    },
+                ],
+                ctx,
+            )
+            self.assertAlmostEqual(ally_a.energy, e_before)
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.ModifySP",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        "ModifyFunction": "Set",
+                        "ModifyValue": {"IsDynamic": False, "FixedValue": {"Value": 0}},
+                        "IgnoreBlock": True,
+                    }
+                ],
+                ctx,
+            )
+            self.assertAlmostEqual(ally_a.energy, 0.0)
+            me.destroy_modifier(blk_mod)  # type: ignore[arg-type]
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.ModifySP",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        "ModifyFunction": "Add",
+                        "ModifyValue": {"IsDynamic": False, "FixedValue": {"Value": 15}},
+                    }
+                ],
+                ctx,
+            )
+            self.assertAlmostEqual(ally_a.energy, 15.0)
+
+            # 9. SetupActionDelayLink: IsInit=True 同步及 Owner ModifyActionDelay 联动跟随
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.SetupActionDelayLink",
+                        "LinkOwner": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        "Follower": {"$type": "RPG.GameCore.TargetAlias", "Alias": ally_b.name},
+                        "OrderInLink": -1,
+                        "IsInit": True,
+                    }
+                ],
+                ctx,
+            )
+            self.assertLess(ally_b.remaining_av, ally_a.remaining_av)
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.ModifyActionDelay",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        "AddNormalizedValue": {"IsDynamic": False, "FixedValue": {"Value": 0.3}},
+                    }
+                ],
+                ctx,
+            )
+            self.assertLess(ally_b.remaining_av, ally_a.remaining_av)
+            self.assertAlmostEqual(ally_b.remaining_av, ally_a.remaining_av - 1e-4, places=3)
+
+            # 10. SetDynamicValueByTotalHPFromMonsterID (跨多管 phase_max_hps 求和)
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.SetDynamicValueByTotalHPFromMonsterID",
+                        "DynamicKey": "SummonMonsterTotalHP",
+                        "MonsterID": {"IsDynamic": False, "FixedValue": {"Value": 88001}},
+                    }
+                ],
+                ctx,
+            )
+            self.assertAlmostEqual(
+                rt.get_dynamic_value(ally_a.name, dotnet_hash("SummonMonsterTotalHP")),
+                75000.0,
+            )
+
+            # 11. TriggerAnimStateWithMove 按 NormalizedTime 排序执行嵌套 TaskList
+            rt.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.TriggerAnimStateWithMove",
+                        "EventList": [
+                            {
+                                "NormalizedTime": {"IsDynamic": False, "FixedValue": {"Value": 0.6}},
+                                "TaskList": [
+                                    {
+                                        "$type": "RPG.GameCore.SetDynamicValue",
+                                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                                        "DynamicKey": "_anim_order",
+                                        "Value": {"IsDynamic": False, "FixedValue": {"Value": 20}},
+                                    }
+                                ],
+                            },
+                            {
+                                "NormalizedTime": {"IsDynamic": False, "FixedValue": {"Value": 0.2}},
+                                "TaskList": [
+                                    {
+                                        "$type": "RPG.GameCore.SetDynamicValue",
+                                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                                        "DynamicKey": "_anim_first",
+                                        "Value": {"IsDynamic": False, "FixedValue": {"Value": 10}},
+                                    },
+                                    {
+                                        "$type": "RPG.GameCore.SetDynamicValue",
+                                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                                        "DynamicKey": "_anim_order",
+                                        "Value": {"IsDynamic": False, "FixedValue": {"Value": 10}},
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                ],
+                ctx,
+            )
+            self.assertAlmostEqual(rt.get_dynamic_value(ally_a.name, dotnet_hash("_anim_first")), 10.0)
+            self.assertAlmostEqual(rt.get_dynamic_value(ally_a.name, dotnet_hash("_anim_order")), 20.0)
+        finally:
+            sim._stage_runner = None  # type: ignore[attr-defined]
+            for nm in (
+                "MSynth_CtrlImmune",
+                "MSynth_FreezeDebuff",
+                "MSynth_Depart",
+                "MSynth_BlockSP",
+                "MSynth_WeakPlusRes",
+                "MSynth_StageTemp",
+            ):
+                rt.loader._global_mod_by_name.pop(nm, None)
+
+    def test_break_effect_symmetric_snap(self) -> None:
+        """验证 snap_break_effect 在 0.1% 网格 ±1e-4 内对称吸附，超出阈值保持原值。"""
+        from simulator.status import snap_break_effect
+
+        # 向上吸附到 0.001 倍数
+        self.assertAlmostEqual(snap_break_effect(1.35596), 1.356, places=12)
+        self.assertAlmostEqual(snap_break_effect(5.993934), 5.994, places=12)
+        self.assertAlmostEqual(snap_break_effect(2.6289904), 2.629, places=12)
+        # 向下吸附到 0.001 倍数
+        self.assertAlmostEqual(snap_break_effect(3.1810644), 3.181, places=12)
+        # 超出 1e-4 阈值不吸附
+        self.assertAlmostEqual(snap_break_effect(2.71412), 2.71412, places=12)
+        self.assertAlmostEqual(snap_break_effect(3.540134), 3.540134, places=12)
+        self.assertAlmostEqual(snap_break_effect(5.0155504), 5.0155504, places=12)
+
+    def test_calculate_stat_break_effect_snap_and_transfer_isolation(self) -> None:
+        """验证 BREAK_EFFECT 最终读数吸附，EXCLUDED 转化基准与非 BE 属性均不吸附。"""
+        from simulator.status import StatType, StatusTag
+
+        sim, _, ally, _ = _make_sim_with_vm()
+        ally.base_break_effect = 1.35596
+        ally.base_atk = 1000.0
+        ally.base_white_atk = 1000.0
+        ally.base_crit_rate = 0.2184800032991916
+
+        # 1) 最终 BREAK_EFFECT 读取吸附为 1.356
+        self.assertAlmostEqual(
+            sim.status_mgr.calculate_stat(ally.name, ally.base_break_effect, StatType.BREAK_EFFECT),
+            1.356,
+            places=12,
+        )
+        # 2) EXCLUDE_FROM_STAT_TRANSFERS (对应 BreakDamageAddedRatioBase) 保留原始值
+        self.assertAlmostEqual(
+            sim.status_mgr.calculate_stat(
+                ally.name,
+                ally.base_break_effect,
+                StatType.BREAK_EFFECT,
+                exclude_tags=(StatusTag.EXCLUDE_FROM_STAT_TRANSFERS,),
+            ),
+            1.35596,
+            places=12,
+        )
+        # 3) 非 BREAK_EFFECT 属性不触发 0.001 吸附 (4e-5 / 8e-5 均保留)
+        self.assertAlmostEqual(
+            sim.status_mgr.calculate_stat(ally.name, 0.20304, StatType.ATK_PERCENT),
+            0.20304,
+            places=12,
+        )
+        self.assertAlmostEqual(
+            sim.status_mgr.calculate_stat(ally.name, ally.base_crit_rate, StatType.CRIT_RATE),
+            0.2184800032991916,
+            places=12,
+        )
+
+    def test_apply_pre_battle_panel_prefers_raw_break_effect_base(self) -> None:
+        """验证战前面板同时含吸附展示值与未吸附 Base 时，优先加载未吸附原值，缺失或超差时安全回退。"""
+        from simulator.vm.factory import apply_pre_battle_panel
+
+        ent = Entity(name="大丽花", base_speed=96.0)
+        # 情况 1: 实机录制panel_stats中 BreakDamageAddedRatio 已吸附(1.356)，而 Base 保留原值(1.3559600173030049)
+        apply_pre_battle_panel(
+            ent,
+            {
+                "level": 80,
+                "rank": 0,
+                "break_effect": 1.3559999999124557,
+                "panel_stats": {
+                    "MaxHP": 3740.0,
+                    "Attack": 2304.0,
+                    "Defence": 1490.0,
+                    "Speed": 174.372,
+                    "BreakDamageAddedRatio": 1.3559999999124557,
+                    "BreakDamageAddedRatioBase": 1.3559600173030049,
+                },
+            },
+        )
+        self.assertAlmostEqual(ent.base_break_effect, 1.3559600173030049, places=12)
+
+        # 情况 2: 缺少 BreakDamageAddedRatioBase 时回退 BreakDamageAddedRatio / top-level break_effect
+        ent_no_base = Entity(name="忘归人", base_speed=102.0)
+        apply_pre_battle_panel(
+            ent_no_base,
+            {
+                "level": 80,
+                "break_effect": 1.3463200151454657,
+                "panel_stats": {
+                    "MaxHP": 5066.0,
+                    "Attack": 1689.0,
+                    "Defence": 1153.0,
+                    "Speed": 176.452,
+                    "BreakDamageAddedRatio": 1.3463200151454657,
+                },
+            },
+        )
+        self.assertAlmostEqual(ent_no_base.base_break_effect, 1.3463200151454657, places=12)
+
+        # 情况 3: Base 与展示值差 >= 1e-3（如战外其它加算未计入 Base）时安全回退展示值
+        ent_diff = Entity(name="流萤", base_speed=104.0)
+        apply_pre_battle_panel(
+            ent_diff,
+            {
+                "level": 80,
+                "break_effect": 2.71412,
+                "panel_stats": {
+                    "MaxHP": 3209.0,
+                    "Attack": 2475.0,
+                    "Defence": 1495.0,
+                    "Speed": 162.172,
+                    "BreakDamageAddedRatio": 2.71412,
+                    "BreakDamageAddedRatioBase": 2.55412,
+                },
+            },
+        )
+        self.assertAlmostEqual(ent_diff.base_break_effect, 2.71412, places=12)
+
+    def test_reduce_toughness_subtracts_before_hit_before_snapping(self) -> None:
+        """验证击破伤害先按 snap=False 汇总并扣除 before_hit 区间增量，再执行 snap_break_effect。"""
+        # 场景 A: base=1.75500 + before_hit 临时 +0.00096 (=1.75596，若提前吸附会变成 1.756)，扣除后再吸附应严格等于 1.75500
+        sim_a, rt_a, ally_a, enemy_a = _make_sim_with_vm()
+        ally_a.base_break_effect = 1.75500
+        enemy_a.weaknesses = ["Fire"]
+        enemy_a.max_toughness = 30.0
+        enemy_a.current_toughness = 10.0
+        rt_a.loader._global_mod_by_name["MSynth_TempHitBE"] = {"Stacking": "Multiple"}
+        try:
+            ctx_a = ExecutionContext(
+                runtime=rt_a,
+                caster_id=ally_a.name,
+                ability_name="TestSynth",
+                ability_target_ids=(enemy_a.name,),
+            )
+            mod_inst = rt_a.modifier_engine.add_modifier(
+                owner_id=ally_a.name,
+                caster_id=ally_a.name,
+                mod_name="MSynth_TempHitBE",
+                ability_name="TestSynth",
+                ctx=ctx_a,
+            )
+            self.assertIsNotNone(mod_inst)
+            mod_inst.properties["BreakDamageAddedRatio"] = 0.00096
+            rt_a.modifier_engine._active_before_hit_order_span = (
+                mod_inst._spawn_order,
+                mod_inst._spawn_order + 1,
+            )
+            sim_a.resolver.enqueue(
+                ReduceToughnessEffect(
+                    attacker=ally_a,
+                    target=enemy_a,
+                    amount=20.0,
+                    element="Fire",
+                )
+            )
+            sim_a.resolver.resolve_all()
+        finally:
+            rt_a.modifier_engine._active_before_hit_order_span = None
+            rt_a.loader._global_mod_by_name.pop("MSynth_TempHitBE", None)
+        dmg_a = 100_000.0 - enemy_a.current_hp
+
+        # 场景 B: 纯 base=1.75500 对照组
+        sim_b, _, ally_b, enemy_b = _make_sim_with_vm()
+        ally_b.base_break_effect = 1.75500
+        enemy_b.weaknesses = ["Fire"]
+        enemy_b.max_toughness = 30.0
+        enemy_b.current_toughness = 10.0
+        sim_b.resolver.enqueue(
+            ReduceToughnessEffect(attacker=ally_b, target=enemy_b, amount=20.0, element="Fire")
+        )
+        sim_b.resolver.resolve_all()
+        dmg_b = 100_000.0 - enemy_b.current_hp
+        self.assertAlmostEqual(dmg_a, dmg_b, places=9)
+
+        # 场景 C: 无 before_hit 时 1.75596 向上吸附为 1.756，伤害严格高于 1.755 对照组
+        sim_c, _, ally_c, enemy_c = _make_sim_with_vm()
+        ally_c.base_break_effect = 1.75596
+        enemy_c.weaknesses = ["Fire"]
+        enemy_c.max_toughness = 30.0
+        enemy_c.current_toughness = 10.0
+        sim_c.resolver.enqueue(
+            ReduceToughnessEffect(attacker=ally_c, target=enemy_c, amount=20.0, element="Fire")
+        )
+        sim_c.resolver.resolve_all()
+        dmg_c = 100_000.0 - enemy_c.current_hp
+        self.assertGreater(dmg_c, dmg_b)
+        self.assertAlmostEqual(dmg_c / dmg_b, (1.0 + 1.756) / (1.0 + 1.755), places=9)
+
 
 if __name__ == "__main__":
     unittest.main()

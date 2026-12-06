@@ -111,6 +111,8 @@ class StageOpsMixin:
             prev_hp = float(getattr(ent, "current_hp", 0.0))
             deferred_killer = str(getattr(ent, "_deferred_listen_die_killer", "") or "")
             setattr(ent, "_deferred_listen_die_killer", "")
+            def_killer = str(getattr(ent, "_deferred_defeat_killer", "") or "")
+            setattr(ent, "_deferred_defeat_killer", "")
             was_limbo, was_deferred_die = clear_deathrattle_limbo(ent)
             ent.current_hp = 0.0
             if not getattr(ent, "is_enemy", False) and prev_hp > 0.0:
@@ -140,12 +142,15 @@ class StageOpsMixin:
                             target_name=tid,
                         ),
                     )
-                elif not mute_death and (was_deferred_die or was_limbo):
-                    rt.lifecycle.defer_or_dispatch_listen_die(
-                        tid,
-                        killer_id=(deferred_killer or eff_attacker),
-                        defer_in_after_attack=False,
-                    )
+                else:
+                    if not mute_death and def_killer and was_limbo:
+                        rt.lifecycle._grant_deferred_kill_energy_and_event(ent, def_killer)
+                    if not mute_death and (was_deferred_die or was_limbo):
+                        rt.lifecycle.defer_or_dispatch_listen_die(
+                            tid,
+                            killer_id=(deferred_killer or def_killer or eff_attacker),
+                            defer_in_after_attack=False,
+                        )
                 me.destroy_all_for_entity(tid)
                 runner = _get_stage_runner(sim)
                 is_inf_stage = bool(
@@ -1073,4 +1078,184 @@ class StageOpsMixin:
         on_select = chosen_group.get("OnSelect") or ()
         if on_select:
             self.execute_tasks(on_select, ctx)
+
+    def _op_set_stance_count(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        targets = targets or [ctx.modifier_owner_id or ctx.caster_id]
+        cnt_spec = (
+            task.get("StanceCount")
+            if "StanceCount" in task
+            else (task.get("Count") if "Count" in task else task.get("Value"))
+        )
+        explicit_cnt = (
+            max(0, int(round(self._eval_num(cnt_spec, ctx, 1.0))))
+            if cnt_spec is not None
+            else None
+        )
+        for tid in targets:
+            ent = sim.get_entity(tid) if tid and tid != "__LEVEL__" else None
+            if ent is None:
+                continue
+            if explicit_cnt is not None:
+                ent.current_stance_count = explicit_cnt
+                if explicit_cnt > 0:
+                    ent.max_stance_count = max(int(getattr(ent, "max_stance_count", 1) or 1), explicit_cnt)
+            else:
+                ent.current_stance_count = max(1, int(getattr(ent, "max_stance_count", 1) or 1))
+
+    def _op_trigger_break(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        from ...effects import ReduceToughnessEffect
+        from ..stage_factory import normalize_element
+
+        sim = self.rt.sim
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.param_entity_id or ctx.modifier_owner_id or ctx.caster_id]
+        )
+        if not targets:
+            return
+        atk_targets = (
+            self._resolve_targets(task.get("AttackerTargetType"), ctx)
+            if task.get("AttackerTargetType") is not None
+            else []
+        )
+        atk_id = atk_targets[0] if atk_targets else ctx.caster_id
+        atk_ent = sim.get_entity(atk_id) if (atk_id and atk_id != "__LEVEL__") else None
+        if atk_ent is None:
+            atk_ent = next(
+                (
+                    e
+                    for e in sim.entities
+                    if not getattr(e, "is_enemy", False)
+                    and not getattr(e, "is_countdown", False)
+                    and not getattr(e, "is_battle_event", False)
+                    and float(getattr(e, "current_hp", 0.0)) > 0.0
+                ),
+                None,
+            )
+        explicit_elem = ""
+        dt_spec = task.get("DamageType")
+        if isinstance(dt_spec, Mapping) and dt_spec.get("DamageType"):
+            explicit_elem = normalize_element(str(dt_spec.get("DamageType")))
+        elif dt_spec:
+            explicit_elem = normalize_element(str(dt_spec))
+        ignore_mute = bool(task.get("IgnoreMuteBreak", False) or task.get("ForceBreak", False))
+        for tid in targets:
+            ent = sim.get_entity(tid) if tid and tid != "__LEVEL__" else None
+            if ent is None:
+                continue
+            if float(getattr(ent, "current_hp", 0.0)) <= 0.0 and not getattr(ent, "is_infinite_hp", False):
+                continue
+            if getattr(ent, "is_broken", False) or float(getattr(ent, "current_toughness", 0.0)) <= 0.0:
+                continue
+            prev_locked = bool(getattr(ent, "toughness_locked", False))
+            if prev_locked and not ignore_mute:
+                continue
+            elem = (
+                explicit_elem
+                or (str(getattr(atk_ent, "element", "") or "") if atk_ent is not None else "")
+                or (str(ent.weaknesses[0]) if getattr(ent, "weaknesses", None) else "")
+                or "Physical"
+            )
+            eff_atk = atk_ent or ent
+            if ignore_mute and prev_locked:
+                ent.toughness_locked = False
+            try:
+                ent_cur_t = float(ent.current_toughness)
+                ent_sc = max(1, int(getattr(ent, "current_stance_count", 1) or 1))
+                break_amt = (
+                    ent_cur_t
+                    if ent_sc <= 1
+                    else ent_cur_t + float(getattr(ent, "max_toughness", 0.0)) * (ent_sc - 1)
+                )
+                sim.resolver.enqueue(
+                    ReduceToughnessEffect(
+                        attacker=eff_atk,
+                        target=ent,
+                        amount=break_amt,
+                        element=elem,
+                        ignore_weakness=True,
+                    )
+                )
+                sim.resolver.resolve_all()
+            finally:
+                if ignore_mute and prev_locked:
+                    ent.toughness_locked = prev_locked
+
+    def _op_add_weakness(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        from ..stage_factory import normalize_element
+
+        sim = self.rt.sim
+        me = self.rt.modifier_engine
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        targets = targets or [ctx.modifier_owner_id or ctx.caster_id]
+        elem = normalize_element(str(task.get("DamageType") or ""))
+        if not elem:
+            return
+        has_res_delta = "ResistanceDeltaValue" in task
+        res_delta = self._eval_num(task.get("ResistanceDeltaValue"), ctx, 0.0) if has_res_delta else 0.0
+        if ctx.modifier_instance is not None:
+            for tid in targets:
+                if not tid or tid == "__LEVEL__":
+                    continue
+                ctx.modifier_instance.stacked_weaknesses.setdefault(tid, []).append(("Add", (elem,)))
+                me.recompute_entity_weaknesses(tid)
+                if has_res_delta and abs(res_delta) > 1e-12:
+                    ctx.modifier_instance.weak_resistance_deltas.setdefault(tid, []).append(("Delta", elem, res_delta))
+                    me.recompute_entity_damage_res(tid)
+        else:
+            for tid in targets:
+                ent = sim.get_entity(tid) if tid and tid != "__LEVEL__" else None
+                if ent is None:
+                    continue
+                if elem not in getattr(ent, "weaknesses", []):
+                    ent.weaknesses.append(elem)
+                if hasattr(ent, "_base_weaknesses") and elem not in ent._base_weaknesses:
+                    ent._base_weaknesses.append(elem)
+                if has_res_delta and abs(res_delta) > 1e-12:
+                    dres = dict(getattr(ent, "damage_res", {}) or {})
+                    dres[elem] = float(dres.get(elem, 0.0)) + res_delta
+                    ent.damage_res = dres
+                    if hasattr(ent, "_base_damage_res"):
+                        ent._base_damage_res[elem] = float(ent._base_damage_res.get(elem, 0.0)) + res_delta
+
+    def _op_remove_stage_ability_by_name(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        rt = self.rt
+        sim = rt.sim
+        me = rt.modifier_engine
+        ab_name = _str_val(task.get("StageAbilityName") or task.get("AbilityName"))
+        if not ab_name:
+            return
+        owner = "__LEVEL__"
+        rt._added_abilities.discard((owner, ab_name))
+        rt.equip_dynamics.pop((owner, ab_name), None)
+        for mod in list(me.get_modifiers(owner)):
+            if not mod._destroyed and mod.ability_name == ab_name:
+                me.destroy_modifier(mod, reason="EXPLICIT")
+        runner = _get_stage_runner(sim)
+        if runner is not None and ab_name in getattr(runner.state, "stage_abilities", ()):
+            runner.state.stage_abilities = [a for a in runner.state.stage_abilities if a != ab_name]
+
+    def _op_trigger_custom_string(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        cs = _str_val(task.get("CustomString"))
+        if not cs:
+            return
+        triggered = getattr(self.rt, "triggered_custom_strings", None)
+        if triggered is None:
+            triggered = []
+            setattr(self.rt, "triggered_custom_strings", triggered)
+        triggered.append(cs)
+        runner = _get_stage_runner(self.rt.sim)
+        if runner is not None:
+            runner.emit_custom_event(cs)
 

@@ -813,7 +813,7 @@ class ExecutionLifecycle:
             return
         if killer_id != "__LEVEL__":
             me = self.rt.modifier_engine
-            killer_ent = sim._find_entity(killer_id) if hasattr(sim, "_find_entity") else None
+            killer_ent = sim.get_entity(killer_id) if hasattr(sim, "get_entity") else None
             energy_recipient = killer_id
             if (
                 killer_ent is not None
@@ -821,7 +821,7 @@ class ExecutionLifecycle:
                 and getattr(killer_ent, "master_name", None)
             ):
                 energy_recipient = str(killer_ent.master_name)
-            recipient_ent = sim._find_entity(energy_recipient) if hasattr(sim, "_find_entity") else None
+            recipient_ent = sim.get_entity(energy_recipient) if hasattr(sim, "get_entity") else None
             killer_alive = bool(
                 killer_ent is not None
                 and (

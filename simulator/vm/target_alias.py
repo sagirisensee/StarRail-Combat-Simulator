@@ -56,6 +56,7 @@ class ExecutionContext:
     change_raw_delta: float = 0.0
     change_clamped_add: float = 0.0
     attack_attacker_id: Optional[str] = None
+    param_entity_stack: Tuple[Optional[str], ...] = ()
 
     def clone(self, **overrides: Any) -> "ExecutionContext":
         data = {
@@ -94,7 +95,10 @@ class ExecutionContext:
             "change_raw_delta": self.change_raw_delta,
             "change_clamped_add": self.change_clamped_add,
             "attack_attacker_id": self.attack_attacker_id,
+            "param_entity_stack": self.param_entity_stack,
         }
+        if "param_entity_id" in overrides and "param_entity_stack" not in overrides:
+            data["param_entity_stack"] = self.param_entity_stack + (self.param_entity_id,)
         data.update(overrides)
         return ExecutionContext(**data)
 
@@ -130,10 +134,14 @@ def _is_battle_event(ent: Any) -> bool:
 
 
 def _is_unselectable_for_ctx(sim: Any, ent: Any, ctx: Optional[ExecutionContext] = None) -> bool:
-    """判断目标相对当前执行上下文观测方是否处于全局或分阵营不可选中状态。"""
+    """判断目标相对当前执行上下文观测方是否处于全局、离场或分阵营不可选中状态。"""
     if ent is None:
         return False
-    if getattr(ent, "is_unselectable", False) or getattr(ent, "unselectable", False):
+    if (
+        getattr(ent, "is_unselectable", False)
+        or getattr(ent, "unselectable", False)
+        or getattr(ent, "is_departed", False)
+    ):
         return True
     team_unsel = getattr(ent, "_unselectable_by_teams", None)
     if not team_unsel or ctx is None:
@@ -949,16 +957,78 @@ def resolve_target_type(target_spec: Any, ctx: ExecutionContext) -> List[str]:
         return [ctx.caster_id] if ctx.caster_id else []
     if t == "RPG.GameCore.TargetFetchCaster":
         return [ctx.caster_id] if ctx.caster_id else []
+    if t == "RPG.GameCore.TargetFetchMonsterByID":
+        mid_spec = target_spec.get("MonsterID")
+        if isinstance(mid_spec, Mapping):
+            from .expr import eval_dynamic_float
+
+            target_mid = int(
+                round(
+                    eval_dynamic_float(
+                        mid_spec,
+                        lambda h: ctx.runtime.resolve_hash(
+                            ctx.caster_id,
+                            h,
+                            ability_name=ctx.ability_name,
+                            local_ctx=ctx,
+                        ),
+                        0.0,
+                    )
+                )
+            )
+        else:
+            target_mid = int(mid_spec or 0)
+        if target_mid <= 0:
+            return []
+        rt = ctx.runtime
+        sim = rt.sim
+        director = getattr(sim, "_stage_director", None)
+        runner = (
+            getattr(director, "runner", None)
+            if director is not None
+            else getattr(sim, "_stage_runner", None)
+        )
+        alive_only = bool(target_spec.get("AliveOnly", True))
+        out: List[str] = []
+        for e in sim.entities:
+            if _is_battle_event(e) or not getattr(e, "is_enemy", False):
+                continue
+            eid_mid = int(getattr(e, "monster_id", 0) or 0)
+            if eid_mid <= 0 and runner is not None:
+                try:
+                    eid_mid = int(runner.get_enemy_state(e.name).blueprint.monster_id)
+                except KeyError:
+                    eid_mid = 0
+            if eid_mid != target_mid:
+                continue
+            if alive_only and (not _is_alive_entity(sim, e) or _is_unselectable_for_ctx(sim, e, ctx)):
+                continue
+            out.append(e.name)
+        return _dedup_preserve(out)
+    if t == "RPG.GameCore.TargetFetchParamEntityByIndex":
+        idx = int(target_spec.get("Index", 0) or 0)
+        if idx <= 0:
+            return [ctx.param_entity_id] if ctx.param_entity_id else []
+        if len(ctx.param_entity_stack) >= idx:
+            val = ctx.param_entity_stack[-idx]
+            return [val] if val else []
+        if idx == 1 and ctx.param_entity2_id:
+            return [ctx.param_entity2_id]
+        return []
     if t == "RPG.GameCore.TargetFetchRelationGroupMember":
-        if str(target_spec.get("Relation", "")) != "HPShare":
+        rel = str(target_spec.get("Relation", "") or "HPShare")
+        rel_groups = getattr(ctx.runtime, "relation_groups", None) or {}
+        rel_map = rel_groups.get(rel)
+        if rel_map is None and rel == "HPShare":
+            rel_map = getattr(ctx.runtime, "hp_shared_groups", None) or {}
+        if not rel_map:
             return []
         anchor = ctx.modifier_owner_id or ctx.caster_id
         if not anchor:
             return []
-        hp_map = getattr(ctx.runtime, "hp_shared_groups", None) or {}
-        if anchor in hp_map:
-            main_id = hp_map[anchor]
-        elif anchor in hp_map.values():
+        if anchor in rel_map:
+            main_id = rel_map[anchor]
+        elif anchor in rel_map.values():
             main_id = anchor
         else:
             return []
@@ -966,7 +1036,7 @@ def resolve_target_type(target_spec: Any, ctx: ExecutionContext) -> List[str]:
         if mtype == "Main":
             return [main_id]
         if mtype == "Sub":
-            return [sid for sid, mid in hp_map.items() if mid == main_id]
+            return [sid for sid, mid in rel_map.items() if mid == main_id]
         return []
     if t == "RPG.GameCore.TargetQuery":
         sim = ctx.runtime.sim

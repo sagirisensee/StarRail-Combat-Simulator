@@ -180,6 +180,10 @@ class VMModifierInstance:
     shield_max: float = 0.0
     stacked_weaknesses: Dict[str, List[Tuple[str, Tuple[str, ...]]]] = field(default_factory=dict)
     weak_resistance_deltas: Dict[str, List[Tuple[str, str, float]]] = field(default_factory=dict)
+    stacked_status_resistance: Dict[str, List[Tuple[str, float]]] = field(default_factory=dict)
+    _attached_departed: bool = False
+    _attached_departed_targets: Set[str] = field(default_factory=set)
+    _attached_blocked_commands: Dict[str, Set[str]] = field(default_factory=dict)
     custom_strings: Dict[str, str] = field(default_factory=dict)
 
     def resolve_bound_value(self, hash_val: int) -> Optional[float]:
@@ -694,6 +698,43 @@ class ModifierEngine:
                     if prop_name in m.properties:
                         res[elem] = float(res.get(elem, 0.0)) + float(m.properties[prop_name])
         ent.damage_res = res
+
+    def recompute_entity_debuff_resist(self, entity_id: str) -> None:
+        """根据实体初始异常抗性与当前活跃 Modifier 的 StackStatusResistance 声明重算 debuff_resist。"""
+        if not entity_id or entity_id == "__LEVEL__":
+            return
+        ent = self.rt.sim.get_entity(entity_id)
+        if ent is None:
+            return
+        if not hasattr(ent, "_base_debuff_resist"):
+            setattr(ent, "_base_debuff_resist", dict(getattr(ent, "debuff_resist", {}) or {}))
+        res: Dict[str, float] = dict(getattr(ent, "_base_debuff_resist", {}))
+        for m in sorted(self.by_uid.values(), key=lambda x: x._spawn_order):
+            if m._destroyed:
+                continue
+            entries = m.stacked_status_resistance.get(entity_id)
+            if not entries:
+                continue
+            for flag, val in entries:
+                if flag:
+                    res[flag] = float(res.get(flag, 0.0)) + float(val)
+        ent.debuff_resist = res
+
+    def recompute_entity_blocked_commands(self, entity_id: str) -> None:
+        """根据静态记录与当前活跃 Modifier 的 SwitchByCommandType 声明重算实体受限指令集。"""
+        if not entity_id or entity_id == "__LEVEL__":
+            return
+        ent = self.rt.sim.get_entity(entity_id)
+        if ent is None:
+            return
+        blocked: Set[str] = set(getattr(ent, "_static_blocked_command_types", ()) or ())
+        for m in self.by_uid.values():
+            if m._destroyed:
+                continue
+            m_cmds = getattr(m, "_attached_blocked_commands", None)
+            if m_cmds and entity_id in m_cmds:
+                blocked.update(m_cmds[entity_id])
+        setattr(ent, "_blocked_command_types", blocked)
 
     def _lookup_modifier_config(self, mod_name: str, ability_name: str = "") -> Dict[str, Any]:
         cache_key = (mod_name, ability_name)
@@ -1425,6 +1466,32 @@ class ModifierEngine:
                     setattr(t_ent, "_unselectable_by_teams", new_teams)
                 elif hasattr(t_ent, "_unselectable_by_teams"):
                     t_ent._unselectable_by_teams.clear()
+        if getattr(mod, "_attached_departed", False):
+            dep_targets = getattr(mod, "_attached_departed_targets", None) or ()
+            affected_dep = set(dep_targets) | ({mod.owner_id} if mod.owner_id else set())
+            for tid in affected_dep:
+                t_ent = self.rt.sim.get_entity(tid) if tid != "__LEVEL__" else None
+                if t_ent is None:
+                    continue
+                has_other_dep = any(
+                    not m._destroyed
+                    and m.uid != mod.uid
+                    and getattr(m, "_attached_departed", False)
+                    and (
+                        tid in (getattr(m, "_attached_departed_targets", None) or ())
+                        or (not getattr(m, "_attached_departed_targets", None) and m.owner_id == tid)
+                    )
+                    for m in self.by_uid.values()
+                )
+                if not has_other_dep and not getattr(t_ent, "_static_departed", False):
+                    t_ent.is_departed = False
+                    saved_dist = getattr(t_ent, "_saved_distance_before_departed", None)
+                    if saved_dist is not None:
+                        t_ent.distance_remaining = float(saved_dist)
+                        setattr(t_ent, "_saved_distance_before_departed", None)
+        if getattr(mod, "_attached_blocked_commands", None):
+            for tid in list(mod._attached_blocked_commands.keys()):
+                self.recompute_entity_blocked_commands(tid)
         if owner_ent is not None and getattr(mod, "_enabled_negative_hp", False):
             has_other_neg = any(
                 not m._destroyed
@@ -1528,6 +1595,9 @@ class ModifierEngine:
         if mod.weak_resistance_deltas:
             for tid in list(mod.weak_resistance_deltas.keys()):
                 self.recompute_entity_damage_res(tid)
+        if mod.stacked_status_resistance:
+            for tid in list(mod.stacked_status_resistance.keys()):
+                self.recompute_entity_debuff_resist(tid)
 
         # 通知 OnModifierRemove / OnListenModifierRemove
         mod_status_type = self.get_modifier_status_type(mod)
@@ -1564,6 +1634,15 @@ class ModifierEngine:
         if added:
             for k in [item for item in added if item[0] == owner_id]:
                 added.discard(k)
+        links = getattr(self.rt, "action_delay_links", None)
+        if isinstance(links, dict):
+            links.pop(owner_id, None)
+            for lid, entries in list(links.items()):
+                kept = [rec for rec in entries if rec.get("follower_id") != owner_id]
+                if kept:
+                    links[lid] = kept
+                else:
+                    links.pop(lid, None)
 
     def strip_for_deathrattle(self, owner_id: str) -> None:
         """亡语阶段清理非 KeepOnDeathrattle 的状态与光环子修饰符。"""

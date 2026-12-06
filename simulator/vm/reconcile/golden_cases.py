@@ -48,7 +48,7 @@ class GoldenCase:
     total_limit: Optional[float] = 1e-6
     dot_limit: Optional[float] = None
     require_dot_diffs: bool = False
-    check_ult_energy: bool = False
+    check_ult_energy: bool = True
     loadouts_spec: Optional[Tuple[LoadoutSpec, ...]] = None
 
     @property
@@ -88,7 +88,6 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
         total_limit=1e-6,
         dot_limit=1e-6,
         require_dot_diffs=True,
-        check_ult_energy=True,
     ),
     # 2. 1052106 (周本・贪欢的神颅 DoT)
     GoldenCase(
@@ -99,7 +98,6 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
         total_limit=1e-6,
         dot_limit=1e-6,
         require_dot_diffs=True,
-        check_ult_energy=True,
     ),
     # 3. 30126121（仅逐动断言，不单独断言 total_err）
     GoldenCase("30126121", 30126121, "battle_20261122_023506.jsonl", total_limit=None),
@@ -115,13 +113,7 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
     GoldenCase("30325041_43", 30325043, "battle_20261122_233727.jsonl", total_limit=None),
     # 7. 30326041-43
     GoldenCase("30326041_43", 30326041, "battle_20261130_060208.jsonl"),
-    GoldenCase(
-        "30326041_43",
-        30326042,
-        "battle_20261203_030952.jsonl",
-        turn_limit=2e-5,
-        total_limit=2e-5,
-    ),
+    GoldenCase("30326041_43", 30326042, "battle_20261203_030952.jsonl"),
     GoldenCase("30326041_43", 30326043, "battle_20261203_031656.jsonl"),
     # 8. 30510021
     GoldenCase("30510021", 30510021, "battle_20261025_131019.jsonl"),
@@ -133,27 +125,18 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
         "30511012",
         30511012,
         "battle_20261128_033442.jsonl",
-        turn_limit=2e-5,
-        total_limit=5e-6,
-        dot_limit=2e-5,
+        turn_limit=1e-6,
+        total_limit=1e-6,
+        dot_limit=1e-6,
         require_dot_diffs=False,
-        check_ult_energy=True,
     ),
     # 10. 30511021
     GoldenCase(
         "30511021",
         30511021,
         "battle_20261128_031017.jsonl",
-        check_ult_energy=True,
     ),
-    GoldenCase(
-        "30511021",
-        30511021,
-        "battle_20261128_032529.jsonl",
-        turn_limit=2e-5,
-        total_limit=2e-5,
-        check_ult_energy=True,
-    ),
+    GoldenCase("30511021", 30511021, "battle_20261128_032529.jsonl"),
     # 11. 420564-84
     GoldenCase("420564_84", 420564, "battle_20261124_085116.jsonl"),
     GoldenCase("420564_84", 420574, "battle_20261124_085908.jsonl"),

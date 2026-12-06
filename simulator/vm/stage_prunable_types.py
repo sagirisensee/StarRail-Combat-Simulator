@@ -51,7 +51,6 @@ STAGE_MECHANICAL_TASK_TYPES: Set[str] = {
     "RPG.GameCore.SummonMonster",
     "RPG.GameCore.TargetFetchPartner",
     "RPG.GameCore.TargetFetchUniqueNameEntity",
-    "RPG.GameCore.ToggleSpecialSkillMark",
     "RPG.GameCore.TriggerCustomString",
 }
 

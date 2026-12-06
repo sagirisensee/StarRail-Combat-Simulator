@@ -861,3 +861,41 @@ class DynamicOpsMixin:
         for tid in targets:
             if tid:
                 self.rt.set_dynamic_value(tid, key_h, val, ability_name=ctx.ability_name)
+
+    def _op_set_dynamic_value_by_total_hp_from_monster_id(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        dkey = _str_val(task.get("DynamicKey") or task.get("Key"))
+        if not dkey:
+            return
+        target_mid = int(round(self._eval_num(task.get("MonsterID"), ctx, 0.0)))
+        sim = self.rt.sim
+        total_hp = 0.0
+        matched_any = False
+        if target_mid > 0:
+            for e in sim.entities:
+                if getattr(e, "is_countdown", False) or getattr(e, "is_battle_event", False):
+                    continue
+                if not getattr(e, "is_enemy", False):
+                    continue
+                if int(getattr(e, "monster_id", 0) or 0) == target_mid:
+                    matched_any = True
+                    phases = getattr(e, "phase_max_hps", None)
+                    if phases:
+                        total_hp += sum(float(x) for x in phases)
+                    else:
+                        total_hp += float(getattr(e, "max_hp", 0.0) or 0.0)
+            if not matched_any:
+                from .predicates import _get_stage_runner
+
+                runner = _get_stage_runner(sim)
+                if runner is not None and 0 <= runner.state.wave_index < len(runner.built_stage.waves):
+                    wave_bp = runner.built_stage.waves[runner.state.wave_index]
+                    for m_bp in getattr(wave_bp, "enemies", ()):
+                        if int(getattr(m_bp, "monster_id", 0) or 0) == target_mid:
+                            phases = getattr(m_bp, "phase_max_hps", None)
+                            total_hp += (
+                                sum(float(x) for x in phases)
+                                if phases
+                                else float(getattr(m_bp, "max_hp", 0.0) or 0.0)
+                            )
+        key_h = dotnet_hash(dkey)
+        self._write_dyn(task, ctx, key_h, total_hp)

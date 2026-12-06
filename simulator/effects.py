@@ -534,7 +534,7 @@ class EffectResolver:
                         elif effect.element in ["Quantum", "Imaginary"]:
                             elem_mult = 0.5
 
-                        from .status import StatType
+                        from .status import StatType, snap_break_effect
                         be = getattr(effect.attacker, "base_break_effect", 0.0)
                         if getattr(effect.attacker, "is_memosprite", False) and hasattr(effect.attacker, "master_name"):
                             m_ent = self.simulator.get_entity(effect.attacker.master_name) if hasattr(self, "simulator") else None
@@ -542,9 +542,9 @@ class EffectResolver:
                                 be = max(be, getattr(m_ent, "base_break_effect", 0.0))
                         sm = getattr(self.simulator, "status_mgr", None)
                         if sm:
-                            be = sm.calculate_stat(effect.attacker.name, be, StatType.BREAK_EFFECT)
+                            be = sm.calculate_stat(effect.attacker.name, be, StatType.BREAK_EFFECT, snap=False)
                             if getattr(effect.attacker, "is_memosprite", False) and hasattr(effect.attacker, "master_name"):
-                                be = max(be, sm.calculate_stat(effect.attacker.master_name, be, StatType.BREAK_EFFECT))
+                                be = max(be, sm.calculate_stat(effect.attacker.master_name, be, StatType.BREAK_EFFECT, snap=False))
                         if vm_rt is not None:
                             bh_span = getattr(vm_rt.modifier_engine, "_active_before_hit_order_span", None)
                             if bh_span is not None and bh_span[1] > bh_span[0]:
@@ -555,6 +555,7 @@ class EffectResolver:
                                         be -= float(m_bh.properties.get("BreakDamageAddedRatio", 0.0) or 0.0)
                         if effect.break_effect > 0.0:
                             be = max(be, effect.break_effect)
+                        be = snap_break_effect(be)
 
                         tough_mult = 0.5 + (getattr(target, "max_toughness", 0.0) / 120.0)
                         atk_lvl = getattr(effect.attacker, "level", 80)

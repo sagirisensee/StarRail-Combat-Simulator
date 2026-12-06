@@ -148,7 +148,12 @@ def apply_pre_battle_panel(ent: Entity, panel: Mapping[str, Any]) -> None:
     if cd is not None:
         ent.base_crit_dmg = cd
 
-    be = _pick("BreakDamageAddedRatio", "break_effect", 0.0 if has_ps else None)
+    be_raw = _pick("BreakDamageAddedRatioBase", None)
+    be_disp = _pick("BreakDamageAddedRatio", "break_effect", 0.0 if has_ps else None)
+    if be_raw is not None and (be_disp is None or abs(be_raw - be_disp) < 1e-3):
+        be = be_raw
+    else:
+        be = be_disp
     if be is not None:
         ent.base_break_effect = be
     ehr = _pick("StatusProbability", "effect_hit_rate", 0.0 if has_ps else None)

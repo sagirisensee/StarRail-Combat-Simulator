@@ -195,7 +195,12 @@ class CombatOpsMixin:
                 ent = sim.get_entity(ep_tid)
                 if ent is None:
                     continue
-            if getattr(ent, "uses_special_sp", False) and not (mfunc == "Set" and ep_tid == ctx.caster_id):
+            ignore_block = bool(task.get("IgnoreBlock", False))
+            is_blocked = "ModifySP" in getattr(ent, "_blocked_command_types", ())
+            if not ignore_block and (
+                is_blocked
+                or (getattr(ent, "uses_special_sp", False) and not (mfunc == "Set" and ep_tid == ctx.caster_id))
+            ):
                 continue
             max_ep = float(sim.port.max_energy(ep_tid) or getattr(ent, "max_energy", 0.0) or 0.0)
             if mfunc == "Set":
@@ -232,7 +237,9 @@ class CombatOpsMixin:
                 ent = sim.get_entity(ep_tid)
                 if ent is None:
                     continue
-            if getattr(ent, "uses_special_sp", False):
+            ignore_block = bool(task.get("IgnoreBlock", False))
+            is_blocked = "ModifySP" in getattr(ent, "_blocked_command_types", ())
+            if not ignore_block and (is_blocked or getattr(ent, "uses_special_sp", False)):
                 continue
 
             err = float(sim.port.stat(ep_tid, StatType.ERR) or 1.0)

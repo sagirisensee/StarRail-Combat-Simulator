@@ -212,21 +212,10 @@ def _find_layer_add_mods_for_hash(tasks: Sequence[Any], key_hash: int) -> Tuple[
 # 未实现 / 暂忽略的机械层运行时占位符：仅在 TaskExecutor 执行阶段按需跳过，
 # 绝不可合入 loader.PRUNABLE_PRESENTATION_TYPES 以免加载期静默丢弃 AST 语义。
 IGNORED_MECHANICAL_TASK_STUBS: Set[str] = {
-    "RPG.GameCore.AttachEntityDeparted",
     "RPG.GameCore.SetMonsterEnergyBarState",
-    "RPG.GameCore.TriggerCustomString",
     "RPG.GameCore.ChangeCharacterRowData",
-    "RPG.GameCore.StackStatusResistance",
     "RPG.GameCore.CharacterChangePhase",
-    "RPG.GameCore.LockTargetActionDelay",
     "RPG.GameCore.SummonPartner",
-    "RPG.GameCore.SetStanceCount",
-    "RPG.GameCore.RemoveEntityFromRelationGroup",
-    "RPG.GameCore.SetEntityRelationGroup",
-    "RPG.GameCore.TargetFetchUniqueNameEntity",
-    "RPG.GameCore.TriggerBreak",
-    "RPG.GameCore.SwitchByCommandType",
-    "RPG.GameCore.ToggleSpecialSkillMark",
     "RPG.GameCore.StackCrazyAIBehavior",
 }
 
@@ -522,7 +511,7 @@ class TaskExecutor(
                         cur = nxt
                     elif st == "RPG.GameCore.TargetFilterAliveState":
                         mask = str(step.get("Mask") or "Mask_AliveOnly")
-                        if "Dead" in mask:
+                        if "Dead" in mask or "Died" in mask:
                             cur = [tid for tid in cur if (e := sim.get_entity(tid)) is not None and float(getattr(e, "current_hp", 0.0)) <= 0.0]
                         else:
                             cur = [
@@ -532,22 +521,133 @@ class TaskExecutor(
                                 and (float(getattr(e, "current_hp", 0.0)) > 0.0 or getattr(e, "is_infinite_hp", False))
                             ]
                     elif st == "RPG.GameCore.TargetFetchRelationGroupMember":
-                        hp_map = getattr(self.rt, "hp_shared_groups", None) or {}
+                        rel = str(step.get("Relation") or "HPShare")
+                        rel_groups = getattr(self.rt, "relation_groups", None) or {}
+                        rel_map = rel_groups.get(rel)
+                        if rel_map is None and rel == "HPShare":
+                            rel_map = getattr(self.rt, "hp_shared_groups", None) or {}
+                        rel_map = rel_map or {}
                         mtype = str(step.get("MemberType") or "Sub")
                         nxt_rg: List[str] = []
                         seen_rg: set[str] = set()
                         for tid in cur:
                             if mtype == "Main":
-                                mid = hp_map.get(tid)
+                                mid = rel_map.get(tid)
                                 if mid and mid not in seen_rg:
                                     seen_rg.add(mid)
                                     nxt_rg.append(mid)
                             else:
-                                for sid, mid in hp_map.items():
+                                for sid, mid in rel_map.items():
                                     if mid == tid and sid not in seen_rg:
                                         seen_rg.add(sid)
                                         nxt_rg.append(sid)
                         cur = nxt_rg
+                    elif st == "RPG.GameCore.TargetMapAllTeamMember":
+                        nxt_tm: List[str] = []
+                        seen_tm: set[str] = set()
+                        for tid in cur:
+                            if tid == "__LIGHT_TEAM__":
+                                want_enemy_tm: Optional[bool] = False
+                            elif tid == "__DARK_TEAM__":
+                                want_enemy_tm = True
+                            elif tid == "__LEVEL__":
+                                continue
+                            else:
+                                ent_tm = sim.get_entity(tid)
+                                if ent_tm is not None:
+                                    want_enemy_tm = bool(getattr(ent_tm, "is_enemy", False))
+                                elif hasattr(self.rt, "is_enemy_entity_id") and tid in getattr(self.rt, "_entity_is_enemy", {}):
+                                    want_enemy_tm = bool(self.rt.is_enemy_entity_id(tid))
+                                else:
+                                    continue
+                            for e_tm in sim.entities:
+                                if getattr(e_tm, "is_countdown", False) or getattr(e_tm, "is_battle_event", False):
+                                    continue
+                                if bool(getattr(e_tm, "is_enemy", False)) == want_enemy_tm and e_tm.name not in seen_tm:
+                                    seen_tm.add(e_tm.name)
+                                    nxt_tm.append(e_tm.name)
+                        cur = nxt_tm
+                    elif st == "RPG.GameCore.TargetMapDynamicEntityParam":
+                        dkey = _str_val(step.get("DynamicKey"))
+                        nxt_dp: List[str] = []
+                        seen_dp: set[str] = set()
+                        if dkey:
+                            for oid in cur:
+                                for mapped_id in self.rt.dynamic_entity_params.get((oid, dkey), ()):
+                                    if mapped_id and mapped_id not in seen_dp:
+                                        seen_dp.add(mapped_id)
+                                        nxt_dp.append(mapped_id)
+                        cur = nxt_dp
+                    elif st == "RPG.GameCore.TargetMapActionBarAdjoinEntityList":
+                        if hasattr(sim, "get_action_order"):
+                            ordered = sim.get_action_order()
+                        else:
+                            ordered = sorted(
+                                (
+                                    e for e in sim.entities
+                                    if float(getattr(e, "current_hp", 0.0) or 0.0) > 0.0
+                                    or getattr(e, "is_infinite_hp", False)
+                                ),
+                                key=lambda e: (
+                                    round(float(getattr(e, "remaining_av", 0.0) or 0.0), 4),
+                                    -float(getattr(e, "speed", 0.0) or 0.0),
+                                    int(getattr(e, "_spawn_seq", 0) or 0),
+                                ),
+                            )
+                        bar = [
+                            e.name
+                            for e in ordered
+                            if not getattr(e, "is_unselectable", False)
+                            and not getattr(e, "is_departed", False)
+                        ]
+                        loop_cond = step.get("LoopCondition")
+                        contains_src = bool(step.get("ContainsSource", True))
+                        less_max = (
+                            max(0, int(round(self._eval_num(step["LessMaxCount"], ctx, 0.0))))
+                            if "LessMaxCount" in step
+                            else None
+                        )
+                        greater_max = (
+                            max(0, int(round(self._eval_num(step["GreaterMaxCount"], ctx, 0.0))))
+                            if "GreaterMaxCount" in step
+                            else None
+                        )
+                        nxt_ab: List[str] = []
+                        seen_ab: set[str] = set()
+                        bar_idx = {name: i for i, name in enumerate(bar)}
+                        for src in cur:
+                            idx_ab = bar_idx.get(src)
+                            if idx_ab is None:
+                                continue
+                            earlier: List[str] = []
+                            taken = 0
+                            for j in range(idx_ab - 1, -1, -1):
+                                if less_max is not None and taken >= less_max:
+                                    break
+                                cand = bar[j]
+                                if loop_cond and not self.eval_predicate(loop_cond, ctx.clone(param_entity_id=cand)):
+                                    break
+                                earlier.append(cand)
+                                taken += 1
+                            for cand in reversed(earlier):
+                                if cand not in seen_ab:
+                                    seen_ab.add(cand)
+                                    nxt_ab.append(cand)
+                            if contains_src and src not in seen_ab:
+                                seen_ab.add(src)
+                                nxt_ab.append(src)
+                            taken = 0
+                            for j in range(idx_ab + 1, len(bar)):
+                                if greater_max is not None and taken >= greater_max:
+                                    break
+                                cand = bar[j]
+                                if loop_cond and not self.eval_predicate(loop_cond, ctx.clone(param_entity_id=cand)):
+                                    break
+                                if cand not in seen_ab:
+                                    seen_ab.add(cand)
+                                    nxt_ab.append(cand)
+                                taken += 1
+                        cur = nxt_ab
                     elif st == "RPG.GameCore.TargetSortByModifierValue":
                         mname = _str_val(step.get("ModifierName"))
                         vtype = str(step.get("ValueType") or "Layer")
@@ -1428,6 +1528,19 @@ class TaskExecutor(
         if sub:
             self.execute_tasks(sub, ctx)
 
+    def _op_trigger_anim_state_with_move(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        events = task.get("EventList")
+        if not isinstance(events, list) or not events:
+            return
+        ordered = sorted(
+            (ev for ev in events if isinstance(ev, Mapping)),
+            key=lambda ev: self._eval_num(ev.get("NormalizedTime"), ctx, 0.0),
+        )
+        for ev in ordered:
+            tlist = ev.get("TaskList") or ()
+            if tlist:
+                self.execute_tasks(tlist, ctx)
+
     def _op_bikkdnamgmg(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         flags = [str(f) for f in (task.get("HMOBDKGBECE") or ()) if f]
         owner_id = ctx.modifier_owner_id or ctx.caster_id
@@ -1638,6 +1751,21 @@ class TaskExecutor(
         "RPG.GameCore.PerformDelayExecute": _op_perform_delay_execute,
         "RPG.GameCore.ApplyOperation": _op_apply_operation,
         "BIKKDNAMGMG": _op_bikkdnamgmg,
+        # 7. Milestone 1B Batch 1 机械原语与演出事件容器
+        "RPG.GameCore.TriggerAnimStateWithMove": _op_trigger_anim_state_with_move,
+        "RPG.GameCore.StackStatusResistance": ModifierOpsMixin._op_stack_status_resistance,
+        "RPG.GameCore.AttachEntityDeparted": ModifierOpsMixin._op_attach_entity_departed,
+        "RPG.GameCore.LockTargetActionDelay": ModifierOpsMixin._op_lock_target_action_delay,
+        "RPG.GameCore.SetEntityRelationGroup": ModifierOpsMixin._op_set_entity_relation_group,
+        "RPG.GameCore.RemoveEntityFromRelationGroup": ModifierOpsMixin._op_remove_entity_from_relation_group,
+        "RPG.GameCore.SwitchByCommandType": ModifierOpsMixin._op_switch_by_command_type,
+        "RPG.GameCore.SetupActionDelayLink": ModifierOpsMixin._op_setup_action_delay_link,
+        "RPG.GameCore.SetStanceCount": StageOpsMixin._op_set_stance_count,
+        "RPG.GameCore.TriggerBreak": StageOpsMixin._op_trigger_break,
+        "RPG.GameCore.AddWeakness": StageOpsMixin._op_add_weakness,
+        "RPG.GameCore.RemoveStageAbilityByName": StageOpsMixin._op_remove_stage_ability_by_name,
+        "RPG.GameCore.TriggerCustomString": StageOpsMixin._op_trigger_custom_string,
+        "RPG.GameCore.SetDynamicValueByTotalHPFromMonsterID": DynamicOpsMixin._op_set_dynamic_value_by_total_hp_from_monster_id,
     }
 
     def execute_tasks(self, tasks: Sequence[Mapping[str, Any]], ctx: ExecutionContext) -> None:

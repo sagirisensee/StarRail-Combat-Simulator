@@ -76,6 +76,9 @@ class VMRuntime:
         self.turn_control_skill_snapshot: Dict[str, str] = {}
         self.dynamic_entity_params: Dict[Tuple[str, str], List[str]] = {}
         self.hp_shared_groups: Dict[str, str] = {}
+        self.relation_groups: Dict[str, Dict[str, str]] = {"HPShare": self.hp_shared_groups}
+        self.triggered_custom_strings: List[str] = []
+        self.action_delay_links: Dict[str, List[Dict[str, Any]]] = {}
         self.skill_property_overrides: Dict[str, List[Dict[str, Any]]] = {}
         self.entity_boost_points: Dict[str, float] = {}
         self.entity_skill_tags: Dict[str, Dict[str, Set[Tuple[int, int]]]] = {}
