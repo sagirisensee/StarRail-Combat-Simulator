@@ -5,7 +5,7 @@
 - ``models.py``: 数据结构与官方技能表缓存
 - ``metadata.py``: 官方日志元数据扫描与敌方/阿哈/拉条提取
 - ``auto_rng.py``: 全自动 RNG 先知与多忆灵差额反推
-- ``runner.py``: 端到端回放对账、自动未暴击检测与二次试跑收敛
+- ``runner.py``: 端到端纯单遍 V2 在线真值回放与对账
 - ``codegen.py``: 诊断报告格式化、插件脚本与单测脚本代码生成
 
 用法示例：
@@ -22,15 +22,12 @@ from simulator.vm.reconcile import (
     DEFAULT_CHAR_DB_PATH,
     ROOT_DIR,
     SKIP_SENTINEL,
+    ActionDiffEntry,
     AhaTurnRecord,
-    AmbiguousMemospriteSlot,
     EnemyHitRecord,
-    InferredMemospriteHit,
     LogMetadata,
     ReconcileReport,
     TurnDiffEntry,
-    _attach_crit_hit_recorder,
-    _detect_non_crits_from_trace,
     _extract_tag,
     _get_avatar_skill_effects,
     _get_servant_skill_effects,
@@ -48,10 +45,9 @@ from simulator.vm.reconcile import (
 __all__ = [
     "ROOT_DIR",
     "SKIP_SENTINEL",
+    "ActionDiffEntry",
     "AhaTurnRecord",
-    "AmbiguousMemospriteSlot",
     "EnemyHitRecord",
-    "InferredMemospriteHit",
     "LogMetadata",
     "ReconcileReport",
     "TurnDiffEntry",

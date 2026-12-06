@@ -22,12 +22,6 @@ def format_report(report: ReconcileReport, *, threshold: float = 0.0001, verbose
         f"Damage     : GT={report.golden_total_damage:,.2f}  SIM={report.sim_total_damage:,.2f}  "
         f"total_err={report.total_err:.4%}  max_turn_err={report.max_turn_err:.4%}  over_{threshold:.2%}={len(over)}/{len(report.turn_diffs)}",
     ]
-    if report.inferred_memosprite_hits:
-        lines.append("Memosprite / skip inferences:")
-        for hit in report.inferred_memosprite_hits:
-            lines.append(
-                f"  AV={hit.av:6.2f} enemy={hit.enemy_uid} kind={hit.kind:7s} -> {list(hit.targets)} [{hit.source}]"
-            )
     if report.enemy_hit_mismatches:
         lines.append(f"Enemy hit mismatches ({len(report.enemy_hit_mismatches)}):")
         for mm in report.enemy_hit_mismatches:

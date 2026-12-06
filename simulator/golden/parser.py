@@ -487,6 +487,9 @@ class SequenceRecorder:
         self.current: Optional[TurnRecord] = None
         self.raw_actions: List[Any] = []
         self._ent_cache: Dict[str, Any] = {}
+        self._wave_to_attack_id: Dict[int, Dict[int, int]] = {}
+        self._hit_seq_by_attack: Dict[Tuple[int, int], int] = {}
+        self._fallback_wave_state: Dict[int, Tuple[Any, int, Set[str]]] = {}
         sim.event_bus.subscribe(TurnBeginEvent, self._on_turn_begin)
         sim.event_bus.subscribe(ActionExecuteEvent, self._on_action)
         sim.event_bus.subscribe(DamageAppliedEvent, self._on_damage)
@@ -539,16 +542,50 @@ class SequenceRecorder:
             raw_name = ""
         elif raw_name.startswith("Ultimate (") and raw_name.endswith(")"):
             raw_name = raw_name[len("Ultimate ("):-1]
+        act_id_int = int(getattr(e, "action_id", 0) or getattr(self.sim, "current_action_id", 0) or 0)
         self.current.skills.append(SkillCast(
             actor=self._skill_actor(e.actor_name),
             name=raw_name,
             skill_type=SKILL_TYPE_BY_KIND.get(kind, "Unknown"),
             config_id=(getattr(e, "skill_config_id", 0) or None),
+            action_id=(act_id_int if act_id_int > 0 else None),
         ))
 
     def _is_enemy_actor(self, name: str) -> bool:
         ent = self._lookup_entity(name)
         return bool(ent is not None and getattr(ent, "is_enemy", False))
+
+    def _alloc_attack_and_hit(
+        self,
+        action_id: Optional[int],
+        attacker_disp: str,
+        dtype_value: str,
+        ability_name: Optional[str],
+        target_name: Optional[str],
+    ) -> Tuple[Optional[int], Optional[int]]:
+        if action_id is None:
+            return None, None
+        wave_raw = int(getattr(self.sim, "_diag_last_dmg_wave", 0) or 0)
+        if wave_raw > 0:
+            w_map = self._wave_to_attack_id.setdefault(action_id, {})
+            if wave_raw not in w_map:
+                w_map[wave_raw] = len(w_map) + 1
+            attack_id = w_map[wave_raw]
+        else:
+            sig = (attacker_disp, dtype_value, ability_name or "")
+            prev_sig, cur_atk_id, seen_tgts = self._fallback_wave_state.get(action_id, (None, 0, set()))
+            tgt_key = target_name or ""
+            if cur_atk_id == 0 or sig != prev_sig or (tgt_key and tgt_key in seen_tgts):
+                cur_atk_id += 1
+                seen_tgts = set()
+            if tgt_key:
+                seen_tgts.add(tgt_key)
+            self._fallback_wave_state[action_id] = (sig, cur_atk_id, seen_tgts)
+            attack_id = cur_atk_id
+        hk = (action_id, attack_id)
+        hit_id = self._hit_seq_by_attack.get(hk, 0) + 1
+        self._hit_seq_by_attack[hk] = hit_id
+        return attack_id, hit_id
 
     def _on_damage(self, e: Any) -> None:
         if self._is_enemy_actor(e.attacker_name):
@@ -562,20 +599,42 @@ class SequenceRecorder:
         self._ensure_turn(float(getattr(e, "av", 0.0)), "环境/插队")
         dtype = getattr(e, "damage_type", None)
         dtype_value = getattr(dtype, "value", "Direct")
+        attacker_disp = self._damage_actor(e.attacker_name, dtype_value)
+        act_id_int = int(getattr(e, "action_id", 0) or getattr(self.sim, "current_action_id", 0) or 0)
+        action_id = act_id_int if act_id_int > 0 else None
+        ability_name = str(getattr(self.sim, "_diag_last_dmg_ability", "") or "") or None
+        modifier_name = str(getattr(self.sim, "_diag_last_dmg_modifier", "") or "") or None
+        target_name = str(getattr(e, "target_name", "") or "") or None
+        is_crit = None if dtype_value in ("True", "Break", "DoT") else bool(getattr(e, "is_crit", False))
+        attack_id, hit_id = self._alloc_attack_and_hit(
+            action_id, attacker_disp, dtype_value, ability_name, target_name
+        )
         self.current.damages.append(DamageHit(
-            attacker=self._damage_actor(e.attacker_name, dtype_value),
+            attacker=attacker_disp,
             damage_type=dtype_value,
             damage=float(e.damage),
+            is_crit=is_crit,
+            target_name=target_name,
+            ability_name=ability_name,
+            modifier_name=modifier_name,
+            action_id=action_id,
+            attack_id=attack_id,
+            hit_id=hit_id,
         ))
 
     def _on_break(self, e: Any) -> None:
         if self._is_enemy_actor(e.breaker_name):
             return
         self._ensure_turn(float(getattr(e, "av", 0.0)), "环境/插队")
+        act_id_int = int(getattr(e, "action_id", 0) or getattr(self.sim, "current_action_id", 0) or 0)
+        action_id = act_id_int if act_id_int > 0 else None
+        target_name = str(getattr(e, "target_name", "") or "") or None
         self.current.damages.append(DamageHit(
             attacker=self._skill_actor(e.breaker_name),
             damage_type="Break",
             damage=float(e.break_damage),
+            target_name=target_name,
+            action_id=action_id,
         ))
 
     def finish(self) -> BattleSequence:

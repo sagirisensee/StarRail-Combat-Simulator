@@ -135,7 +135,7 @@ def _match_v2_team_profile(
             denom = max(abs(expected), abs(obs), 1.0)
             score -= weight * abs(obs - expected) / denom
 
-        # 依据 V2 遗器套装（优先精确套装匹配，无套装信息时回退旧 ActionDelay/翁瓦克启发式）辅助区分同角色不同配装
+        # 依据 V2 遗器套装精确匹配，辅助区分同角色不同配装
         prof_relic_set_ids: Set[int] = (
             {int(s_id) for s_id, _pc in _infer_loadout_from_profile(prof)[4]}
             if obs_relic_set_ids
@@ -145,37 +145,6 @@ def _match_v2_team_profile(
             matched = len(obs_relic_set_ids & prof_relic_set_ids)
             unmatched = len(obs_relic_set_ids ^ prof_relic_set_ids)
             score += 200.0 * matched - 200.0 * unmatched
-        else:
-            relic_set_ids = {int(s_id) for s_id, _cnt in (getattr(prof, "relic_set_counts", None) or ())}
-            if not relic_set_ids:
-                for r_desc in (getattr(prof, "relic_sets", None) or ()):
-                    m_id = None
-                    if isinstance(r_desc, str) and "(ID " in r_desc:
-                        try:
-                            m_id = int(r_desc.split("(ID ", 1)[1].split(")", 1)[0])
-                        except ValueError:
-                            m_id = None
-                    if m_id:
-                        relic_set_ids.add(m_id)
-            if relic_set_ids:
-                obs_spd = float(snap.get("speed") or 0.0)
-                obs_ad = extra.get("ActionDelay")
-                if obs_spd >= 120.0 and obs_ad is not None:
-                    init_dist = float(obs_ad) * obs_spd
-                    has_vonwacq = 308 in relic_set_ids
-                    # 翁瓦克开局提前 40% (dist <= 6001)
-                    if has_vonwacq and init_dist <= 6050.0:
-                        score += 50.0
-                    elif has_vonwacq and init_dist > 9000.0:
-                        score -= 50.0
-                    elif (not has_vonwacq) and abs(init_dist - 6000.0) < 50.0 and float(extra.get("SPRatioBase") or 0.0) >= 0.049:
-                        score -= 50.0
-                if 325 in relic_set_ids:
-                    obs_el_base = float(extra.get("ElationDamageAddedRatioBase") or 0.0)
-                    score += 20.0 if obs_el_base >= 0.075 else -20.0
-                if 130 in relic_set_ids:
-                    obs_spd_pct = float(extra.get("SpeedAddedRatio") or 0.0)
-                    score += 20.0 if obs_spd_pct >= 0.055 else -20.0
 
         if prof.name == canonical_name:
             score += 1e-6
@@ -191,27 +160,21 @@ def extract_log_metadata(
     team_override: Optional[Sequence[str]] = None,
 ) -> LogMetadata:
     """扫描实机 JSONL，自动提取 stage_id、参战阵容、敌方 UID 映射、受击/阿哈/拉条目标与风行再动。"""
-    char_db = db if db is not None else load_optional_char_db(DEFAULT_CHAR_DB_PATH)
+    char_db = (
+        db
+        if db is not None
+        else (load_optional_char_db(DEFAULT_CHAR_DB_PATH) if team_override else CharacterDB())
+    )
     sctx = StreamContext(char_db=char_db)
     roster_tracker = RosterAndSpawnTracker()
     enemy_tracker = EnemyTurnTracker()
     aha_tracker = AhaTurnTracker()
     player_tracker = PlayerTargetTracker()
-    active_bomb_uid: int = 0
-    bomb_ad_streak: list = []
-    zero_ad_streak: list = []
-    aoe_dmg_player_uids: Set[int] = set()
-    aoe_dmg_last_ms: Optional[float] = None
-    zero_ad_streak_had_aoe_dmg: bool = False
-    pending_bomb_shake: Optional[Tuple[float, int]] = None
-    enemy_debuff_hits_list: list = []
     in_enemy_action_ad_window: bool = False
     enemy_turn_ad_reset_seen: bool = False
     enemy_action_delay_deltas_list: list = []
     enemy_shield_avs_list: list = []
     player_shield_avs_list: list = []
-    neutral_turn_avs_list: list = []
-    shake_aoe_avs_list: list = []
     enemy_death_order_list: list = []
     battle_started: bool = False
     v2_resists_raw: List[Tuple[float, Any, Any]] = []
@@ -219,34 +182,6 @@ def extract_log_metadata(
     v2_mod_timeline_raw: List[Tuple[int, float, str, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_rng_choices_raw: List[Dict[str, Any]] = []
     v2_aha_dmgs_raw: List[Tuple[float, Any, float]] = []
-
-    def _commit_pending_bomb_shake() -> None:
-        nonlocal pending_bomb_shake
-        if pending_bomb_shake is not None:
-            b_av, b_uid = pending_bomb_shake
-            enemy_debuff_hits_list.append((b_av, b_uid, "MMonster_W5_AsatPramad_00_Shake"))
-            pending_bomb_shake = None
-
-    def _flush_zero_ad_streak(next_ev: str = "") -> None:
-        nonlocal zero_ad_streak_had_aoe_dmg, aoe_dmg_last_ms
-        if zero_ad_streak:
-            if len(zero_ad_streak) >= 2 and zero_ad_streak_had_aoe_dmg and next_ev != "OnTurnBegin":
-                shake_aoe_avs_list.append(zero_ad_streak[0][1])
-                for b_uid, b_av in zero_ad_streak:
-                    enemy_debuff_hits_list.append((b_av, b_uid, "MMonster_W5_AsatPramad_00_Shake"))
-            zero_ad_streak.clear()
-            zero_ad_streak_had_aoe_dmg = False
-            aoe_dmg_player_uids.clear()
-            aoe_dmg_last_ms = None
-
-    def _flush_bomb_ad_streak() -> None:
-        nonlocal pending_bomb_shake
-        if len(bomb_ad_streak) == 1 and bomb_ad_streak[0][0] == "Player":
-            _, b_uid, b_av, b_val = bomb_ad_streak[0]
-            if active_bomb_uid and b_uid == active_bomb_uid and abs(b_val) <= 1e-6:
-                _commit_pending_bomb_shake()
-                pending_bomb_shake = (b_av, b_uid)
-        bomb_ad_streak.clear()
 
     def _flush_turn() -> None:
         if not enemy_tracker.flush_turn(sctx.cur_av):
@@ -268,13 +203,6 @@ def extract_log_metadata(
             ev = obj.get("event")
             data = obj.get("data") or {}
             aha_tracker.on_event_header(ev, data)
-            if ev != "OnStatChange" or ((data.get("property") or {}).get("type") != "ActionDelay"):
-                _flush_bomb_ad_streak()
-                _flush_zero_ad_streak(ev)
-
-            if ev in ("OnTurnBegin", "OnUseSkill"):
-                aoe_dmg_player_uids.clear()
-                aoe_dmg_last_ms = None
 
             if ev == "OnSetBattleLineup":
                 roster_tracker.on_set_battle_lineup(data)
@@ -305,16 +233,11 @@ def extract_log_metadata(
             elif ev == "OnTurnBegin":
                 battle_started = True
                 roster_tracker.on_turn_begin_before_flush()
-                _commit_pending_bomb_shake()
-                active_bomb_uid = 0
                 enemy_tracker.clear_paused()
                 player_tracker.flush_pending_player_atk()
                 _flush_turn()
-                player_tracker.flush_pending_q_break()
                 sctx.cur_av = float(data.get("action_value", sctx.cur_av))
                 sctx.cur_turn_owner_team = enemy_tracker.on_turn_begin_owner(data.get("turn_owner"), sctx.cur_av)
-                if data.get("turn_owner") is None:
-                    neutral_turn_avs_list.append(sctx.cur_av)
                 in_enemy_action_ad_window = sctx.cur_turn_owner_team == "Enemy"
                 enemy_turn_ad_reset_seen = False
                 player_tracker.on_turn_begin_after_owner(data.get("turn_owner"))
@@ -376,7 +299,6 @@ def extract_log_metadata(
                         if uid > 0 and uid not in roster_tracker.v2_maze_skill_uids:
                             roster_tracker.v2_maze_skill_uids.append(uid)
                     continue
-                player_tracker.flush_pending_q_break()
                 player_tracker.flush_pending_player_atk()
                 if sctx.cur_turn_owner_team is None:
                     if aha_tracker.cur_none_ally_chips:
@@ -395,9 +317,6 @@ def extract_log_metadata(
                     enemy_tracker.pause_if_active(sctx.cur_av)
                     uid = int(av_ent.get("uid") or 0)
                     sk_id = int(skill.get("skill_config_id") or 0)
-                    if pending_bomb_shake is not None and pending_bomb_shake[1] == uid and sk_type in ("Ultra", "Normal", "BPSkill"):
-                        pending_bomb_shake = None
-                    active_bomb_uid = uid if sk_id == 700005 else 0
                     roster_tracker.on_player_use_skill(uid, sk_id)
                     cname = (
                         f"BattleEvent_{sk_id // 100}"
@@ -461,32 +380,12 @@ def extract_log_metadata(
                 ptype = prop.get("type")
                 val = float(prop.get("value", 0.0))
 
-                if not (team_tag == "Player" and ptype in ("CurrentHP", "Shield", "MaxShield", "ActionDelay")):
-                    aoe_dmg_player_uids.clear()
-                    aoe_dmg_last_ms = None
-                elif team_tag == "Player" and ptype == "CurrentHP" and uid > 0 and active_bomb_uid == 0:
-                    aoe_dmg_player_uids.add(uid)
-                    aoe_dmg_last_ms = _parse_log_time_ms(obj.get("time"))
-
-                player_tracker.on_action_delay_zero(ptype, val)
                 if ptype == "Shield" and val > 0.0:
                     if team_tag == "Enemy":
                         enemy_shield_avs_list.append(sctx.cur_av)
                     elif team_tag == "Player":
                         player_shield_avs_list.append(sctx.cur_av)
                 if ptype == "ActionDelay":
-                    bomb_ad_streak.append((team_tag, uid, sctx.cur_av, val))
-                    if team_tag == "Player" and uid > 0 and abs(val) <= 1e-6:
-                        if not zero_ad_streak:
-                            cur_ms = _parse_log_time_ms(obj.get("time"))
-                            zero_ad_streak_had_aoe_dmg = (
-                                active_bomb_uid == 0
-                                and len(aoe_dmg_player_uids) >= 2
-                                and (aoe_dmg_last_ms is None or cur_ms is None or abs(cur_ms - aoe_dmg_last_ms) <= 100.0)
-                            )
-                        zero_ad_streak.append((uid, sctx.cur_av))
-                    else:
-                        _flush_zero_ad_streak(ev)
                     if in_enemy_action_ad_window and not enemy_turn_ad_reset_seen:
                         if team_tag == "Enemy" and val > 10.0:
                             enemy_turn_ad_reset_seen = True
@@ -566,7 +465,6 @@ def extract_log_metadata(
                         ptype,
                         val,
                         sctx.cur_av,
-                        _parse_log_time_ms(obj.get("time")),
                     )
                     if ptype == "MaxHP":
                         if uid not in sctx.last_player_hp:
@@ -600,42 +498,18 @@ def extract_log_metadata(
                         cname = _resolve_uid_name(uid, char_db, avatar_names=roster_tracker.v2_avatar_names)
                         prev_sp = sctx.last_player_sp.get(uid)
                         player_tracker.on_player_sp_retarget_and_neutral(uid, val, prev_sp, sctx.cur_av)
-                        is_enemy_hit_sp = enemy_tracker.on_player_sp_change(val, prev_sp, cname)
-                        if not is_enemy_hit_sp and aha_tracker.is_active(sctx.cur_turn_owner_team):
+                        if aha_tracker.is_active(sctx.cur_turn_owner_team):
                             aha_tracker.on_player_sp_change(uid, val, prev_sp, cname)
                         if val <= 0.0:
                             sctx.last_player_sp[uid] = 0.0
-                        elif prev_sp is not None and (
-                            is_enemy_hit_sp or (val <= 35.0 and val <= prev_sp + 1e-4)
-                        ):
+                        elif prev_sp is not None and (val <= 35.0 and val <= prev_sp + 1e-4):
                             sctx.last_player_sp[uid] = prev_sp + val
                         else:
                             sctx.last_player_sp[uid] = val
-                    elif ptype == "Speed":
-                        prev_spd = sctx.last_player_spd.get(uid)
-                        enemy_tracker.on_player_speed_change(
-                            uid,
-                            val,
-                            prev_spd,
-                            sctx.cur_av,
-                            char_db,
-                            avatar_names=roster_tracker.v2_avatar_names,
-                        )
-                        sctx.last_player_spd[uid] = val
                     elif ptype == "CurrentHP":
                         prev = sctx.last_player_hp.get(uid)
-                        if pending_bomb_shake is not None and pending_bomb_shake[1] == uid and prev is not None and val > prev + 1e-2:
-                            _commit_pending_bomb_shake()
                         player_tracker.on_player_hp_neutral(uid, val, prev)
-                        if enemy_tracker.cur_enemy_uid is not None:
-                            enemy_tracker.on_player_hp_change(
-                                uid,
-                                val,
-                                prev,
-                                char_db,
-                                avatar_names=roster_tracker.v2_avatar_names,
-                            )
-                        elif aha_tracker.is_active(sctx.cur_turn_owner_team) and prev is not None:
+                        if enemy_tracker.cur_enemy_uid is None and aha_tracker.is_active(sctx.cur_turn_owner_team) and prev is not None:
                             aha_tracker.on_player_hp_change(
                                 uid,
                                 val,
@@ -646,16 +520,12 @@ def extract_log_metadata(
                         if prev is None or val >= prev * 0.40 or val <= 1.0 + 1e-2:
                             sctx.last_player_hp[uid] = val
 
-    _flush_bomb_ad_streak()
-    _flush_zero_ad_streak()
-    _commit_pending_bomb_shake()
     player_tracker.flush_pending_player_atk()
     player_tracker.flush_bp_draw_carry()
     player_tracker.flush_active_elation_insert()
     player_tracker.flush_pending_neutral_enemy_hp()
     player_tracker.flush_pending_gluttony_shoot()
     _flush_turn()
-    player_tracker.flush_pending_q_break()
 
     enemy_uid_map, stage_spec, initial_enemy_uids = build_enemy_uid_map(
         roster_tracker.stage_id,
@@ -683,27 +553,29 @@ def extract_log_metadata(
 
     if roster_tracker.v2_lineup_uids and not team_override:
         snap_profiles: Dict[int, str] = {}
-        for snap in roster_tracker.v2_team_snapshots:
-            su = int(snap.get("uid") or 0)
-            if su > 0:
-                pnm = _match_v2_team_profile(
-                    snap,
-                    char_db,
-                    pre_battle=pre_battle_by_uid.get(su),
-                    avatar_names=roster_tracker.v2_avatar_names,
-                )
-                if pnm:
-                    snap_profiles[su] = pnm
-        for su, pb in pre_battle_by_uid.items():
-            if su not in snap_profiles:
-                pnm = _match_v2_team_profile(
-                    pb,
-                    char_db,
-                    pre_battle=pb,
-                    avatar_names=roster_tracker.v2_avatar_names,
-                )
-                if pnm:
-                    snap_profiles[su] = pnm
+        has_char_profiles = bool(char_db.list_all()) if hasattr(char_db, "list_all") else bool(getattr(char_db, "_profiles_by_id", None))
+        if has_char_profiles:
+            for snap in roster_tracker.v2_team_snapshots:
+                su = int(snap.get("uid") or 0)
+                if su > 0:
+                    pnm = _match_v2_team_profile(
+                        snap,
+                        char_db,
+                        pre_battle=pre_battle_by_uid.get(su),
+                        avatar_names=roster_tracker.v2_avatar_names,
+                    )
+                    if pnm:
+                        snap_profiles[su] = pnm
+            for su, pb in pre_battle_by_uid.items():
+                if su not in snap_profiles:
+                    pnm = _match_v2_team_profile(
+                        pb,
+                        char_db,
+                        pre_battle=pb,
+                        avatar_names=roster_tracker.v2_avatar_names,
+                    )
+                    if pnm:
+                        snap_profiles[su] = pnm
         team_uids = list(roster_tracker.v2_lineup_uids)
         team_names = [
             snap_profiles.get(u) or _resolve_uid_name(u, char_db, avatar_names=roster_tracker.v2_avatar_names)
@@ -715,7 +587,6 @@ def extract_log_metadata(
             roster_tracker.seen_uids,
             roster_tracker.inferred_slot_uids,
             roster_tracker.aoe_heal_slot_uids,
-            roster_tracker.robin_s_init_ad,
             team_override,
         )
 
@@ -967,11 +838,6 @@ def extract_log_metadata(
         for (av_k, eu), ehp in sctx.enemy_hp_at_turn_end_raw.items()
         if eu in enemy_uid_map
     }
-    quantum_entangle_resists: Set[Tuple[float, str]] = {
-        (q_av, enemy_uid_map[eu])
-        for q_av, eu in player_tracker.quantum_entangle_resists_raw
-        if eu in enemy_uid_map
-    }
     battle_event_actions: Tuple[Tuple[float, int, int, Optional[str]], ...] = tuple(
         (b_av, b_id, b_sid, enemy_uid_map.get(b_euid) if b_euid is not None else None)
         for b_av, b_id, b_sid, b_euid in player_tracker.battle_event_actions_raw
@@ -1001,8 +867,6 @@ def extract_log_metadata(
         aha_turns=aha_tracker.aha_turns,
         windwalk_enemy_uids=enemy_tracker.windwalk_enemy_uids,
         windwalk_events=enemy_tracker.windwalk_events,
-        slow_hits=enemy_tracker.slow_hits,
-        quantum_entangle_resists=quantum_entangle_resists,
         enemy_hp_at_turn_end=enemy_hp_at_turn_end,
         enemy_spawns=roster_tracker.enemy_spawns,
         gluttony_enemy_names={
@@ -1014,13 +878,10 @@ def extract_log_metadata(
         player_obs_speeds=roster_tracker.player_obs_speeds,
         random_chance_triggers=player_tracker.random_chance_triggers,
         enhanced_avatars=enhanced_avatars,
-        enemy_debuff_hits=tuple(enemy_debuff_hits_list),
         enemy_action_delay_deltas=enemy_action_delay_deltas_list,
         elation_rt_diags=player_tracker.elation_rt_diags,
         enemy_shield_avs=tuple(enemy_shield_avs_list),
         player_shield_avs=tuple(player_shield_avs_list),
-        neutral_turn_avs=tuple(neutral_turn_avs_list),
-        shake_aoe_avs=tuple(shake_aoe_avs_list),
         neutral_enemy_hp_hits=player_tracker.neutral_enemy_hp_hits,
         enemy_death_order=enemy_death_order_list,
         schema_version=roster_tracker.schema_version,

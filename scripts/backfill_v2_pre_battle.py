@@ -589,7 +589,7 @@ def _extract_calibrated_pre_battle_team(
         effective_loadouts[uid_i] = (uid_i, obs_rank, obs_lc_id, obs_lc_rank, obs_relics)
 
     def _pre_battle_rng_hook(sim_inst: Any) -> None:
-        attach_retarget_shuffle_provider(sim_inst, meta, ambiguous_out=[])
+        attach_retarget_shuffle_provider(sim_inst, meta)
         if meta.v2_has_modifier_stream or meta.v2_rng_choices:
             attach_v2_rng_truth_providers(sim_inst, meta)
 

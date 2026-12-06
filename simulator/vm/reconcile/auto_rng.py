@@ -6,9 +6,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from simulator.vm.reconcile.models import (
-    AmbiguousMemospriteSlot,
     EnemyHitRecord,
-    InferredMemospriteHit,
     LogMetadata,
     SKIP_SENTINEL,
 )
@@ -21,14 +19,8 @@ def _is_memosprite(ent: Any) -> bool:
 def attach_retarget_shuffle_provider(
     sim: Any,
     meta: LogMetadata,
-    *,
-    memosprite_overrides: Optional[Dict[Tuple[float, int, str], Tuple[str, ...]]] = None,
-    ambiguous_out: Optional[List[AmbiguousMemospriteSlot]] = None,
 ) -> None:
-    """为 ByRandom=True 的全目标 Retarget（如超击破模板）挂载实机死亡序 / 开局入栈序重排先知。"""
-    overrides = memosprite_overrides or {}
-    shuf_seq = [0]
-    recorded_keys: Set[Tuple[float, int, str]] = set()
+    """为 ByRandom=True 的全目标 Retarget（如超击破模板）挂载实机死亡序重排先知。"""
 
     def _retarget_shuffle_provider(caster_id: str, candidates: List[str]) -> Optional[List[str]]:
         cur_av = float(getattr(sim, "current_av", 0.0) or 0.0)
@@ -43,33 +35,6 @@ def attach_retarget_shuffle_provider(
             if len(rank) >= 2:
                 fallback = len(meta.enemy_death_order) + 1
                 return sorted(candidates, key=lambda nm: (rank.get(nm, fallback), candidates.index(nm)))
-        # 开局进战秘技阶段（av=0.00，早于 OnBattleBegin 日志流）无死亡序记录，登记正/逆序歧义槽由下游站位自动确认
-        if cur_av <= 0.05 and len(candidates) >= 2:
-            living_cnt = sum(
-                1
-                for nm in candidates
-                if (e := sim.get_entity(nm)) is not None and float(getattr(e, "current_hp", 0.0) or 0.0) > 0.0
-            )
-            if living_cnt >= 2:
-                seq_i = shuf_seq[0]
-                shuf_seq[0] += 1
-                ov_key = (0.0, seq_i, "retarget_shuffle")
-                if ov_key in overrides:
-                    if overrides[ov_key] == ("reverse",):
-                        return list(reversed(candidates))
-                    return None
-                if ambiguous_out is not None and ov_key not in recorded_keys:
-                    recorded_keys.add(ov_key)
-                    ambiguous_out.append(
-                        AmbiguousMemospriteSlot(
-                            key=ov_key,
-                            av=0.0,
-                            enemy_uid=seq_i,
-                            kind="retarget_shuffle",
-                            candidates=[("forward",), ("reverse",)],
-                            default_choice=("forward",),
-                        )
-                    )
         return None
 
     sim.retarget_shuffle_provider = _retarget_shuffle_provider
@@ -78,15 +43,8 @@ def attach_retarget_shuffle_provider(
 def attach_auto_rng_plugin(
     sim: Any,
     meta: LogMetadata,
-    *,
-    memosprite_overrides: Optional[Dict[Tuple[float, int, str], Tuple[str, ...]]] = None,
-    aha_dmg_overrides: Optional[Dict[Tuple[int, str], float]] = None,
-    ambiguous_out: Optional[List[AmbiguousMemospriteSlot]] = None,
-    inferred_out: Optional[List[InferredMemospriteHit]] = None,
 ) -> None:
-    """挂载全自动 RNG 先知（敌方 UID 映射、辅助拉条、风行再动、阿哈弹射、差额忆灵反推与跳过回合判别）。"""
-    overrides = memosprite_overrides or {}
-    aha_overrides = aha_dmg_overrides or {}
+    """挂载全自动 RNG 先知（敌方 UID 映射、辅助拉条、风行再动、阿哈弹射与跳过回合判别）。"""
 
     # 1. 自动设置 enemy_uid_map
     if meta.enemy_uid_map:
@@ -118,23 +76,12 @@ def attach_auto_rng_plugin(
 
     sim.enemy_windwalk_provider = _enemy_windwalk_provider
 
-    # 3. 敌方非攻击/跳过回合判定（自动从无掉血/无回能/无被动奶的敌方回合提取 + 二次确认锁定的 SKIP_SENTINEL）
+    # 3. 敌方非攻击/跳过回合判定（V2 敌方行动无选中目标且无敌方伤害命中时跳过）
     skip_av_names: Set[Tuple[float, str]] = set()
     for h in meta.enemy_hits:
         ename = meta.enemy_uid_map.get(h.enemy_uid, "")
-        if (
-            ename
-            and not h.had_hp_drop
-            and not h.sp_gain_counts
-            and not h.had_passive_heal
-            and not h.v2_hit_targets
-            and not h.v2_selected_target
-        ):
+        if ename and not h.v2_hit_targets and not h.v2_selected_target and not h.hit_allies:
             skip_av_names.add((h.av, ename))
-    for (ov_av, ov_uid, ov_kind), ov_val in overrides.items():
-        if ov_kind == "primary" and ov_val == (SKIP_SENTINEL,):
-            ename = meta.enemy_uid_map.get(ov_uid, "")
-            skip_av_names.add((ov_av, ename))
 
     def _enemy_attack_skip_provider(attacker: Any, av: float) -> bool:
         aname = str(getattr(attacker, "name", "") or "")
@@ -171,7 +118,7 @@ def attach_auto_rng_plugin(
                     return True
         return False
 
-    # 3.5. 自动减速 Debuff 命中判定（狂兽的胚芽等，依据敌方回合内 Speed 下降直接还原 + V2 OnModifierResist / OnModifierAdd 精确判定）
+    # 3.5. 自动减速与状态 Debuff 命中判定（仅依赖 V2 OnModifierResist / OnModifierAdd 事件流）
     def _debuff_hit_provider(attacker: Any, target: Any, key: str, av: float) -> bool:
         if _has_v2_modifier_resist(attacker, target, av):
             return False
@@ -188,18 +135,16 @@ def attach_auto_rng_plugin(
                     ):
                         return True
         if key == "BeastSprout_Slow":
-            if meta.v2_has_modifier_stream:
-                return _has_v2_mod_event(
+            return (
+                _has_v2_mod_event(
                     attacker,
                     target,
                     ("MCommon_Slow", "BeastSprout_Slow"),
                     av,
                 )
-            tname = str(getattr(target, "name", "") or "")
-            return any(abs(av - s_av) < 0.25 and s_name == tname for s_av, s_name in meta.slow_hits)
-        if key == "Quantum_Entanglement":
-            tname = str(getattr(target, "name", "") or "")
-            return not any(abs(av - q_av) < 0.25 and q_name == tname for q_av, q_name in meta.quantum_entangle_resists)
+                if meta.v2_has_modifier_stream
+                else False
+            )
         return True
 
     sim.debuff_hit_provider = _debuff_hit_provider
@@ -210,23 +155,24 @@ def attach_auto_rng_plugin(
             return False
         if meta.v2_has_modifier_stream:
             return _has_v2_mod_event(caster, target, (mod_name,), av)
-        if mod_name == "MMonster_W5_AsatPramad_00_Shake":
-            t_uid = int(getattr(target, "avatar_id", 0) or 0)
-            if t_uid:
-                return any(
-                    abs(av - h_av) < 0.25 and h_uid == t_uid and h_mod == mod_name
-                    for h_av, h_uid, h_mod in getattr(meta, "enemy_debuff_hits", ())
-                )
         return None
 
     sim.enemy_debuff_hit_provider = _enemy_debuff_hit_provider
 
     def _card_buff_selection_provider(caster_id: str, candidates: List[Dict[str, Any]], ctx: Any) -> Optional[int]:
         av = float(getattr(sim, "current_av", 0.0) or 0.0)
-        has_neutral_turn = any(abs(a - av) <= 0.5 for a in getattr(meta, "neutral_turn_avs", ()))
         has_enemy_shield = any(abs(a - av) <= 0.5 for a in getattr(meta, "enemy_shield_avs", ()))
         has_player_shield = any(abs(a - av) <= 0.5 for a in getattr(meta, "player_shield_avs", ()))
-        has_shake_aoe = any(abs(a - av) <= 0.5 for a in getattr(meta, "shake_aoe_avs", ()))
+        has_shake_aoe = (
+            len(
+                {
+                    m_owner
+                    for m_av, _mc, m_owner, m_name, _ml, _ms, _mf in meta.v2_modifier_events
+                    if abs(m_av - av) <= 0.5 and m_name == "MMonster_W5_AsatPramad_00_Shake"
+                }
+            )
+            >= 2
+        )
 
         def _is_dark_eliminated(c: Dict[str, Any]) -> bool:
             d_id = int(c.get("dark_buff_id", 0) or 0)
@@ -271,8 +217,6 @@ def attach_auto_rng_plugin(
                         sim._action_seq += 1
                     for item in rec.get("enemy_damages") or ():
                         ename, tot_d, is_lethal = str(item[0]), float(item[1]), bool(item[2])
-                        if (idx, ename) in aha_overrides:
-                            tot_d = aha_overrides[(idx, ename)]
                         eff_d = (tot_d + 10000.0) if is_lethal else tot_d
                         if hasattr(director, "apply_aha_hp_damage"):
                             director.apply_aha_hp_damage(ename, eff_d)
@@ -314,8 +258,6 @@ def attach_auto_rng_plugin(
                             dmg_by_enemy[ename] = dmg_by_enemy.get(ename, 0.0) + float(dmg)
 
                     for ename, tot_d in dmg_by_enemy.items():
-                        if (idx, ename) in aha_overrides:
-                            tot_d = aha_overrides[(idx, ename)]
                         eff_d = (tot_d + 10000.0) if ename in lethal_names else tot_d
                         if hasattr(director, "apply_aha_hp_damage"):
                             director.apply_aha_hp_damage(ename, eff_d)
@@ -350,7 +292,7 @@ def attach_auto_rng_plugin(
         sim.aha_special_handler = _auto_aha_handler
         sim.aha_interrupt_avs = [a.av for a in meta.aha_turns]
 
-    # 5. 受击目标 & 扩散目标（含差额反推 + 被动奶 O(1) + 辅助单点目标）
+    # 5. 受击目标 & 扩散目标（直接消费 V2 敌方 OnUseSkill/OnDamage 真值 + 辅助单点目标）
     recs_by_av: Dict[float, List[EnemyHitRecord]] = {}
     for rec in meta.enemy_hits:
         recs_by_av.setdefault(rec.av, []).append(rec)
@@ -372,8 +314,6 @@ def attach_auto_rng_plugin(
     ally_ult_cursor: Dict[str, int] = {}
     servant_cursor: Dict[Tuple[float, str], int] = {}
     player_enemy_cursor: Dict[Tuple[float, str], int] = {}
-    recorded_ambig_keys: Set[Tuple[float, int, str]] = set()
-    recorded_inf_keys: Set[Tuple[float, int, str]] = set()
 
     def _find_ally(living: List[Any], name: str) -> Optional[Any]:
         for ent in living:
@@ -381,102 +321,12 @@ def attach_auto_rng_plugin(
                 return ent
         return None
 
-    def _living_memosprites(living: List[Any]) -> List[Any]:
-        return [e for e in living if _is_memosprite(e)]
-
     def _match_av_key(av: float) -> Optional[float]:
         key = round(av, 2)
         for cand_av in recs_by_av:
             if abs(cand_av - key) <= 0.05:
                 return cand_av
         return None
-
-    def _record_inf(av: float, uid: int, kind: str, targets: Tuple[str, ...], source: str) -> None:
-        if inferred_out is None:
-            return
-        k = (av, uid, kind)
-        if k not in recorded_inf_keys:
-            recorded_inf_keys.add(k)
-            inferred_out.append(InferredMemospriteHit(av=av, enemy_uid=uid, kind=kind, targets=targets, source=source))
-
-    def _record_ambig(
-        av: float,
-        uid: int,
-        kind: str,
-        candidates: List[Tuple[str, ...]],
-        default_choice: Tuple[str, ...],
-    ) -> None:
-        if ambiguous_out is None or len(candidates) <= 1:
-            return
-        k = (av, uid, kind)
-        if k not in recorded_ambig_keys:
-            recorded_ambig_keys.add(k)
-            ambiguous_out.append(
-                AmbiguousMemospriteSlot(
-                    key=k,
-                    av=av,
-                    enemy_uid=uid,
-                    kind=kind,
-                    candidates=candidates,
-                    default_choice=default_choice,
-                )
-            )
-
-    def _pick_memosprite_by_passive_signal(
-        rec: EnemyHitRecord,
-        memos: List[Any],
-        kind: str,
-    ) -> Optional[Any]:
-        if not memos:
-            return None
-        ov_key = (rec.av, rec.enemy_uid, kind)
-        if ov_key in overrides:
-            chosen_names = overrides[ov_key]
-            if chosen_names and chosen_names != (SKIP_SENTINEL,):
-                ent = _find_ally(memos, chosen_names[0])
-                if ent is not None:
-                    _record_inf(rec.av, rec.enemy_uid, kind, (ent.name,), "second_pass_confirmed")
-                    return ent
-
-        if rec.first_memo_owner:
-            for m in memos:
-                if rec.first_memo_owner in (
-                    getattr(m, "master_name", None),
-                    getattr(m, "summoner_name", None),
-                    getattr(m, "owner_name", None),
-                ):
-                    _record_inf(rec.av, rec.enemy_uid, kind, (m.name,), "passive_heal_o1")
-                    return m
-
-        non_ica = [m for m in memos if m.name != "小伊卡"]
-        ica = _find_ally(memos, "小伊卡")
-
-        if rec.had_passive_heal and non_ica:
-            chosen = non_ica[0]
-            _record_inf(rec.av, rec.enemy_uid, kind, (chosen.name,), "passive_heal_o1")
-            if len(non_ica) > 1:
-                _record_ambig(rec.av, rec.enemy_uid, kind, [(m.name,) for m in non_ica], (chosen.name,))
-            return chosen
-
-        if not rec.had_passive_heal and ica is not None:
-            _record_inf(rec.av, rec.enemy_uid, kind, (ica.name,), "passive_heal_o1")
-            # 0 角色掉血 + 0 被动奶：可能是“打中小伊卡”，也可能是“敌方非攻击/增益回合(SKIP)”
-            cands: List[Tuple[str, ...]] = [(ica.name,)]
-            if kind == "primary":
-                cands.append((SKIP_SENTINEL,))
-            for m in non_ica:
-                cands.append((m.name,))
-            _record_ambig(rec.av, rec.enemy_uid, kind, cands, (ica.name,))
-            return ica
-
-        chosen = memos[0]
-        _record_inf(rec.av, rec.enemy_uid, kind, (chosen.name,), "deficit_single")
-        cands = [(m.name,) for m in memos]
-        if kind == "primary" and not rec.had_passive_heal:
-            cands.append((SKIP_SENTINEL,))
-        if len(cands) > 1:
-            _record_ambig(rec.av, rec.enemy_uid, kind, cands, (chosen.name,))
-        return chosen
 
     def _resolve_sub_rec(rec: EnemyHitRecord, sub_offset: int) -> Tuple[EnemyHitRecord, bool]:
         if len(rec.sub_records) >= 2:
@@ -488,7 +338,7 @@ def attach_auto_rng_plugin(
                     return rec, False
                 memo_subs = [
                     sr for sr in rec.sub_records[1:]
-                    if not sr.hit_allies and (sr.first_memo_owner or sr.sp_gain_counts or sr.v2_hit_targets)
+                    if not sr.hit_allies and (sr.first_memo_owner or sr.v2_hit_targets)
                 ]
                 if memo_subs:
                     return memo_subs[min(sub_offset, len(memo_subs) - 1)], True
@@ -677,7 +527,6 @@ def attach_auto_rng_plugin(
                 None,
             )
             if m_first is not None:
-                _record_inf(active_rec.av, active_rec.enemy_uid, "primary", (m_first.name,), "passive_heal_o1")
                 return m_first
 
         hit_seq: List[str] = []
@@ -686,93 +535,7 @@ def attach_auto_rng_plugin(
 
         seq_idx = eff_hit_idx - 1 if (active_rec.first_memo_owner and eff_hit_idx > 0) else eff_hit_idx
         if 0 <= seq_idx < len(hit_seq):
-            cand_name = hit_seq[seq_idx]
-            if (
-                hit_idx == 0
-                and bool(getattr(sim, "_current_enemy_skill_is_blast", False))
-                and not active_rec.first_memo_owner
-            ):
-                # 扩散技能（如翼蛇形 Skill02 先飞相邻再打主目标）可能先记录相邻角色掉血；用原队伍站位邻接反推唯一主目标
-                slot_avatars = [
-                    e.name
-                    for e in getattr(sim, "entities", ())
-                    if not getattr(e, "is_enemy", False)
-                    and not getattr(e, "is_countdown", False)
-                    and not _is_memosprite(e)
-                ]
-                living_av_names = [e.name for e in living if not _is_memosprite(e)]
-                hit_av_set = {nm for nm in hit_seq if nm in slot_avatars}
-                # 离场(Departed)角色仍在站位中，可能记录受击信号；已阵亡且不在 hit_seq 中的角色不参与扩散命中集
-                active_slots = set(living_av_names) | hit_av_set
-                # 若存在未记录 CurrentHP 掉落但已产生受击回能的目标（如忆灵/未扣血角色），hit_av_set 不完整，不可用于邻接反推
-                sp_outside_hits = set(active_rec.sp_gain_counts) - hit_av_set
-                if (
-                    not sp_outside_hits
-                    and len(hit_av_set) >= 2
-                    and cand_name in hit_av_set
-                    and len(slot_avatars) >= 3
-                ):
-                    def _blast_cover(nm: str) -> Set[str]:
-                        idx_p = slot_avatars.index(nm)
-                        cov = {slot_avatars[idx_p]}
-                        if idx_p - 1 >= 0 and slot_avatars[idx_p - 1] in active_slots:
-                            cov.add(slot_avatars[idx_p - 1])
-                        if idx_p + 1 < len(slot_avatars) and slot_avatars[idx_p + 1] in active_slots:
-                            cov.add(slot_avatars[idx_p + 1])
-                        return cov
-
-                    if _blast_cover(cand_name) != hit_av_set:
-                        valid = [nm for nm in sorted(hit_av_set) if _blast_cover(nm) == hit_av_set]
-                        if len(valid) == 1:
-                            cand_name = valid[0]
-                elif (
-                    not sp_outside_hits
-                    and len(hit_av_set) == 1
-                    and cand_name in hit_av_set
-                    and len(slot_avatars) >= 3
-                    and cand_name == slot_avatars[-1]
-                    and slot_avatars[-2] in active_slots
-                    and active_rec.sp_gain_counts.get(cand_name, 0) >= 2
-                ):
-                    # 扩散技能仅命中末位本体角色（其左侧存活队友未被波及）且该角色受击回能 >= 2 次，必为右侧忆灵作主目标
-                    m_cand = next(
-                        (
-                            e for e in living
-                            if _is_memosprite(e)
-                            and cand_name in (
-                                getattr(e, "master_name", None),
-                                getattr(e, "summoner_name", None),
-                                getattr(e, "owner_name", None),
-                            )
-                        ),
-                        None,
-                    )
-                    if m_cand is not None:
-                        return m_cand
-            return _find_ally(living, cand_name)
-
-        if hit_idx == 0 and not active_rec.had_hp_drop and active_rec.sp_gain_counts:
-            memo_owner = next(iter(active_rec.sp_gain_counts.keys()))
-            m_sp = next(
-                (
-                    e for e in living
-                    if _is_memosprite(e)
-                    and memo_owner in (
-                        getattr(e, "master_name", None),
-                        getattr(e, "summoner_name", None),
-                        getattr(e, "owner_name", None),
-                    )
-                ),
-                None,
-            )
-            if m_sp is not None:
-                _record_inf(active_rec.av, active_rec.enemy_uid, "primary", (m_sp.name,), "sp_gain_o1")
-                return m_sp
-
-        memos = _living_memosprites(living)
-        if memos:
-            kind = "primary" if hit_idx == 0 else "bounce"
-            return _pick_memosprite_by_passive_signal(active_rec, memos, kind)
+            return _find_ally(living, hit_seq[seq_idx])
 
         if active_rec.hit_allies:
             return _find_ally(living, active_rec.hit_allies[0])
@@ -798,91 +561,11 @@ def attach_auto_rng_plugin(
                     known_v2.append(ent)
             return known_v2
 
-        extra_chars = list(rec.hit_allies)
         known_blasts: List[Any] = []
-        for nm in extra_chars:
+        for nm in rec.hit_allies:
             ent = _find_ally(living, nm)
             if ent is not None and ent is not primary and ent not in known_blasts:
                 known_blasts.append(ent)
-
-        memos = _living_memosprites(living)
-        if not memos:
-            return known_blasts
-
-        ov_key = (rec.av, rec.enemy_uid, "blast")
-        if ov_key in overrides:
-            extra_names = overrides[ov_key]
-            out = list(known_blasts)
-            matched_any = False
-            for mname in extra_names:
-                ment = _find_ally(memos, mname)
-                if ment is not None and ment not in out and ment is not primary:
-                    out.append(ment)
-                    matched_any = True
-            if not extra_names or matched_any:
-                if extra_names:
-                    _record_inf(rec.av, rec.enemy_uid, "blast", extra_names, "second_pass_confirmed")
-                return out
-
-        if rec.sp_gain_counts:
-            if rec.first_memo_owner:
-                sp_memo_owners = [
-                    ow for ow, sp_c in rec.sp_gain_counts.items()
-                    if ow != rec.first_memo_owner and (
-                        (ow in rec.hit_allies and sp_c >= 2 * rec.hit_counts.get(ow, 0) > 0)
-                        or (ow not in rec.hit_allies and sp_c > 0)
-                    )
-                ]
-            else:
-                sp_memo_owners = [
-                    ow for ow, sp_c in rec.sp_gain_counts.items()
-                    if (ow in rec.hit_allies and sp_c >= 2 * rec.hit_counts.get(ow, 0) > 0)
-                    or (rec.had_hp_drop and rec.hit_allies and ow not in rec.hit_allies and sp_c > 0)
-                ]
-            if sp_memo_owners:
-                sp_extra: List[Any] = []
-                for ow in sp_memo_owners:
-                    for m in memos:
-                        if (
-                            ow in (
-                                getattr(m, "master_name", None),
-                                getattr(m, "summoner_name", None),
-                                getattr(m, "owner_name", None),
-                            )
-                            and m is not primary
-                            and m not in known_blasts
-                            and m not in sp_extra
-                        ):
-                            sp_extra.append(m)
-                if sp_extra:
-                    _record_inf(rec.av, rec.enemy_uid, "blast", tuple(m.name for m in sp_extra), "blast_adjacent")
-                    return known_blasts + sp_extra
-            if rec.first_memo_owner:
-                return known_blasts
-
-        if len(known_blasts) >= 2:
-            return known_blasts
-
-        adj_memos: List[Any] = []
-        try:
-            pidx = living.index(primary)
-            for nb in (pidx - 1, pidx + 1):
-                if 0 <= nb < len(living) and _is_memosprite(living[nb]):
-                    adj_memos.append(living[nb])
-        except ValueError:
-            pass
-
-        cand_memos = [m for m in memos if m is not primary and m not in known_blasts]
-        if cand_memos:
-            candidates: List[Tuple[str, ...]] = [()]
-            for m in cand_memos:
-                candidates.append((m.name,))
-            default_extra = (adj_memos[0].name,) if adj_memos else ()
-            _record_ambig(rec.av, rec.enemy_uid, "blast", candidates, default_extra)
-            if default_extra:
-                _record_inf(rec.av, rec.enemy_uid, "blast", default_extra, "blast_adjacent")
-                return known_blasts + [adj_memos[0]]
-
         return known_blasts
 
     v2_avatar_names = getattr(meta, "v2_avatar_names", None) or {}
@@ -950,22 +633,6 @@ def attach_auto_rng_plugin(
                     if vname in cand_by_name:
                         used_neutral_hp_indices.add(idx)
                         return cand_by_name[vname]
-        if len(candidates) > 1:
-            av_key = round(av, 2)
-            c_uid = enemy_name_to_uid.get(cname, 0)
-            ov_key = (av_key, c_uid, "enemy_retarget")
-            if ov_key in overrides and overrides[ov_key]:
-                chosen_name = overrides[ov_key][0]
-                for ent in candidates:
-                    if getattr(ent, "name", "") == chosen_name:
-                        return ent
-            _record_ambig(
-                av_key,
-                c_uid,
-                "enemy_retarget",
-                [(getattr(c, "name", ""),) for c in candidates],
-                (getattr(candidates[0], "name", ""),),
-            )
         return None
 
     used_ally_retarget_indices: Set[int] = set()
@@ -973,7 +640,6 @@ def attach_auto_rng_plugin(
     def _ally_retarget_provider(caster: Any, candidates: List[Any]) -> Optional[Any]:
         if len(candidates) > 1:
             cur_av = float(getattr(sim, "current_av", 0.0) or 0.0)
-            av_key = round(cur_av, 2)
             caster_uid = int(getattr(caster, "avatar_id", 0) or 0)
             cname = getattr(caster, "name", "")
             c_uid = enemy_name_to_uid.get(cname, 0)
@@ -996,19 +662,6 @@ def attach_auto_rng_plugin(
                                 if int(getattr(ent, "avatar_id", 0) or 0) == p_auid:
                                     used_ally_retarget_indices.add(idx)
                                     return ent
-            ov_key = (av_key, c_uid, "ally_retarget")
-            if ov_key in overrides and overrides[ov_key]:
-                chosen_name = overrides[ov_key][0]
-                for ent in candidates:
-                    if getattr(ent, "name", "") == chosen_name:
-                        return ent
-            _record_ambig(
-                av_key,
-                c_uid,
-                "ally_retarget",
-                [(getattr(c, "name", ""),) for c in candidates],
-                (getattr(candidates[0], "name", ""),),
-            )
         return candidates[0] if candidates else None
 
     used_spawn_indices: Set[int] = set()
@@ -1034,12 +687,7 @@ def attach_auto_rng_plugin(
     sim.blast_target_provider = _blast_provider
     sim.enemy_retarget_provider = _enemy_retarget_provider
     if getattr(sim, "retarget_shuffle_provider", None) is None:
-        attach_retarget_shuffle_provider(
-            sim,
-            meta,
-            memosprite_overrides=overrides,
-            ambiguous_out=ambiguous_out,
-        )
+        attach_retarget_shuffle_provider(sim, meta)
     sim.ally_retarget_provider = _ally_retarget_provider
     sim.summon_id_provider = _summon_id_provider
     inv_enemy_uid_map: Dict[str, int] = {str(v): int(k) for k, v in (meta.enemy_uid_map or {}).items()}
@@ -1132,7 +780,6 @@ def attach_auto_rng_plugin(
     if meta.gluttony_enemy_names:
         sim.gluttony_target_provider = lambda name: name in meta.gluttony_enemy_names
 
-    fs_seq: Dict[Tuple[float, int, str], int] = {}
     used_v2_enemy_friend_indices: Set[int] = set()
 
     def _friend_select_provider(caster_id: str, skill_id: int, candidates: List[str]) -> Optional[str]:
@@ -1147,17 +794,6 @@ def attach_auto_rng_plugin(
                     if f_tgt in candidates:
                         used_v2_enemy_friend_indices.add(idx)
                         return f_tgt
-        seq_key = (av_k, int(skill_id), caster_id)
-        seq = fs_seq.get(seq_key, 0)
-        fs_seq[seq_key] = seq + 1
-        kind = f"friend_select:{caster_id}:{seq}"
-        k = (av_k, int(skill_id), kind)
-        if k in overrides:
-            ov = overrides[k]
-            if ov and ov[0] in candidates:
-                return ov[0]
-        if len(candidates) > 1:
-            _record_ambig(av_k, int(skill_id), kind, [(c,) for c in candidates], (candidates[0],))
         return candidates[0]
 
     sim.friend_select_provider = _friend_select_provider

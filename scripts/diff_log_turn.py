@@ -113,6 +113,7 @@ def _print_summary(
     *,
     threshold: float,
     show_dots: bool = False,
+    show_actions: bool = False,
     init_snap: Optional[Mapping[str, Any]] = None,
     init_diag: bool = False,
 ) -> None:
@@ -160,6 +161,28 @@ def _print_summary(
             for k, (gv, sv) in td.breakdown.items():
                 ratio_s = f"{sv / gv:.6f}x" if gv > 0 else ("inf" if sv > 0 else "1.0x")
                 print(f"        {k:<22s} gt={gv:13.2f}  sim={sv:13.2f}  sim/gt={ratio_s}")
+            for k, (gv, sv) in (getattr(td, "ability_breakdown", None) or {}).items():
+                ab_err = (abs(sv - gv) / gv) if gv > 0.0 else (1.0 if sv > 0.0 else 0.0)
+                if ab_err > threshold:
+                    ratio_s = f"{sv / gv:.6f}x" if gv > 0 else ("inf" if sv > 0 else "1.0x")
+                    print(f"        [AB] {k:<38s} gt={gv:13.2f}  sim={sv:13.2f}  sim/gt={ratio_s}")
+            for ad in (getattr(r, "action_diffs", None) or ()):
+                if abs(ad.av - td.av) <= 1e-6:
+                    a_mark = "OK " if ad.err <= threshold else "ERR"
+                    print(
+                        f"        [ACT:{a_mark}] gt_act={ad.gt_action_id} sim_act={ad.sim_action_id} "
+                        f"hits={ad.gt_hits}/{ad.sim_hits} gt={ad.gt_total:13.2f} sim={ad.sim_total:13.2f} "
+                        f"err={ad.err * 100:9.6f}% ab={ad.abilities}"
+                    )
+    if show_actions:
+        print("  --- Action summary by (AV, action_id) ---")
+        for ad in (getattr(r, "action_diffs", None) or ()):
+            mark = "OK " if ad.err <= threshold else "ERR"
+            print(
+                f"  [{mark}] av={ad.av:6.2f}  gt_act={str(ad.gt_action_id):<4s}  sim_act={str(ad.sim_action_id):<4s}  "
+                f"hits={ad.gt_hits:>2d}/{ad.sim_hits:<2d}  gt={ad.gt_total:13.2f}  sim={ad.sim_total:13.2f}  "
+                f"err={ad.err * 100:9.6f}%  ab={ad.abilities}"
+            )
     if show_dots:
         print("  --- DoT summary by AV ---")
         for dd in dot_diffs:
@@ -250,6 +273,7 @@ def _print_gt_timeline(
             sname = sk.get("name") or sk.get("skill_config_id")
             sid = sk.get("skill_config_id", "")
             stype = sk.get("type", "")
+            aid = d.get("action_id")
             cur_skill = f"{sname}({sid})"
             if emit:
                 sel = d.get("selected_target")
@@ -258,8 +282,9 @@ def _print_gt_timeline(
                     s_uid = int(sel.get("uid", 0) or 0)
                     s_nm = str(sel.get("name") or uid_names.get(s_uid, s_uid))
                     sel_suffix = f" sel={s_nm}({s_uid})"
+                act_s = f" act={aid}" if aid is not None else ""
                 atk_nm = str(avt.get("name") or uid_names.get(uid, ""))
-                print(f"  L{idx:4d} [SKILL] av={cur_av:6.2f} uid={uid} ({atk_nm}) skill={sname} ({sid}) [{stype}]{sel_suffix}")
+                print(f"  L{idx:4d} [SKILL] av={cur_av:6.2f} uid={uid} ({atk_nm}){act_s} skill={sname} ({sid}) [{stype}]{sel_suffix}")
         elif ev == "OnModifierResist":
             if emit:
                 r_atk = d.get("attacker") or {}
@@ -290,6 +315,22 @@ def _print_gt_timeline(
             tgt = d.get("target") or {}
             tgt_uid = int(tgt.get("uid", 0) or 0) if isinstance(tgt, dict) else 0
             tgt_name = str(tgt.get("name") or uid_names.get(tgt_uid, str(tgt_uid))) if isinstance(tgt, dict) else ""
+            aid = d.get("action_id")
+            atk_id = d.get("attack_id")
+            hit_id = d.get("hit_id")
+            depth = d.get("hit_depth")
+            parent_hit = d.get("parent_hit_id")
+            ab_name = str(d.get("ability_name") or "")
+            mod_name = str(d.get("modifier_name") or "")
+            tel_s = ""
+            if aid is not None:
+                tel_s = f"act={aid}"
+                if atk_id is not None:
+                    tel_s += f"/{atk_id}"
+                    if hit_id is not None:
+                        tel_s += f"/{hit_id}"
+                if depth or parent_hit:
+                    tel_s += f"(d={depth}<-{parent_hit})"
             if (
                 battle_started
                 and att.get("team") == "Player"
@@ -298,16 +339,20 @@ def _print_gt_timeline(
             ):
                 tot_dmg += dmg
                 if gt_hits_out is not None:
-                    gt_hits_out.append((idx, cur_av, atk_name, tp, dmg, f"{cur_skill} -> {tgt_name}"))
+                    lbl_parts = [p for p in (tel_s, cur_skill, f"ab={ab_name}" if ab_name else "", f"-> {tgt_name}" if tgt_name else "") if p]
+                    gt_hits_out.append((idx, cur_av, atk_name, tp, dmg, " ".join(lbl_parts)))
             if emit:
                 extra_parts: List[str] = []
+                if tel_s:
+                    extra_parts.append(tel_s)
                 if isinstance(tgt, dict) and (tgt.get("uid") or tgt.get("name")):
                     extra_parts.append(f"-> {tgt_name}")
                 if "is_crit" in d and d.get("is_crit") is not None:
                     extra_parts.append(f"crit={'Y' if d.get('is_crit') else 'N'}")
-                ab_name = d.get("ability_name")
                 if ab_name:
                     extra_parts.append(f"ab={ab_name}")
+                if mod_name:
+                    extra_parts.append(f"mod={mod_name}")
                 f_type = d.get("formula_type")
                 if f_type:
                     extra_parts.append(f"[{f_type}]")
@@ -390,7 +435,9 @@ def _attach_sim_timeline_recorder(
             lines_out.append(f"  [TURN ] av={av_val:6.2f} actor={ev.actor_name}")
         elif isinstance(ev, ActionExecuteEvent):
             kind = getattr(ev.action_kind, "name", str(ev.action_kind))
-            lines_out.append(f"  [ACT  ] av={av_val:6.2f} {ev.actor_name} kind={kind} name={ev.action_type}")
+            ev_aid = int(getattr(ev, "action_id", 0) or 0)
+            act_s = f" act={ev_aid}" if ev_aid > 0 else ""
+            lines_out.append(f"  [ACT  ] av={av_val:6.2f} {ev.actor_name}{act_s} kind={kind} name={ev.action_type}")
         elif isinstance(ev, EnemyDefeatedEvent):
             lines_out.append(f"  [DEAD ] av={av_val:6.2f} {ev.target_name} (by {ev.attacker_name})")
         elif isinstance(ev, HealAppliedEvent):
@@ -447,14 +494,18 @@ def _attach_sim_timeline_recorder(
                     atk_diag_str = f" atk={eff_atk:.1f}(base={base_atk:.1f}, {pct:+.1f}%)"
                 else:
                     atk_diag_str = f" atk={eff_atk:.1f}"
+            ev_aid = int(getattr(ev, "action_id", 0) or 0)
+            act_s = f" act={ev_aid}" if ev_aid > 0 else ""
+            dmg_ab = str(getattr(sim, "_diag_last_dmg_ability", "") or "")
+            dmg_mod = str(getattr(sim, "_diag_last_dmg_modifier", "") or "")
             ab_diag_str = ""
-            if dtype in ("Additional", "True", "Elation", "Break", "DoT"):
-                dmg_ab = str(getattr(sim, "_diag_last_dmg_ability", "") or "")
-                if dmg_ab:
-                    ab_diag_str = f" ab={dmg_ab}"
+            if dmg_ab:
+                ab_diag_str += f" ab={dmg_ab}"
+            if dmg_mod and dmg_mod != dmg_ab:
+                ab_diag_str += f" mod={dmg_mod}"
             line_txt = (
                 f"  [DMG  ] av={av_val:6.2f} {ev.attacker_name} -> {ev.target_name} "
-                f"{dtype:<10s} dmg={ev.damage:12.2f} hp={float(getattr(ev, 'target_hp_left', 0.0)):.1f} crit={ev.is_crit}{bd_str}{st_str}{atk_diag_str}{ab_diag_str}"
+                f"{dtype:<10s}{act_s} dmg={ev.damage:12.2f} hp={float(getattr(ev, 'target_hp_left', 0.0)):.1f} crit={ev.is_crit}{bd_str}{st_str}{atk_diag_str}{ab_diag_str}"
             )
             lines_out.append(line_txt)
             if (
@@ -463,8 +514,18 @@ def _attach_sim_timeline_recorder(
                 and not getattr(atk_ent, "is_enemy", False)
                 and dtype != "DoT"
             ):
+                lbl_parts = [
+                    p
+                    for p in (
+                        f"act={ev_aid}" if ev_aid > 0 else "",
+                        cur_subact[0],
+                        f"ab={dmg_ab}" if dmg_ab else "",
+                        f"-> {ev.target_name}",
+                    )
+                    if p
+                ]
                 sim_hits_out.append(
-                    (len(sim_hits_out), av_val, ev.attacker_name, dtype, float(ev.damage), f"{cur_subact[0]} -> {ev.target_name}", bd_str + st_str)
+                    (len(sim_hits_out), av_val, ev.attacker_name, dtype, float(ev.damage), " ".join(lbl_parts), bd_str + st_str)
                 )
 
     def _on_diag(tag: str, msg: str) -> None:
@@ -614,6 +675,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--init-diag", action="store_true", help="打印关卡开场初始化阶段、Elation 挂载原因与 __LEVEL__ 能力参数表")
     parser.add_argument("--summary", action="store_true", help="同时打印 reconcile_log 摘要")
     parser.add_argument("--dot-summary", action="store_true", help="按 AV 打印 DoT 分项对比摘要")
+    parser.add_argument("--action-summary", action="store_true", help="按 (AV, action_id) 打印逐动作与 Ability 分项对比摘要")
     parser.add_argument("--threshold", type=float, default=1e-6, help="判定误差阈值（默认 1e-6 = 0.0001%%）")
     args = parser.parse_args(argv)
 
@@ -625,7 +687,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if eff_budget is None and args.av is not None and not args.full:
         eff_budget = args.av + max(args.av_window, 0.2) + 0.3
 
-    char_db = load_optional_char_db(DEFAULT_CHAR_DB_PATH)
+    char_db = load_optional_char_db(DEFAULT_CHAR_DB_PATH) if team_override else CharacterDB()
     vm_loader = GameDataLoader()
 
     for lp in args.logs:
@@ -654,9 +716,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             if rec.sub_records
                             else ""
                         )
+                        v2_diag = ""
+                        if getattr(rec, "v2_action_id", None) is not None or rec.v2_selected_target:
+                            v2_diag = f" act={rec.v2_action_id} sel={rec.v2_selected_target}"
                         print(
                             f"  [EHIT ] av={rec.av:6.2f} euid={rec.enemy_uid}({meta.enemy_uid_map.get(rec.enemy_uid, '?')}) "
-                            f"hits={list(rec.hit_allies)} sp={dict(rec.sp_gain_counts)} memo={rec.first_memo_owner}{subs}"
+                            f"hits={list(rec.hit_allies)}{v2_diag} memo={rec.first_memo_owner}{subs}"
                         )
                 rt_groups: Dict[Tuple[float, int], List[int]] = {}
                 for p_av, c_uid, v_uid in meta.enemy_retarget_picks:
@@ -705,13 +770,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             initial_energies=init_ep_override,
             technique_users=tech_users_override,
         )
-        if show_timeline and not args.summary and not args.dot_summary and args.init_diag and init_snap[0] is not None:
+        if show_timeline and not args.summary and not args.dot_summary and not args.action_summary and args.init_diag and init_snap[0] is not None:
             _print_init_diag(init_snap[0], verbose=True)
         if show_timeline:
             _print_sim_timeline_block(lp, args.av, args.av_window, sim_lines, tot_dmg[0])
         if show_hit_diff:
             _print_hit_diff(args.av, args.av_window, gt_hits, sim_hits)
-        if (not show_timeline and not show_hit_diff) or args.summary or args.dot_summary:
+        if (not show_timeline and not show_hit_diff) or args.summary or args.dot_summary or args.action_summary:
             _print_summary(
                 lp,
                 meta,
@@ -719,6 +784,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 r,
                 threshold=args.threshold,
                 show_dots=bool(args.dot_summary),
+                show_actions=bool(args.action_summary),
                 init_snap=init_snap[0],
                 init_diag=bool(args.init_diag or args.dump_mods),
             )

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict, deque
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from simulator.actions import ActionKind
 from simulator.events import ActionExecuteEvent, BattleEvent
@@ -43,10 +43,37 @@ def attach_exact_crit_oracle(
     sim: Any,
     log_path: Optional[str] = None,
     non_crits: Optional[Set[Tuple[int, int]]] = None,
+    *,
+    golden: Optional[Any] = None,
+    enemy_uid_map: Optional[Mapping[int, str]] = None,
+    non_crits_out: Optional[Set[Tuple[int, int]]] = None,
+    non_crit_details_out: Optional[List[str]] = None,
 ) -> None:
-    """挂载精准暴击真值映射器：依据传入的未暴击台账 non_crits（默认全暴击集合为空）判决命中暴击。"""
+    """挂载精准暴击真值映射器：优先在线消费 V2 ``OnDamage.is_crit``，兼容显式 ``non_crits`` 覆盖。"""
     if non_crits is None:
         non_crits = set()
+
+    gt_queues: Dict[Tuple[float, str, str], List[Tuple[bool, str, str, float]]] = {}
+    if golden is not None:
+        e_map = {int(k): str(v) for k, v in (enemy_uid_map or {}).items()}
+        for t in getattr(golden, "turns", ()) or ():
+            av_k = round(float(getattr(t, "av", 0.0)), 2)
+            for d in getattr(t, "damages", ()) or ():
+                dtype_raw = str(getattr(d, "damage_type", "") or "")
+                if dtype_raw in ("DoT", "Break", "True"):
+                    continue
+                if getattr(d, "formula_type", None) in ("ByBreakDamage", "ByPureDamage"):
+                    continue
+                gt_crit = getattr(d, "is_crit", None)
+                if gt_crit is None:
+                    continue
+                atk_base = str(getattr(d, "attacker", "") or "").replace(" (忆灵)", "")
+                ab_nm = str(getattr(d, "ability_name", None) or "")
+                t_uid = getattr(d, "target_uid", None)
+                tgt_nm = str(e_map[int(t_uid)]) if (t_uid is not None and int(t_uid) in e_map) else str(getattr(d, "target_name", None) or "")
+                gt_queues.setdefault((av_k, atk_base, dtype_raw), []).append(
+                    (bool(gt_crit), ab_nm, tgt_nm, float(getattr(d, "damage", 0.0) or 0.0))
+                )
 
     state = {"act_idx": -1, "hit_idx": 0}
 
@@ -73,6 +100,63 @@ def attach_exact_crit_oracle(
         state["hit_idx"] += 1
         if (state["act_idx"], h_idx) in non_crits:
             return False
+        if golden is not None:
+            from simulator.status import StatType
+
+            av_k = round(float(getattr(sim, "current_av", 0.0)), 2)
+            atk_ent = req.attacker
+            atk_name = (
+                str(getattr(atk_ent, "master_name", None) or atk_ent.name)
+                if getattr(atk_ent, "is_memosprite", False)
+                else str(atk_ent.name)
+            )
+            dtype_obj = getattr(req, "damage_type", None)
+            dtype_s = getattr(dtype_obj, "value", str(dtype_obj)) if dtype_obj is not None else ""
+            q = gt_queues.get((av_k, atk_name, dtype_s))
+            if not q and "_" in atk_name:
+                q = gt_queues.get((av_k, atk_name.split("_", 1)[0], dtype_s))
+            if q:
+                sim_ab = str(getattr(sim, "_diag_last_dmg_ability", "") or "")
+                sim_tgt = str(getattr(getattr(req, "target", None), "name", "") or "")
+                match_idx: Optional[int] = None
+                if sim_ab and sim_tgt:
+                    for j, item in enumerate(q):
+                        if item[1] == sim_ab and item[2] == sim_tgt:
+                            match_idx = j
+                            break
+                if match_idx is None and sim_ab:
+                    for j, item in enumerate(q):
+                        if item[1] == sim_ab:
+                            match_idx = j
+                            break
+                if match_idx is None and sim_tgt:
+                    for j, item in enumerate(q):
+                        if item[2] == sim_tgt:
+                            match_idx = j
+                            break
+                if match_idx is None:
+                    match_idx = 0
+                gt_crit, _e_ab, _e_tgt, gt_dmg = q.pop(match_idx)
+                if gt_crit is False:
+                    stat_src = getattr(req, "property_source", None) or req.attacker
+                    src_name = getattr(stat_src, "name", "") or req.attacker.name
+                    try:
+                        eff_cr = float(sim.port.stat(src_name, StatType.CRIT_RATE)) + float(
+                            getattr(req, "extra_crit_rate", 0.0) or 0.0
+                        )
+                    except Exception:
+                        eff_cr = 0.5
+                    if eff_cr < 0.9999:
+                        if non_crits_out is not None:
+                            non_crits_out.add((state["act_idx"], h_idx))
+                        if non_crit_details_out is not None:
+                            non_crit_details_out.append(
+                                f"online av={av_k:.2f} ({state['act_idx']},{h_idx}) {atk_name}:{dtype_s} "
+                                f"ab={sim_ab or '-'} tgt={sim_tgt or '-'} v2_is_crit=False "
+                                f"gt={gt_dmg:.2f} eff_cr={eff_cr:.4f}"
+                            )
+                        return False
+                return True
         return True
 
     sim.crit_oracle = _crit_oracle

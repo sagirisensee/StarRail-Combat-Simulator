@@ -280,6 +280,7 @@ class TestReconcileGenerator(unittest.TestCase):
             "SPRatioBase": 0.0,
             "SpeedDelta": 44.704,
         }
+        db = CharacterDB().load(DEFAULT_CHAR_DB_PATH)
         with tempfile.TemporaryDirectory() as tmp:
             p_var = os.path.join(tmp, "battle_20261203_000002.jsonl")
             p_can = os.path.join(tmp, "battle_20261203_000003.jsonl")
@@ -287,8 +288,8 @@ class TestReconcileGenerator(unittest.TestCase):
                 with open(p, "w", encoding="utf-8") as fh:
                     for rec in recs:
                         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            meta_var = extract_log_metadata(p_var)
-            meta_can = extract_log_metadata(p_can)
+            meta_var = extract_log_metadata(p_var, db=db)
+            meta_can = extract_log_metadata(p_can, db=db)
 
         self.assertEqual(
             meta_var.team_names,
@@ -373,6 +374,18 @@ class TestMetadataPostProcessors(unittest.TestCase):
                 dmg_confirmed_euids=[201, 202],
                 hit_dmgs={201: 4200.0, 202: 1800.0},
                 sp_euids=[],
+                v2_selected_euid=201,
+            ),
+            PlayerAttackRecord(
+                atk_key=(25.00, "长夜月"),
+                is_servant=True,
+                skill_id=1141307,
+                skill_type="Servant",
+                primary_dmg_hits=1,
+                hit_euids=[201, 202],
+                dmg_confirmed_euids=[201, 202],
+                hit_dmgs={201: 4200.0, 202: 1800.0},
+                sp_euids=[],
             ),
             PlayerAttackRecord(
                 atk_key=(34.56, "星期日"),
@@ -390,6 +403,7 @@ class TestMetadataPostProcessors(unittest.TestCase):
         self.assertEqual(p_tgts[(34.56, "星期日")], ["黑潮"])
         self.assertEqual(s_tgts[(12.34, "记忆主")], ["金人"])
         self.assertEqual(s_tgts[(23.45, "长夜月")], ["金人"])
+        self.assertNotIn((25.00, "长夜月"), s_tgts)
 
     def test_resolve_team_roster_slot_ordering_and_override(self) -> None:
         db = CharacterDB().load(DEFAULT_CHAR_DB_PATH)
@@ -398,7 +412,6 @@ class TestMetadataPostProcessors(unittest.TestCase):
             seen_uids=[1407, 1409],
             inferred_slot_uids=[],
             aoe_heal_slot_uids=[1409, 1407],
-            robin_s_init_ad=0.0,
             team_override=None,
         )
         self.assertEqual(uids_ord, [1409, 1407])
@@ -409,7 +422,6 @@ class TestMetadataPostProcessors(unittest.TestCase):
             seen_uids=[1407, 1409],
             inferred_slot_uids=[1409, 1407],
             aoe_heal_slot_uids=[],
-            robin_s_init_ad=0.0,
             team_override=["长夜月", "风堇"],
         )
         self.assertEqual(names_ov, ["长夜月", "风堇"])
@@ -420,7 +432,6 @@ class TestMetadataPostProcessors(unittest.TestCase):
             seen_uids=[1407, 1409],
             inferred_slot_uids=[],
             aoe_heal_slot_uids=[],
-            robin_s_init_ad=0.0,
             team_override=None,
         )
         self.assertEqual(uids_plain, [1407, 1409])
@@ -469,6 +480,8 @@ class TestMetadataPostProcessors(unittest.TestCase):
                     "target": {"team": "Enemy", "uid": tgt_uid},
                     "type": "Basic",
                     "damage": 1000.0,
+                    "ability_name": "Avatar_Sparxie_00_Skill11_Phase02",
+                    "action_id": 10,
                 },
                 cur_av=39.66,
                 t_ms=1000.0 + idx,
@@ -481,6 +494,8 @@ class TestMetadataPostProcessors(unittest.TestCase):
                     "target": {"team": "Enemy", "uid": tgt_uid},
                     "type": "Elation",
                     "damage": 2000.0,
+                    "ability_name": "Avatar_Sparxie_00_Skill11_Phase02",
+                    "action_id": 10,
                 },
                 cur_av=39.66,
                 t_ms=1010.0 + idx,
@@ -493,12 +508,14 @@ class TestMetadataPostProcessors(unittest.TestCase):
                     "target": {"team": "Enemy", "uid": tgt_uid},
                     "type": "Elation",
                     "damage": 1500.0,
+                    "ability_name": "Avatar_Sparxie_00_Skill11_Phase02",
+                    "action_id": 10,
                 },
                 cur_av=39.66,
                 t_ms=1040.0 + idx * 25.0,
                 last_enemy_hp=alive_hp,
             )
-        # Foreign attacker AoE wave 1 (<= 3ms gaps)
+        # Foreign attacker pure-deterministic AoE waves (even with intervening Break hitch) -> ignored via AST
         for idx, tgt_uid in enumerate((100110, 100112, 100114, 100116, 100118)):
             tracker.on_damage(
                 {
@@ -506,13 +523,13 @@ class TestMetadataPostProcessors(unittest.TestCase):
                     "target": {"team": "Enemy", "uid": tgt_uid},
                     "type": "Elation",
                     "damage": 3000.0,
+                    "ability_name": "Avatar_SilverWolf999_00_Item1_Phase02",
+                    "action_id": 11,
                 },
                 cur_av=39.66,
                 t_ms=1200.0 + idx * 2.0,
                 last_enemy_hp=alive_hp,
             )
-        # Foreign attacker AoE wave 2 starting with exact Blast pri targets,
-        # plus an intervening Break causing a 6ms gap before target #4.
         wave2_order = [100114, 100112, 100116, 100110, 100118]
         wave2_ts = [1500.0, 1501.0, 1503.0, 1509.0, 1511.0]
         for idx, (tgt_uid, hit_ts) in enumerate(zip(wave2_order, wave2_ts)):
@@ -523,6 +540,8 @@ class TestMetadataPostProcessors(unittest.TestCase):
                         "target": {"team": "Enemy", "uid": tgt_uid},
                         "type": "Break",
                         "damage": 500.0,
+                        "ability_name": "Avatar_SilverWolf999_00_Item1_Phase02",
+                        "action_id": 11,
                     },
                     cur_av=39.66,
                     t_ms=1506.0,
@@ -534,6 +553,8 @@ class TestMetadataPostProcessors(unittest.TestCase):
                     "target": {"team": "Enemy", "uid": tgt_uid},
                     "type": "Elation",
                     "damage": 3000.0,
+                    "ability_name": "Avatar_SilverWolf999_00_Item1_Phase02",
+                    "action_id": 11,
                 },
                 cur_av=39.66,
                 t_ms=hit_ts,
@@ -545,7 +566,7 @@ class TestMetadataPostProcessors(unittest.TestCase):
             [(39.66, 1501, 100114), (39.66, 1501, 100116)],
         )
 
-        # Foreign 2-hit random bounce (30ms gap, no Break, 2 alive enemies) must keep both picks.
+        # Foreign 2-hit random bounce -> kept via pure_random AST
         tracker2 = PlayerTargetTracker()
         two_hp = {2001: 5000.0, 2002: 5000.0}
         tracker2.on_player_use_skill(40.0, 1501, "火花", "Normal", 150108)
@@ -556,6 +577,8 @@ class TestMetadataPostProcessors(unittest.TestCase):
                     "target": {"team": "Enemy", "uid": tgt_uid},
                     "type": "Elation",
                     "damage": 2000.0,
+                    "ability_name": "Avatar_SilverWolf999_00_Skill41_Phase02",
+                    "action_id": 12,
                 },
                 cur_av=40.0,
                 t_ms=2000.0 + idx * 30.0,
@@ -1507,6 +1530,416 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+
+    def test_sequence_recorder_populates_v2_telemetry(self) -> None:
+        from types import SimpleNamespace
+        from simulator.actions import ActionKind
+        from simulator.damage import DamageType
+        from simulator.events import ActionExecuteEvent, DamageAppliedEvent, EventBus, TurnBeginEvent
+        from simulator.golden.parser import SequenceRecorder
+
+        bus = EventBus()
+        ally = SimpleNamespace(name="风堇", is_memosprite=False, is_enemy=False, is_countdown=False, is_battle_event=False)
+        sim = SimpleNamespace(
+            event_bus=bus,
+            entities=[ally],
+            current_action_id=5,
+            record_break_damage=False,
+            _diag_last_dmg_ability="",
+            _diag_last_dmg_modifier="",
+            _diag_last_dmg_wave=0,
+        )
+        rec = SequenceRecorder(sim)
+
+        bus.publish(TurnBeginEvent(av=12.5, cycle=0, actor_id="风堇", actor_name="风堇", speed=120.0, turn_id=1))
+        bus.publish(
+            ActionExecuteEvent(
+                av=12.5,
+                cycle=0,
+                actor_id="风堇",
+                actor_name="风堇",
+                action_type="战技",
+                description="test",
+                action_kind=ActionKind.SKILL,
+                skill_config_id=140902,
+                action_id=5,
+            )
+        )
+        sim._diag_last_dmg_ability = "MAvatar_Hyacine_00_Skill02"
+        sim._diag_last_dmg_modifier = "MAvatar_Hyacine_00_Mod"
+        sim._diag_last_dmg_wave = 10
+        bus.publish(
+            DamageAppliedEvent(
+                av=12.5,
+                cycle=0,
+                attacker_name="风堇",
+                target_name="敌A",
+                damage=1200.0,
+                is_crit=True,
+                breakdown=None,
+                target_hp_left=5000.0,
+                damage_tag="Skill",
+                damage_type=DamageType.SKILL,
+                action_id=5,
+            )
+        )
+        bus.publish(
+            DamageAppliedEvent(
+                av=12.5,
+                cycle=0,
+                attacker_name="风堇",
+                target_name="敌B",
+                damage=800.0,
+                is_crit=False,
+                breakdown=None,
+                target_hp_left=4200.0,
+                damage_tag="Skill",
+                damage_type=DamageType.SKILL,
+                action_id=5,
+            )
+        )
+        sim._diag_last_dmg_ability = "MAvatar_Hyacine_00_Additional"
+        sim._diag_last_dmg_modifier = ""
+        sim._diag_last_dmg_wave = 11
+        bus.publish(
+            DamageAppliedEvent(
+                av=12.5,
+                cycle=0,
+                attacker_name="风堇",
+                target_name="敌A",
+                damage=500.0,
+                is_crit=False,
+                breakdown=None,
+                target_hp_left=4500.0,
+                damage_tag="True",
+                damage_type=DamageType.TRUE,
+                action_id=5,
+            )
+        )
+        sim.current_av = 12.5
+        seq = rec.finish()
+
+        self.assertEqual(len(seq.turns), 1)
+        sk = seq.turns[0].skills[0]
+        self.assertEqual(sk.action_id, 5)
+        dmgs = seq.turns[0].damages
+        self.assertEqual(len(dmgs), 3)
+        self.assertEqual((dmgs[0].action_id, dmgs[0].attack_id, dmgs[0].hit_id), (5, 1, 1))
+        self.assertEqual(dmgs[0].ability_name, "MAvatar_Hyacine_00_Skill02")
+        self.assertEqual(dmgs[0].modifier_name, "MAvatar_Hyacine_00_Mod")
+        self.assertEqual(dmgs[0].target_name, "敌A")
+        self.assertIs(dmgs[0].is_crit, True)
+        self.assertEqual((dmgs[1].action_id, dmgs[1].attack_id, dmgs[1].hit_id), (5, 1, 2))
+        self.assertEqual(dmgs[1].target_name, "敌B")
+        self.assertIs(dmgs[1].is_crit, False)
+        self.assertEqual((dmgs[2].action_id, dmgs[2].attack_id, dmgs[2].hit_id), (5, 2, 1))
+        self.assertEqual(dmgs[2].ability_name, "MAvatar_Hyacine_00_Additional")
+        self.assertIsNone(dmgs[2].is_crit)
+
+    def test_reconcile_zero_char_db_default_and_action_diffs(self) -> None:
+        log_path = os.path.join(ROOT_DIR, "battle_logs", "battle_20261114_155925.jsonl")
+        rep = reconcile_log(log_path, force_data_driven=True)
+
+        self.assertLess(rep.total_err, 1e-6)
+        self.assertLess(rep.max_turn_err, 1e-6)
+        self.assertEqual(rep.enemy_hit_mismatches, [])
+        self.assertGreater(len(rep.action_diffs), 0)
+        self.assertTrue(all(ad.err < 1e-6 for ad in rep.action_diffs))
+        self.assertTrue(all(ad.gt_hits == ad.sim_hits > 0 for ad in rep.action_diffs))
+        self.assertTrue(all(ad.gt_action_id is not None and ad.sim_action_id is not None for ad in rep.action_diffs))
+        self.assertTrue(all(ad.abilities for ad in rep.action_diffs))
+        for td in rep.turn_diffs:
+            self.assertGreater(len(td.gt_action_ids), 0)
+            self.assertGreater(len(td.sim_action_ids), 0)
+            self.assertGreater(len(td.ability_breakdown), 0)
+
+    def test_online_single_pass_crit_oracle_from_v2_golden(self) -> None:
+        from types import SimpleNamespace
+        from simulator.actions import ActionKind, DamageType
+        from simulator.events import ActionExecuteEvent, EventBus
+        from simulator.golden.models import BattleSequence, DamageHit, TurnRecord
+        from simulator.golden.replay import attach_exact_crit_oracle
+        from simulator.status import StatType
+
+        g = BattleSequence(
+            source="test",
+            turns=[
+                TurnRecord(
+                    index=1,
+                    av=10.0,
+                    owner="角色A",
+                    damages=[
+                        DamageHit(attacker="角色A", damage_type="Break", damage=500.0, is_crit=False),
+                        DamageHit(
+                            attacker="角色A",
+                            damage_type="Skill",
+                            damage=900.0,
+                            is_crit=False,
+                            ability_name="Ab_X",
+                            target_uid=1002,
+                        ),
+                        DamageHit(attacker="角色A", damage_type="DoT", damage=300.0, is_crit=False),
+                        DamageHit(
+                            attacker="角色A",
+                            damage_type="Skill",
+                            damage=1800.0,
+                            is_crit=True,
+                            ability_name="Ab_X",
+                            target_uid=1001,
+                        ),
+                        DamageHit(attacker="角色A", damage_type="True", damage=400.0, is_crit=False),
+                    ],
+                ),
+                TurnRecord(
+                    index=2,
+                    av=20.0,
+                    owner="角色B",
+                    damages=[
+                        DamageHit(
+                            attacker="角色B",
+                            damage_type="Skill",
+                            damage=2000.0,
+                            is_crit=False,
+                            ability_name="Ab_Y",
+                            target_uid=1001,
+                        ),
+                    ],
+                ),
+            ],
+        )
+
+        bus = EventBus()
+        ent_a = SimpleNamespace(name="角色A", is_enemy=False, is_countdown=False, is_memosprite=False)
+        ent_b = SimpleNamespace(name="角色B", is_enemy=False, is_countdown=False, is_memosprite=False)
+        tgt_1 = SimpleNamespace(name="怪甲")
+        tgt_2 = SimpleNamespace(name="怪乙")
+        cr_by_name = {"角色A": 0.5, "角色B": 1.0}
+        sim = SimpleNamespace(
+            event_bus=bus,
+            current_av=10.0,
+            _diag_last_dmg_ability="Ab_X",
+            get_entity=lambda nm: {"角色A": ent_a, "角色B": ent_b}.get(nm),
+            port=SimpleNamespace(stat=lambda nm, st: cr_by_name[nm] if st == StatType.CRIT_RATE else 0.0),
+        )
+        non_crits_out = set()
+        details_out = []
+        attach_exact_crit_oracle(
+            sim,
+            golden=g,
+            enemy_uid_map={1001: "怪甲", 1002: "怪乙"},
+            non_crits_out=non_crits_out,
+            non_crit_details_out=details_out,
+        )
+
+        bus.publish(
+            ActionExecuteEvent(
+                av=10.0,
+                cycle=0,
+                actor_id="角色A",
+                actor_name="角色A",
+                action_type="战技",
+                description="test",
+                action_kind=ActionKind.SKILL,
+                action_id=1,
+            )
+        )
+        # Reversed target order relative to GT: 怪甲 is True, 怪乙 is False
+        c0 = sim.crit_oracle(SimpleNamespace(attacker=ent_a, target=tgt_1, damage_type=DamageType.SKILL))
+        c1 = sim.crit_oracle(SimpleNamespace(attacker=ent_a, target=tgt_2, damage_type=DamageType.SKILL))
+        self.assertIs(c0, True)
+        self.assertIs(c1, False)
+
+        sim.current_av = 20.0
+        sim._diag_last_dmg_ability = "Ab_Y"
+        bus.publish(
+            ActionExecuteEvent(
+                av=20.0,
+                cycle=0,
+                actor_id="角色B",
+                actor_name="角色B",
+                action_type="战技",
+                description="test",
+                action_kind=ActionKind.SKILL,
+                action_id=2,
+            )
+        )
+        # eff_cr == 1.0 guards against forced False
+        c2 = sim.crit_oracle(SimpleNamespace(attacker=ent_b, target=tgt_1, damage_type=DamageType.SKILL))
+        self.assertIs(c2, True)
+        self.assertEqual(non_crits_out, {(0, 1)})
+        self.assertEqual(len(details_out), 1)
+        self.assertIn("ab=Ab_X tgt=怪乙", details_out[0])
+
+    def test_ability_retarget_profile_official_ast(self) -> None:
+        from simulator.vm.reconcile.models import AbilityRetargetProfile, get_ability_retarget_profile
+
+        for ab, mod, dt, expected in (
+            ("Avatar_SilverWolf999_00_Item1_Phase02", "", "Elation", AbilityRetargetProfile("pure_deterministic")),
+            ("Avatar_SilverWolf999_00_MazeSkill_Insert", "", "Elation", AbilityRetargetProfile("pure_deterministic")),
+            ("Avatar_Nihilux_10_Skill21_Phase01", "", "Elation", AbilityRetargetProfile("pure_deterministic")),
+            ("Avatar_Pearl_00_Skill04_Phase02", "MAvatar_Pearl_00_Skill04_Buff", "Elation", AbilityRetargetProfile("pure_deterministic")),
+            ("Avatar_SilverWolf999_00_Skill11_Phase02", "", "Elation", AbilityRetargetProfile("pure_random")),
+            ("Avatar_SilverWolf999_00_Skill41_Phase02", "", "Elation", AbilityRetargetProfile("pure_random")),
+            ("Avatar_Constance_00_Insert_Phase02", "", "Follow-Up", AbilityRetargetProfile("pure_random")),
+            ("Avatar_YaoGuang_00_PassiveSkill", "G_MAvatar_YaoGuang_00_Passive_ToMember", "Elation", AbilityRetargetProfile("pure_random")),
+            ("Avatar_Sparxie_00_Skill04_Phase02", "", "Elation", AbilityRetargetProfile("mixed", ("aoe",), ())),
+            ("Avatar_SilverWolf999_00_Skill11_Item1_Phase02", "", "Elation", AbilityRetargetProfile("mixed", ("aoe", "aoe", "aoe", "aoe", "aoe"), ())),
+            ("Avatar_SilverWolf999_00_Skill11_Item2_Phase02", "", "Elation", AbilityRetargetProfile("mixed", ("aoe",), ())),
+            ("Avatar_SilverWolf999_00_Skill11_Item3_Phase02", "", "Elation", AbilityRetargetProfile("mixed", ("aoe",), ())),
+            ("Avatar_YaoGuang_00_Skill04_Phase02", "", "Elation", AbilityRetargetProfile("mixed", ("aoe",), ())),
+            ("Avatar_Nihilux_10_Skill03_Phase02", "", "Elation", AbilityRetargetProfile("mixed", ("aoe",), ())),
+            ("Avatar_Sparxie_00_Skill11_Phase02", "", "Elation", AbilityRetargetProfile("mixed", ("blast",), ())),
+            ("Avatar_Lingsha_00_BPSkill_BattleEvent_Phase02", "", "Follow-Up", AbilityRetargetProfile("mixed", ("aoe",), ())),
+            ("Servant_CyreneServant_00_Skill01_Phase02", "", "Servant", AbilityRetargetProfile("mixed", ("aoe",), ())),
+            ("Avatar_PlayerGirl_20_Skill02_Phase02", "", "Skill", AbilityRetargetProfile("mixed", ("single",), ())),
+        ):
+            with self.subTest(ability=ab, modifier=mod, dtype=dt):
+                self.assertEqual(get_ability_retarget_profile(ab, mod, dt), expected)
+
+    def test_mixed_multi_wave_aoe_loop_and_two_enemy_bounce(self) -> None:
+        from simulator.vm.reconcile.models import (
+            _analyze_ast_node,
+            _coalesce_det_scopes,
+            _get_retarget_ast_loader,
+        )
+
+        # Part 1: Avatar_SilverWolf999_00_Skill11_Item1_Phase02 with 2 alive enemies:
+        # 5 leading AoE waves (attack_id=1..5) + True damage listener (attack_id=6)
+        # + 2 Bounce hits onto {202, 201} under attack_id=7 -> strip all 5 AoE waves, keep both Bounce picks
+        tracker = PlayerTargetTracker()
+        alive_hp = {201: 50000.0, 202: 50000.0}
+        tracker.on_player_use_skill(17.12, 1506, "银狼LV.999", "Normal", 150610)
+        for atk_id in range(1, 6):
+            for hit_idx, tgt_uid in enumerate((201, 202), start=1):
+                tracker.on_damage(
+                    {
+                        "attacker": {"team": "Player", "uid": 1506},
+                        "target": {"team": "Enemy", "uid": tgt_uid},
+                        "type": "Elation",
+                        "damage": 28000.0,
+                        "ability_name": "Avatar_SilverWolf999_00_Skill11_Item1_Phase02",
+                        "action_id": 94,
+                        "attack_id": atk_id,
+                        "hit_id": hit_idx,
+                    },
+                    cur_av=17.12,
+                    last_enemy_hp=alive_hp,
+                )
+        tracker.on_damage(
+            {
+                "attacker": {"team": "Player", "uid": 1506},
+                "target": {"team": "Enemy", "uid": 201},
+                "type": "True",
+                "damage": 100000.0,
+                "ability_name": "_M_SilverWolf999_00_Item1_Listener",
+                "modifier_name": "_M_SilverWolf999_00_Item1_Listener",
+                "action_id": 94,
+                "attack_id": 6,
+                "hit_id": 1,
+            },
+            cur_av=17.12,
+            last_enemy_hp=alive_hp,
+        )
+        for hit_idx, tgt_uid in enumerate((202, 201), start=1):
+            tracker.on_damage(
+                {
+                    "attacker": {"team": "Player", "uid": 1506},
+                    "target": {"team": "Enemy", "uid": tgt_uid},
+                    "type": "Elation",
+                    "damage": 18000.0,
+                    "ability_name": "Avatar_SilverWolf999_00_Skill11_Item1_Phase02",
+                    "action_id": 94,
+                    "attack_id": 7,
+                    "hit_id": hit_idx,
+                },
+                cur_av=17.12,
+                last_enemy_hp=alive_hp,
+            )
+        tracker.flush_pending_player_atk()
+        self.assertEqual(tracker.enemy_retarget_picks, [(17.12, 1506, 202), (17.12, 1506, 201)])
+
+        # Part 2: Dynamic loop (unresolvable hash) + Bounce AST produces repeatable leading ("aoe*",)
+        # and _coalesce_det_scopes folds ("aoe*", "aoe") -> ("aoe*",)
+        synth_ast = [
+            {
+                "$type": "RPG.GameCore.LoopExecuteTaskListWithInterval",
+                "MaxLoopCount": {
+                    "IsDynamic": True,
+                    "PostfixExpr": {
+                        "OpCodes": "AQAR",
+                        "FixedValues": [],
+                        "DynamicHashes": [999999999],
+                    },
+                },
+                "TaskList": [
+                    {
+                        "$type": "RPG.GameCore.DamageByAttackProperty",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"},
+                        "AttackProperty": {"AttackType": "ElationDamage"},
+                    }
+                ],
+            },
+            {
+                "$type": "RPG.GameCore.Retarget",
+                "ByRandom": True,
+                "MaxNumber": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"},
+                "TaskList": [
+                    {
+                        "$type": "RPG.GameCore.DamageByAttackProperty",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                        "AttackProperty": {"AttackType": "ElationDamage"},
+                    }
+                ],
+            },
+        ]
+        res = _analyze_ast_node(
+            synth_ast,
+            ldr=_get_retarget_ast_loader(),
+            target_dtype="Elation",
+            in_random=False,
+            param_seqs={},
+            seen_tpls=frozenset(),
+            seen_rand_before=False,
+            local_floats={},
+        )
+        self.assertEqual(res, (True, True, ("aoe*",), ()))
+        self.assertEqual(_coalesce_det_scopes(("aoe*", "aoe")), ("aoe*",))
+
+    def test_enemy_turn_tracker_splits_sub_actions_by_action_id(self) -> None:
+        from simulator.vm.reconcile.metadata_trackers import EnemyTurnTracker
+
+        tracker = EnemyTurnTracker()
+        db = CharacterDB()
+        avatar_names = {1409: "风堇", 1413: "长夜月", 1501: "火花"}
+
+        tracker.on_turn_begin_owner({"team": "Enemy", "uid": 100012}, 50.0)
+        tracker.on_v2_enemy_damage(
+            {"attacker": {"team": "Enemy", "uid": 100012}, "target": {"team": "Player", "uid": 1409}, "type": "Enemy", "action_id": 10},
+            50.0,
+            db,
+            avatar_names=avatar_names,
+        )
+        tracker.on_v2_enemy_damage(
+            {"attacker": {"team": "Enemy", "uid": 100012}, "target": {"team": "Player", "uid": 1413}, "type": "Enemy", "action_id": 10},
+            50.0,
+            db,
+            avatar_names=avatar_names,
+        )
+        tracker.on_v2_enemy_damage(
+            {"attacker": {"team": "Enemy", "uid": 100012}, "target": {"team": "Player", "uid": 1501}, "type": "Enemy", "action_id": 11},
+            50.0,
+            db,
+            avatar_names=avatar_names,
+        )
+        tracker.flush_turn(50.0)
+
+        self.assertEqual(len(tracker.enemy_hits), 1)
+        rec = tracker.enemy_hits[0]
+        self.assertEqual(rec.v2_action_id, 10)
+        self.assertEqual(len(rec.sub_records), 2)
+        self.assertEqual([sr.v2_action_id for sr in rec.sub_records], [10, 11])
+        self.assertEqual([sr.v2_hit_targets for sr in rec.sub_records], [["风堇", "长夜月"], ["火花"]])
 
 
 if __name__ == "__main__":

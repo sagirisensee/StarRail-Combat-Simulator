@@ -1,5 +1,5 @@
 # coding: utf-8
-"""VM 端到端对账执行器（单遍 V2 真值回放与自动未暴击收敛）。"""
+"""VM 端到端对账执行器（纯单遍 V2 在线真值回放与对账）。"""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from simulator.golden import (
     run_trajectory_replay,
 )
 from simulator.vm.factory import (
-    _infer_loadout_from_profile,
     build_vm_team,
+    extract_relic_set_pairs,
     has_complete_pre_battle_panel,
 )
 from simulator.vm.loader import GameDataLoader
@@ -27,9 +27,8 @@ from simulator.vm.reconcile.auto_rng import (
 from simulator.vm.reconcile.metadata import extract_log_metadata
 from simulator.vm.reconcile.models import (
     DEFAULT_CHAR_DB_PATH,
-    AmbiguousMemospriteSlot,
+    ActionDiffEntry,
     EnemyHitMismatch,
-    InferredMemospriteHit,
     LogMetadata,
     ReconcileReport,
     TurnDiffEntry,
@@ -96,234 +95,6 @@ def _require_complete_pre_battle_panels(meta: LogMetadata, log_path: str) -> Non
         )
 
 
-def _attach_crit_hit_recorder(sim: Any) -> List[Tuple[float, int, int, str, float, float, float]]:
-    """包装 sim.crit_oracle 并订阅 DamageAppliedEvent，记录每次玩家暴击的 (av, act_idx, hit_idx, dtype, eff_cr, crit_mult, dmg)。"""
-    from simulator.actions import ActionKind
-    from simulator.events import ActionExecuteEvent, BattleEvent, DamageAppliedEvent
-    from simulator.status import StatType
-
-    records: List[Tuple[float, int, int, str, float, float, float]] = []
-    state = {"act_idx": -1, "hit_idx": 0}
-    pending: List[Tuple[int, int, float, float]] = []
-
-    def _on_ev(e: BattleEvent) -> None:
-        if isinstance(e, ActionExecuteEvent):
-            ent = sim.get_entity(e.actor_name)
-            if ent is not None and (getattr(ent, "is_countdown", False) or getattr(ent, "is_enemy", False)):
-                return
-            kind = getattr(e, "action_kind", None)
-            if kind not in (ActionKind.BASIC, ActionKind.SKILL, ActionKind.ULTIMATE, ActionKind.MEMOSPRITE_SKILL):
-                return
-            raw_name = e.action_type or ""
-            if raw_name == "FollowUpAttack" or not raw_name:
-                return
-            state["act_idx"] += 1
-            state["hit_idx"] = 0
-        elif isinstance(e, DamageAppliedEvent):
-            if not pending:
-                return
-            act_i, hit_i, eff_cr, eff_cm = pending.pop(0)
-            bd = getattr(e, "breakdown", None)
-            if bd is not None:
-                dtype = getattr(e.damage_type, "value", str(e.damage_type)) if e.damage_type is not None else ""
-                atk_name = getattr(e, "attacker_name", "") or ""
-                atk_ent = sim.get_entity(atk_name) if atk_name else None
-                if atk_ent is not None and getattr(atk_ent, "is_memosprite", False) and getattr(atk_ent, "master_name", None):
-                    atk_name = str(atk_ent.master_name)
-                cm = float(getattr(bd, "crit_mult", 1.0)) if e.is_crit else eff_cm
-                records.append(
-                    (
-                        round(float(getattr(sim, "current_av", 0.0)), 2),
-                        act_i,
-                        hit_i,
-                        atk_name,
-                        dtype,
-                        bool(e.is_crit),
-                        eff_cr,
-                        cm,
-                        float(e.damage),
-                    )
-                )
-
-    sim.event_bus.subscribe(BattleEvent, _on_ev)
-
-    orig_oracle = sim.crit_oracle
-
-    def _wrapped_oracle(req: Any) -> bool:
-        res = orig_oracle(req)
-        if not (getattr(req.attacker, "is_enemy", False) or getattr(req.attacker, "is_countdown", False)):
-            h_i = state["hit_idx"]
-            state["hit_idx"] += 1
-            stat_src = getattr(req, "property_source", None) or req.attacker
-            src_name = getattr(stat_src, "name", "") or req.attacker.name
-            try:
-                eff_cr = float(sim.port.stat(src_name, StatType.CRIT_RATE)) + float(
-                    getattr(req, "extra_crit_rate", 0.0) or 0.0
-                )
-            except Exception:
-                eff_cr = 0.5
-            try:
-                fixed_cd = getattr(req, "fixed_crit_dmg", None)
-                base_cd = (
-                    float(fixed_cd)
-                    if fixed_cd is not None
-                    else float(sim.port.stat(src_name, StatType.CRIT_DMG))
-                )
-                eff_cm = 1.0 + base_cd + float(getattr(req, "extra_crit_dmg", 0.0) or 0.0)
-            except Exception:
-                eff_cm = 1.0
-            pending.append((state["act_idx"], h_i, eff_cr, eff_cm))
-        return res
-
-    sim.crit_oracle = _wrapped_oracle
-    return records
-
-
-def _group_gt_and_sim_hits(
-    g: Any,
-    crit_records: Sequence[Tuple[float, int, int, str, str, bool, float, float, float]],
-) -> List[
-    Tuple[
-        Tuple[float, str, str],
-        List[Tuple[int, int, bool, float, float, float]],
-        List[Tuple[float, Optional[bool]]],
-        bool,
-    ]
-]:
-    gt_hits: Dict[Tuple[float, str, str], List[Tuple[float, Optional[bool]]]] = {}
-    for t in g.turns:
-        av = round(t.av, 2)
-        for d in t.damages:
-            if d.damage_type == "DoT":
-                continue
-            atk_base = str(d.attacker).replace(" (忆灵)", "")
-            gt_hits.setdefault((av, atk_base, d.damage_type), []).append(
-                (float(d.damage), getattr(d, "is_crit", None))
-            )
-
-    sim_grouped: Dict[Tuple[float, str, str], List[Tuple[int, int, bool, float, float, float]]] = {}
-    for av, act_i, hit_i, atk_name, dtype, is_crit, eff_cr, crit_mult, dmg in crit_records:
-        sim_grouped.setdefault((av, atk_name, dtype), []).append((act_i, hit_i, is_crit, eff_cr, crit_mult, dmg))
-
-    groups = []
-    for key, s_list in sim_grouped.items():
-        g_list = gt_hits.get(key)
-        if g_list:
-            groups.append((key, s_list, g_list, len(g_list) == len(s_list)))
-    return groups
-
-
-def _detect_non_crits_from_trace(
-    g: Any,
-    crit_records: Sequence[Tuple[float, int, int, str, str, bool, float, float, float]],
-    *,
-    details_out: Optional[List[str]] = None,
-    round_idx: int = 0,
-) -> Set[Tuple[int, int]]:
-    """将 SIM 暴击命中与 GT 同 AV 同攻击者同类型伤害逐段比对，精确识别实机未暴击的 (act_idx, hit_idx)。
-
-    V2 日志若携带精确的 ``is_crit`` 真值，直接依据真值判定并防止误判；
-    未提供 ``is_crit`` 字段时，保持仅检查有效暴击率 < 99.9% 且比值与 1 + CritDMG 偏差 < 6% 的防呆规则。
-    """
-    detected: Set[Tuple[int, int]] = set()
-    for key, s_list, g_list, same_len in _group_gt_and_sim_hits(g, crit_records):
-        for (act_i, hit_i, is_crit, eff_cr, crit_mult, s_dmg), (g_dmg, gt_crit) in zip(s_list, g_list):
-            matched = (abs(s_dmg - g_dmg) < 1e-4) if g_dmg <= 0.0 else (abs(s_dmg - g_dmg) / g_dmg < 1e-4)
-            if gt_crit is False:
-                if is_crit and eff_cr < 0.9999:
-                    detected.add((act_i, hit_i))
-                    if details_out is not None:
-                        details_out.append(
-                            f"r{round_idx} av={key[0]:.2f} ({act_i},{hit_i}) {key[1]}:{key[2]} "
-                            f"v2_is_crit=False sim={s_dmg:.2f} gt={g_dmg:.2f} eff_cr={eff_cr:.4f}"
-                        )
-                if not same_len and not matched:
-                    break
-                continue
-            if gt_crit is True:
-                if not same_len and not matched:
-                    break
-                continue
-            if g_dmg <= 0.0:
-                if not same_len and not matched:
-                    break
-                continue
-            if matched:
-                continue
-            if is_crit and crit_mult > 1.05 and eff_cr < 0.999:
-                ratio = s_dmg / g_dmg
-                if abs(ratio - crit_mult) / crit_mult < 0.06:
-                    detected.add((act_i, hit_i))
-                    if details_out is not None:
-                        details_out.append(
-                            f"r{round_idx} av={key[0]:.2f} ({act_i},{hit_i}) {key[1]}:{key[2]} "
-                            f"sim={s_dmg:.2f} gt={g_dmg:.2f} ratio={ratio:.4f} crit={crit_mult:.4f} eff_cr={eff_cr:.4f}"
-                        )
-                    if not same_len:
-                        break
-                    continue
-            if not same_len:
-                break
-    return detected
-
-
-def _prune_stale_non_crits(
-    g: Any,
-    crit_records: Sequence[Tuple[float, int, int, str, str, bool, float, float, float]],
-    non_crits: Set[Tuple[int, int]],
-    *,
-    details_out: Optional[List[str]] = None,
-    round_idx: int = 0,
-) -> Set[Tuple[int, int]]:
-    """剔除前期击杀/数量漂移导致的过期误判 (act_idx, hit_idx)。"""
-    stale: Set[Tuple[int, int]] = set()
-    for key, s_list, g_list, same_len in _group_gt_and_sim_hits(g, crit_records):
-        for (act_i, hit_i, is_crit, eff_cr, crit_mult, s_dmg), (g_dmg, gt_crit) in zip(s_list, g_list):
-            matched = (abs(s_dmg - g_dmg) < 1e-4) if g_dmg <= 0.0 else (abs(s_dmg - g_dmg) / g_dmg < 1e-4)
-            if gt_crit is False:
-                if not same_len and not matched:
-                    break
-                continue
-            if gt_crit is True:
-                if (act_i, hit_i) in non_crits and not is_crit:
-                    stale.add((act_i, hit_i))
-                    if details_out is not None:
-                        details_out.append(
-                            f"r{round_idx} PRUNE av={key[0]:.2f} ({act_i},{hit_i}) {key[1]}:{key[2]} "
-                            f"v2_is_crit=True sim={s_dmg:.2f} gt={g_dmg:.2f} eff_cr={eff_cr:.4f}"
-                        )
-                if not same_len and not matched:
-                    break
-                continue
-            if g_dmg <= 0.0:
-                if not same_len and not matched:
-                    break
-                continue
-            if (act_i, hit_i) in non_crits and not is_crit:
-                if not matched:
-                    inv_ratio = (g_dmg / s_dmg) if s_dmg > 0.0 else 0.0
-                    if eff_cr >= 0.999 or (crit_mult > 1.05 and abs(inv_ratio - crit_mult) / crit_mult < 0.06):
-                        stale.add((act_i, hit_i))
-                        if details_out is not None:
-                            details_out.append(
-                                f"r{round_idx} PRUNE av={key[0]:.2f} ({act_i},{hit_i}) {key[1]}:{key[2]} "
-                                f"sim={s_dmg:.2f} gt={g_dmg:.2f} gt/sim={inv_ratio:.4f} crit={crit_mult:.4f} eff_cr={eff_cr:.4f}"
-                            )
-            if not same_len and not matched:
-                break
-    return stale
-
-
-def _bd_white(prof: Any, key: str) -> Optional[float]:
-    panel = getattr(prof, "panel", None)
-    bds = (getattr(panel, "breakdowns", None) or {}) if panel is not None else {}
-    bd = bds.get(key)
-    if bd is None:
-        return None
-    val = bd.get("base_white") if isinstance(bd, Mapping) else getattr(bd, "base_white", None)
-    return float(val) if val is not None else None
-
-
 def _run_single_pass(
     log_path: str,
     meta: LogMetadata,
@@ -336,77 +107,41 @@ def _run_single_pass(
     non_crits: Set[Any],
     av_budget: Optional[float],
     loadouts: Optional[Dict[int, Any]] = None,
-    record_crits: bool = False,
     extra_maze_buff_ids: Sequence[int] = (),
     on_sim_ready: Optional[Callable[[Any], None]] = None,
     pre_battle_hook: Optional[Callable[[Any], None]] = None,
     initial_energies: Optional[Mapping[Union[int, str], float]] = None,
     technique_users: Optional[Sequence[str]] = None,
     stage_factory: Optional[StageFactory] = None,
-) -> Tuple[ReconcileReport, List[AmbiguousMemospriteSlot], List[Tuple[float, int, int, str, float, float, float]]]:
+) -> ReconcileReport:
     effective_loadouts = loadouts
-    v2_snap_by_uid: Dict[int, Mapping[str, Any]] = {}
-    if meta.v2_team_snapshots:
-        for snap in meta.v2_team_snapshots:
-            su = int(snap.get("uid") or 0)
-            if su > 0:
-                v2_snap_by_uid[su] = snap
     v2_pre_battle_by_uid: Dict[int, Mapping[str, Any]] = {}
     for pb in (getattr(meta, "v2_pre_battle_team", ()) or ()):
         pu = int(pb.get("uid") or 0)
         if pu > 0:
             v2_pre_battle_by_uid[pu] = pb
-    complete_pre_battle_uids: Set[int] = {
-        u for u, p in v2_pre_battle_by_uid.items() if has_complete_pre_battle_panel(p)
-    }
     v2_relics_by_uid = getattr(meta, "v2_relic_sets_by_uid", None) or {}
-    if effective_loadouts is None and (v2_pre_battle_by_uid or v2_snap_by_uid or v2_relics_by_uid):
+    if effective_loadouts is None and v2_pre_battle_by_uid:
         auto_loadouts: Dict[int, Any] = {}
-        for uid_raw, prof_name in zip(meta.team_uids, meta.team_names):
+        for uid_raw in meta.team_uids:
             uid_i = int(uid_raw)
-            pb = v2_pre_battle_by_uid.get(uid_i) or {}
-            snap = v2_snap_by_uid.get(uid_i) or {}
-            if not pb and not snap and uid_i not in v2_relics_by_uid:
+            pb = v2_pre_battle_by_uid.get(uid_i)
+            if not pb:
                 continue
-            prof = char_db.get_by_name(prof_name) or char_db.get(uid_i)
-            p_eid, p_lc_id, p_lc_rank, p_relics = (0, None, 1, [])
-            if prof is not None:
-                _aid, p_eid, p_lc_id, p_lc_rank, p_relics = _infer_loadout_from_profile(prof)
-            obs_rank = (
-                int(pb["rank"])
-                if pb.get("rank") is not None
-                else (int(snap["rank"]) if snap.get("rank") is not None else p_eid)
+            obs_rank = int(pb.get("rank") or 0)
+            raw_lc = pb.get("light_cone_id")
+            obs_lc_id = int(raw_lc) if (raw_lc is not None and int(raw_lc) > 0) else None
+            obs_lc_rank = int(pb.get("light_cone_rank") or 1)
+            obs_relics = (
+                list(v2_relics_by_uid[uid_i])
+                if uid_i in v2_relics_by_uid
+                else extract_relic_set_pairs(pb.get("relic_sets"))
             )
-            raw_lc = (
-                pb["light_cone_id"]
-                if pb.get("light_cone_id") is not None
-                else snap.get("light_cone_id")
-            )
-            if raw_lc is not None:
-                lc_val = int(raw_lc)
-                obs_lc_id = lc_val if lc_val > 0 else None
-            else:
-                obs_lc_id = p_lc_id
-            obs_lc_rank = (
-                int(pb["light_cone_rank"])
-                if pb.get("light_cone_rank") is not None
-                else (int(snap["light_cone_rank"]) if snap.get("light_cone_rank") is not None else p_lc_rank)
-            )
-            obs_relics = list(v2_relics_by_uid[uid_i]) if uid_i in v2_relics_by_uid else list(p_relics)
             auto_loadouts[uid_i] = (uid_i, obs_rank, obs_lc_id, obs_lc_rank, obs_relics)
         if auto_loadouts:
             effective_loadouts = auto_loadouts
 
-    team_keys: List[Union[int, str]] = [
-        int(u)
-        if int(u) in complete_pre_battle_uids
-        else (
-            prof_name
-            if (char_db.get_by_name(prof_name) is not None or char_db.get(int(u)) is not None)
-            else int(u)
-        )
-        for u, prof_name in zip(meta.team_uids, meta.team_names)
-    ]
+    team_keys: List[Union[int, str]] = [int(u) for u in meta.team_uids]
     team = build_vm_team(
         team_keys,
         db=char_db,
@@ -416,15 +151,8 @@ def _run_single_pass(
         pre_battle_panels=v2_pre_battle_by_uid or None,
         display_names=getattr(meta, "v2_avatar_names", None) or None,
     )
-    ambiguous_slots: List[AmbiguousMemospriteSlot] = []
-    inferred_hits: List[InferredMemospriteHit] = []
-
     def _pre_battle_rng_hook(sim_inst: Any) -> None:
-        attach_retarget_shuffle_provider(
-            sim_inst,
-            meta,
-            ambiguous_out=ambiguous_slots,
-        )
+        attach_retarget_shuffle_provider(sim_inst, meta)
         if meta.v2_has_modifier_stream or meta.v2_rng_choices:
             attach_v2_rng_truth_providers(sim_inst, meta)
         if callable(pre_battle_hook):
@@ -444,8 +172,17 @@ def _run_single_pass(
         pre_battle_hook=_pre_battle_rng_hook,
     )
 
-    attach_exact_crit_oracle(sim, log_path=log_path, non_crits=non_crits)
-    crit_records = _attach_crit_hit_recorder(sim) if record_crits else []
+    online_non_crits: Set[Tuple[int, int]] = set(non_crits)
+    online_non_crit_details: List[str] = []
+    attach_exact_crit_oracle(
+        sim,
+        log_path=log_path,
+        non_crits=non_crits,
+        golden=g,
+        enemy_uid_map=meta.enemy_uid_map,
+        non_crits_out=online_non_crits,
+        non_crit_details_out=online_non_crit_details,
+    )
 
     # 现场逐动三方（官方 TargetInfo 期望 / 日志实录 / 模拟实际）敌方受击一致性检测
     enemy_hit_mismatches: List[EnemyHitMismatch] = []
@@ -510,12 +247,7 @@ def _run_single_pass(
     sim.on_enemy_skill_resolved = _on_enemy_skill_resolved
     if not getattr(sim, "enemy_uid_map", None) and meta.enemy_uid_map:
         sim.enemy_uid_map = dict(meta.enemy_uid_map)
-    attach_auto_rng_plugin(
-        sim,
-        meta,
-        ambiguous_out=ambiguous_slots,
-        inferred_out=inferred_hits,
-    )
+    attach_auto_rng_plugin(sim, meta)
     if meta.v2_has_modifier_stream or meta.v2_rng_choices:
         attach_v2_rng_truth_providers(sim, meta)
 
@@ -532,13 +264,15 @@ def _run_single_pass(
     rep = diff_sequences(g, traj.replay.sequence)
 
     plugin_mode = (
-        f"auto_rng({len([h for h in meta.enemy_hits if h.hit_allies])} avatar hits, "
-        f"{len(inferred_hits)} memo/skip inferred, {len(meta.aha_turns)} aha, {len(non_crits)} non_crits)"
+        f"v2_truth({len([h for h in meta.enemy_hits if h.hit_allies or h.v2_hit_targets])} enemy hits, "
+        f"{len(meta.aha_turns)} aha, {len(online_non_crits)} non_crits)"
     )
 
     gt_by_av: Dict[float, float] = {}
     gt_atks: Dict[float, Set[str]] = {}
     gt_cat: Dict[float, Dict[str, float]] = {}
+    gt_aids: Dict[float, List[int]] = {}
+    gt_ab_cat: Dict[float, Dict[str, float]] = {}
     gt_dot_by_av: Dict[float, float] = {}
     gt_dot_atks: Dict[float, Set[str]] = {}
     gt_dot_cat: Dict[float, Dict[str, float]] = {}
@@ -554,9 +288,18 @@ def _run_single_pass(
             gt_by_av[av] = gt_by_av.get(av, 0.0) + d.damage
             gt_atks.setdefault(av, set()).add(d.attacker)
             gt_cat.setdefault(av, {})[cat] = gt_cat.setdefault(av, {}).get(cat, 0.0) + d.damage
+            if getattr(d, "action_id", None) is not None:
+                aid_i = int(d.action_id)
+                aid_lst = gt_aids.setdefault(av, [])
+                if aid_i not in aid_lst:
+                    aid_lst.append(aid_i)
+            ab_cat = f"{cat}:{getattr(d, 'ability_name', None) or '-'}"
+            gt_ab_cat.setdefault(av, {})[ab_cat] = gt_ab_cat.setdefault(av, {}).get(ab_cat, 0.0) + d.damage
 
     sim_by_av: Dict[float, float] = {}
     sim_cat: Dict[float, Dict[str, float]] = {}
+    sim_aids: Dict[float, List[int]] = {}
+    sim_ab_cat: Dict[float, Dict[str, float]] = {}
     sim_dot_by_av: Dict[float, float] = {}
     sim_dot_cat: Dict[float, Dict[str, float]] = {}
     for t in traj.replay.sequence.turns:
@@ -569,6 +312,13 @@ def _run_single_pass(
                 continue
             sim_by_av[av] = sim_by_av.get(av, 0.0) + d.damage
             sim_cat.setdefault(av, {})[cat] = sim_cat.setdefault(av, {}).get(cat, 0.0) + d.damage
+            if getattr(d, "action_id", None) is not None:
+                aid_i = int(d.action_id)
+                aid_lst = sim_aids.setdefault(av, [])
+                if aid_i not in aid_lst:
+                    aid_lst.append(aid_i)
+            ab_cat = f"{cat}:{getattr(d, 'ability_name', None) or '-'}"
+            sim_ab_cat.setdefault(av, {})[ab_cat] = sim_ab_cat.setdefault(av, {}).get(ab_cat, 0.0) + d.damage
 
     def _build_diff_entries(
         g_tot_map: Dict[float, float],
@@ -576,6 +326,11 @@ def _run_single_pass(
         g_cat_map: Dict[float, Dict[str, float]],
         s_tot_map: Dict[float, float],
         s_cat_map: Dict[float, Dict[str, float]],
+        *,
+        g_aids_map: Optional[Dict[float, List[int]]] = None,
+        s_aids_map: Optional[Dict[float, List[int]]] = None,
+        g_ab_cat_map: Optional[Dict[float, Dict[str, float]]] = None,
+        s_ab_cat_map: Optional[Dict[float, Dict[str, float]]] = None,
     ) -> Tuple[List[TurnDiffEntry], float]:
         avs = sorted(set(g_tot_map.keys()) | set(s_tot_map.keys()))
         entries: List[TurnDiffEntry] = []
@@ -590,6 +345,10 @@ def _run_single_pass(
             max_e = max(max_e, err)
             cats = sorted(set(g_cat_map.get(av_k, {}).keys()) | set(s_cat_map.get(av_k, {}).keys()))
             breakdown = {c: (g_cat_map.get(av_k, {}).get(c, 0.0), s_cat_map.get(av_k, {}).get(c, 0.0)) for c in cats}
+            g_ab_av = (g_ab_cat_map or {}).get(av_k, {})
+            s_ab_av = (s_ab_cat_map or {}).get(av_k, {})
+            ab_cats = sorted(set(g_ab_av.keys()) | set(s_ab_av.keys()))
+            ab_breakdown = {c: (g_ab_av.get(c, 0.0), s_ab_av.get(c, 0.0)) for c in ab_cats}
             entries.append(
                 TurnDiffEntry(
                     av=av_k,
@@ -598,12 +357,102 @@ def _run_single_pass(
                     err=err,
                     attackers=sorted(g_atk_map.get(av_k, set())),
                     breakdown=breakdown,
+                    gt_action_ids=tuple((g_aids_map or {}).get(av_k, ())),
+                    sim_action_ids=tuple((s_aids_map or {}).get(av_k, ())),
+                    ability_breakdown=ab_breakdown,
                 )
             )
         return entries, max_e
 
-    turn_diffs, max_turn_err = _build_diff_entries(gt_by_av, gt_atks, gt_cat, sim_by_av, sim_cat)
+    def _build_action_diff_entries(
+        g_turns: Sequence[Any],
+        sim_turns: Sequence[Any],
+    ) -> List[ActionDiffEntry]:
+        def _collect_groups(turns: Sequence[Any]) -> Dict[float, List[Dict[str, Any]]]:
+            by_av: Dict[float, List[Dict[str, Any]]] = {}
+            bucket_idx_by_av: Dict[float, Dict[Optional[int], int]] = {}
+            for t in turns:
+                av_k = round(float(t.av), 2)
+                for d in t.damages:
+                    if d.damage_type == "DoT":
+                        continue
+                    raw_aid = getattr(d, "action_id", None)
+                    aid_key = int(raw_aid) if raw_aid is not None else None
+                    av_buckets = by_av.setdefault(av_k, [])
+                    idx_map = bucket_idx_by_av.setdefault(av_k, {})
+                    if aid_key not in idx_map:
+                        idx_map[aid_key] = len(av_buckets)
+                        av_buckets.append(
+                            {
+                                "aid": aid_key,
+                                "total": 0.0,
+                                "hits": 0,
+                                "attackers": [],
+                                "abilities": [],
+                                "cat": {},
+                            }
+                        )
+                    blk = av_buckets[idx_map[aid_key]]
+                    dmg_f = float(d.damage)
+                    blk["total"] += dmg_f
+                    blk["hits"] += 1
+                    if d.attacker not in blk["attackers"]:
+                        blk["attackers"].append(d.attacker)
+                    ab_nm = getattr(d, "ability_name", None) or ""
+                    if ab_nm and ab_nm not in blk["abilities"]:
+                        blk["abilities"].append(ab_nm)
+                    ab_cat = f"{d.attacker}:{d.damage_type}:{ab_nm or '-'}"
+                    blk["cat"][ab_cat] = blk["cat"].get(ab_cat, 0.0) + dmg_f
+            return by_av
+
+        gt_groups_by_av = _collect_groups(g_turns)
+        sim_groups_by_av = _collect_groups(sim_turns)
+        out: List[ActionDiffEntry] = []
+        for av_k in sorted(set(gt_groups_by_av.keys()) | set(sim_groups_by_av.keys())):
+            g_list = gt_groups_by_av.get(av_k, ())
+            s_list = sim_groups_by_av.get(av_k, ())
+            for idx in range(max(len(g_list), len(s_list))):
+                gg = g_list[idx] if idx < len(g_list) else None
+                sg = s_list[idx] if idx < len(s_list) else None
+                gd = float(gg["total"]) if gg is not None else 0.0
+                sd = float(sg["total"]) if sg is not None else 0.0
+                err = (abs(sd - gd) / gd) if gd > 0.0 else (1.0 if sd > 0.0 else 0.0)
+                g_cat_d = gg["cat"] if gg is not None else {}
+                s_cat_d = sg["cat"] if sg is not None else {}
+                cats = sorted(set(g_cat_d.keys()) | set(s_cat_d.keys()))
+                bd = {c: (g_cat_d.get(c, 0.0), s_cat_d.get(c, 0.0)) for c in cats}
+                attackers = list(dict.fromkeys([*(gg["attackers"] if gg is not None else ()), *(sg["attackers"] if sg is not None else ())]))
+                abilities = list(dict.fromkeys([*(gg["abilities"] if gg is not None else ()), *(sg["abilities"] if sg is not None else ())]))
+                out.append(
+                    ActionDiffEntry(
+                        av=av_k,
+                        gt_action_id=gg["aid"] if gg is not None else None,
+                        sim_action_id=sg["aid"] if sg is not None else None,
+                        gt_total=gd,
+                        sim_total=sd,
+                        err=err,
+                        gt_hits=int(gg["hits"]) if gg is not None else 0,
+                        sim_hits=int(sg["hits"]) if sg is not None else 0,
+                        attackers=attackers,
+                        abilities=abilities,
+                        breakdown=bd,
+                    )
+                )
+        return out
+
+    turn_diffs, max_turn_err = _build_diff_entries(
+        gt_by_av,
+        gt_atks,
+        gt_cat,
+        sim_by_av,
+        sim_cat,
+        g_aids_map=gt_aids,
+        s_aids_map=sim_aids,
+        g_ab_cat_map=gt_ab_cat,
+        s_ab_cat_map=sim_ab_cat,
+    )
     dot_diffs, _ = _build_diff_entries(gt_dot_by_av, gt_dot_atks, gt_dot_cat, sim_dot_by_av, sim_dot_cat)
+    action_diffs = _build_action_diff_entries(g.turns, traj.replay.sequence.turns)
 
     gold_tot = float(rep["golden_total_damage"])
     sim_tot = float(rep["sim_total_damage"])
@@ -621,8 +470,7 @@ def _run_single_pass(
         if not h.hit_allies:
             continue
         log_set = {nm for nm in h.hit_allies if not str(nm).startswith("UID_")}
-        has_aoe_sp_union = bool(h.had_hp_drop and len(h.sp_gain_counts) >= 3)
-        if not log_set and not has_aoe_sp_union:
+        if not log_set:
             continue
         expected_name = meta.enemy_uid_map.get(h.enemy_uid, f"UID_{h.enemy_uid}")
         best_idx: Optional[int] = None
@@ -639,15 +487,8 @@ def _run_single_pass(
                         break
         if best_idx is not None:
             used_sim_rec.add(best_idx)
-            _tseq, _s_av, s_atk, raw_sim_set, raw_sp_set, (sk_id, sk_key, exp_scope, exp_hits) = sim_enemy_turn_records[best_idx]
-            # 多段低额全体 AoE（如呼雷 Skill03）可能因单段扣血小未全入 hit_allies，仅全体技能从 sp_gain_counts 补全员
-            use_sp_union = bool(exp_scope == "AllEnemy" and has_aoe_sp_union)
-            if use_sp_union:
-                log_set |= {nm for nm, cnt in h.sp_gain_counts.items() if cnt > 0 and not str(nm).startswith("UID_")}
-            if not log_set:
-                continue
-            raw_set = (raw_sim_set | raw_sp_set) if use_sp_union else raw_sim_set
-            sim_set = {nm for nm in raw_set if not str(nm).startswith("UID_")}
+            _tseq, _s_av, s_atk, raw_sim_set, _raw_sp_set, (sk_id, sk_key, exp_scope, exp_hits) = sim_enemy_turn_records[best_idx]
+            sim_set = {nm for nm in raw_sim_set if not str(nm).startswith("UID_")}
             if sim_set != log_set:
                 enemy_hit_mismatches.append(
                     EnemyHitMismatch(
@@ -662,10 +503,6 @@ def _run_single_pass(
                     )
                 )
         else:
-            if has_aoe_sp_union:
-                log_set |= {nm for nm, cnt in h.sp_gain_counts.items() if cnt > 0 and not str(nm).startswith("UID_")}
-            if not log_set:
-                continue
             enemy_hit_mismatches.append(
                 EnemyHitMismatch(
                     av=round(h.av, 2),
@@ -693,13 +530,14 @@ def _run_single_pass(
         max_turn_err=max_turn_err,
         turn_diffs=turn_diffs,
         dot_diffs=dot_diffs,
-        inferred_memosprite_hits=inferred_hits,
-        unresolved_ambiguous_slots=len(ambiguous_slots),
+        action_diffs=action_diffs,
         enemy_hit_mismatches=enemy_hit_mismatches,
         ult_energy_granted=float(getattr(traj, "ult_energy_granted", 0.0) or 0.0),
         forced_spirit_details=forced_spirit_details,
+        non_crits=set(online_non_crits),
+        non_crit_details=list(online_non_crit_details),
     )
-    return report, ambiguous_slots, crit_records
+    return report
 
 
 def reconcile_log(
@@ -723,7 +561,11 @@ def reconcile_log(
     technique_users: Optional[Sequence[str]] = None,
 ) -> ReconcileReport:
     """对任意 V2 战斗日志执行纯单遍真值 VM 对账并返回逐动诊断报告。"""
-    char_db = db if db is not None else load_optional_char_db(DEFAULT_CHAR_DB_PATH)
+    char_db = (
+        db
+        if db is not None
+        else (load_optional_char_db(DEFAULT_CHAR_DB_PATH) if team_override else CharacterDB())
+    )
     vm_loader = loader if loader is not None else GameDataLoader()
     stage_factory = StageFactory(game_loader=vm_loader)
 
@@ -753,56 +595,21 @@ def reconcile_log(
         else (meta.v2_pre_tech_initial_energies or None)
     )
 
-    non_crits: Set[Any] = set()
-
-    def _exec_pass() -> Tuple[
-        ReconcileReport,
-        List[AmbiguousMemospriteSlot],
-        List[Tuple[float, int, int, str, float, float, float]],
-    ]:
-        return _run_single_pass(
-            log_path,
-            meta,
-            g,
-            tl,
-            char_db=char_db,
-            vm_loader=vm_loader,
-            force_data_driven=force_data_driven,
-            non_crits=non_crits,
-            av_budget=av_budget,
-            loadouts=loadouts,
-            record_crits=True,
-            extra_maze_buff_ids=effective_extra_buffs,
-            on_sim_ready=on_sim_ready,
-            pre_battle_hook=pre_battle_hook,
-            initial_energies=effective_initial_energies,
-            technique_users=effective_tech_users,
-            stage_factory=stage_factory,
-        )
-
-    report, _ambiguous_slots, crit_records = _exec_pass()
-
-    non_crit_details: List[str] = []
-    seen_nc_states: Set[frozenset] = {frozenset(non_crits)}
-
-    for idx in range(16):
-        newly_detected = _detect_non_crits_from_trace(
-            g, crit_records, details_out=non_crit_details, round_idx=idx
-        ) - non_crits
-        stale_nc = (
-            _prune_stale_non_crits(
-                g, crit_records, non_crits, details_out=non_crit_details, round_idx=idx
-            )
-            if non_crits
-            else set()
-        )
-        next_nc = (set(non_crits) - stale_nc) | newly_detected
-        if next_nc == non_crits or frozenset(next_nc) in seen_nc_states:
-            break
-        non_crits = next_nc
-        seen_nc_states.add(frozenset(non_crits))
-        report, _ambiguous_slots, crit_records = _exec_pass()
-
-    report.non_crits = set(non_crits)
-    report.non_crit_details = list(non_crit_details)
-    return report
+    return _run_single_pass(
+        log_path,
+        meta,
+        g,
+        tl,
+        char_db=char_db,
+        vm_loader=vm_loader,
+        force_data_driven=force_data_driven,
+        non_crits=set(),
+        av_budget=av_budget,
+        loadouts=loadouts,
+        extra_maze_buff_ids=effective_extra_buffs,
+        on_sim_ready=on_sim_ready,
+        pre_battle_hook=pre_battle_hook,
+        initial_energies=effective_initial_energies,
+        technique_users=effective_tech_users,
+        stage_factory=stage_factory,
+    )

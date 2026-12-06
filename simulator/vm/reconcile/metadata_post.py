@@ -33,7 +33,6 @@ class PlayerAttackRecord:
     dmg_confirmed_euids: List[int]
     hit_dmgs: Dict[int, float]
     sp_euids: List[int]
-    hit_dmgs_min: Dict[int, float] = field(default_factory=dict)
     v2_selected_euid: Optional[int] = None
 
 
@@ -278,16 +277,6 @@ def resolve_player_and_servant_targets(
             if non_formation_euids
             else rec.dmg_confirmed_euids
         )
-        p_hit_dmgs = (
-            {u: d for u, d in rec.hit_dmgs.items() if u not in non_formation_euids}
-            if non_formation_euids
-            else rec.hit_dmgs
-        )
-        p_hit_dmgs_min = (
-            {u: d for u, d in rec.hit_dmgs_min.items() if u not in non_formation_euids}
-            if non_formation_euids
-            else rec.hit_dmgs_min
-        )
         p_sp_euids = [u for u in rec.sp_euids if u not in non_formation_euids] if non_formation_euids else rec.sp_euids
 
         v2_sel = (
@@ -305,17 +294,8 @@ def resolve_player_and_servant_targets(
                 )
             elif sk_eff in ("AoEAttack", "Blast", "Bounce"):
                 inferred_primary: Optional[int] = None
-                if sk_eff in ("AoEAttack", "Blast"):
-                    if len(p_sp_euids) == 1:
-                        inferred_primary = p_sp_euids[0]
-                    elif len(p_hit_dmgs) >= 2:
-                        sorted_dmgs = sorted(p_hit_dmgs.items(), key=lambda kv: kv[1], reverse=True)
-                        if sorted_dmgs[1][1] > 0.0 and sorted_dmgs[0][1] > sorted_dmgs[1][1] * 1.4:
-                            inferred_primary = sorted_dmgs[0][0]
-                        elif len(p_hit_dmgs_min) >= 2:
-                            sorted_min = sorted(p_hit_dmgs_min.items(), key=lambda kv: kv[1], reverse=True)
-                            if sorted_min[1][1] > 0.0 and sorted_min[0][1] > sorted_min[1][1] * 1.4:
-                                inferred_primary = sorted_min[0][0]
+                if sk_eff in ("AoEAttack", "Blast") and len(p_sp_euids) == 1:
+                    inferred_primary = p_sp_euids[0]
                 servant_targets_raw.setdefault(p_atk, []).append(inferred_primary)
             elif not sk_eff:
                 servant_euid = _servant_primary_euid(p_dmg_confirmed if p_dmg_confirmed else p_hit_euids)
@@ -345,14 +325,6 @@ def resolve_player_and_servant_targets(
                         inferred_pri = p_sp_euids[0]
                     elif len(p_dmg_confirmed) == 1:
                         inferred_pri = p_dmg_confirmed[0]
-                    elif len(p_hit_dmgs) >= 2:
-                        sorted_dmgs = sorted(p_hit_dmgs.items(), key=lambda kv: kv[1], reverse=True)
-                        if sorted_dmgs[1][1] > 0.0 and sorted_dmgs[0][1] > sorted_dmgs[1][1] * 1.4:
-                            inferred_pri = sorted_dmgs[0][0]
-                        elif len(p_hit_dmgs_min) >= 2:
-                            sorted_min = sorted(p_hit_dmgs_min.items(), key=lambda kv: kv[1], reverse=True)
-                            if sorted_min[1][1] > 0.0 and sorted_min[0][1] > sorted_min[1][1] * 1.4:
-                                inferred_pri = sorted_min[0][0]
                     elif len(set(p_hit_euids)) == 1:
                         inferred_pri = p_hit_euids[0]
                     if inferred_pri is not None:
@@ -383,7 +355,6 @@ def resolve_team_roster(
     seen_uids: Sequence[int],
     inferred_slot_uids: Sequence[int],
     aoe_heal_slot_uids: Sequence[int],
-    robin_s_init_ad: float,
     team_override: Optional[Sequence[str]],
 ) -> Tuple[List[int], List[str]]:
     """按站位规则或 team_override 解析参战队伍 UID 与角色名称列表。"""
@@ -407,16 +378,7 @@ def resolve_team_roster(
         valid_uids = ordered
 
     team_uids = valid_uids
-    team_names = []
-    for u in valid_uids:
-        nm = _resolve_uid_name(u, char_db)
-        if (
-            u == 1512
-            and 0.0 < robin_s_init_ad < 44.3
-            and char_db.get_by_name("知更鸟•晴歌_爱如此刻永恒") is not None
-        ):
-            nm = "知更鸟•晴歌_爱如此刻永恒"
-        team_names.append(nm)
+    team_names = [_resolve_uid_name(u, char_db) for u in valid_uids]
     return team_uids, team_names
 
 
