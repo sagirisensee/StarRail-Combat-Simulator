@@ -349,8 +349,8 @@ def _cmd_node_type(
     limit: int,
     max_chars: int,
     full: bool,
+    include_pruned: bool = False,
 ) -> int:
-    loader.ensure_ability_index()
     suffix = f".{node_type}"
     total_matches = 0
     matched_types: Set[str] = set()
@@ -378,18 +378,46 @@ def _cmd_node_type(
                 if isinstance(item, (dict, list)):
                     _walk(item, owner_kind, owner_name, src)
 
-    for name, ab in loader._ability_by_name.items():
-        _walk(ab, "Ability", name, loader._symbol_sources.get(name, ""))
-    for name, mod in loader._global_mod_by_name.items():
-        _walk(mod, "GlobalMod", name, loader._symbol_sources.get(name, ""))
-    for name, tpl in loader._global_tpl_by_name.items():
-        _walk(tpl, "GlobalTpl", name, loader._symbol_sources.get(name, ""))
+    if include_pruned:
+        data_root = pathlib.Path(loader.data_root)
+        ability_dir = data_root / "Config" / "ConfigAbility"
+        for path in sorted(ability_dir.rglob("*.json")):
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(doc, Mapping):
+                continue
+            src = path.relative_to(data_root).as_posix()
+            for ab in doc.get("AbilityList") or ():
+                if isinstance(ab, Mapping):
+                    _walk(ab, "Ability", str(ab.get("Name") or ""), src)
+            for mname, mbody in (doc.get("GlobalModifiers") or {}).items():
+                if isinstance(mbody, Mapping):
+                    _walk(mbody, "GlobalMod", str(mname), src)
+            for tname, tbody in (doc.get("GlobalTaskListTemplate") or {}).items():
+                if isinstance(tbody, (dict, list)):
+                    _walk(tbody, "GlobalTpl", str(tname), src)
+    else:
+        loader.ensure_ability_index()
+        for name, ab in loader._ability_by_name.items():
+            _walk(ab, "Ability", name, loader._symbol_sources.get(name, ""))
+        for name, mod in loader._global_mod_by_name.items():
+            _walk(mod, "GlobalMod", name, loader._symbol_sources.get(name, ""))
+        for name, tpl in loader._global_tpl_by_name.items():
+            _walk(tpl, "GlobalTpl", name, loader._symbol_sources.get(name, ""))
 
     if total_matches == 0:
-        print(f"No ConfigAbility node found with $type matching {node_type!r}.")
+        hint = (
+            ""
+            if include_pruned
+            else " (Tip: pass --include-pruned if the node is in PRUNABLE_PRESENTATION_TYPES.)"
+        )
+        print(f"No ConfigAbility node found with $type matching {node_type!r}.{hint}")
         return 1
 
-    print(f"=== NodeType: {node_type} ===")
+    scope_label = "raw ConfigAbility (including pruned)" if include_pruned else "indexed ConfigAbility"
+    print(f"=== NodeType: {node_type} [{scope_label}] ===")
     print(f"Total occurrences: {total_matches}")
     print(f"Matched $type name(s): {sorted(matched_types)}")
     print(f"Observed field keys ({len(observed_fields)}): {sorted(observed_fields)}")
@@ -410,6 +438,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--monster", type=int, default=None, help="查询 MonsterID 与 JsonConfig")
     parser.add_argument("--stage", type=int, default=None, help="查询 StageID 波次、环境词条与 StageInvasion")
     parser.add_argument("--node-type", default=None, help="按节点 $type 名称或末段短名搜索样本及字段集合")
+    parser.add_argument("--include-pruned", action="store_true", help="搭配 --node-type 直接扫描未裁剪原始 ConfigAbility JSON")
     parser.add_argument("--list", action="store_true", help="仅列出匹配符号名和源路径")
     parser.add_argument("--limit", type=int, default=20, help="多条结果最大展示数量（默认 20，0 为不限）")
     parser.add_argument("--max-chars", type=int, default=4000, help="每段 JSON 输出字符上限（默认 4000）")
@@ -436,6 +465,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             limit=args.limit,
             max_chars=args.max_chars,
             full=args.full,
+            include_pruned=args.include_pruned,
         )
     if args.query:
         return _cmd_query(

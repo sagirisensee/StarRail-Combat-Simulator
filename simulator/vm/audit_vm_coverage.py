@@ -31,7 +31,10 @@ from simulator.vm.expr import BUILTIN_FUNC_HASHES
 from simulator.vm.ir_compiler import KNOWN_OBFUSCATED_OPS
 from simulator.vm.loader import DEFAULT_TBGD_ROOT, GameDataLoader, PRUNABLE_PRESENTATION_TYPES
 from simulator.vm.modifier_engine import SUPPORTED_STACKING_TYPES
-from simulator.vm.node_classification import KNOWN_NOOP_TASK_TYPES
+from simulator.vm.node_classification import (
+    DOCUMENTED_UNIMPLEMENTED_TASK_TYPES,
+    MECHANICAL_GAP_TASK_TYPES,
+)
 from simulator.vm.stage_prunable_types import (
     ALL_SAFE_PRUNABLE_TYPES,
     STAGE_MECHANICAL_PREDICATE_TYPES,
@@ -288,11 +291,12 @@ class DomainCoverageStats:
 
     @property
     def task_noop_occurrences(self) -> int:
-        """已知且留痕的 no-op 出现次数（机械缺口 + 未定性混淆）。"""
+        """已登记未实现节点出现次数（机械缺口 + 未定性混淆）。"""
         return sum(self.noop_tasks.values())
 
     @property
     def task_occurrence_coverage(self) -> float:
+        """真实覆盖率：仅计入已注册执行器/目标选择器与纯表现裁剪节点。"""
         if self.task_total_occurrences == 0:
             return 1.0
         return (
@@ -301,7 +305,7 @@ class DomainCoverageStats:
 
     @property
     def task_handled_coverage(self) -> float:
-        """已实现 / 已裁剪 / 已留痕 no-op 的合计覆盖率（诚实口径）。"""
+        """辅助口径：已实现 + 已裁剪 + 已登记未实现（机械缺口 / 未定性混淆）。"""
         if self.task_total_occurrences == 0:
             return 1.0
         return (
@@ -337,14 +341,15 @@ class CoverageAuditReport:
             f"已注册 Predicate 节点数: `{len(self.supported_predicate_types)}` | "
             f"可裁剪表现节点数: `{self.prunable_types_count}`",
             "",
-            "| 领域 | 扫描文件/Ability | Task 覆盖率(已实现+裁剪+留痕) | Task 唯一类型 (已支持+可裁剪/总数) | Predicate 实例覆盖率 | 缺失 Predicate 类型数 | 未支持 OpCode |",
-            "|---|---:|---:|---:|---:|---:|---:|",
+            "| 领域 | 扫描文件/Ability | Task 真覆盖率(已实现+裁剪) | Task 唯一类型 (已支持+可裁剪/总数) | 已登记缺口/未定性 (次/类) | Predicate 实例覆盖率 | 缺失 Predicate 类型数 | 未支持 OpCode |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for dom_name, st in self.domains.items():
             covered_unique = st.unique_tasks_supported + st.unique_tasks_pruned
             lines.append(
                 f"| {dom_name} | {st.files_scanned}/{st.abilities_scanned} | "
-                f"{st.task_handled_coverage:.1%} | {covered_unique}/{st.unique_tasks_total} | "
+                f"{st.task_occurrence_coverage:.1%} | {covered_unique}/{st.unique_tasks_total} | "
+                f"{st.task_noop_occurrences}/{len(st.noop_tasks)} | "
                 f"{st.predicate_occurrence_coverage:.1%} | {len(st.missing_predicates)} | "
                 f"{len(st.unsupported_opcodes)} |"
             )
@@ -370,9 +375,10 @@ class CoverageAuditReport:
                 for k, cnt in list(st.missing_tasks.items())[:top_n]:
                     lines.append(f"- `{k}`: {cnt}")
             if st.noop_tasks:
-                lines.append("### 已知留痕 no-op（机械缺口 / 未定性混淆）")
+                lines.append("### 已登记未实现节点（机械缺口 fail-fast / 未定性混淆 no-op）")
                 for k, cnt in list(st.noop_tasks.items())[:top_n]:
-                    lines.append(f"- `{k}`: {cnt}")
+                    tag = "[机械缺口]" if k in MECHANICAL_GAP_TASK_TYPES else "[未定性混淆]"
+                    lines.append(f"- `{k}`: {cnt} {tag}")
             if st.missing_predicates:
                 lines.append("### 缺失 Predicate `$type`")
                 for k, cnt in list(st.missing_predicates.items())[:top_n]:
@@ -477,8 +483,8 @@ class VMCoverageAuditor:
             elif ttype in self.prunable_types or ttype.endswith("ClientOnly"):
                 task_pruned += cnt
                 unique_pruned += 1
-            elif ttype in KNOWN_NOOP_TASK_TYPES:
-                # 已定性且留痕的 no-op（机械缺口 / 未定性混淆），与「未知节点」严格区分。
+            elif ttype in DOCUMENTED_UNIMPLEMENTED_TASK_TYPES:
+                # 已登记未实现节点（机械缺口 / 未定性混淆），与「未知节点」严格区分。
                 noop_tasks[ttype] = cnt
             else:
                 task_missing += cnt

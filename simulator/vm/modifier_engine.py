@@ -184,6 +184,7 @@ class VMModifierInstance:
     _attached_departed: bool = False
     _attached_departed_targets: Set[str] = field(default_factory=set)
     _attached_blocked_commands: Dict[str, Set[str]] = field(default_factory=dict)
+    _attached_crazy_ai_behaviors: Dict[str, List[Tuple[str, Tuple[str, ...]]]] = field(default_factory=dict)
     custom_strings: Dict[str, str] = field(default_factory=dict)
 
     def resolve_bound_value(self, hash_val: int) -> Optional[float]:
@@ -735,6 +736,24 @@ class ModifierEngine:
             if m_cmds and entity_id in m_cmds:
                 blocked.update(m_cmds[entity_id])
         setattr(ent, "_blocked_command_types", blocked)
+
+    def recompute_entity_crazy_ai_behaviors(self, entity_id: str) -> None:
+        """根据静态记录与当前活跃 Modifier 的 StackCrazyAIBehavior 声明重算实体狂乱 AI 约束栈。"""
+        if not entity_id or entity_id == "__LEVEL__":
+            return
+        ent = self.rt.sim.get_entity(entity_id)
+        if ent is None:
+            return
+        behaviors: List[Tuple[str, Tuple[str, ...]]] = list(
+            getattr(ent, "_static_crazy_ai_behaviors", ()) or ()
+        )
+        for m in self.by_uid.values():
+            if m._destroyed:
+                continue
+            m_beh = getattr(m, "_attached_crazy_ai_behaviors", None)
+            if m_beh and entity_id in m_beh:
+                behaviors.extend(m_beh[entity_id])
+        setattr(ent, "_crazy_ai_behaviors", behaviors)
 
     def _lookup_modifier_config(self, mod_name: str, ability_name: str = "") -> Dict[str, Any]:
         cache_key = (mod_name, ability_name)
@@ -1492,6 +1511,9 @@ class ModifierEngine:
         if getattr(mod, "_attached_blocked_commands", None):
             for tid in list(mod._attached_blocked_commands.keys()):
                 self.recompute_entity_blocked_commands(tid)
+        if getattr(mod, "_attached_crazy_ai_behaviors", None):
+            for tid in list(mod._attached_crazy_ai_behaviors.keys()):
+                self.recompute_entity_crazy_ai_behaviors(tid)
         if owner_ent is not None and getattr(mod, "_enabled_negative_hp", False):
             has_other_neg = any(
                 not m._destroyed

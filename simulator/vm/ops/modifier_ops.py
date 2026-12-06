@@ -1973,6 +1973,31 @@ class ModifierOpsMixin:
                 if isinstance(nat, set):
                     nat.discard(tid)
 
+    def _op_stack_crazy_ai_behavior(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        priority = str(task.get("CrazyAIBehaviorPriority") or "Default")
+        raw_types = task.get("ValidTypes") or ()
+        valid_types = tuple(str(x) for x in raw_types) if isinstance(raw_types, (list, tuple)) else ()
+        entry = (priority, valid_types)
+        for tid in targets:
+            ent = sim.get_entity(tid) if tid and tid != "__LEVEL__" else None
+            if ent is None:
+                continue
+            if ctx.modifier_instance is not None:
+                ctx.modifier_instance._attached_crazy_ai_behaviors.setdefault(tid, []).append(entry)
+            else:
+                static_list = getattr(ent, "_static_crazy_ai_behaviors", None)
+                if not isinstance(static_list, list):
+                    static_list = []
+                    setattr(ent, "_static_crazy_ai_behaviors", static_list)
+                static_list.append(entry)
+            self.rt.modifier_engine.recompute_entity_crazy_ai_behaviors(tid)
+
     def _op_set_entity_relation_group(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rel = str(task.get("Relation") or "HPShare")
         mains = self._resolve_targets(task.get("MainTargets") or task.get("MainTarget"), ctx)

@@ -45,6 +45,10 @@ class TestAuditVMCoverage(unittest.TestCase):
         self.assertIn("BattleEvent", md)
         self.assertIn("Monster", md)
         self.assertIn("5StarAvatar", md)
+        self.assertIn("Task 真覆盖率(已实现+裁剪)", md)
+        self.assertIn("已登记缺口/未定性", md)
+        for stats in report.domains.values():
+            self.assertLessEqual(stats.task_occurrence_coverage, stats.task_handled_coverage)
 
 
 if __name__ == "__main__":

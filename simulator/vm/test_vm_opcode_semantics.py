@@ -208,10 +208,21 @@ class TestVMOpcodeSemantics(unittest.TestCase):
         self.assertGreaterEqual(len(dispatch), 100)
         self.assertTrue(all(callable(fn) for fn in dispatch.values()))
 
+        from simulator.vm.node_classification import (
+            MECHANICAL_GAP_TASK_TYPES,
+            UNRESOLVED_OBFUSCATED_TASK_TYPES,
+        )
+
         dispatch_keys = set(dispatch.keys())
+        gap_keys = set(MECHANICAL_GAP_TASK_TYPES.keys())
         self.assertEqual(dispatch_keys & ALL_SAFE_PRUNABLE_TYPES, set())
         self.assertEqual(dispatch_keys & IGNORED_MECHANICAL_TASK_STUBS, set())
         self.assertEqual(dispatch_keys & IGNORED_OBFUSCATED_TASK_STUBS, set())
+        self.assertEqual(dispatch_keys & gap_keys, set())
+        self.assertEqual(dispatch_keys & UNRESOLVED_OBFUSCATED_TASK_TYPES, set())
+        self.assertEqual(gap_keys & ALL_SAFE_PRUNABLE_TYPES, set())
+        self.assertEqual(gap_keys & UNRESOLVED_OBFUSCATED_TASK_TYPES, set())
+        self.assertEqual(UNRESOLVED_OBFUSCATED_TASK_TYPES & ALL_SAFE_PRUNABLE_TYPES, set())
         self.assertEqual(IGNORED_MECHANICAL_TASK_STUBS & IGNORED_OBFUSCATED_TASK_STUBS, set())
 
         _, rt, _, _ = _make_sim_with_vm()
@@ -3131,9 +3142,10 @@ class TestVMOpcodeSemantics(unittest.TestCase):
 
 
     def test_milestone_1c_node_classification_and_unresolved_trace(self) -> None:
-        """Milestone 1C：五项机械占位定性归位、混淆 no-op 留痕与加载期裁剪边界。"""
+        """Milestone 1C：五项机械占位定性归位、StackCrazyAIBehavior 执行/回退、缺口 fail-fast 与互斥。"""
         from simulator.vm.loader import PRUNABLE_PRESENTATION_TYPES
         from simulator.vm.node_classification import (
+            DOCUMENTED_UNIMPLEMENTED_TASK_TYPES,
             KNOWN_NOOP_TASK_TYPES,
             MECHANICAL_GAP_TASK_TYPES,
             NodeCategory,
@@ -3142,14 +3154,15 @@ class TestVMOpcodeSemantics(unittest.TestCase):
         )
 
         dispatch = set(TaskExecutor._TASK_DISPATCH.keys())
+        gap_keys = set(MECHANICAL_GAP_TASK_TYPES.keys())
 
-        # 1. 三项（+ SummonPartner）经结构证据定性为纯表现，且已迁入加载期裁剪表。
+        # 1. 非战斗/纯表现归位，且 StackCrazyAIBehavior 转正为真实执行器不裁剪。
         self.assertEqual(IGNORED_MECHANICAL_TASK_STUBS, set())
+        self.assertEqual(len(UNRESOLVED_OBFUSCATED_TASK_TYPES), 26)
         self.assertTrue(IGNORED_OBFUSCATED_TASK_STUBS.issubset(UNRESOLVED_OBFUSCATED_TASK_TYPES))
         for promoted in (
             "RPG.GameCore.CharacterChangePhase",
             "RPG.GameCore.SetMonsterEnergyBarState",
-            "RPG.GameCore.StackCrazyAIBehavior",
             "RPG.GameCore.SummonPartner",
             "PBEMMHIOJBO",
             "OFNAKNBLMHH",
@@ -3161,12 +3174,57 @@ class TestVMOpcodeSemantics(unittest.TestCase):
             self.assertEqual(cls.category, NodeCategory.PRESENTATION, promoted)
             self.assertIn(promoted, PRUNABLE_PRESENTATION_TYPES)
 
-        # 2. 真实机械缺口显式留痕，且必须写明官方语义与未实现原因。
+        crazy_cls = classify_task_type("RPG.GameCore.StackCrazyAIBehavior", dispatch_keys=dispatch)
+        self.assertEqual(crazy_cls.category, NodeCategory.MECHANICAL_DISPATCH)
+        self.assertNotIn("RPG.GameCore.StackCrazyAIBehavior", PRUNABLE_PRESENTATION_TYPES)
+
+        # 1b. StackCrazyAIBehavior 运行时叠加与 Modifier 销毁自动回退。
+        _, rt, ally, _ = _make_sim_with_vm()
+        rt.loader._global_mod_by_name["MSynth_CrazyAI"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnStack",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.StackCrazyAIBehavior",
+                            "CrazyAIBehaviorPriority": "NoUltra",
+                            "ValidTypes": ["Normal", "Skill"],
+                        }
+                    ],
+                }
+            ]
+        }
+        try:
+            mod = rt.modifier_engine.add_modifier(
+                owner_id=ally.name,
+                caster_id=ally.name,
+                mod_name="MSynth_CrazyAI",
+                ability_name="Test1CCrazy",
+            )
+            self.assertEqual(
+                getattr(ally, "_crazy_ai_behaviors", []),
+                [("NoUltra", ("Normal", "Skill"))],
+            )
+            rt.modifier_engine.destroy_modifier(mod)
+            self.assertEqual(getattr(ally, "_crazy_ai_behaviors", []), [])
+        finally:
+            rt.loader._global_mod_by_name.pop("MSynth_CrazyAI", None)
+
+        # 2. 真实机械缺口显式留痕，且 strict=True 下命中仍 fail-fast（strict=False 跳过）。
+        ctx = ExecutionContext(runtime=rt, caster_id=ally.name, ability_name="Test1CGap")
         for gap in ("RPG.GameCore.ChangeCharacterRowData", "RPG.GameCore.ConstructBodyPart"):
             self.assertIn(gap, MECHANICAL_GAP_TASK_TYPES)
             self.assertGreater(len(MECHANICAL_GAP_TASK_TYPES[gap]), 40)
             self.assertNotIn(gap, dispatch)
             self.assertNotIn(gap, PRUNABLE_PRESENTATION_TYPES)
+            with self.assertRaisesRegex(NotImplementedError, "已知机械缺口"):
+                rt.execute_tasks([{"$type": gap}], ctx)
+            prev_strict = rt.executor.strict
+            rt.executor.strict = False
+            try:
+                rt.execute_tasks([{"$type": gap}], ctx)
+            finally:
+                rt.executor.strict = prev_strict
 
         # 3. 未定性混淆节点必须是显式 no-op，绝不进入表现层裁剪表。
         for unresolved in ("NKLOMENKLHK", "MBFDBNPKBBM", "NIDNKHHNCDD"):
@@ -3178,23 +3236,33 @@ class TestVMOpcodeSemantics(unittest.TestCase):
             self.assertNotIn(unresolved, PRUNABLE_PRESENTATION_TYPES)
             self.assertNotIn(unresolved, dispatch)
 
-        # 4. 留痕 no-op 与已注册执行器/表现层/未知节点严格互斥。
+        # 4. 全集合严格互斥校验。
+        self.assertEqual(KNOWN_NOOP_TASK_TYPES, UNRESOLVED_OBFUSCATED_TASK_TYPES)
+        self.assertEqual(DOCUMENTED_UNIMPLEMENTED_TASK_TYPES, gap_keys | UNRESOLVED_OBFUSCATED_TASK_TYPES)
+        self.assertEqual(gap_keys & PRUNABLE_PRESENTATION_TYPES, set())
+        self.assertEqual(gap_keys & ALL_SAFE_PRUNABLE_TYPES, set())
+        self.assertEqual(gap_keys & UNRESOLVED_OBFUSCATED_TASK_TYPES, set())
+        self.assertEqual(UNRESOLVED_OBFUSCATED_TASK_TYPES & ALL_SAFE_PRUNABLE_TYPES, set())
         self.assertEqual(KNOWN_NOOP_TASK_TYPES & dispatch, set())
-        self.assertEqual(UNRESOLVED_OBFUSCATED_TASK_TYPES & PRUNABLE_PRESENTATION_TYPES, set())
+        self.assertEqual(DOCUMENTED_UNIMPLEMENTED_TASK_TYPES & dispatch, set())
         self.assertEqual(
             classify_task_type("RPG.GameCore.NonExistentTestTask", dispatch_keys=dispatch).category,
             NodeCategory.UNKNOWN,
         )
 
-        # 5. 纯表现节点加载期裁剪，机械节点保留。
+        # 5. 纯表现节点加载期裁剪，机械节点（含 StackCrazyAIBehavior）保留。
         pruned = prune_task_list(
             [
                 {"$type": "RPG.GameCore.CharacterChangePhase", "PhaseName": "Phase2"},
                 {"$type": "PBEMMHIOJBO", "ECNKCCNJNPJ": "Gilgamesh_PowerUp"},
+                {"$type": "RPG.GameCore.StackCrazyAIBehavior", "CrazyAIBehaviorPriority": "NoUltra"},
                 {"$type": "RPG.GameCore.SetMonsterPhase"},
             ]
         )
-        self.assertEqual([t["$type"] for t in pruned], ["RPG.GameCore.SetMonsterPhase"])
+        self.assertEqual(
+            [t["$type"] for t in pruned],
+            ["RPG.GameCore.StackCrazyAIBehavior", "RPG.GameCore.SetMonsterPhase"],
+        )
 
 
 if __name__ == "__main__":

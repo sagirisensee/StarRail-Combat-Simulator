@@ -30,5 +30,6 @@ video_artifacts/
 video_keyframes/
 scratch/
 .cache/
+.agent-tmp/
 
 

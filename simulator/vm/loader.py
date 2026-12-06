@@ -338,7 +338,7 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
 # 每条均附定性依据，避免以“看起来像表现层”为由静默丢弃 AST 语义。
 # ---------------------------------------------------------------------------
 MILESTONE_1C_PRESENTATION_TYPES: Set[str] = {
-    # --- 1C 五项机械占位中经结构证据判定为非战斗数值的三项 ---
+    # --- 1C 五项机械占位中经结构证据判定为非战斗数值的三项（StackCrazyAIBehavior 已转正为真实执行器） ---
     # 仅携带 PhaseAnimConfig（StandBy / Hit / HitH / ModifierBehaviorVisuals）模型动画集；
     # 机械阶段切换由已实现且已注册的 RPG.GameCore.SetMonsterPhase 承担，二者在官方配置中并存。
     "RPG.GameCore.CharacterChangePhase",
@@ -347,13 +347,9 @@ MILESTONE_1C_PRESENTATION_TYPES: Set[str] = {
     # SetEnergyBarState / SetSummonerEnergyBarState 为同族节点。
     "RPG.GameCore.SetMonsterEnergyBarState",
     "RPG.GameCore.SetMonsterHitCountEnergyBarState",
-    # 自动战斗 AI 行为偏好（CrazyAIBehaviorPriority / ValidTypes），仅影响客户端自动战斗决策；
-    # 本模拟器以实机日志回放玩家指令，不消费敌方/我方 AutoBattle 偏好，
-    # 与已裁剪的 AIGHNCCAJPL / AGPCKNGHOAH（自动战斗技能优先级覆写）同族。
-    "RPG.GameCore.StackCrazyAIBehavior",
     # 活动/侍者伙伴：ConfigPath 指向 CharacterConfig / ServantConfig，
-    # 其 SkillList / AbilityList / SkillAbilityList 均为空且无任何战斗属性；
-    # 全仓 TargetFetchPartner 的消费点仅为 SetCharacterAnimFollow / TriggerAnimState（纯表现跟随）。
+    # 其 AbilityList / SkillAbilityList 均为空且无任何战斗属性与技能逻辑（如 Avatar_Svarog_00_Config
+    # 仅保留空壳 SkillList 槽位）；全仓 TargetFetchPartner 消费点仅为 SetCharacterAnimFollow / TriggerAnimState。
     "RPG.GameCore.SummonPartner",
     # --- 怪物/角色模型、特效、材质、IK 与镜头表现 ---
     "RPG.GameCore.ClearActionBarHighlightEntity",  # 行动条高亮实体清理（纯 UI）
@@ -404,7 +400,7 @@ MILESTONE_1C_PRESENTATION_TYPES: Set[str] = {
     "RPG.GameCore.PreloadBattleEvent",  # 战斗事件资源预载（纯资源）
     "RPG.GameCore.UnloadBattleEvent",  # 战斗事件资源卸载（纯资源）
     "RPG.GameCore.MuteEntitySound",  # 实体静音（纯音频）
-    "RPG.GameCore.MuteMonsterLastKill",  # 怪物击杀音效静音（纯音频）
+    "RPG.GameCore.MuteMonsterLastKill",  # 屏蔽终结一击慢动作镜头/演出（LastKill perform，纯表现）
     "RPG.GameCore.LevelAudioTrigger",  # 关卡音频触发（纯音频）
     "RPG.GameCore.AudioSetRTPCValue",  # 音频 RTPC 参数（纯音频）
     "RPG.GameCore.GetGapSecondsForSyncWithBgm",  # BGM 同步时间差查询（纯表现）
@@ -418,7 +414,8 @@ MILESTONE_1C_PRESENTATION_TYPES: Set[str] = {
     "OHONOHOIOJA",
     # ECNKCCNJNPJ 为技能 UI 锚点（Skill04_UIPos），纯 UI 定位。
     "NGLKHNKNBDC",
-    # GMPGDEINODK / MEPFOEEGBEA 均为动画/特效状态名（JFKAOKPDOMB / IOBJFEJFLJP）。
+    # 仅在 Avatar_SilverWolf999_00_Ability.json 中出现，GMDBHJKEAEI 读取
+    # #CL_UI_Skill11_ItemIndex（hash=-1611899071）客户端 UI 索引（纯 UI 表现）。
     "BALFAPGPFGA",
 }
 

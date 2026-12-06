@@ -51,9 +51,14 @@ STAGE_MECHANICAL_TASK_TYPES: Set[str] = {
     "RPG.GameCore.SetMonsterPhase",
     "RPG.GameCore.StackWeakness",
     "RPG.GameCore.SummonMonster",
+    "RPG.GameCore.TriggerCustomString",
+}
+
+# 目标选择器（TargetType 侧的 ``$type``）：由 target_alias.py 解析，并非可执行 Task。
+# Milestone 1C 起与「机械 Task」分列，避免把选择器统计成任务白名单（口径一致）。
+STAGE_TARGET_SELECTOR_TYPES: Set[str] = {
     "RPG.GameCore.TargetFetchPartner",
     "RPG.GameCore.TargetFetchUniqueNameEntity",
-    "RPG.GameCore.TriggerCustomString",
 }
 
 # Mechanical stage/monster Predicate nodes that MUST NOT be pruned.
@@ -102,6 +107,8 @@ def classify_node_type(node_type: str) -> str:
         return "prunable_meta_scoring"
     if node_type in STAGE_MECHANICAL_TASK_TYPES:
         return "mechanical_task"
+    if node_type in STAGE_TARGET_SELECTOR_TYPES:
+        return "target_selector"
     if node_type in STAGE_MECHANICAL_PREDICATE_TYPES:
         return "mechanical_predicate"
     return "unknown"

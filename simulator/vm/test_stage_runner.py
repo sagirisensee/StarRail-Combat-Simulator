@@ -43,10 +43,17 @@ from simulator.vm.target_alias import ExecutionContext
 
 class TestStagePrunableTypes(unittest.TestCase):
     def test_classification_and_disjointness(self) -> None:
-        # Prunable presentation/meta nodes must never overlap with mechanical nodes
+        from simulator.vm.node_classification import (
+            MECHANICAL_GAP_TASK_TYPES,
+            UNRESOLVED_OBFUSCATED_TASK_TYPES,
+        )
+
+        # Prunable presentation/meta nodes must never overlap with mechanical/gap/unresolved nodes
         self.assertEqual(ALL_SAFE_PRUNABLE_TYPES & STAGE_MECHANICAL_TASK_TYPES, set())
         self.assertEqual(ALL_SAFE_PRUNABLE_TYPES & STAGE_MECHANICAL_PREDICATE_TYPES, set())
         self.assertEqual(IGNORED_MECHANICAL_TASK_STUBS & ALL_SAFE_PRUNABLE_TYPES, set())
+        self.assertEqual(set(MECHANICAL_GAP_TASK_TYPES.keys()) & ALL_SAFE_PRUNABLE_TYPES, set())
+        self.assertEqual(UNRESOLVED_OBFUSCATED_TASK_TYPES & ALL_SAFE_PRUNABLE_TYPES, set())
 
         self.assertEqual(classify_node_type("RPG.GameCore.AnimSetParameter"), "prunable_presentation")
         self.assertEqual(classify_node_type("RPG.GameCore.ShowBossInfoBar"), "prunable_presentation")
@@ -54,6 +61,10 @@ class TestStagePrunableTypes(unittest.TestCase):
         self.assertEqual(classify_node_type("RPG.GameCore.SetBattleScoringItem"), "prunable_presentation")
         self.assertEqual(classify_node_type("RPG.GameCore.SummonMonster"), "mechanical_task")
         self.assertEqual(classify_node_type("RPG.GameCore.ByCompareMonsterPhase"), "mechanical_predicate")
+        # Milestone 1C：目标选择器与机械 Task 分列，不再混入 STAGE_MECHANICAL_TASK_TYPES。
+        self.assertEqual(classify_node_type("RPG.GameCore.TargetFetchPartner"), "target_selector")
+        self.assertNotIn("RPG.GameCore.TargetFetchPartner", STAGE_MECHANICAL_TASK_TYPES)
+        self.assertNotIn("RPG.GameCore.TargetFetchUniqueNameEntity", STAGE_MECHANICAL_TASK_TYPES)
         self.assertTrue(is_safe_prunable_type("RPG.GameCore.SkillExecutionStart"))
         self.assertFalse(is_safe_prunable_type("RPG.GameCore.LockHP"))
 

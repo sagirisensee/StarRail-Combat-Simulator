@@ -9,11 +9,15 @@
    ``target_alias.py`` / ``audit_vm_coverage.STRUCTURAL_DATA_TYPES`` 承载；
 3. ``PRESENTATION``：纯表现节点，加载期由
    ``loader.PRUNABLE_PRESENTATION_TYPES`` 裁剪（含 ``MILESTONE_1C_PRESENTATION_TYPES``）；
-4. ``MECHANICAL_GAP``：确属机械语义但尚未实现的显式缺口，必须给出原因；
-5. ``UNRESOLVED_OBFUSCATED``：混淆 ``$type``，当前无法由结构证据确定语义。
+4. ``MECHANICAL_GAP``：确属机械语义但尚未实现的显式缺口，必须给出原因，且在
+   ``strict=True`` 下命中时 **保持 fail-fast（抛出 ``NotImplementedError``）**，
+   仅在 ``strict=False`` 下跳过；
+5. ``UNRESOLVED_OBFUSCATED``：混淆 ``$type``（当前 26 项），当前无法由结构证据确定语义。
 
-``MECHANICAL_GAP`` 与 ``UNRESOLVED_OBFUSCATED`` 均为「已知且留痕」的 no-op，
-与「未知节点」严格区分，禁止把未知节点悄悄塞进这两个集合。
+``UNRESOLVED_OBFUSCATED`` 为运行时 ``strict=True`` 下仍允许留痕跳过的 no-op；
+``MECHANICAL_GAP`` 与 ``UNRESOLVED_OBFUSCATED`` 合称静态审计中的「已登记未实现」节点
+（``DOCUMENTED_UNIMPLEMENTED_TASK_TYPES``），均与「未知节点」严格区分，禁止把未知节点
+悄悄塞进这两个集合。
 """
 
 from __future__ import annotations
@@ -105,10 +109,13 @@ UNRESOLVED_OBFUSCATED_TASK_TYPES: FrozenSet[str] = frozenset(
     }
 )
 
-# 已知且留痕的 no-op 集合 = 显式机械缺口 ∪ 未定性混淆节点。
-KNOWN_NOOP_TASK_TYPES: FrozenSet[str] = frozenset(
-    MECHANICAL_GAP_TASK_TYPES.keys()
-) | UNRESOLVED_OBFUSCATED_TASK_TYPES
+# 运行时在 strict=True 下允许留痕跳过的 no-op 集合（仅限尚未定性但现有日志会命中的混淆节点）。
+KNOWN_NOOP_TASK_TYPES: FrozenSet[str] = UNRESOLVED_OBFUSCATED_TASK_TYPES
+
+# 静态审计口径下的全部「已登记未实现」节点 = 显式机械缺口（strict 报错） ∪ 未定性混淆（no-op）。
+DOCUMENTED_UNIMPLEMENTED_TASK_TYPES: FrozenSet[str] = (
+    frozenset(MECHANICAL_GAP_TASK_TYPES.keys()) | UNRESOLVED_OBFUSCATED_TASK_TYPES
+)
 
 
 def classify_task_type(
@@ -147,5 +154,6 @@ __all__ = [
     "MECHANICAL_GAP_TASK_TYPES",
     "UNRESOLVED_OBFUSCATED_TASK_TYPES",
     "KNOWN_NOOP_TASK_TYPES",
+    "DOCUMENTED_UNIMPLEMENTED_TASK_TYPES",
     "classify_task_type",
 ]

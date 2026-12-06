@@ -1735,6 +1735,7 @@ class TaskExecutor(
         "RPG.GameCore.RemoveStageAbilityByName": StageOpsMixin._op_remove_stage_ability_by_name,
         "RPG.GameCore.TriggerCustomString": StageOpsMixin._op_trigger_custom_string,
         "RPG.GameCore.SetDynamicValueByTotalHPFromMonsterID": DynamicOpsMixin._op_set_dynamic_value_by_total_hp_from_monster_id,
+        "RPG.GameCore.StackCrazyAIBehavior": ModifierOpsMixin._op_stack_crazy_ai_behavior,
     }
 
     def execute_tasks(self, tasks: Sequence[Mapping[str, Any]], ctx: ExecutionContext) -> None:
@@ -1773,11 +1774,14 @@ class TaskExecutor(
             handler(self, task, ctx)
             return
 
-        if (
-            t in IGNORED_MECHANICAL_TASK_STUBS
-            or t in IGNORED_OBFUSCATED_TASK_STUBS
-            or t in MECHANICAL_GAP_TASK_TYPES
-        ):
+        if t in IGNORED_MECHANICAL_TASK_STUBS or t in IGNORED_OBFUSCATED_TASK_STUBS:
+            return
+
+        if t in MECHANICAL_GAP_TASK_TYPES:
+            if self.strict:
+                raise NotImplementedError(
+                    f"已知机械缺口 Task 节点尚未实现: {t} — {MECHANICAL_GAP_TASK_TYPES[t]}"
+                )
             return
 
         if is_safe_prunable_type(t):
