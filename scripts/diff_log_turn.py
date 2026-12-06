@@ -78,6 +78,31 @@ def _capture_init_snapshot(sim: Any) -> Dict[str, Any]:
             for e in getattr(sim, "entities", ())
             if getattr(e, "is_battle_event", False)
         ],
+        "ready_queue": list(getattr(sim, "_ready_queue", ()) or ()),
+        "allies": [
+            {
+                "name": e.name,
+                "is_memosprite": bool(getattr(e, "is_memosprite", False)),
+                "hp": float(getattr(e, "current_hp", 0.0) or 0.0),
+                "max_hp": (
+                    float(sim.port.max_hp(e.name))
+                    if hasattr(sim, "port")
+                    else float(getattr(e, "max_hp", 0.0) or 0.0)
+                ),
+                "speed": float(getattr(e, "speed", 0.0) or 0.0),
+                "dist": float(getattr(e, "distance_remaining", 0.0) or 0.0),
+                "rem_av": float(getattr(e, "remaining_av", 0.0) or 0.0),
+                "energy": float(getattr(e, "energy", 0.0) or 0.0),
+                "max_energy": float(getattr(e, "max_energy", 0.0) or 0.0),
+                "mods": (
+                    [m.name for m in rt.modifier_engine.get_modifiers(e.name) if not m._destroyed]
+                    if rt is not None
+                    else []
+                ),
+            }
+            for e in getattr(sim, "entities", ())
+            if not getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
+        ],
     }
 
 
@@ -99,6 +124,14 @@ def _print_init_diag(snap: Mapping[str, Any], *, verbose: bool = False) -> None:
         print(f"    mounted_affixes={snap.get('mounted_affixes') or []}")
         print(f"    mounted_be_abilities={snap.get('mounted_be_abilities') or []}")
         print(f"    w0_enemies={enemies}")
+        print(f"    ready_queue={snap.get('ready_queue') or []}")
+        for a in snap.get("allies") or ():
+            sv_tag = "[SV] " if a.get("is_memosprite") else ""
+            print(
+                f"    ally {sv_tag}{a['name']}: hp={a['hp']:.1f}/{a['max_hp']:.1f} "
+                f"spd={a['speed']:.2f} dist={a['dist']:.1f} rem_av={a['rem_av']:.2f} "
+                f"ep={a['energy']:.1f}/{a['max_energy']:.1f} mods={a.get('mods') or []}"
+            )
         lvl_dyn = snap.get("level_ability_dynamics") or {}
         if lvl_dyn:
             print("    __LEVEL__ ability_dynamics:")
