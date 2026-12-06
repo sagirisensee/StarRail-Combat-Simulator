@@ -5,6 +5,7 @@
 > - [微内核统一执行管线架构蓝图 (docs/KERNEL_EXECUTION_PIPELINE.md)](docs/KERNEL_EXECUTION_PIPELINE.md)
 > - [研发工程规范、五大铁律与对账 SOP 总纲 (AGENTS.md)](AGENTS.md)
 > - [V2 DLL 迁移与当前对齐台账 (docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)](docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)
+> - [引擎补全里程碑与全量归零进度台账 (docs/ENGINE_COMPLETION_PROGRESS_20261206.md)](docs/ENGINE_COMPLETION_PROGRESS_20261206.md)
 
 本文档用于在研发、VM 算子扩展与官方日志对账排障时**秒级定位**核心模块、数据源、适配器、关卡引擎与测试套件。
 
