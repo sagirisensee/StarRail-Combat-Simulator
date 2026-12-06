@@ -1,8 +1,8 @@
 # 引擎补全里程碑与全量归零进度台账（2026-12-06）
 
-- **Updated**: 2026-12-06 22:50 (Asia/Tokyo)
-- **Branch**: `dev` (on top of `62be708` / `d0e5ee1`)
-- **Status**: **Milestone 1A**、**3 份击破队残差归零**（`BreakDamageAddedRatio` `0.1%` 网格对称吸附内核化，**Milestone 1A+**）、**Milestone 1B（Batch 1）** 与 **Milestone 1C（Batch 1：五项占位定性、混淆节点归位与 Review 口径/fail-fast 修正）** 已全部落地；全仓 **23/23** 份实机黄金日志保持 **`< 0.0001%` (`1e-6`) 全量归零**且 `ult_energy_granted == 0.0`。
+- **Updated**: 2026-12-07 00:38 (Asia/Tokyo)
+- **Branch**: `dev` (on top of `dd968fc`)
+- **Status**: **Milestone 1A**、**Milestone 1A+**、**Milestone 1B（Batch 1）**、**Milestone 1C（Batch 1 + Batch 2 显式机械缺口清零）** 与 **Milestone 1D（Layer 2 阿哈旁路隔离解耦、`StateBridge` 实况读取与纯插队帧边界）** 已全部落地；全仓 **23/23** 份实机黄金日志保持 **`< 0.0001%` (`1e-6`) 全量归零**（`0 regressions`）且 `ult_energy_granted == 0.0`。
 
 ---
 
@@ -13,9 +13,10 @@
 | **Milestone 1A** | **已完成** | 修复 Deathrattle-limbo `ForceKill` 延迟击杀回能漏派发（`420584` `ult_e`: `32.36 -> 0.00`）；全量 23 份黄金日志强制启用 `check_ult_energy=True` |
 | **Milestone 1A+** | **已完成** | 基于原生 Veritas 实机数据验证并内核化击破特攻 `0.1%` 对称吸附规则，最后 3 份击破队日志（`30326042` / `30511012` / `30511021`）全部收敛至 `< 0.0001%`（`1e-6`） |
 | **Milestone 1B (Batch 1)** | **已完成** | 转正 14 个机械 VM 算子 + 5 个高频目标选择器 + `ParamEntity` 作用域栈 + 微内核冻结/卸载回退基建 + `--node-type` 诊断工具，`IGNORED_MECHANICAL_TASK_STUBS` 由 `16` 缩减至 `5` |
-| **Milestone 1C** | **Batch 1 已完成** | 五项 `IGNORED_MECHANICAL_TASK_STUBS` 全部清空并定性归位（`CharacterChangePhase` / `SetMonsterEnergyBarState` / `SummonPartner` 归表现层/非战斗，`StackCrazyAIBehavior` 转正为真实执行器，`ChangeCharacterRowData` 与 `ConstructBodyPart` 转入显式机械缺口并保持 `strict=True` fail-fast）、混淆 `$type` 由 `36` 项收敛为 `26` 项显式未定性（去重 8 项 + 5 项定性迁表现层，其中 2 项来自旧表）、审计真覆盖率与缺口分列纠偏、`inspect_ability --include-pruned` |
-| **Milestone 1C（剩余）** | **待推进** | `ChangeCharacterRowData` per-entity 技能行覆盖表 + `ConstructBodyPart` 部件实体构造与 `PartEntity{n}` 别名、26 项未定性混淆 `$type` 的实机证据定性、VersusBar / EvolveBuild 战场模式算子 |
-| **Milestone 1D** | **待推进** | 解耦历史阿哈 `BattleEvent` 旁路与历史 P2 Backlog（`lifecycle.py` 纯插队帧拆分、预留字段接线） |
+| **Milestone 1C (Batch 1)** | **已完成** | 五项 `IGNORED_MECHANICAL_TASK_STUBS` 全部清空并定性归位，`StackCrazyAIBehavior` 转正为真实执行器，混淆 `$type` 收敛为 `26` 项显式未定性，审计真覆盖率纠偏、`inspect_ability --include-pruned` |
+| **Milestone 1C (Batch 2)** | **已完成** | 转正最后 2 项显式机械缺口（`ChangeCharacterRowData` per-entity 技能行覆盖表 + `ConstructBodyPart` 身体部件实体与 `PartEntity{n}`/`AllPartEntity`/`TargetMapPartEntity`）；`MECHANICAL_GAP_TASK_TYPES` 归零为 `{}` |
+| **Milestone 1D** | **已完成** | 摘除 `DataDrivenStageDirector` / `StageOpsMixin` / `replay.py` 历史阿哈旁路方法并将 V2 回放期 `Elation_00_Skill41` 先知隔离进 Layer 4 [aha_replay.py](../simulator/vm/reconcile/aha_replay.py)；`StateBridge` 统一切换读取 `VMRuntime` 实况；`AbilityFrameSpec` 新增 `emit_before_action` |
+| **Milestone 1C/1D 延伸** | **按需推进** | 8 份非欢愉队阿哈日志（`Skill41`）原生 VM 化以退休 `AhaReplayOracle`（**Milestone 1D-2**）；26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES` 实机取证及 VersusBar / EvolveBuild 战场模式算子（待对应实机日志） |
 | **Milestone 2** | **待推进** | 存护护盾/反击、强控状态（冻结/纠缠/禁锢/控制抗性递推）、离场/领域等空白机制 1–3 回合 Veritas V2 短探测实机对齐 |
 | **Milestone 3** | **待推进** | 基于 23 份实机日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），搭建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 仿真接口 |
 | **Milestone 4** | **待推进** | 将 [simulator/vm/ir_compiler.py](../simulator/vm/ir_compiler.py) 接入 `TaskExecutor` 执行热路径以支撑高频采样与自动搜轴 |
@@ -108,37 +109,56 @@
 
 - **测试**：[simulator/vm/test_vm_opcode_semantics.py](../simulator/vm/test_vm_opcode_semantics.py)、[test_stage_runner.py](../simulator/vm/test_stage_runner.py) 与 [test_audit_vm_coverage.py](../simulator/vm/test_audit_vm_coverage.py) 覆盖全集合严格互斥、`StackCrazyAIBehavior` 执行与销毁回退、`MECHANICAL_GAP` 在 `strict=True` 下 fail-fast（`strict=False` 跳过）、审计双口径表头与关系约束。
 
+### 2.5 Milestone 1C（Batch 2）：显式机械缺口清零（`ChangeCharacterRowData` & `ConstructBodyPart`）
+
+1. **`ChangeCharacterRowData` 技能行动态覆盖转正**
+   - [simulator/vm/runtime.py](../simulator/vm/runtime.py)：新增 `character_row_sp_need_overrides`、`skill_row_sp_need_overrides`、`skill_row_param_overrides`、`get_skill_param_override()`、`get_skill_sp_need_override()`、`_sync_skill_param_dynamics()` 与 `apply_character_row_data_override()`，在 `register_character` 阶段自动叠加技能行覆盖；同步更新实体（含 `max_special_sp`）`max_energy`、`SkillParam` 动态值及已召唤忆灵/怪物动态哈希。
+   - [simulator/vm/ops/modifier_ops.py](../simulator/vm/ops/modifier_ops.py)：实现 `_op_change_character_row_data`（按官方 1-based `Skills[].ParamList` 键 `"1"->0`, `"5"->4` 映射索引与 `SPNeedSet`），并在 `_op_add_battle_extra_property_addition` 重算技能等级时保留/叠加 `get_skill_param_override`。
+   - [simulator/vm/ops/dynamic_ops.py](../simulator/vm/ops/dynamic_ops.py) & [simulator/vm/ops/turn_ops.py](../simulator/vm/ops/turn_ops.py)：在 `_op_set_dynamic_value_by_skill_property`（`SPNeed`）与 `turn_ops.py` 全部 3 处 `BattleEvent` / `AttachAvatarChange` `SkillParam` 读取点统一叠加行覆盖。
+2. **`ConstructBodyPart` 身体部件实体构造与全链路目标映射转正**
+   - [simulator/vm/runtime.py](../simulator/vm/runtime.py) & [simulator/vm/target_alias.py](../simulator/vm/target_alias.py)：新增 `body_parts_by_owner` / `body_part_names_by_owner` / `register_body_part()` / `get_body_part()`；在 `resolve_target_alias` 实现 `AllPartEntity`、`CasterPartEntityList` 与 `PartEntity<n>`（支持 `PartEntity0` 映射至宿主，及部件自身作为施法者时解包宿主）。
+   - [simulator/vm/stage_runner.py](../simulator/vm/stage_runner.py)、[stage_director.py](../simulator/vm/stage_director.py) & [ops/stage_ops.py](../simulator/vm/ops/stage_ops.py)：新增 `StageRunner.insert_relative_to_owner`（按 `TeamLocationOffset` 维持 `-3, -2, -1 < owner <= +1` 单调阵型顺序）、`execute_construct_body_part()`、导演公共激活路径 `_activate_spawned_enemies` / `construct_body_part()`（确保部件入场被动执行前完成 `register_body_part` 注册）及通用算子 `_op_construct_body_part`。
+   - [simulator/vm/executor.py](../simulator/vm/executor.py)、[audit_vm_coverage.py](../simulator/vm/audit_vm_coverage.py) & [node_classification.py](../simulator/vm/node_classification.py)：在 `TargetSequence` 接入 `RPG.GameCore.TargetMapPartEntity`，向 `_TASK_DISPATCH` 注册 `ChangeCharacterRowData` 与 `ConstructBodyPart`，`TargetMapPartEntity` 纳入 `STRUCTURAL_DATA_TYPES`，`MECHANICAL_GAP_TASK_TYPES` 清空为 **`{}`**（保留空表与 `strict=True` fail-fast 门禁）。
+- **测试**：[simulator/vm/test_vm_opcode_semantics.py](../simulator/vm/test_vm_opcode_semantics.py) 新增 `test_milestone_1c_batch2_change_character_row_data_and_construct_body_part`，验证 `SPNeedSet`、`ParamList["5"]`、`AddBattleExtraPropertyAddition` 重算保真、`ConstructBodyPart`、`PartEntity0/1/2/3`、`AllPartEntity`、`TargetMapPartEntity`、`AllPartEntity.RemovePartReplaceWithOwner` 与敌方阵型顺序。
+
+### 2.6 Milestone 1D：Layer 2 阿哈旁路隔离解耦、`StateBridge` 实况读取与纯插队帧边界
+
+1. **Layer 2 (`DataDrivenStageDirector`) 摘除历史阿哈旁路，回放先知下沉 Layer 4**：
+   - [simulator/vm/reconcile/aha_replay.py](../simulator/vm/reconcile/aha_replay.py)（新增）& [auto_rng.py](../simulator/vm/reconcile/auto_rng.py)：将非欢愉队 V2 日志中的 `BattleEventAbility_Elation_00_Skill41` 回放先知（敌方扣血、Lv.95 DEF 伴生微伤回能与 `OnListenBeforeTurnPhase1End`/`OnListenTurnEnd` 冲刷）完整收敛进 Layer 4 `AhaReplayOracle(sim, meta)`，通过 `sim._replay_interrupt_oracle` 通用中断点接口驱动（8 份相关黄金日志零误差复现）。
+   - [simulator/vm/stage_director.py](../simulator/vm/stage_director.py)、[ops/stage_ops.py](../simulator/vm/ops/stage_ops.py) & [golden/replay.py](../simulator/golden/replay.py)：彻底删除 `apply_aha_hp_damage`、`apply_aha_ally_chip_hit`、`flush_ally_talent_heals`、`aha_special_damage`、`_pending_aha_turn`、`_published_aha_turn_avs`、`laugh_points`、`_check_aha_special_damage_events`、`mark_interrupt_av_checked` 等遗留旁路状态与调用；`_check_cycle_aha_extra_turn` 改读 live `vm_runtime.elation_points`。
+2. **`StateBridge` 实时可读性统一**：
+   - [simulator/vm/state_bridge.py](../simulator/vm/state_bridge.py)：修复 `get_stage_snapshot()`（含 `runner is not None` 与 `director is not None` 双分支）及 `get_resource(..., "elation_points" / "laugh_points")`，统一从 `vm_runtime.elation_points` / `in_elation_time` 读取真实运行时状态。
+3. **统一动作帧纯插队控制**：
+   - [simulator/lifecycle.py](../simulator/lifecycle.py#L72-L1095)：`AbilityFrameSpec` 新增 `emit_before_action: Optional[bool] = None`，允许 `emit_insert_start=True` 的纯插队帧按需跳过 `OnBeforeAction` 派发。
+- **测试**：[simulator/vm/test_stage_runner.py](../simulator/vm/test_stage_runner.py) 新增 `test_stage_director_decoupled_from_legacy_aha_bypass_and_state_bridge_reads_vm`，[simulator/test_kernel_lifecycle.py](../simulator/test_kernel_lifecycle.py) 新增 `test_pure_insert_frame_can_skip_on_before_action`。
+
 ---
 
-## 3. 全仓实测验证快照（2026-12-06）
+## 3. 全仓实测验证快照（2026-12-07）
 
 - **VM 静态覆盖率审计**（`python -m simulator.vm.audit_vm_coverage`）：
-  - 已注册 Task 节点数：**`213`** | 已注册 Predicate 节点数：**`177`** | 可裁剪表现节点数：**`345`** | 未支持 OpCode：**`0`** | 缺失 Predicate：**`0`**
-  - 各领域 Task 真覆盖率（仅计已实现 + 已裁剪）与已登记缺口/未定性：
+  - 已注册 Task 节点数：**`215`** | 已注册 Predicate 节点数：**`177`** | 可裁剪表现节点数：**`345`** | 已登记机械缺口：**`0`** | 未支持 OpCode：**`0`** | 缺失 Predicate：**`0`**
+  - 各领域 Task 真覆盖率（仅计已实现 + 已裁剪）与已登记缺口/未定性（现全部仅余未定性混淆）：
     - `BattleEvent`：`94.5%` (`279/355` 类，已登记 `7/3` 次/类)
-    - `Monster`：`99.6%` (`377/453` 类，已登记 `97/8` 次/类)
-    - `5StarAvatar`：`99.3%` (`130/151` 类，已登记 `21/6` 次/类)
+    - `Monster`：`99.7%` (`378/452` 类，已登记 `52/7` 次/类)
+    - `5StarAvatar`：`99.3%` (`131/151` 类，已登记 `20/5` 次/类)
     - `5StarLightCone`：`100.0%` (`39/39` 类，`0/0`)
     - `RelicSet`：`100.0%` (`20/20` 类，`0/0`)
-  - 其中 `BattleEvent 94.5%` 为 **1C 口径纠偏后的诚实值**（此前 `98.6%` 含 4 项 Versus/EvolveBuild 虚记），真实待实现清单已如实列出于审计报告。
 - **全量 23 份实机日志回归矩阵**（`python scripts/regression_matrix.py --serial`）：
-  - **`23/23 logs PASS`**（11 个测试套件，**`0 regressions`**，`wall=93.92s`）
+  - **`23/23 logs PASS`**（11 个测试套件，**`0 regressions`**, **`0 changed rows`**, `wall=67.21s`）
   - 全部 23 份日志统一满足：`total_err <= 0.000008%`、`max_turn_err <= 0.000072%`、`hit_mismatches == 0`、`sp_granted == 0`、`ult_energy_granted == 0.0`，全量用例容差 `<= 1e-6`（`0.0001%`）。
 - **全量快速 + 慢速 Pytest 回归**（`python -m pytest -m "slow or not slow" -v`）：
-  - **`181 passed, 43 subtests passed in 135.14s`**（退出码 `0`）。
+  - **`184 passed, 43 subtests passed in 94.89s (0:01:34)`**（退出码 `0`）。
 
 ---
 
 ## 4. 下一步待推进清单
 
-1. **Milestone 1C（Batch 2：收尾显式机械缺口与未定性混淆）**：
-   - `ChangeCharacterRowData`：引入 per-entity 技能行覆盖表（`SPNeedSet` / `ParamList[i]`），并把 `SkillParam` 动态变量由「实体创建期一次性播撒」改为「读取期叠加覆盖」，需同步改造 `turn_ops.py` / `stage_runner.py` / `modifier_ops.py` 五处读取点；
-   - `ConstructBodyPart`：接入 `PartEntity{n}` 目标别名与按 `PartEntity{n}_MonsterID` 迭代敌方蓝图构造部件实体，复用 `ByIsBodyPart` / `ByIsBodyPartOwner` / `TargetMapPartEntity` 既有语义；
-   - 26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES`：优先从实机日志取证（如 `MBFDBNPKBBM` 疑似 `AddModifier` 变体、`NIDNKHHNCDD`/`OLCFDLCNOHH` 疑似 `KKGGBIEDPKJ` 谓词的写入端），**严禁再以字段猜测定性**；
+1. **Milestone 1D-2（8 份非欢愉队阿哈日志 `Elation_00_Skill41` 原生 VM 化，可独立收口）**：
+   - 上述 8 份含 `BattleEventAbility_Elation_00_Skill41_Phase2` 的非欢愉队日志的历史旁路已整体隔离进 Layer 4 [simulator/vm/reconcile/aha_replay.py](../simulator/vm/reconcile/aha_replay.py)；后续可由 `RandomConfig` + 弹射先知接管原生 `Skill41` 执行并完全退休 `AhaReplayOracle`。
+2. **Milestone 1C 延伸项（待实机证据按需推进）**：
+   - 26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES`：优先从实机日志取证（如 `MBFDBNPKBBM` 疑似 `AddModifier` 变体、`NIDNKHHNCDD`/`OLCFDLCNOHH` 疑似 `KKGGBIEDPKJ` 谓词的写入端），**严禁以字段猜测定性**；
    - VersusBar / EvolveBuild 战场模式算子（`SetDynamicValueByVersusBar` 818、`ModifyVersusBarProperty` 532、`SetDynamicValueByEvolveBuild` 127、`ModifyEvolveBuildProperty` 96）需先取得对应模式的实机日志再实现。
-2. **Milestone 1D（架构解耦与 P2 Backlog）**：
-   - 解耦阿哈 / 欢愉 `BattleEvent` 历史旁路逻辑；
-   - 核实并清理 `simulator/lifecycle.py` 纯插队帧拆分及历史预留未使用状态字段。
 3. **Milestone 2（空白机制短探测实机对齐）**：
    - 使用 1–3 回合 Veritas V2 短探测日志对账存护护盾/反击、强控状态（冻结/纠缠/禁锢与递增抗性）及离场/领域机制。
 4. **Milestone 3 & 4（无日志自由仿真与 IR 热路径加速）**：
