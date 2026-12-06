@@ -33,6 +33,7 @@ from simulator.events import (
     WeaknessBreakEvent,
 )
 from simulator.vm.loader import GameDataLoader
+from simulator.vm.reconcile.golden_cases import GOLDEN_CASES_BY_LOG
 from simulator.vm.reconcile.metadata import extract_log_metadata
 from simulator.vm.reconcile.models import DEFAULT_CHAR_DB_PATH, load_optional_char_db, LogMetadata, ReconcileReport
 from simulator.vm.reconcile.runner import reconcile_log
@@ -644,6 +645,42 @@ def _parse_loadouts(raw: Optional[str]) -> Optional[Dict[int, Tuple[Any, ...]]]:
     return out or None
 
 
+def _parse_skill_levels(raw: Optional[str]) -> Optional[Dict[int, Dict[str, int]]]:
+    if not raw:
+        return None
+    out: Dict[int, Dict[str, int]] = {}
+    for item in raw.split(";"):
+        item = item.strip()
+        if not item or ":" not in item:
+            continue
+        uid_s, kv_raw = item.split(":", 1)
+        uid = int(uid_s.strip())
+        kv_map: Dict[str, int] = out.setdefault(uid, {})
+        for pair in kv_raw.split(","):
+            pair = pair.strip()
+            if not pair or "=" not in pair:
+                continue
+            sk_k, lv_s = pair.split("=", 1)
+            kv_map[sk_k.strip()] = int(lv_s.strip())
+    return out or None
+
+
+def _parse_disabled_traces(raw: Optional[str]) -> Optional[Dict[int, Tuple[str, ...]]]:
+    if not raw:
+        return None
+    out: Dict[int, Tuple[str, ...]] = {}
+    for item in raw.split(";"):
+        item = item.strip()
+        if not item or ":" not in item:
+            continue
+        uid_s, keys_raw = item.split(":", 1)
+        uid = int(uid_s.strip())
+        keys = tuple(x.strip() for x in keys_raw.split(",") if x.strip())
+        if keys:
+            out[uid] = keys
+    return out or None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="GT vs SIM 快速诊断工具")
     parser.add_argument("logs", nargs="+", help="一个或多个 battle_logs/*.jsonl")
@@ -653,6 +690,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--loadouts",
         default="",
         help="覆盖配装（格式 uid:eid:lc_id:lc_s:set1xN1+set2xN2，多角色分号分隔）",
+    )
+    parser.add_argument(
+        "--skill-levels",
+        default="",
+        help="覆盖角色技能等级（格式 uid:Skill01=2,Skill02=3，多角色分号分隔）",
+    )
+    parser.add_argument(
+        "--disabled-traces",
+        default="",
+        help="禁用角色未解锁行迹（格式 uid:PointB3,PointB2，多角色分号分隔）",
     )
     parser.add_argument(
         "--init-ep",
@@ -682,6 +729,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     extra_buffs = _parse_extra_buffs(args.extra_maze_buffs)
     team_override = [x.strip() for x in args.team.split(",") if x.strip()] or None
     loadouts_override = _parse_loadouts(args.loadouts)
+    skill_levels_override = _parse_skill_levels(args.skill_levels)
+    disabled_traces_override = _parse_disabled_traces(args.disabled_traces)
     init_ep_override = _parse_init_ep(args.init_ep)
     eff_budget = args.av_budget
     if eff_budget is None and args.av is not None and not args.full:
@@ -756,6 +805,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # 统一经 reconcile_log 运行，确保自动推断 non_crits 与 RNG overrides 始终生效
         tech_users_override = _parse_tech_users(args.tech_users, meta)
+        reg_case = GOLDEN_CASES_BY_LOG.get(pathlib.Path(lp).name)
+        eff_skill_levels = (
+            skill_levels_override
+            if skill_levels_override is not None
+            else (reg_case.skill_levels_by_uid if reg_case is not None else None)
+        )
+        eff_disabled_traces = (
+            disabled_traces_override
+            if disabled_traces_override is not None
+            else (reg_case.disabled_traces_by_uid if reg_case is not None else None)
+        )
         r = reconcile_log(
             lp,
             db=char_db,
@@ -769,6 +829,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             on_sim_ready=_on_sim_ready,
             initial_energies=init_ep_override,
             technique_users=tech_users_override,
+            skill_levels_by_uid=eff_skill_levels,
+            disabled_traces_by_uid=eff_disabled_traces,
         )
         if show_timeline and not args.summary and not args.dot_summary and not args.action_summary and args.init_diag and init_snap[0] is not None:
             _print_init_diag(init_snap[0], verbose=True)
