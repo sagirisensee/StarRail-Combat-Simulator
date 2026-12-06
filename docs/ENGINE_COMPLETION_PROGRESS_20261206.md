@@ -1,8 +1,8 @@
 # 引擎补全里程碑与全量归零进度台账（2026-12-06）
 
-- **Updated**: 2026-12-06 20:35 (Asia/Tokyo)
-- **Branch**: `dev` (on top of `dd431ef`)
-- **Status**: **Milestone 1A**、**3 份击破队残差归零**（`BreakDamageAddedRatio` `0.1%` 网格对称吸附内核化，**Milestone 1A+**）与 **Milestone 1B（Batch 1）** 已全部落地并验收；全仓 **23/23** 份实机黄金日志已实现 **`< 0.0001%` (`1e-6`) 全量归零**且 `ult_energy_granted == 0.0`，全量慢速 + 快速 `pytest` **`180 passed, 43 subtests passed`**。
+- **Updated**: 2026-12-06 22:15 (Asia/Tokyo)
+- **Branch**: `dev` (on top of `d0e5ee1`)
+- **Status**: **Milestone 1A**、**3 份击破队残差归零**（`BreakDamageAddedRatio` `0.1%` 网格对称吸附内核化，**Milestone 1A+**）、**Milestone 1B（Batch 1）** 与 **Milestone 1C（Batch 1：五项占位定性与混淆节点归位）** 已全部落地并验收；全仓 **23/23** 份实机黄金日志保持 **`< 0.0001%` (`1e-6`) 全量归零**且 `ult_energy_granted == 0.0`，全量慢速 + 快速 `pytest` **`181 passed, 43 subtests passed`**。
 
 ---
 
@@ -13,7 +13,8 @@
 | **Milestone 1A** | **已完成** | 修复 Deathrattle-limbo `ForceKill` 延迟击杀回能漏派发（`420584` `ult_e`: `32.36 -> 0.00`）；全量 23 份黄金日志强制启用 `check_ult_energy=True` |
 | **Milestone 1A+** | **已完成** | 基于原生 Veritas 实机数据验证并内核化击破特攻 `0.1%` 对称吸附规则，最后 3 份击破队日志（`30326042` / `30511012` / `30511021`）全部收敛至 `< 0.0001%`（`1e-6`） |
 | **Milestone 1B (Batch 1)** | **已完成** | 转正 14 个机械 VM 算子 + 5 个高频目标选择器 + `ParamEntity` 作用域栈 + 微内核冻结/卸载回退基建 + `--node-type` 诊断工具，`IGNORED_MECHANICAL_TASK_STUBS` 由 `16` 缩减至 `5` |
-| **Milestone 1C** | **待推进** | 剩余 5 项 `IGNORED_MECHANICAL_TASK_STUBS`（`CharacterChangePhase` / `SummonPartner` / `SetMonsterEnergyBarState` / `ChangeCharacterRowData` / `StackCrazyAIBehavior`）、`ConstructBodyPart` 与 `IGNORED_OBFUSCATED_TASK_STUBS` 混淆节点定性清理 |
+| **Milestone 1C** | **Batch 1 已完成** | 五项 `IGNORED_MECHANICAL_TASK_STUBS` 全部清空并定性归位（4 项纯表现/非战斗 + 2 项显式机械缺口）、`ConstructBodyPart` 显式留痕、混淆 `$type` 去重与 5 项定性迁入表现层、`IGNORED_OBFUSCATED_TASK_STUBS` 由 `37` 收敛为 `25` 项显式未定性、审计口径纠偏 |
+| **Milestone 1C（剩余）** | **待推进** | `ChangeCharacterRowData` per-entity 技能行覆盖表 + `ConstructBodyPart` 部件实体构造与 `PartEntity{n}` 别名、25 项未定性混淆 `$type` 的实机证据定性、VersusBar / EvolveBuild 战场模式算子 |
 | **Milestone 1D** | **待推进** | 解耦历史阿哈 `BattleEvent` 旁路与历史 P2 Backlog（`lifecycle.py` 纯插队帧拆分、预留字段接线） |
 | **Milestone 2** | **待推进** | 存护护盾/反击、强控状态（冻结/纠缠/禁锢/控制抗性递推）、离场/领域等空白机制 1–3 回合 Veritas V2 短探测实机对齐 |
 | **Milestone 3** | **待推进** | 基于 23 份实机日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），搭建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 仿真接口 |
@@ -73,26 +74,62 @@
    - [simulator/vm/loader.py](../simulator/vm/loader.py)、[stage_prunable_types.py](../simulator/vm/stage_prunable_types.py)、[executor.py](../simulator/vm/executor.py)：`ToggleSpecialSkillMark` 归入 `STAGE_PRUNABLE_META_SCORING_TYPES`；新增 `TriggerAnimStateWithMove` 运行时执行并向 `TaskExecutor._TASK_DISPATCH` 注册全部 14 个新算子；`IGNORED_MECHANICAL_TASK_STUBS` 由 `16` 项缩减至 `5` 项（`SetMonsterEnergyBarState`、`ChangeCharacterRowData`、`CharacterChangePhase`、`SummonPartner`、`StackCrazyAIBehavior`）。
    - [simulator/vm/test_vm_opcode_semantics.py](../simulator/vm/test_vm_opcode_semantics.py)：新增 `test_milestone_1b_target_selectors_and_param_stack` 与 `test_milestone_1b_mechanical_opcodes_and_unwinds`。
 
+### 2.4 Milestone 1C（Batch 1）：五项占位定性归位与混淆 `$type` 清理
+
+- **新增定性唯一事实源**：[simulator/vm/node_classification.py](../simulator/vm/node_classification.py) 引入 `NodeCategory`（`MECHANICAL_DISPATCH` / `TARGET_SELECTOR` / `PRESENTATION` / `MECHANICAL_GAP` / `UNRESOLVED_OBFUSCATED` / `UNKNOWN`）、`classify_task_type()`、`MECHANICAL_GAP_TASK_TYPES`、`UNRESOLVED_OBFUSCATED_TASK_TYPES` 与 `KNOWN_NOOP_TASK_TYPES`，把匿名占位符替换为「带证据理由」的显式分类。
+- **五项 `IGNORED_MECHANICAL_TASK_STUBS` 全部清空**（`executor.IGNORED_MECHANICAL_TASK_STUBS == set()`）：
+  1. `CharacterChangePhase` → **纯表现**：仅携带 `PhaseAnimConfig`（`StandBy` / `Hit` / `HitH` / `ModifierBehaviorVisuals`）模型动画集；机械阶段推进由已注册的 `SetMonsterPhase` 承担，两者在官方配置中并存。
+  2. `SetMonsterEnergyBarState` → **纯表现**：仅 `IconPath` / `PrefabPath` / 颜色 / 点数样式 / `ClickConfig`；全仓 `ConfigAbility` 中**不存在任何 `By*` 谓词读取能量条状态**，且与已裁剪的 `SetEnergyBarState` / `SetSummonerEnergyBarState` 同族。
+  3. `StackCrazyAIBehavior` → **纯 AI 偏好**：`CrazyAIBehaviorPriority`（`NoUltra`）/ `ValidTypes`，与已裁剪的 `AIGHNCCAJPL` / `AGPCKNGHOAH`（自动战斗技能优先级覆写）同族；本模拟器回放玩家指令，不消费 AutoBattle 偏好。
+  4. `SummonPartner` → **非战斗实体**：`ConfigPath` 指向的 `CharacterConfig` / `ServantConfig` 中 `SkillList` / `AbilityList` / `SkillAbilityList` **均为空且无战斗属性**；全仓 `TargetFetchPartner` 的消费点仅为 `SetCharacterAnimFollow` / `TriggerAnimState`（纯表现跟随）。
+  5. `ChangeCharacterRowData` → **机械缺口**：运行时改写目标技能行 `SPNeedSet` / `ParamList[i]`，确属机械语义；因需「per-entity 技能行覆盖表 + 已播撒 `SkillParam` 动态变量同步重播 + 五处 `SkillParam` 读取点改造」而未实现，转入 `MECHANICAL_GAP_TASK_TYPES` 显式留痕。
+- **`ConstructBodyPart` 显式留痕**：官方语义为按 `PartEntity{n}_MonsterID` 构造部件实体（`AddModifier(TargetAlias=PartEntity1)` 紧随其后），并以 `TeamLocationOffset` 排入敌方阵型；配套 `ByIsBodyPart` / `ByIsBodyPartOwner` 谓词已实现，但 `PartEntity{n}` 别名解析与按裸 `MonsterID` 迭代蓝图构造尚未接入，故转入 `MECHANICAL_GAP_TASK_TYPES`。
+- **混淆 `$type` 定性与归位**：
+  - **去重**：8 个与 `_CORE_PRUNABLE_PRESENTATION_TYPES` 重复的条目移出占位表（`CAJDCGPFPBA` / `MMBPCMGMMIH` / `MFHGBPDJJPE` / `CGHBOOLNOOJ` / `LLFEHBKEFDM` / `MJAPKPPJNLF` / `FCCIDFIMONC` / `PHJFJAOILHD`）。
+  - **定性迁入表现层**：`PBEMMHIOJBO`（`ECNKCCNJNPJ` 为动画状态名）、`OFNAKNBLMHH`（`ANKBAKDHDJD` 为血条可见域 `AllExceptBossBar`）、`OHONOHOIOJA`（预览技能标签 `["Attack"]` / `["Buff"]`）、`NGLKHNKNBDC`（`Skill04_UIPos` UI 锚点）、`BALFAPGPFGA`（动画/特效状态名）。
+  - **收敛**：`IGNORED_OBFUSCATED_TASK_STUBS` 由 `37` 项收敛为 `25` 项显式未定性（`node_classification.UNRESOLVED_OBFUSCATED_TASK_TYPES`），且与已注册执行器、表现层裁剪表严格互斥。
+  - **数学证伪留痕**：`NKLOMENKLHK` 字段结构与 `DFDELJOIGBJ(SetDynamicBoolFlag)` 同构（`TargetType` + `DynamicKey` + 可选布尔位），但按「置 1」执行会使已验证的 [battle_20261027_012050](../battle_logs/battle_20261027_012050.jsonl)（火花 Sparxie 欢愉轴）在 `av=66.21` 产生 `+2.258507%` 偏差；按「事不过二 / 严禁盲猜」原则回退为未定性留痕，并在 `executor.py` 与注册表注释中固化该反例，避免重复试错。
+- **审计口径纠偏**（[simulator/vm/audit_vm_coverage.py](../simulator/vm/audit_vm_coverage.py)）：
+  - 不再把 `STAGE_MECHANICAL_TASK_TYPES` 与 `KNOWN_OBFUSCATED_OPS` 直接计为「已支持」——只有**真正注册执行器**、或属于**目标选择器/数据结构**的节点才计入覆盖率；混淆 `$type` 的完整名仅在裸名已注册执行器时视为覆盖（`GFODFDCBFJF` 因此被如实暴露）。
+  - 新增「已知留痕 no-op」口径与 `task_handled_coverage`，把**机械缺口 / 未定性混淆**与**未知节点**严格分离，禁止再把未知节点塞进忽略表。
+  - `STRUCTURAL_DATA_TYPES` 补齐 `TaskConfig` / `ParabolaProjectileData` / `TurnInsertAbilityConditionBase` / `AudienceGroupMemberInfo` / `DawnsEye*UIConfig` / `Battle*QTEConfig`。
+  - 加载期裁剪表新增 [MILESTONE_1C_PRESENTATION_TYPES](../simulator/vm/loader.py)（约 60 项，逐条附定性依据），`SetMonsterEnergyBarState` 同步移出 `STAGE_MECHANICAL_TASK_TYPES`。
+- **实测对比**：
+
+| 指标 | 1C 前 | 1C 后 | 说明 |
+| :--- | :---: | :---: | :--- |
+| 已注册 Task 节点 | `220` | `212` | 剔除 4 项 Versus/EvolveBuild 虚记 + `SetMonsterEnergyBarState` + `GFODFDCBFJF` 等仅语义标注项 |
+| 可裁剪表现节点 | `284` | `346` | 新增 1C 表现层批次 |
+| `BattleEvent` Task 覆盖率 | `98.6%` | `94.5%` | **口径纠偏**：暴露此前被虚记的 `SetDynamicValueByVersusBar`(818) / `ModifyVersusBarProperty`(532) / `SetDynamicValueByEvolveBuild`(127) / `ModifyEvolveBuildProperty`(96) |
+| `Monster` Task 覆盖率 | `98.5%` | `99.7%` | `CharacterChangePhase`(556) 等纯表现节点归位 |
+| `5StarAvatar` Task 覆盖率 | `99.0%` | `99.5%` | `SummonPartner`(11) / `CharacterChangePhase`(12) 归位 |
+| 23 份黄金日志 | `23/23 PASS` | `23/23 PASS` | **零行为变更**（`0 regressions`） |
+
+- **测试**：[simulator/vm/test_vm_opcode_semantics.py](../simulator/vm/test_vm_opcode_semantics.py) 新增 `test_milestone_1c_node_classification_and_unresolved_trace`，覆盖分类互斥、机械缺口留痕、未定性节点不得裁剪、加载期裁剪边界。
+
 ---
 
 ## 3. 全仓实测验证快照（2026-12-06）
 
 - **VM 静态覆盖率审计**（`python -m simulator.vm.audit_vm_coverage`）：
-  - 已注册 Task 节点数：**`220`**（由 `208` 提升） | 已注册 Predicate 节点数：**`177`** | 可裁剪表现节点数：**`284`** | 未支持 OpCode：**`0`** | 缺失 Predicate：**`0`**
-  - 各领域 Task 实例覆盖率：`BattleEvent 98.6% (266/357)`、`Monster 98.5% (328/462)`、`5StarAvatar 99.0% (130/155)`、`5StarLightCone 100.0% (39/39)`、`RelicSet 100.0% (20/20)`
+  - 已注册 Task 节点数：**`212`** | 已注册 Predicate 节点数：**`177`** | 可裁剪表现节点数：**`346`** | 未支持 OpCode：**`0`** | 缺失 Predicate：**`0`**
+  - 各领域 Task 实例覆盖率（已实现 + 裁剪 + 留痕 no-op）：`BattleEvent 94.5% (279/355)`、`Monster 99.7% (377/453)`、`5StarAvatar 99.5% (130/151)`、`5StarLightCone 100.0% (39/39)`、`RelicSet 100.0% (20/20)`
+  - 其中 `BattleEvent 94.5%` 为 **1C 口径纠偏后的诚实值**（此前 `98.6%` 含 4 项 Versus/EvolveBuild 虚记），真实待实现清单已如实列出于审计报告。
 - **全量 23 份实机日志回归矩阵**（`python scripts/regression_matrix.py --serial`）：
-  - **`23/23 logs PASS`**（11 个测试套件，**`0 regressions`**，`wall=63.24s`）
+  - **`23/23 logs PASS`**（11 个测试套件，**`0 regressions`**，`wall=93.92s`）
   - 全部 23 份日志统一满足：`total_err <= 0.000008%`、`max_turn_err <= 0.000072%`、`hit_mismatches == 0`、`sp_granted == 0`、`ult_energy_granted == 0.0`，全量用例容差 `<= 1e-6`（`0.0001%`）。
 - **全量快速 + 慢速 Pytest 回归**（`python -m pytest -m "slow or not slow" -v`）：
-  - **`180 passed, 43 subtests passed in 87.64s`**（退出码 `0`）。
+  - **`181 passed, 43 subtests passed in 135.14s`**（退出码 `0`）。
 
 ---
 
 ## 4. 下一步待推进清单
 
-1. **Milestone 1C（收尾剩余机械占位与混淆 `$type`）**：
-   - 转正/梳理剩余 5 项 `IGNORED_MECHANICAL_TASK_STUBS`（`CharacterChangePhase`、`SummonPartner`、`SetMonsterEnergyBarState`、`ChangeCharacterRowData`、`StackCrazyAIBehavior`）以及高频怪物节点 `ConstructBodyPart`（45 次）；
-   - 对 `IGNORED_OBFUSCATED_TASK_STUBS` 及高频混淆 `$type`（如 `PBEMMHIOJBO`、`NKLOMENKLHK` 等）完成定性与归位。
+1. **Milestone 1C（Batch 2：收尾显式机械缺口与未定性混淆）**：
+   - `ChangeCharacterRowData`：引入 per-entity 技能行覆盖表（`SPNeedSet` / `ParamList[i]`），并把 `SkillParam` 动态变量由「实体创建期一次性播撒」改为「读取期叠加覆盖」，需同步改造 `turn_ops.py` / `stage_runner.py` / `modifier_ops.py` 五处读取点；
+   - `ConstructBodyPart`：接入 `PartEntity{n}` 目标别名与按 `PartEntity{n}_MonsterID` 迭代敌方蓝图构造部件实体，复用 `ByIsBodyPart` / `ByIsBodyPartOwner` / `TargetMapPartEntity` 既有语义；
+   - 25 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES`：优先从实机日志取证（如 `MBFDBNPKBBM` 疑似 `AddModifier` 变体、`NIDNKHHNCDD`/`OLCFDLCNOHH` 疑似 `KKGGBIEDPKJ` 谓词的写入端），**严禁再以字段猜测定性**；
+   - VersusBar / EvolveBuild 战场模式算子（`SetDynamicValueByVersusBar` 818、`ModifyVersusBarProperty` 532、`SetDynamicValueByEvolveBuild` 127、`ModifyEvolveBuildProperty` 96）需先取得对应模式的实机日志再实现。
 2. **Milestone 1D（架构解耦与 P2 Backlog）**：
    - 解耦阿哈 / 欢愉 `BattleEvent` 历史旁路逻辑；
    - 核实并清理 `simulator/lifecycle.py` 纯插队帧拆分及历史预留未使用状态字段。

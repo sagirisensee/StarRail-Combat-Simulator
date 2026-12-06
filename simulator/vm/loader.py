@@ -333,11 +333,101 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "LHOKPKHEBIK",  # 昔涟镜面特效 3D 位移/缩放配置（纯表现）
 }
 
+# ---------------------------------------------------------------------------
+# Milestone 1C：经官方 JSON 结构证据定性为「纯表现 / 非战斗实体 / AI 偏好」的节点。
+# 每条均附定性依据，避免以“看起来像表现层”为由静默丢弃 AST 语义。
+# ---------------------------------------------------------------------------
+MILESTONE_1C_PRESENTATION_TYPES: Set[str] = {
+    # --- 1C 五项机械占位中经结构证据判定为非战斗数值的三项 ---
+    # 仅携带 PhaseAnimConfig（StandBy / Hit / HitH / ModifierBehaviorVisuals）模型动画集；
+    # 机械阶段切换由已实现且已注册的 RPG.GameCore.SetMonsterPhase 承担，二者在官方配置中并存。
+    "RPG.GameCore.CharacterChangePhase",
+    # 怪物能量条 UI 状态：IconPath / PrefabPath / 颜色 / 点数样式 / ClickConfig；
+    # 全仓 ConfigAbility 中不存在任何 By* 谓词读取能量条状态，且与已裁剪的
+    # SetEnergyBarState / SetSummonerEnergyBarState 为同族节点。
+    "RPG.GameCore.SetMonsterEnergyBarState",
+    "RPG.GameCore.SetMonsterHitCountEnergyBarState",
+    # 自动战斗 AI 行为偏好（CrazyAIBehaviorPriority / ValidTypes），仅影响客户端自动战斗决策；
+    # 本模拟器以实机日志回放玩家指令，不消费敌方/我方 AutoBattle 偏好，
+    # 与已裁剪的 AIGHNCCAJPL / AGPCKNGHOAH（自动战斗技能优先级覆写）同族。
+    "RPG.GameCore.StackCrazyAIBehavior",
+    # 活动/侍者伙伴：ConfigPath 指向 CharacterConfig / ServantConfig，
+    # 其 SkillList / AbilityList / SkillAbilityList 均为空且无任何战斗属性；
+    # 全仓 TargetFetchPartner 的消费点仅为 SetCharacterAnimFollow / TriggerAnimState（纯表现跟随）。
+    "RPG.GameCore.SummonPartner",
+    # --- 怪物/角色模型、特效、材质、IK 与镜头表现 ---
+    "RPG.GameCore.ClearActionBarHighlightEntity",  # 行动条高亮实体清理（纯 UI）
+    "RPG.GameCore.HighlightEntityActionBar",  # 行动条高亮实体添加（纯 UI）
+    "RPG.GameCore.SetCharacterEffectMaterialBlock",  # 角色特效材质块开关（纯表现）
+    "RPG.GameCore.SetCharacterMaterialEffectEnable",  # 角色材质特效开关（纯表现）
+    "RPG.GameCore.SetCharacterShaderSpeedEnable",  # 角色着色器速度开关（纯表现）
+    "RPG.GameCore.HideEffectByCharacterType",  # 按角色类型隐藏特效（纯表现）
+    "RPG.GameCore.SetEffectAnimSpeed",  # 特效动画速率（纯表现）
+    "RPG.GameCore.SetAttachEffectTimeSlow",  # 挂点特效时间减速（纯表现）
+    "RPG.GameCore.StartEffectAim",  # 特效瞄准表现（纯表现）
+    "RPG.GameCore.AvatarIntensityEffect",  # 角色泛光强度（纯表现）
+    "RPG.GameCore.SyncMonsterLightByCameraDir",  # 怪物灯光随镜头方向同步（纯表现）
+    "RPG.GameCore.AutoMappingAttachPoint",  # 挂点自动映射（纯表现）
+    "RPG.GameCore.DecoupleParentTransform",  # 父子变换解绑（纯表现）
+    "RPG.GameCore.SwitchOverrideController",  # 动画控制器覆写切换（纯表现）
+    "RPG.GameCore.UpdateMonsterFootIKMode",  # 怪物脚部 IK 模式（纯表现）
+    "RPG.GameCore.SetTargetAnimSpeedScale",  # 目标动画速率缩放（纯表现）
+    "RPG.GameCore.TriggerModelShake",  # 模型抖动（纯表现）
+    "RPG.GameCore.TriggerAutoLayoutTransferPerform",  # 自动布局/镜头转移演出（纯表现）
+    "RPG.GameCore.LensDistortionCurveEffect",  # 镜头畸变后处理（纯表现）
+    "RPG.GameCore.SetMonsterViewPhase",  # 怪物图鉴/观察视角阶段（纯表现）
+    # --- 战斗 HUD / 弹窗 / 提示 / 音频 ---
+    "RPG.GameCore.ShowSkillCutIn",  # 技能 CutIn 演出（纯表现）
+    "RPG.GameCore.SwitchBossHeadEffType",  # Boss 头顶特效类型（纯 UI）
+    "RPG.GameCore.SetBattleItemProgressInfo",  # 战斗道具进度条 UI
+    "RPG.GameCore.InitBattleItemProgressInfo",  # 战斗道具进度条 UI 初始化
+    "RPG.GameCore.SetIronTombProgress",  # 铁墓进度 UI
+    "RPG.GameCore.SetIronTombInfinityHPUI",  # 铁墓无限血量 UI
+    "RPG.GameCore.LockUISkillOperation",  # 技能按钮操作锁定（纯 UI）
+    "RPG.GameCore.CreateBattleEventQTEUI",  # 战斗事件 QTE 界面（纯 UI）
+    "RPG.GameCore.SetDawnsEyeWeatherUI",  # 黎明之眼天气 UI
+    "RPG.GameCore.WaitMissionTalkFinish",  # 等待任务对话播放完成（纯表现时序）
+    "RPG.GameCore.ClearEntityFloatMessage",  # 清除实体浮动文字（纯 UI）
+    "RPG.GameCore.ShowTargetHPBar",  # 目标血条显示（纯 UI）
+    "RPG.GameCore.ShowBossHPValue",  # Boss 血量数值显示（纯 UI）
+    "RPG.GameCore.SetMonsterHUDType",  # 怪物 HUD 样式（纯 UI）
+    "RPG.GameCore.SetDamageTextStyle",  # 伤害飘字样式（纯 UI）
+    "RPG.GameCore.ToggleHitCountUITop",  # 连击计数 UI 开关（纯 UI）
+    "RPG.GameCore.SetActionBarRightDownMiniIcon",  # 行动条右下角小图标（纯 UI）
+    "RPG.GameCore.ShowBattleTalkBGUI",  # 战斗对话背景 UI
+    "RPG.GameCore.ShowBattleWhiteboxText",  # 白盒调试文本（纯 UI）
+    "RPG.GameCore.ShowBattleEventTips",  # 战斗事件提示条（纯 UI）
+    "RPG.GameCore.SetBattleTargetDialogOffset",  # 战斗目标对话偏移（纯 UI）
+    "RPG.GameCore.ToastPile",  # Toast 提示堆叠（纯 UI）
+    "RPG.GameCore.SetBtnBattleHintInfo",  # 战斗按钮提示信息（纯 UI）
+    "RPG.GameCore.SetTargetModelDynamicLoadPriority",  # 模型动态加载优先级（纯资源调度）
+    "RPG.GameCore.PreloadBattleEvent",  # 战斗事件资源预载（纯资源）
+    "RPG.GameCore.UnloadBattleEvent",  # 战斗事件资源卸载（纯资源）
+    "RPG.GameCore.MuteEntitySound",  # 实体静音（纯音频）
+    "RPG.GameCore.MuteMonsterLastKill",  # 怪物击杀音效静音（纯音频）
+    "RPG.GameCore.LevelAudioTrigger",  # 关卡音频触发（纯音频）
+    "RPG.GameCore.AudioSetRTPCValue",  # 音频 RTPC 参数（纯音频）
+    "RPG.GameCore.GetGapSecondsForSyncWithBgm",  # BGM 同步时间差查询（纯表现）
+    "RPG.GameCore.SetMonsterPhasePointPrefab",  # 阶段点数预制体（纯 UI）
+    # --- Milestone 1C 混淆 $type：由字段结构+调用点定性为纯表现 ---
+    # ECNKCCNJNPJ 为动画状态名（Gilgamesh_PowerUp / ChimeraStartshow_Actor_ID*），纯动画触发。
+    "PBEMMHIOJBO",
+    # ANKBAKDHDJD 为血条可见域枚举（AllExceptBossBar），纯 HUD 显隐。
+    "OFNAKNBLMHH",
+    # ACJEBIJEHOK 为预览用技能类型标签（["Attack"] / ["Buff"]），仅怪物预览界面消费。
+    "OHONOHOIOJA",
+    # ECNKCCNJNPJ 为技能 UI 锚点（Skill04_UIPos），纯 UI 定位。
+    "NGLKHNKNBDC",
+    # GMPGDEINODK / MEPFOEEGBEA 均为动画/特效状态名（JFKAOKPDOMB / IOBJFEJFLJP）。
+    "BALFAPGPFGA",
+}
+
 # 经实证确认的纯表现/客户端无逻辑副作用节点，加载期裁剪以压缩 AST 体积
 PRUNABLE_PRESENTATION_TYPES: Set[str] = (
     set(_CORE_PRUNABLE_PRESENTATION_TYPES)
     | STAGE_PRUNABLE_ANIM_CAMERA_AUDIO_TYPES
     | STAGE_PRUNABLE_META_SCORING_TYPES
+    | MILESTONE_1C_PRESENTATION_TYPES
 )
 
 

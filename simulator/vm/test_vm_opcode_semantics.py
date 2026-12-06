@@ -3130,5 +3130,72 @@ class TestVMOpcodeSemantics(unittest.TestCase):
         self.assertAlmostEqual(dmg_c / dmg_b, (1.0 + 1.756) / (1.0 + 1.755), places=9)
 
 
+    def test_milestone_1c_node_classification_and_unresolved_trace(self) -> None:
+        """Milestone 1C：五项机械占位定性归位、混淆 no-op 留痕与加载期裁剪边界。"""
+        from simulator.vm.loader import PRUNABLE_PRESENTATION_TYPES
+        from simulator.vm.node_classification import (
+            KNOWN_NOOP_TASK_TYPES,
+            MECHANICAL_GAP_TASK_TYPES,
+            NodeCategory,
+            UNRESOLVED_OBFUSCATED_TASK_TYPES,
+            classify_task_type,
+        )
+
+        dispatch = set(TaskExecutor._TASK_DISPATCH.keys())
+
+        # 1. 三项（+ SummonPartner）经结构证据定性为纯表现，且已迁入加载期裁剪表。
+        self.assertEqual(IGNORED_MECHANICAL_TASK_STUBS, set())
+        self.assertTrue(IGNORED_OBFUSCATED_TASK_STUBS.issubset(UNRESOLVED_OBFUSCATED_TASK_TYPES))
+        for promoted in (
+            "RPG.GameCore.CharacterChangePhase",
+            "RPG.GameCore.SetMonsterEnergyBarState",
+            "RPG.GameCore.StackCrazyAIBehavior",
+            "RPG.GameCore.SummonPartner",
+            "PBEMMHIOJBO",
+            "OFNAKNBLMHH",
+            "OHONOHOIOJA",
+            "NGLKHNKNBDC",
+            "BALFAPGPFGA",
+        ):
+            cls = classify_task_type(promoted, dispatch_keys=dispatch)
+            self.assertEqual(cls.category, NodeCategory.PRESENTATION, promoted)
+            self.assertIn(promoted, PRUNABLE_PRESENTATION_TYPES)
+
+        # 2. 真实机械缺口显式留痕，且必须写明官方语义与未实现原因。
+        for gap in ("RPG.GameCore.ChangeCharacterRowData", "RPG.GameCore.ConstructBodyPart"):
+            self.assertIn(gap, MECHANICAL_GAP_TASK_TYPES)
+            self.assertGreater(len(MECHANICAL_GAP_TASK_TYPES[gap]), 40)
+            self.assertNotIn(gap, dispatch)
+            self.assertNotIn(gap, PRUNABLE_PRESENTATION_TYPES)
+
+        # 3. 未定性混淆节点必须是显式 no-op，绝不进入表现层裁剪表。
+        for unresolved in ("NKLOMENKLHK", "MBFDBNPKBBM", "NIDNKHHNCDD"):
+            self.assertIn(unresolved, UNRESOLVED_OBFUSCATED_TASK_TYPES)
+            self.assertEqual(
+                classify_task_type(unresolved, dispatch_keys=dispatch).category,
+                NodeCategory.UNRESOLVED_OBFUSCATED,
+            )
+            self.assertNotIn(unresolved, PRUNABLE_PRESENTATION_TYPES)
+            self.assertNotIn(unresolved, dispatch)
+
+        # 4. 留痕 no-op 与已注册执行器/表现层/未知节点严格互斥。
+        self.assertEqual(KNOWN_NOOP_TASK_TYPES & dispatch, set())
+        self.assertEqual(UNRESOLVED_OBFUSCATED_TASK_TYPES & PRUNABLE_PRESENTATION_TYPES, set())
+        self.assertEqual(
+            classify_task_type("RPG.GameCore.NonExistentTestTask", dispatch_keys=dispatch).category,
+            NodeCategory.UNKNOWN,
+        )
+
+        # 5. 纯表现节点加载期裁剪，机械节点保留。
+        pruned = prune_task_list(
+            [
+                {"$type": "RPG.GameCore.CharacterChangePhase", "PhaseName": "Phase2"},
+                {"$type": "PBEMMHIOJBO", "ECNKCCNJNPJ": "Gilgamesh_PowerUp"},
+                {"$type": "RPG.GameCore.SetMonsterPhase"},
+            ]
+        )
+        self.assertEqual([t["$type"] for t in pruned], ["RPG.GameCore.SetMonsterPhase"])
+
+
 if __name__ == "__main__":
     unittest.main()

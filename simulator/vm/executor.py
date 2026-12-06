@@ -17,6 +17,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from ..events import DamageAppliedEvent, WeaknessBreakEvent
 from .expr import dotnet_hash, eval_dynamic_float
 from .loader import PRUNABLE_PRESENTATION_TYPES
+from .node_classification import (
+    MECHANICAL_GAP_TASK_TYPES,
+    UNRESOLVED_OBFUSCATED_TASK_TYPES,
+)
 from .ops import (
     CombatOpsMixin,
     DynamicOpsMixin,
@@ -209,55 +213,15 @@ def _find_layer_add_mods_for_hash(tasks: Sequence[Any], key_hash: int) -> Tuple[
     return tuple(found)
 
 
-# 未实现 / 暂忽略的机械层运行时占位符：仅在 TaskExecutor 执行阶段按需跳过，
+# 机械层已知缺口（Milestone 1C 后本表为空）：仅在 TaskExecutor 执行阶段按需跳过，
 # 绝不可合入 loader.PRUNABLE_PRESENTATION_TYPES 以免加载期静默丢弃 AST 语义。
-IGNORED_MECHANICAL_TASK_STUBS: Set[str] = {
-    "RPG.GameCore.SetMonsterEnergyBarState",
-    "RPG.GameCore.ChangeCharacterRowData",
-    "RPG.GameCore.CharacterChangePhase",
-    "RPG.GameCore.SummonPartner",
-    "RPG.GameCore.StackCrazyAIBehavior",
-}
+# 真实机械缺口统一迁入 node_classification.MECHANICAL_GAP_TASK_TYPES 显式留痕。
+IGNORED_MECHANICAL_TASK_STUBS: Set[str] = set()
 
-# 已确认在当前对账口径下无独立战斗副作用的混淆 $type 占位符
-IGNORED_OBFUSCATED_TASK_STUBS: Set[str] = {
-    "LMKKFPJBAFD",
-    "BIEFKHPDHPI",
-    "MJHAGGNNBIK",
-    "FOIBLOANLCJ",
-    "CKCOFEAAJII",
-    "KADCLBEPFPL",
-    "NDFKINKPKHF",
-    "EOPFECKEAIK",
-    "GFODFDCBFJF",
-    "IKAHOOLKHDN",
-    "HGHNFLIFOGP",
-    "PGFAJJBCMDK",
-    "MBFDBNPKBBM",
-    "NKLOMENKLHK",
-    "NIDNKHHNCDD",
-    "CANBAEOKAJD",
-    "AFGOLNPFJIF",
-    "AOMNGKKKCOI",
-    "BALFAPGPFGA",
-    "BCNMIFBIGIE",
-    "BFKKNBNIBFB",
-    "CAJDCGPFPBA",
-    "CPFPIKGBLFK",
-    "EGKMFINAFHB",
-    "HCBPOFFBEOH",
-    "LBMLBLLLMGG",
-    "MMBPCMGMMIH",
-    "NGLKHNKNBDC",
-    "OLCFDLCNOHH",
-    "CGHBOOLNOOJ",
-    "MFHGBPDJJPE",
-    "LLFEHBKEFDM",
-    "MJAPKPPJNLF",
-    "PCKCEGKJFAO",
-    "FCCIDFIMONC",
-    "PHJFJAOILHD",
-}
+# 混淆 $type 中语义尚未定性的显式 no-op（SSOT：node_classification）。
+# Milestone 1C 已去重并迁移 5 项定性为纯表现者；NKLOMENKLHK 的「布尔置位」假说
+# 已被 battle_20261027_012050（av=66.21, +2.258507%）证伪，故仍保留在此。
+IGNORED_OBFUSCATED_TASK_STUBS: Set[str] = set(UNRESOLVED_OBFUSCATED_TASK_TYPES)
 
 
 class TaskExecutor(
@@ -1722,6 +1686,11 @@ class TaskExecutor(
         "RPG.GameCore.GlobalModifyInsertAbilityPriority": TurnOpsMixin._op_global_modify_insert_ability_priority,
         "ELLFLJKDCAE": TurnOpsMixin._execute_start_elation_time,
         "LAJIKDENEOO": DynamicOpsMixin._op_modify_dynamic_value_clamped,
+        # NOTE: NKLOMENKLHK 字段结构与 DFDELJOIGBJ(SetDynamicBoolFlag) 同构
+        # （TargetType + DynamicKey + 可选布尔位），但按「置 1」执行会使已验证的
+        # battle_20261027_012050（火花 Sparxie 欢愉轴）在 av=66.21 产生 +2.258507%
+        # 偏差，证明其真实语义并非布尔置位；故保留在 UNRESOLVED_OBFUSCATED 显式留痕，
+        # 待更多实机证据定性后再注册。
         "RPG.GameCore.ModifyEntityBoostPoint": ModifierOpsMixin._op_modify_entity_boost_point,
         "RPG.GameCore.TriggerSkipDeadHandler": StageOpsMixin._op_trigger_skip_dead_handler,
         "RPG.GameCore.SetResilience": _op_noop,
@@ -1804,7 +1773,11 @@ class TaskExecutor(
             handler(self, task, ctx)
             return
 
-        if t in IGNORED_MECHANICAL_TASK_STUBS or t in IGNORED_OBFUSCATED_TASK_STUBS:
+        if (
+            t in IGNORED_MECHANICAL_TASK_STUBS
+            or t in IGNORED_OBFUSCATED_TASK_STUBS
+            or t in MECHANICAL_GAP_TASK_TYPES
+        ):
             return
 
         if is_safe_prunable_type(t):

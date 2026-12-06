@@ -31,10 +31,10 @@ from simulator.vm.expr import BUILTIN_FUNC_HASHES
 from simulator.vm.ir_compiler import KNOWN_OBFUSCATED_OPS
 from simulator.vm.loader import DEFAULT_TBGD_ROOT, GameDataLoader, PRUNABLE_PRESENTATION_TYPES
 from simulator.vm.modifier_engine import SUPPORTED_STACKING_TYPES
+from simulator.vm.node_classification import KNOWN_NOOP_TASK_TYPES
 from simulator.vm.stage_prunable_types import (
     ALL_SAFE_PRUNABLE_TYPES,
     STAGE_MECHANICAL_PREDICATE_TYPES,
-    STAGE_MECHANICAL_TASK_TYPES,
 )
 
 MODERN_OPCODES: Set[int] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 16, 17}
@@ -78,9 +78,19 @@ STRUCTURAL_DATA_TYPES: Set[str] = {
     "RPG.GameCore.SortByModifierDynamicFloat",
     "RPG.GameCore.LinearProjectileData",
     "RPG.GameCore.HalfBoomerangProjectileData",
+    "RPG.GameCore.ParabolaProjectileData",
     "RPG.GameCore.RandomTraceProjectileData",
     "RPG.GameCore.TurnInsertAbilityCondition",
+    "RPG.GameCore.TurnInsertAbilityConditionBase",
     "RPG.GameCore.MonsterEnergyBarTutorialConfig",
+    "RPG.GameCore.TaskConfig",
+    "RPG.GameCore.AudienceGroupMemberInfo",
+    "RPG.GameCore.DawnsEyeSunnyUIConfig",
+    "RPG.GameCore.DawnsEyeThunderFightUIConfig",
+    "RPG.GameCore.DawnsEyeThunderChargingUIConfig",
+    "RPG.GameCore.DawnsEyeDisasterUIConfig",
+    "RPG.GameCore.BattleSingleClickQTEConfig",
+    "RPG.GameCore.BattleVersusClickQTEConfig",
 }
 
 
@@ -274,6 +284,12 @@ class DomainCoverageStats:
     unsupported_opcodes: Mapping[Tuple[str, int], int]
     unknown_expr_func_hashes: Mapping[int, int]
     missing_stacking_types: Mapping[str, int] = field(default_factory=dict)
+    noop_tasks: Mapping[str, int] = field(default_factory=dict)
+
+    @property
+    def task_noop_occurrences(self) -> int:
+        """已知且留痕的 no-op 出现次数（机械缺口 + 未定性混淆）。"""
+        return sum(self.noop_tasks.values())
 
     @property
     def task_occurrence_coverage(self) -> float:
@@ -281,6 +297,17 @@ class DomainCoverageStats:
             return 1.0
         return (
             self.task_supported_occurrences + self.task_pruned_occurrences
+        ) / self.task_total_occurrences
+
+    @property
+    def task_handled_coverage(self) -> float:
+        """已实现 / 已裁剪 / 已留痕 no-op 的合计覆盖率（诚实口径）。"""
+        if self.task_total_occurrences == 0:
+            return 1.0
+        return (
+            self.task_supported_occurrences
+            + self.task_pruned_occurrences
+            + self.task_noop_occurrences
         ) / self.task_total_occurrences
 
     @property
@@ -310,14 +337,14 @@ class CoverageAuditReport:
             f"已注册 Predicate 节点数: `{len(self.supported_predicate_types)}` | "
             f"可裁剪表现节点数: `{self.prunable_types_count}`",
             "",
-            "| 领域 | 扫描文件/Ability | Task 实例覆盖率 | Task 唯一类型 (已支持+可裁剪/总数) | Predicate 实例覆盖率 | 缺失 Predicate 类型数 | 未支持 OpCode |",
+            "| 领域 | 扫描文件/Ability | Task 覆盖率(已实现+裁剪+留痕) | Task 唯一类型 (已支持+可裁剪/总数) | Predicate 实例覆盖率 | 缺失 Predicate 类型数 | 未支持 OpCode |",
             "|---|---:|---:|---:|---:|---:|---:|",
         ]
         for dom_name, st in self.domains.items():
             covered_unique = st.unique_tasks_supported + st.unique_tasks_pruned
             lines.append(
                 f"| {dom_name} | {st.files_scanned}/{st.abilities_scanned} | "
-                f"{st.task_occurrence_coverage:.1%} | {covered_unique}/{st.unique_tasks_total} | "
+                f"{st.task_handled_coverage:.1%} | {covered_unique}/{st.unique_tasks_total} | "
                 f"{st.predicate_occurrence_coverage:.1%} | {len(st.missing_predicates)} | "
                 f"{len(st.unsupported_opcodes)} |"
             )
@@ -333,6 +360,7 @@ class CoverageAuditReport:
                 or st.unsupported_opcodes
                 or st.unknown_expr_func_hashes
                 or st.missing_stacking_types
+                or st.noop_tasks
             )
             if not domains and dom_name == "5StarAvatar" and not has_gaps:
                 continue
@@ -340,6 +368,10 @@ class CoverageAuditReport:
             if st.missing_tasks:
                 lines.append("### 缺失 Task `$type`")
                 for k, cnt in list(st.missing_tasks.items())[:top_n]:
+                    lines.append(f"- `{k}`: {cnt}")
+            if st.noop_tasks:
+                lines.append("### 已知留痕 no-op（机械缺口 / 未定性混淆）")
+                for k, cnt in list(st.noop_tasks.items())[:top_n]:
                     lines.append(f"- `{k}`: {cnt}")
             if st.missing_predicates:
                 lines.append("### 缺失 Predicate `$type`")
@@ -386,11 +418,20 @@ class VMCoverageAuditor:
         self.supported_tasks, self.supported_predicates = extract_executor_supported_types(
             self.executor_path
         )
-        # Include Phase 3 StageRunner / StageAI / IRCompiler / StagePrunableTypes coverage
-        self.supported_tasks |= set(STAGE_MECHANICAL_TASK_TYPES) | set(KNOWN_OBFUSCATED_OPS.keys()) | {
+        # Include Phase 3 StageRunner / StageAI / IRCompiler / StagePrunableTypes coverage.
+        # NOTE: STAGE_MECHANICAL_TASK_TYPES 只表达「不得裁剪」，不等于「已实现」；
+        # 只有真正注册了解释执行器（或属于目标选择器/数据结构）的节点才计入覆盖率。
+        self.supported_tasks |= {
             "RPG.GameCore.UseSkill",
             "RPG.GameCore.SelectAISkillTarget",
             "RPG.GameCore.AIStepperDecisionGroupConfig",
+        }
+        # 混淆 $type 的完整名（RPG.GameCore.XXX）只有在裸名已注册执行器时才视为已支持，
+        # 避免把仅有语义标注、尚无执行器的节点算作覆盖。
+        self.supported_tasks |= {
+            full
+            for full in KNOWN_OBFUSCATED_OPS
+            if full.rsplit(".", 1)[-1] in self.supported_tasks
         }
         self.supported_predicates |= set(STAGE_MECHANICAL_PREDICATE_TYPES)
         self.prunable_types: Set[str] = set(PRUNABLE_PRESENTATION_TYPES) | set(ALL_SAFE_PRUNABLE_TYPES)
@@ -427,6 +468,7 @@ class VMCoverageAuditor:
         unique_supported = 0
         unique_pruned = 0
         missing_tasks: Dict[str, int] = {}
+        noop_tasks: Dict[str, int] = {}
 
         for ttype, cnt in task_counts.most_common():
             if ttype in self.supported_tasks:
@@ -435,6 +477,9 @@ class VMCoverageAuditor:
             elif ttype in self.prunable_types or ttype.endswith("ClientOnly"):
                 task_pruned += cnt
                 unique_pruned += 1
+            elif ttype in KNOWN_NOOP_TASK_TYPES:
+                # 已定性且留痕的 no-op（机械缺口 / 未定性混淆），与「未知节点」严格区分。
+                noop_tasks[ttype] = cnt
             else:
                 task_missing += cnt
                 missing_tasks[ttype] = cnt
@@ -484,6 +529,7 @@ class VMCoverageAuditor:
             unsupported_opcodes=unsupported_opcodes,
             unknown_expr_func_hashes=dict(unknown_func_hashes.most_common()),
             missing_stacking_types=missing_stacking,
+            noop_tasks=noop_tasks,
         )
 
     def _load_json_files(self, paths: Iterable[Path]) -> List[Tuple[Path, Mapping[str, Any]]]:

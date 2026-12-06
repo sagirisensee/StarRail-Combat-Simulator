@@ -45,7 +45,9 @@ STAGE_MECHANICAL_TASK_TYPES: Set[str] = {
     "RPG.GameCore.RetargetList",
     "RPG.GameCore.SetDynamicValueByEvolveBuild",
     "RPG.GameCore.SetDynamicValueByVersusBar",
-    "RPG.GameCore.SetMonsterEnergyBarState",
+    # NOTE: RPG.GameCore.SetMonsterEnergyBarState 已由 Milestone 1C 定性为纯 UI 表现
+    # （IconPath/PrefabPath/颜色/点数样式，且无任何 By* 谓词读取），迁入
+    # loader.MILESTONE_1C_PRESENTATION_TYPES，故不再列入机械层白名单。
     "RPG.GameCore.SetMonsterPhase",
     "RPG.GameCore.StackWeakness",
     "RPG.GameCore.SummonMonster",
