@@ -45,7 +45,8 @@
 | [`simulator/vm/reconcile/`](simulator/vm/reconcile/) | `extract_log_metadata`, `attach_auto_rng_plugin`, `reconcile_log`, `format_report`, `emit_alignment_test` | 纯 V2 自动对账子包：`models.py` / `metadata.py` / `metadata_trackers.py` / `metadata_post.py` / `auto_rng.py` / `runner.py` / `codegen.py` |
 | [`simulator/vm/reconcile_generator.py`](simulator/vm/reconcile_generator.py) | `main()` 门面 | `python -m simulator.vm.reconcile_generator` CLI 入口与符号重导出 |
 | [`simulator/vm/ir_compiler.py`](simulator/vm/ir_compiler.py) | `DynamicHashRegistry`, `KNOWN_OBFUSCATED_OPS`, `AbilityIRCompiler` | 全局哈希反查字典、混淆 `$type` 语义注册与指纹缓存扁平 IR 编译器 |
-| [`simulator/vm/audit_vm_coverage.py`](simulator/vm/audit_vm_coverage.py) | `VMCoverageAuditor` | 静态扫描 `executor.py` + `ops/*.py` 与全量官方 AST 的算子覆盖率审计 |
+| [`simulator/vm/audit_vm_coverage.py`](simulator/vm/audit_vm_coverage.py) | `VMCoverageAuditor` | 静态扫描 `executor.py` + `ops/*.py` 与全量官方 AST 的算子覆盖率审计（已实现/可裁剪/留痕 no-op 三口径分离） |
+| [`simulator/vm/node_classification.py`](simulator/vm/node_classification.py) | `NodeCategory`, `NodeClassification`, `MECHANICAL_GAP_TASK_TYPES`, `UNRESOLVED_OBFUSCATED_TASK_TYPES`, `classify_task_type` | 官方 Task `$type` 语义分类 SSOT：注册执行器 / 目标选择器 / 纯表现 / 机械缺口 / 未定性混淆 |
 | [`simulator/vm/state_bridge.py`](simulator/vm/state_bridge.py) & [`causal_tracer.py`](simulator/vm/causal_tracer.py) | `VMStateBridge`, `VMCausalTracer` | VM 运行态变量只读快照与因果追踪 |
 
 ---
