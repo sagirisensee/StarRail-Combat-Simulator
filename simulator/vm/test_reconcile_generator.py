@@ -1121,327 +1121,86 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
-    def test_telemetry_reconstructor_matches_live_024926(self) -> None:
-        import copy
-        import json
-        from scripts.backfill_v2_pre_battle import reconstruct_event_telemetry
+    def test_golden_logs_conform_to_latest_v2_contract(self) -> None:
+        from simulator.vm.reconcile.golden_cases import GOLDEN_CASES
 
-        log_path = os.path.join(ROOT_DIR, "battle_logs", "battle_20261206_024926.jsonl")
-        if not os.path.exists(log_path):
-            self.skipTest(f"Missing live log: {log_path}")
-
-        with open(log_path, encoding="utf-8") as f:
-            orig_events = [json.loads(line) for line in f if line.strip()]
-
-        stripped = copy.deepcopy(orig_events)
-        for obj in stripped:
-            data = obj.get("data")
-            if not isinstance(data, dict):
-                continue
-            for key in ("action_id", "attack_id", "hit_id", "hit_depth", "parent_hit_id", "ability_use_id"):
-                data.pop(key, None)
-
-        reconstruct_event_telemetry(stripped, overwrite_telemetry=True)
-
-        skill_total = 0
-        skill_mismatch = 0
-        dmg_total = 0
-        aid_match = 0
-        triple_match = 0
-        nested_match = 0
-        nested_total = 0
-        mismatch_samples = []
-
-        for orig, pred in zip(orig_events, stripped):
-            ev = orig.get("event")
-            od = orig.get("data") or {}
-            pd = pred.get("data") or {}
-            if ev == "OnUseSkill" and od.get("action_id") is not None:
-                skill_total += 1
-                if od.get("action_id") != pd.get("action_id"):
-                    skill_mismatch += 1
-            elif ev == "OnDamage":
-                ev_index = int(orig.get("index") or 0)
-                if ev_index in (173, 179):
-                    # 024926 录制于 LevelEntity last_damage_action_id 修复部署前
+        def _panel_identity_ok(panel: dict) -> bool:
+            for tot_key, base_key, ratio_key, delta_key in (
+                ("MaxHP", "BaseHP", "HPAddedRatio", "HPDelta"),
+                ("Attack", "BaseAttack", "AttackAddedRatio", "AttackDelta"),
+                ("Defence", "BaseDefence", "DefenceAddedRatio", "DefenceDelta"),
+                ("Speed", "BaseSpeed", "SpeedAddedRatio", "SpeedDelta"),
+            ):
+                if tot_key not in panel or base_key not in panel:
                     continue
-                dmg_total += 1
-                o_aid = od.get("action_id")
-                p_aid = pd.get("action_id")
-                if o_aid == p_aid:
-                    aid_match += 1
-                o_triple = (o_aid, od.get("attack_id"), od.get("hit_id"))
-                p_triple = (p_aid, pd.get("attack_id"), pd.get("hit_id"))
-                if o_triple == p_triple:
-                    triple_match += 1
-                elif len(mismatch_samples) < 12:
-                    mismatch_samples.append(
-                        f"idx={ev_index} ab={od.get('ability_name')} mod={od.get('modifier_name')} "
-                        f"orig={o_triple} depth={od.get('hit_depth')} parent={od.get('parent_hit_id')} "
-                        f"pred={p_triple} p_depth={pd.get('hit_depth')} p_parent={pd.get('parent_hit_id')}"
-                    )
-                if od.get("hit_depth") or od.get("parent_hit_id"):
-                    nested_total += 1
-                    if (
-                        od.get("hit_depth") == pd.get("hit_depth")
-                        and od.get("parent_hit_id") == pd.get("parent_hit_id")
-                    ):
-                        nested_match += 1
+                calc = float(panel[base_key]) * (1.0 + float(panel.get(ratio_key, 0.0))) + float(
+                    panel.get(delta_key, 0.0)
+                )
+                actual = float(panel[tot_key])
+                if abs(calc - actual) > 1e-6 * max(1.0, abs(actual)):
+                    return False
+            return True
 
-        self.assertGreater(skill_total, 0)
-        self.assertEqual(skill_mismatch, 0)
-        self.assertGreater(dmg_total, 0)
-        self.assertGreater(nested_total, 0)
-
-        aid_rate = aid_match / dmg_total
-        triple_rate = triple_match / dmg_total
-        diag_msg = (
-            f"skill={skill_total - skill_mismatch}/{skill_total} "
-            f"action_id={aid_match}/{dmg_total} ({aid_rate:.2%}) "
-            f"triple={triple_match}/{dmg_total} ({triple_rate:.2%}) "
-            f"nested={nested_match}/{nested_total} "
-            f"samples={mismatch_samples}"
-        )
-        self.assertGreaterEqual(aid_rate, 0.98, diag_msg)
-        self.assertGreaterEqual(triple_rate, 0.95, diag_msg)
-        self.assertEqual(nested_match, nested_total, diag_msg)
-
-    def test_backfill_match_skips_non_damage_events(self) -> None:
-        from scripts.backfill_v2_pre_battle import SimHitRecord, _match_log_damages_to_sim
-
-        events = [
-            {"index": 1, "event": "OnSetBattleLineup", "data": {"avatars": []}},
-            {"index": 2, "event": "OnBattleBegin", "data": {"stage_id": 1}},
-            {"index": 3, "event": "OnTurnBegin", "data": {"action_value": 10.0}},
-            {
-                "index": 4,
-                "event": "OnDamage",
-                "data": {
-                    "attacker": {"team": "Player", "uid": 1001},
-                    "attacker_detail": {"entity_type": "Avatar"},
-                    "target": {"team": "Enemy", "uid": 2001},
-                    "damage": 100.0,
-                    "is_crit": True,
-                    "type": "Normal",
-                    "ability_name": "MAvatar_Test_Skill",
-                },
-            },
-            {"index": 5, "event": "OnBattleEnd", "data": {}},
-        ]
-        sim_hits = [
-            SimHitRecord(
-                is_pre_battle=False,
-                av=10.0,
-                attacker_team="Player",
-                attacker_uid=1001,
-                attacker_is_servant=False,
-                target_team="Enemy",
-                target_uid=2001,
-                damage=100.0,
-                is_crit=True,
-                damage_type="Normal",
-                ability_name="MAvatar_Test_Skill",
-                modifier_name="",
-                sim_action_id=5,
-                sim_wave_id=1,
-            )
-        ]
-        used: set = set()
-        parsed: dict = {}
-        matched = _match_log_damages_to_sim(events, sim_hits, used_out=used, parsed_out=parsed)
-
-        # 诊断列表只能包含 OnDamage 事件（OnBattleBegin/OnTurnBegin 不得混入）
-        self.assertEqual(set(parsed), {3})
-        self.assertEqual(set(matched), {3})
-        self.assertEqual(used, {0})
-
-    def test_backfill_match_pre_battle_pass2c_name_fallback(self) -> None:
-        from scripts.backfill_v2_pre_battle import SimHitRecord, _match_log_damages_to_sim
-
-        events = [
-            {"index": 1, "event": "OnSetBattleLineup", "data": {"avatars": []}},
-            {
-                "index": 2,
-                "event": "OnDamage",
-                "data": {
-                    "attacker": {"team": "Player", "uid": 1001},
-                    "attacker_detail": {"entity_type": "Avatar"},
-                    "target": {"team": "Enemy", "uid": 2001},
-                    "damage": 100.0,
-                    "is_crit": False,
-                    "type": "Break",
-                    "formula_type": "ByBreakDamage",
-                    "ability_name": "MAvatar_Test_Break",
-                },
-            },
-            {"index": 3, "event": "OnBattleBegin", "data": {"stage_id": 1}},
-        ]
-        # 两条候选：同名破韧伤害与不同名干扰项，数值都与日志不等，Pass 1/2a 均会拒绝；
-        # Pass 2c 按“精确 5 元组 + 技能/修饰器名”兜底，名称匹配应压过暴击不一致。
-        sim_hits = [
-            SimHitRecord(
-                is_pre_battle=True,
-                av=0.0,
-                attacker_team="Player",
-                attacker_uid=1001,
-                attacker_is_servant=False,
-                target_team="Enemy",
-                target_uid=2001,
-                damage=80.0,
-                is_crit=False,
-                damage_type="Break",
-                ability_name="MOther_Ability",
-                modifier_name="MOther_Modifier",
-                sim_action_id=1,
-                sim_wave_id=1,
-            ),
-            SimHitRecord(
-                is_pre_battle=True,
-                av=0.0,
-                attacker_team="Player",
-                attacker_uid=1001,
-                attacker_is_servant=False,
-                target_team="Enemy",
-                target_uid=2001,
-                damage=50.0,
-                is_crit=True,
-                damage_type="Break",
-                ability_name="MAvatar_Test_Break",
-                modifier_name="MTest_Break",
-                sim_action_id=1,
-                sim_wave_id=1,
-            ),
-        ]
-        used: set = set()
-        parsed: dict = {}
-        matched = _match_log_damages_to_sim(events, sim_hits, used_out=used, parsed_out=parsed)
-
-        self.assertEqual(set(parsed), {1})
-        self.assertIn(1, matched)
-        self.assertEqual(matched[1].ability_name, "MAvatar_Test_Break")
-        self.assertEqual(matched[1].modifier_name, "MTest_Break")
-
-    def test_backfill_audit_reports_blank_fields(self) -> None:
-        from scripts.backfill_v2_pre_battle import audit_backfilled_log
-
-        events = [
-            {
-                "index": 1,
-                "event": "OnSetBattleLineup",
-                "data": {
-                    "avatars": [],
-                    "team_pre_battle": [{"uid": 1001}],
-                    "relics_by_avatar": {"1001": []},
-                },
-            },
-            {
-                "index": 2,
-                "event": "OnBattleBegin",
-                "data": {
-                    "pre_battle_team": [
-                        {
-                            "uid": 1001,
-                            "panel_stats": {
-                                "BaseHP": 1000.0,
-                                "HPAddedRatio": 0.1,
-                                "HPDelta": 50.0,
-                                "MaxHP": 1150.0,
-                                "AggroBase": 100.0,
-                            },
-                        }
-                    ],
-                    "team": [{"uid": 1001, "panel_stats": {}}],
-                },
-            },
-            {
-                "index": 3,
-                "event": "OnDamage",
-                "data": {
-                    "attacker": {"team": "Player", "uid": 1001},
-                    "target": {"team": "Enemy", "uid": 2001},
-                    "damage": 10.0,
-                    "type": "Normal",
-                    "modifier_name": "MTest",
-                },
-            },
-            {
-                "index": 4,
-                "event": "OnDamage",
-                "data": {
-                    "attacker": {"team": "Player", "uid": 1001},
-                    "target": {"team": "Enemy", "uid": 2001},
-                    "damage": 10.0,
-                    "type": "Normal",
-                    "ability_name": "MAbility",
-                    "action_id": 1,
-                    "attack_id": 1,
-                    "hit_id": 1,
-                },
-            },
-            {
-                "index": 5,
-                "event": "OnUseSkill",
-                "data": {"skill": {"name": "", "skill_config_id": 0, "type": "Unknown"}},
-            },
-            {
-                "index": 6,
-                "event": "OnUseSkill",
-                "data": {
-                    "skill": {"name": "A", "skill_config_id": 1, "type": "Normal"},
-                    "action_id": 3,
-                },
-            },
-        ]
-        res = audit_backfilled_log(events)
-
-        self.assertEqual(res["lineup_pre_battle"], 1)
-        self.assertTrue(res["lineup_has_relics_by_avatar"])
-        self.assertEqual(res["onbb_pre_battle"], 1)
-        self.assertEqual(res["onbb_aggro_ok"], 1)
-        self.assertEqual(res["onbb_panel_ok"], 1)
-        self.assertEqual(res["onbb_team_total"], 1)
-        self.assertEqual(res["onbb_team_with_panel"], 1)
-        self.assertEqual(res["dmg_total"], 2)
-        self.assertEqual(res["dmg_ab_blank"], 1)
-        self.assertEqual(res["dmg_telemetry_missing"], 1)
-        self.assertEqual(res["skill_total"], 2)
-        self.assertEqual(res["skill_action_missing"], 1)
-        self.assertEqual(len(res["samples"]), 2)
-
-    def test_backfilled_golden_logs_have_no_blank_combat_fields(self) -> None:
-        from scripts.backfill_v2_pre_battle import audit_backfilled_log
-
-        targets = (
-            "battle_20261130_060208.jsonl",  # 30326041
-            "battle_20261203_030952.jsonl",  # 30326042
-            "battle_20261203_031656.jsonl",  # 30326043
-            "battle_20261203_014306.jsonl",  # 1052106
-        )
-        for name in targets:
-            with self.subTest(log=name):
-                log_path = os.path.join(ROOT_DIR, "battle_logs", name)
-                if not os.path.exists(log_path):
-                    self.skipTest(f"Missing live log: {log_path}")
+        self.assertEqual(len(GOLDEN_CASES), 23)
+        for case in GOLDEN_CASES:
+            with self.subTest(log=case.key):
+                log_path = os.path.join(ROOT_DIR, "battle_logs", case.log_file)
+                self.assertTrue(os.path.exists(log_path), f"Missing golden log: {log_path}")
                 with open(log_path, encoding="utf-8") as fh:
                     events = [json.loads(line) for line in fh if line.strip()]
-                res = audit_backfilled_log(events)
 
-                self.assertGreaterEqual(res["lineup_pre_battle"], 1)
-                self.assertFalse(res["lineup_has_relics_by_avatar"])
-                self.assertGreaterEqual(res["onbb_pre_battle"], 1)
-                self.assertEqual(res["onbb_aggro_ok"], res["onbb_pre_battle"])
-                self.assertEqual(res["onbb_panel_ok"], res["onbb_pre_battle"])
-                self.assertEqual(res["onbb_team_with_panel"], res["onbb_team_total"])
-                self.assertEqual(res["dmg_ab_blank"], 0)
-                self.assertEqual(res["dmg_telemetry_missing"], 0)
-                # 仅官方旧版发射器遗留的 cfg=0 空技能占位事件允许缺少 action_id
-                placeholders = sum(
-                    1
-                    for obj in events
-                    if obj.get("event") == "OnUseSkill"
-                    and int((((obj.get("data") or {}).get("skill") or {}).get("skill_config_id")) or 0) <= 0
-                )
-                self.assertEqual(res["skill_action_missing"], placeholders)
+                lineup_pre = 0
+                has_relics_by_avatar = False
+                onbb_pre = 0
+                onbb_aggro_ok = 0
+                onbb_panel_ok = 0
+                onbb_team_total = 0
+                onbb_team_with_panel = 0
+                rng_choice_count = 0
+                end_stage_id = 0
+
+                for obj in events:
+                    ev = obj.get("event")
+                    data = obj.get("data") or {}
+                    if ev == "OnSetBattleLineup":
+                        lineup_pre = len(data.get("team_pre_battle") or ())
+                        has_relics_by_avatar = "relics_by_avatar" in data
+                    elif ev == "OnBattleBegin":
+                        pre_team = [m for m in (data.get("pre_battle_team") or ()) if isinstance(m, dict)]
+                        onbb_pre = len(pre_team)
+                        for member in pre_team:
+                            panel = member.get("panel_stats") or {}
+                            if isinstance(panel, dict):
+                                if "AggroBase" in panel:
+                                    onbb_aggro_ok += 1
+                                if _panel_identity_ok(panel):
+                                    onbb_panel_ok += 1
+                        team = [m for m in (data.get("team") or ()) if isinstance(m, dict)]
+                        onbb_team_total = len(team)
+                        onbb_team_with_panel = sum(1 for m in team if isinstance(m.get("panel_stats"), dict))
+                    elif ev == "OnRngChoice":
+                        rng_choice_count += 1
+                    elif ev == "OnDamage":
+                        self.assertTrue(str(data.get("ability_name") or "").strip(), f"blank ability_name: {obj}")
+                        self.assertGreater(int(data.get("action_id") or 0), 0, f"missing action_id: {obj}")
+                        self.assertGreater(int(data.get("attack_id") or 0), 0, f"missing attack_id: {obj}")
+                        self.assertGreater(int(data.get("hit_id") or 0), 0, f"missing hit_id: {obj}")
+                    elif ev == "OnUseSkill":
+                        skill = data.get("skill") or {}
+                        self.assertGreater(int(skill.get("skill_config_id") or 0), 0, f"invalid skill_config_id: {obj}")
+                        self.assertGreater(int(data.get("action_id") or 0), 0, f"missing OnUseSkill action_id: {obj}")
+                    elif ev == "OnBattleEnd":
+                        end_stage_id = int(data.get("stage_id") or 0)
+
+                self.assertGreaterEqual(lineup_pre, 1)
+                self.assertFalse(has_relics_by_avatar)
+                self.assertGreaterEqual(onbb_pre, 1)
+                self.assertEqual(onbb_aggro_ok, onbb_pre)
+                self.assertEqual(onbb_panel_ok, onbb_pre)
+                self.assertGreaterEqual(onbb_team_total, 1)
+                self.assertEqual(onbb_team_with_panel, onbb_team_total)
+                self.assertEqual(rng_choice_count, 0)
+                self.assertEqual(end_stage_id, case.stage_id)
 
     def test_reconcile_rejects_missing_pre_battle_panel(self) -> None:
         import tempfile
@@ -1526,7 +1285,7 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 reconcile_log(tmp_path, db=CharacterDB())
             self.assertIn("战前面板", str(ctx.exception))
-            self.assertIn("backfill_v2_pre_battle", str(ctx.exception))
+            self.assertIn("Veritas", str(ctx.exception))
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
@@ -1940,6 +1699,106 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
         self.assertEqual(len(rec.sub_records), 2)
         self.assertEqual([sr.v2_action_id for sr in rec.sub_records], [10, 11])
         self.assertEqual([sr.v2_hit_targets for sr in rec.sub_records], [["风堇", "长夜月"], ["火花"]])
+
+    def test_v2_hp_locked_tied_additional_target_capture(self) -> None:
+        from simulator.db.character_db import CharacterDB
+        from simulator.vm.reconcile.metadata_trackers import PlayerTargetTracker, StreamContext
+
+        tracker = PlayerTargetTracker()
+        sctx = StreamContext(char_db=CharacterDB(), v2_enemy_formation={201, 202})
+        last_enemy_hp = {201: 1.0, 202: 1.0}
+        tracker.on_damage(
+            {
+                "attacker": {"team": "Player", "uid": 1501},
+                "target": {"team": "Enemy", "uid": 202},
+                "type": "Additional",
+                "damage": 12345.0,
+                "hp_initial": 1.0,
+                "hp_final": 1.0,
+                "ability_name": "G_MAvatar_Test_Additional",
+                "action_id": 5,
+                "attack_id": 1,
+                "hit_id": 1,
+            },
+            cur_av=34.56,
+            last_enemy_hp=last_enemy_hp,
+            sctx=sctx,
+        )
+        self.assertEqual(tracker.enemy_retarget_picks, [(34.56, 1501, 202)])
+
+    def test_v2_randcfg_provider_multi_mod_peek_and_cb_consume(self) -> None:
+        from types import SimpleNamespace
+        from simulator.vm.reconcile.auto_rng import attach_v2_rng_truth_providers
+        from simulator.vm.reconcile.models import LogMetadata
+
+        meta = LogMetadata(
+            log_path="mem.jsonl",
+            tag="test",
+            stage_id=1052096,
+            team_uids=[1005],
+            team_names=["卡芙卡"],
+            enemy_hits=[],
+            final_av=30.0,
+            v2_has_modifier_stream=True,
+            v2_modifier_timeline=(
+                (1, 10.0, "ADD", "卡芙卡", "怪甲", "DOT_Wind", 1, ()),
+                (2, 10.0, "ADD", "卡芙卡", "怪甲", "DOT_Wind2", 1, ()),
+                (3, 20.0, "ADD", "卡芙卡", "怪甲", "DOT_Fire", 1, ()),
+            ),
+        )
+        sim = SimpleNamespace(
+            current_av=10.0,
+            _pending_randcfg_branch_mods=(("DOT_Wind", "DOT_Wind2"), ("DOT_Fire", "DOT_Fire2")),
+        )
+        attach_v2_rng_truth_providers(sim, meta)
+
+        self.assertEqual(sim.random_config_target_provider("卡芙卡", "怪甲", "Ab_MultiDot", 2, (1.0, 1.0)), 0)
+        # 非消耗窥视：在真正施加并回调 v2_mod_applied_cb 前，不消耗 timeline 索引
+        self.assertEqual(sim._v2_rng_truth_state["used_timeline"], set())
+        self.assertEqual(sim.random_config_target_provider("卡芙卡", "怪甲", "Ab_MultiDot", 2, (1.0, 1.0)), 0)
+
+        sim.v2_mod_applied_cb("卡芙卡", "怪甲", "DOT_Wind")
+        sim.v2_mod_applied_cb("卡芙卡", "怪甲", "DOT_Wind2")
+        self.assertEqual(sim._v2_rng_truth_state["used_timeline"], {0, 1})
+
+        sim.current_av = 20.0
+        self.assertEqual(sim.random_config_target_provider("卡芙卡", "怪甲", "Ab_MultiDot", 2, (1.0, 1.0)), 1)
+
+    def test_v2_enemy_retarget_provider_pending_retarget_mods_peek(self) -> None:
+        from types import SimpleNamespace
+        from simulator.events import EventBus
+        from simulator.vm.reconcile.auto_rng import attach_auto_rng_plugin, attach_v2_rng_truth_providers
+        from simulator.vm.reconcile.models import LogMetadata
+
+        meta = LogMetadata(
+            log_path="mem.jsonl",
+            tag="test",
+            stage_id=30325043,
+            team_uids=[1001],
+            team_names=["测试角色"],
+            enemy_hits=[],
+            final_av=20.0,
+            enemy_uid_map={201: "怪甲", 202: "怪乙", 301: "敌人A"},
+            v2_has_modifier_stream=True,
+            v2_modifier_timeline=(
+                (1, 15.0, "ADD", "敌人A", "怪乙", "M_SpecialMark", 1, ()),
+            ),
+        )
+        sim = SimpleNamespace(
+            current_av=15.0,
+            event_bus=EventBus(),
+            get_entity=lambda _name: None,
+            _pending_retarget_mods=("M_SpecialMark",),
+        )
+        attach_auto_rng_plugin(sim, meta)
+        attach_v2_rng_truth_providers(sim, meta)
+
+        caster = SimpleNamespace(name="敌人A", is_memosprite=False, is_battle_event=False)
+        cand_a = SimpleNamespace(name="怪甲")
+        cand_b = SimpleNamespace(name="怪乙")
+
+        self.assertIs(sim.enemy_retarget_provider(caster, [cand_a, cand_b]), cand_b)
+        self.assertEqual(sim._v2_rng_truth_state["used_timeline"], set())
 
 
 if __name__ == "__main__":

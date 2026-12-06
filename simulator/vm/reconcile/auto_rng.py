@@ -200,35 +200,8 @@ def attach_auto_rng_plugin(
 
     sim.card_buff_selection_provider = _card_buff_selection_provider
 
-    # 4. 自动阿哈回合处理器（优先消费 OnRngChoice.AHA_TURN，其次由实时 BattleEvent 伤害与状态变化推导）
-    v2_aha_turns = [r for r in meta.v2_rng_choices if str(r.get("kind") or "") == "AHA_TURN"]
-    if v2_aha_turns:
-        triggered_v2_aha: Set[int] = set()
-
-        def _v2_aha_handler(director: Any) -> None:
-            director.suppress_aha_sprout_advance = True
-            av = float(getattr(sim, "current_av", 0.0))
-            for idx, rec in enumerate(v2_aha_turns):
-                if idx in triggered_v2_aha:
-                    continue
-                if av >= float(rec["av"]) - 1e-6:
-                    triggered_v2_aha.add(idx)
-                    if hasattr(sim, "_action_seq"):
-                        sim._action_seq += 1
-                    for item in rec.get("enemy_damages") or ():
-                        ename, tot_d, is_lethal = str(item[0]), float(item[1]), bool(item[2])
-                        eff_d = (tot_d + 10000.0) if is_lethal else tot_d
-                        if hasattr(director, "apply_aha_hp_damage"):
-                            director.apply_aha_hp_damage(ename, eff_d)
-                    for aname in rec.get("ally_chip_hits") or ():
-                        if hasattr(director, "apply_aha_ally_chip_hit"):
-                            director.apply_aha_ally_chip_hit(str(aname))
-                    if hasattr(director, "flush_ally_talent_heals"):
-                        director.flush_ally_talent_heals()
-
-        sim.aha_special_handler = _v2_aha_handler
-        sim.aha_interrupt_avs = [float(r["av"]) for r in v2_aha_turns]
-    elif meta.aha_turns:
+    # 4. 自动阿哈回合处理器（由实时 BattleEvent 伤害与状态变化推导）
+    if meta.aha_turns:
         triggered_aha: Set[int] = set()
 
         def _auto_aha_handler(director: Any) -> None:
@@ -633,6 +606,19 @@ def attach_auto_rng_plugin(
                     if vname in cand_by_name:
                         used_neutral_hp_indices.add(idx)
                         return cand_by_name[vname]
+        pending_mods = getattr(sim, "_pending_retarget_mods", None)
+        if pending_mods and getattr(meta, "v2_modifier_timeline", ()):
+            state = getattr(sim, "_v2_rng_truth_state", None)
+            used_tl = state.get("used_timeline", set()) if isinstance(state, dict) else set()
+            want_mods = set(pending_mods)
+            for t_idx, (_seq, m_av, m_kind, m_caster, m_owner, m_name, _m_layer, _m_flags) in enumerate(
+                meta.v2_modifier_timeline
+            ):
+                if t_idx in used_tl or m_kind != "ADD":
+                    continue
+                if abs(m_av - round(av, 2)) <= 0.25 and m_name in want_mods and m_owner in cand_by_name:
+                    if not m_caster or m_caster in caster_names:
+                        return cand_by_name[m_owner]
         return None
 
     used_ally_retarget_indices: Set[int] = set()
@@ -825,18 +811,16 @@ def attach_auto_rng_plugin(
 
 
 def attach_v2_rng_truth_providers(sim: Any, meta: LogMetadata) -> None:
-    """基于 V2 OnModifierAdd/OnModifierStack 与 OnRngChoice 挂载零猜测真值 RNG 提供器。"""
-    if not (meta.v2_has_modifier_stream or meta.v2_rng_choices):
+    """基于 V2 OnModifierAdd/OnModifierStack/OnModifierResist 挂载零猜测真值 RNG 提供器。"""
+    if not meta.v2_has_modifier_stream:
         return
 
     state = getattr(sim, "_v2_rng_truth_state", None)
     if not isinstance(state, dict):
-        state = {"used_mods": set(), "used_rc": set(), "used_timeline": set()}
+        state = {"used_mods": set(), "used_timeline": set()}
         setattr(sim, "_v2_rng_truth_state", state)
     used_mods: Set[int] = state["used_mods"]
-    used_rc: Set[int] = state["used_rc"]
     used_timeline: Set[int] = state.setdefault("used_timeline", set())
-    rc_kinds: Set[str] = {str(r.get("kind") or "") for r in meta.v2_rng_choices}
 
     def _cur_av() -> float:
         return round(float(getattr(sim, "current_av", 0.0) or 0.0), 2)
@@ -962,33 +946,6 @@ def attach_v2_rng_truth_providers(sim: Any, meta: LogMetadata) -> None:
                 return False
         return None
 
-    def _consume_rng_choice(
-        kinds: Tuple[str, ...],
-        av: float,
-        caster_id: str = "",
-        target_id: str = "",
-        ability_name: str = "",
-    ) -> Optional[Mapping[str, Any]]:
-        for idx, rec in enumerate(meta.v2_rng_choices):
-            if idx in used_rc:
-                continue
-            if str(rec.get("kind") or "") not in kinds:
-                continue
-            if abs(float(rec.get("av") or 0.0) - av) > 0.25:
-                continue
-            r_caster = str(rec.get("caster") or rec.get("caster_id") or "")
-            r_target = str(rec.get("target") or rec.get("target_id") or "")
-            r_ab = str(rec.get("ability") or rec.get("ability_name") or "")
-            if r_caster and caster_id and r_caster != caster_id:
-                continue
-            if r_target and target_id and r_target != target_id:
-                continue
-            if r_ab and ability_name and r_ab != ability_name:
-                continue
-            used_rc.add(idx)
-            return rec
-        return None
-
     def _install(attr_name: str, wrapper_fn: Any) -> Any:
         prev = getattr(sim, attr_name, None)
         if getattr(prev, "_is_v2_truth_wrapper", False):
@@ -1010,357 +967,143 @@ def attach_v2_rng_truth_providers(sim: Any, meta: LogMetadata) -> None:
 
         _install("v2_mod_applied_cb", _v2_mod_applied_cb)
 
-    if meta.v2_has_modifier_stream or "RANDCFG" in rc_kinds:
-        prev_rc_tgt = getattr(sim, "random_config_target_provider", None)
-        if not getattr(prev_rc_tgt, "_is_v2_truth_wrapper", False):
+    prev_rc_tgt = getattr(sim, "random_config_target_provider", None)
+    if not getattr(prev_rc_tgt, "_is_v2_truth_wrapper", False):
 
-            def _v2_randcfg_target_provider(
-                caster_id: str,
-                target_id: str,
-                ability_name: str,
-                n_branches: int,
-                weights: Sequence[float],
-            ) -> Optional[int]:
-                av = _cur_av()
-                rec = _consume_rng_choice(("RANDCFG",), av, caster_id, target_id, ability_name)
-                if rec is not None:
-                    val = int(rec.get("chosen_idx", rec.get("idx", -1)))
-                    if 0 <= val < n_branches:
-                        return val
-                elif meta.v2_has_modifier_stream:
-                    branch_mods = getattr(sim, "_pending_randcfg_branch_mods", None)
-                    if isinstance(branch_mods, tuple) and len(branch_mods) == n_branches:
-                        bsets = [set(bm) for bm in branch_mods]
-                        non_empty = [frozenset(s) for s in bsets if s]
-                        if len(non_empty) >= 2 and len(set(non_empty)) >= 2:
-                            owner_of_mod: Dict[str, List[int]] = {}
-                            for bi, s in enumerate(bsets):
-                                for mn in s:
-                                    owner_of_mod.setdefault(mn, []).append(bi)
-                            fallback_match: Optional[Tuple[int, int]] = None
-                            for m_idx, (m_av, m_caster, m_owner, m_name, _ly, _st, _fl) in enumerate(
-                                meta.v2_modifier_events
-                            ):
-                                if m_idx in used_mods or abs(m_av - av) > 0.25:
-                                    continue
-                                if target_id and m_owner != target_id:
-                                    continue
-                                if caster_id and m_caster and m_caster != caster_id:
-                                    continue
+        def _v2_randcfg_target_provider(
+            caster_id: str,
+            target_id: str,
+            ability_name: str,
+            n_branches: int,
+            weights: Sequence[float],
+        ) -> Optional[int]:
+            av = _cur_av()
+            branch_mods = getattr(sim, "_pending_randcfg_branch_mods", None)
+            if isinstance(branch_mods, tuple) and len(branch_mods) == n_branches:
+                bsets = [set(bm) for bm in branch_mods]
+                non_empty = [frozenset(s) for s in bsets if s]
+                if len(non_empty) >= 2 and len(set(non_empty)) >= 2:
+                    owner_of_mod: Dict[str, List[int]] = {}
+                    for bi, s in enumerate(bsets):
+                        for mn in s:
+                            owner_of_mod.setdefault(mn, []).append(bi)
+                    fallback_branch: Optional[int] = None
+                    fallback_mod_idx: Optional[int] = None
+                    timeline = getattr(meta, "v2_modifier_timeline", ())
+                    if timeline:
+                        for t_idx, (
+                            _seq,
+                            m_av,
+                            m_kind,
+                            m_caster,
+                            m_owner,
+                            m_name,
+                            _m_layer,
+                            m_flags,
+                        ) in enumerate(timeline):
+                            if t_idx in used_timeline or abs(m_av - av) > 0.25:
+                                continue
+                            if target_id and m_owner != target_id:
+                                continue
+                            if caster_id and m_caster and m_caster != caster_id:
+                                continue
+                            if m_kind == "ADD":
                                 branches = owner_of_mod.get(m_name)
                                 if not branches:
                                     continue
                                 if len(branches) == 1:
-                                    used_mods.add(m_idx)
                                     return branches[0]
-                                if fallback_match is None:
-                                    fallback_match = (m_idx, branches[0])
-                            if fallback_match is not None:
-                                used_mods.add(fallback_match[0])
-                                return fallback_match[1]
-                            empty_branches = [bi for bi, s in enumerate(bsets) if not s]
-                            if len(empty_branches) == 1 and len(non_empty) == n_branches - 1:
-                                return empty_branches[0]
-                return (
-                    prev_rc_tgt(caster_id, target_id, ability_name, n_branches, weights)
-                    if callable(prev_rc_tgt)
-                    else None
-                )
-
-            _install("random_config_target_provider", _v2_randcfg_target_provider)
-
-    if meta.v2_has_modifier_stream or "CHANCE" in rc_kinds or "MOD_CHANCE" in rc_kinds:
-        prev_chance_tgt = getattr(sim, "random_chance_target_provider", None)
-        if not getattr(prev_chance_tgt, "_is_v2_truth_wrapper", False):
-
-            def _v2_chance_target_provider(
-                caster_id: str,
-                target_id: str,
-                ability_name: str,
-                chance: float,
-            ) -> Optional[bool]:
-                av = _cur_av()
-                rec = _consume_rng_choice(("CHANCE", "MOD_CHANCE"), av, caster_id, target_id, ability_name)
-                if rec is not None:
-                    if "outcome" in rec:
-                        return bool(rec["outcome"])
-                    if "chosen" in rec:
-                        return bool(rec["chosen"])
-                    return bool(int(rec.get("chosen_idx", 1)))
-                elif meta.v2_has_modifier_stream:
-                    layer_hint = getattr(sim, "_pending_layer_bonus_hint", None)
-                    if (
-                        ":" not in ability_name
-                        and isinstance(layer_hint, tuple)
-                        and len(layer_hint) == 3
-                        and target_id
-                    ):
-                        lh_mods, lh_hash, lh_ctx = layer_hint
-                        lb_res = _peek_v2_mod_layer_bonus(av, caster_id, target_id, lh_mods, lh_hash, lh_ctx, ability_name)
-                        if lb_res is not None:
-                            return lb_res
-                    hint_mods: Tuple[str, ...] = (
-                        (ability_name.split(":", 1)[1],)
-                        if ":" in ability_name
-                        else tuple(getattr(sim, "_pending_chance_hint_mods", ()) or ())
-                    )
-                    if hint_mods and target_id:
-                        tgt_ent = sim.get_entity(target_id) if hasattr(sim, "get_entity") else None
-                        cst_ent = (
-                            sim.get_entity(caster_id)
-                            if (caster_id and hasattr(sim, "get_entity"))
-                            else None
-                        )
-                        is_cross_or_enemy = (
-                            tgt_ent is not None and bool(getattr(tgt_ent, "is_enemy", False))
-                        ) or (
-                            tgt_ent is not None
-                            and cst_ent is not None
-                            and bool(getattr(tgt_ent, "is_enemy", False)) != bool(getattr(cst_ent, "is_enemy", False))
-                        )
-                        if is_cross_or_enemy:
-                            return _consume_v2_mod_outcome(av, caster_id, target_id, hint_mods, ability_name)
-                return (
-                    prev_chance_tgt(caster_id, target_id, ability_name, chance)
-                    if callable(prev_chance_tgt)
-                    else None
-                )
-
-            _install("random_chance_target_provider", _v2_chance_target_provider)
-
-    if "RANDCFG_CASTER" in rc_kinds:
-        prev_rc_c = getattr(sim, "random_config_provider", None)
-        if not getattr(prev_rc_c, "_is_v2_truth_wrapper", False):
-
-            def _v2_rc_caster(caster_id: str, ability_name: str, tlist: Sequence[Any], weights: Sequence[float]) -> Optional[int]:
-                rec = _consume_rng_choice(("RANDCFG_CASTER",), _cur_av(), caster_id, "", ability_name)
-                if rec is not None:
-                    val = int(rec.get("chosen_idx", rec.get("idx", -1)))
-                    if 0 <= val < len(tlist):
-                        return val
-                return prev_rc_c(caster_id, ability_name, tlist, weights) if callable(prev_rc_c) else None
-
-            _install("random_config_provider", _v2_rc_caster)
-    elif "RANDCFG" in rc_kinds:
-        prev_rc_c = getattr(sim, "random_config_provider", None)
-        if not getattr(prev_rc_c, "_is_v2_truth_wrapper", False):
-            _install(
-                "random_config_provider",
-                lambda caster_id, ability_name, tlist, weights: None,
+                                if fallback_branch is None:
+                                    fallback_branch = branches[0]
+                            elif m_kind == "RESIST" and fallback_branch is None:
+                                res_branches = [
+                                    bi
+                                    for bi, bm in enumerate(branch_mods)
+                                    if bm and _resist_matches_mods(m_flags, bm, ability_name)
+                                ]
+                                if len(res_branches) == 1:
+                                    fallback_branch = res_branches[0]
+                        if fallback_branch is not None:
+                            return fallback_branch
+                    else:
+                        for m_idx, (m_av, m_caster, m_owner, m_name, _ly, _st, _fl) in enumerate(
+                            meta.v2_modifier_events
+                        ):
+                            if m_idx in used_mods or abs(m_av - av) > 0.25:
+                                continue
+                            if target_id and m_owner != target_id:
+                                continue
+                            if caster_id and m_caster and m_caster != caster_id:
+                                continue
+                            branches = owner_of_mod.get(m_name)
+                            if not branches:
+                                continue
+                            if len(branches) == 1:
+                                used_mods.add(m_idx)
+                                return branches[0]
+                            if fallback_mod_idx is None:
+                                fallback_mod_idx = m_idx
+                                fallback_branch = branches[0]
+                        if fallback_mod_idx is not None and fallback_branch is not None:
+                            used_mods.add(fallback_mod_idx)
+                            return fallback_branch
+                    empty_branches = [bi for bi, s in enumerate(bsets) if not s]
+                    if len(empty_branches) == 1 and len(non_empty) == n_branches - 1:
+                        return empty_branches[0]
+            return (
+                prev_rc_tgt(caster_id, target_id, ability_name, n_branches, weights)
+                if callable(prev_rc_tgt)
+                else None
             )
 
-    if "CHANCE_CASTER" in rc_kinds:
-        prev_ch_c = getattr(sim, "random_chance_provider", None)
-        if not getattr(prev_ch_c, "_is_v2_truth_wrapper", False):
+        _install("random_config_target_provider", _v2_randcfg_target_provider)
 
-            def _v2_ch_caster(caster_id: str, ability_name: str, chance: float) -> Optional[bool]:
-                rec = _consume_rng_choice(("CHANCE_CASTER",), _cur_av(), caster_id, "", ability_name)
-                if rec is not None:
-                    return bool(rec.get("outcome", rec.get("chosen", True)))
-                return prev_ch_c(caster_id, ability_name, chance) if callable(prev_ch_c) else None
+    prev_chance_tgt = getattr(sim, "random_chance_target_provider", None)
+    if not getattr(prev_chance_tgt, "_is_v2_truth_wrapper", False):
 
-            _install("random_chance_provider", _v2_ch_caster)
-    elif "CHANCE" in rc_kinds:
-        prev_ch_c = getattr(sim, "random_chance_provider", None)
-        if not getattr(prev_ch_c, "_is_v2_truth_wrapper", False):
-            _install(
-                "random_chance_provider",
-                lambda caster_id, ability_name, chance: None,
+        def _v2_chance_target_provider(
+            caster_id: str,
+            target_id: str,
+            ability_name: str,
+            chance: float,
+        ) -> Optional[bool]:
+            av = _cur_av()
+            layer_hint = getattr(sim, "_pending_layer_bonus_hint", None)
+            if (
+                ":" not in ability_name
+                and isinstance(layer_hint, tuple)
+                and len(layer_hint) == 3
+                and target_id
+            ):
+                lh_mods, lh_hash, lh_ctx = layer_hint
+                lb_res = _peek_v2_mod_layer_bonus(av, caster_id, target_id, lh_mods, lh_hash, lh_ctx, ability_name)
+                if lb_res is not None:
+                    return lb_res
+            hint_mods: Tuple[str, ...] = (
+                (ability_name.split(":", 1)[1],)
+                if ":" in ability_name
+                else tuple(getattr(sim, "_pending_chance_hint_mods", ()) or ())
+            )
+            if hint_mods and target_id:
+                tgt_ent = sim.get_entity(target_id) if hasattr(sim, "get_entity") else None
+                cst_ent = (
+                    sim.get_entity(caster_id)
+                    if (caster_id and hasattr(sim, "get_entity"))
+                    else None
+                )
+                is_cross_or_enemy = (
+                    tgt_ent is not None and bool(getattr(tgt_ent, "is_enemy", False))
+                ) or (
+                    tgt_ent is not None
+                    and cst_ent is not None
+                    and bool(getattr(tgt_ent, "is_enemy", False)) != bool(getattr(cst_ent, "is_enemy", False))
+                )
+                if is_cross_or_enemy:
+                    return _consume_v2_mod_outcome(av, caster_id, target_id, hint_mods, ability_name)
+            return (
+                prev_chance_tgt(caster_id, target_id, ability_name, chance)
+                if callable(prev_chance_tgt)
+                else None
             )
 
-    if "AD_CHANCE" in rc_kinds:
-        prev_ad = getattr(sim, "action_delay_chance_provider", None)
-        if not getattr(prev_ad, "_is_v2_truth_wrapper", False):
-
-            def _v2_ad_chance(caster_id: str, target_id: str, succ_norm: float, fail_norm: float) -> Optional[bool]:
-                rec = _consume_rng_choice(("AD_CHANCE",), _cur_av(), caster_id, target_id)
-                if rec is not None:
-                    val = rec.get("outcome", rec.get("chosen"))
-                    return None if val is None else bool(val)
-                return prev_ad(caster_id, target_id, succ_norm, fail_norm) if callable(prev_ad) else None
-
-            _install("action_delay_chance_provider", _v2_ad_chance)
-
-    if "ALLY_RT" in rc_kinds:
-        prev_ally_rt = getattr(sim, "ally_retarget_provider", None)
-        if not getattr(prev_ally_rt, "_is_v2_truth_wrapper", False):
-
-            def _v2_ally_rt(caster: Any, candidates: List[Any]) -> Optional[Any]:
-                if len(candidates) <= 1:
-                    return candidates[0] if candidates else None
-                cname = str(getattr(caster, "name", "") or "")
-                rec = _consume_rng_choice(("ALLY_RT",), _cur_av(), cname)
-                if rec is not None:
-                    pname = str(rec.get("picked") or rec.get("target") or "")
-                    if pname == "__NONE__":
-                        return None
-                    matched = next((e for e in candidates if getattr(e, "name", "") == pname), None)
-                    if matched is not None:
-                        return matched
-                return prev_ally_rt(caster, candidates) if callable(prev_ally_rt) else None
-
-            _install("ally_retarget_provider", _v2_ally_rt)
-
-    if "ENEMY_RT" in rc_kinds:
-        prev_enemy_rt = getattr(sim, "enemy_retarget_provider", None)
-        if not getattr(prev_enemy_rt, "_is_v2_truth_wrapper", False):
-
-            def _v2_enemy_rt(caster: Any, candidates: List[Any]) -> Optional[Any]:
-                if len(candidates) <= 1:
-                    return None
-                cname = str(getattr(caster, "name", "") or "")
-                rec = _consume_rng_choice(("ENEMY_RT",), _cur_av(), cname)
-                if rec is not None:
-                    pname = str(rec.get("picked") or rec.get("target") or "")
-                    if pname == "__NONE__":
-                        return None
-                    matched = next((e for e in candidates if getattr(e, "name", "") == pname), None)
-                    if matched is not None:
-                        return matched
-                return prev_enemy_rt(caster, candidates) if callable(prev_enemy_rt) else None
-
-            _install("enemy_retarget_provider", _v2_enemy_rt)
-
-    if "SHUFFLE" in rc_kinds:
-        prev_shuf = getattr(sim, "retarget_shuffle_provider", None)
-        if not getattr(prev_shuf, "_is_v2_truth_wrapper", False):
-
-            def _v2_shuf(caster_id: str, candidates: List[str]) -> Optional[List[str]]:
-                if len(candidates) <= 1:
-                    return None
-                rec = _consume_rng_choice(("SHUFFLE",), _cur_av(), caster_id)
-                if rec is not None:
-                    raw_order = rec.get("order") if "order" in rec else rec.get("targets")
-                    if raw_order is None:
-                        return None
-                    cand_set = set(candidates)
-                    ordered = [str(x) for x in raw_order if str(x) in cand_set]
-                    for c in candidates:
-                        if c not in ordered:
-                            ordered.append(c)
-                    return ordered
-                return prev_shuf(caster_id, candidates) if callable(prev_shuf) else None
-
-            _install("retarget_shuffle_provider", _v2_shuf)
-
-    if "GLUTTONY" in rc_kinds:
-        prev_glut = getattr(sim, "gluttony_target_provider", None)
-        if not getattr(prev_glut, "_is_v2_truth_wrapper", False):
-
-            def _v2_glut(name: str) -> bool:
-                for rec in meta.v2_rng_choices:
-                    if str(rec.get("kind") or "") != "GLUTTONY":
-                        continue
-                    tgts = rec.get("targets") or ()
-                    if name in tgts or str(rec.get("target") or "") == name:
-                        return True
-                return bool(prev_glut(name)) if callable(prev_glut) else False
-
-            _install("gluttony_target_provider", _v2_glut)
-
-    if "DEATH_OWNER" in rc_kinds:
-        prev_death = getattr(sim, "on_trigger_death_owner_provider", None)
-        if not getattr(prev_death, "_is_v2_truth_wrapper", False):
-
-            def _v2_death_owner(killer_id: str, dead_id: str) -> Optional[str]:
-                rec = _consume_rng_choice(("DEATH_OWNER",), _cur_av(), str(killer_id or ""), str(dead_id or ""))
-                if rec is not None:
-                    picked = str(rec.get("picked") or rec.get("owner") or "")
-                    if picked == "__NONE__":
-                        return None
-                    if picked:
-                        return picked
-                return prev_death(killer_id, dead_id) if callable(prev_death) else None
-
-            _install("on_trigger_death_owner_provider", _v2_death_owner)
-
-    if "CARD_BUFF" in rc_kinds:
-        prev_cb = getattr(sim, "card_buff_selection_provider", None)
-        if not getattr(prev_cb, "_is_v2_truth_wrapper", False):
-
-            def _v2_card_buff(caster_id: str, candidates: List[Dict[str, Any]], ctx: Any) -> Optional[int]:
-                rec = _consume_rng_choice(("CARD_BUFF",), _cur_av(), caster_id)
-                if rec is not None:
-                    raw_idx = rec.get("chosen_idx", rec.get("idx"))
-                    return None if raw_idx is None else int(raw_idx)
-                return prev_cb(caster_id, candidates, ctx) if callable(prev_cb) else None
-
-            _install("card_buff_selection_provider", _v2_card_buff)
-
-    if "FRIEND_SEL" in rc_kinds:
-        prev_fs = getattr(sim, "friend_select_provider", None)
-        if not getattr(prev_fs, "_is_v2_truth_wrapper", False):
-
-            def _v2_friend_sel(caster_id: str, skill_id: int, candidates: List[str]) -> Optional[str]:
-                if len(candidates) <= 1:
-                    return candidates[0] if candidates else None
-                rec = _consume_rng_choice(("FRIEND_SEL",), _cur_av(), caster_id, ability_name=str(skill_id))
-                if rec is not None:
-                    picked = str(rec.get("picked") or "")
-                    if picked == "__NONE__":
-                        return None
-                    if picked in candidates:
-                        return picked
-                return prev_fs(caster_id, skill_id, candidates) if callable(prev_fs) else None
-
-            _install("friend_select_provider", _v2_friend_sel)
-
-    if "ENEMY_SKIP" in rc_kinds:
-        prev_skip = getattr(sim, "enemy_attack_skip_provider", None)
-        if not getattr(prev_skip, "_is_v2_truth_wrapper", False):
-
-            def _v2_enemy_skip(attacker: Any, av: float) -> bool:
-                aname = str(getattr(attacker, "name", "") or "")
-                for idx, rec in enumerate(meta.v2_rng_choices):
-                    if idx in used_rc or str(rec.get("kind") or "") != "ENEMY_SKIP":
-                        continue
-                    r_caster = str(rec.get("caster") or rec.get("caster_id") or "")
-                    if abs(float(rec.get("av") or 0.0) - float(av)) < 0.05 and (
-                        not r_caster or not aname or r_caster == aname
-                    ):
-                        used_rc.add(idx)
-                        return bool(rec.get("outcome", True))
-                return bool(prev_skip(attacker, av)) if callable(prev_skip) else False
-
-            _install("enemy_attack_skip_provider", _v2_enemy_skip)
-
-    if "WINDWALK" in rc_kinds:
-        prev_ww = getattr(sim, "enemy_windwalk_provider", None)
-        if not getattr(prev_ww, "_is_v2_truth_wrapper", False):
-
-            def _v2_windwalk(eagle_name: str, generation: int, idx: int) -> Any:
-                rec = _consume_rng_choice(("WINDWALK",), _cur_av(), str(eagle_name or ""))
-                if rec is not None:
-                    return rec.get("outcome", False)
-                return prev_ww(eagle_name, generation, idx) if callable(prev_ww) else False
-
-            _install("enemy_windwalk_provider", _v2_windwalk)
-
-    if "DEBUFF_HIT" in rc_kinds:
-        prev_dh = getattr(sim, "debuff_hit_provider", None)
-        if not getattr(prev_dh, "_is_v2_truth_wrapper", False):
-
-            def _v2_debuff_hit(attacker: Any, target: Any, key: str, av: float) -> bool:
-                aname = str(getattr(attacker, "name", "") or "")
-                tname = str(getattr(target, "name", "") or "")
-                rec = _consume_rng_choice(("DEBUFF_HIT",), round(float(av), 2), aname, tname, str(key or ""))
-                if rec is not None:
-                    return bool(rec.get("outcome", True))
-                return bool(prev_dh(attacker, target, key, av)) if callable(prev_dh) else True
-
-            _install("debuff_hit_provider", _v2_debuff_hit)
-
-    if "ENEMY_DEBUFF_HIT" in rc_kinds:
-        prev_edh = getattr(sim, "enemy_debuff_hit_provider", None)
-        if not getattr(prev_edh, "_is_v2_truth_wrapper", False):
-
-            def _v2_enemy_debuff_hit(caster: Any, target: Any, mod_name: str, chance: float) -> Optional[bool]:
-                cname = str(getattr(caster, "name", "") or "")
-                tname = str(getattr(target, "name", "") or "")
-                rec = _consume_rng_choice(("ENEMY_DEBUFF_HIT",), _cur_av(), cname, tname, str(mod_name or ""))
-                if rec is not None:
-                    out = rec.get("outcome")
-                    return None if out is None else bool(out)
-                return prev_edh(caster, target, mod_name, chance) if callable(prev_edh) else None
-
-            _install("enemy_debuff_hit_provider", _v2_enemy_debuff_hit)
+        _install("random_chance_target_provider", _v2_chance_target_provider)

@@ -1142,44 +1142,15 @@ class CombatOpsMixin:
                 if (not is_level_base_dmg and caster_ent_bd is not None)
                 else None
             )
-            diag_direct_cb = getattr(sim, "_diag_direct_damage_cb", None)
-            cur_wave_id_direct = 0
-            mod_name_direct = ""
-            if callable(diag_direct_cb):
-                cur_wave_id_direct = int(getattr(sim, "_diag_dmg_wave_counter", 0) or 0) + 1
-                sim._diag_dmg_wave_counter = cur_wave_id_direct
-                mod_name_direct = (
-                    (ctx.modifier_instance.name if ctx.modifier_instance is not None else "")
-                    or str(getattr(ctx, "callback_modifier_name", "") or "")
-                )
-
             def _calc_direct_raw(tgt_max_hp_val: float) -> float:
                 if spec.formula_type == "ByMaxHP":
                     base_hp = src_max_hp if src_max_hp is not None else tgt_max_hp_val
                     return base_hp * float(prep.eff_pct) + float(prep.eff_flat)
                 return float(prep.eff_flat)
 
-            def _emit_direct_diag(dmg_val: float, target_id: str) -> None:
-                if callable(diag_direct_cb) and dmg_val > 0.0:
-                    diag_direct_cb(
-                        av=float(getattr(sim, "current_av", 0.0) or 0.0),
-                        attacker_name=hp_change_param,
-                        target_name=target_id,
-                        damage=float(dmg_val),
-                        damage_type=spec.damage_type.value,
-                        ability_name=str(ctx.ability_name or ""),
-                        modifier_name=mod_name_direct,
-                        action_id=int(getattr(sim, "current_action_id", 0) or 0),
-                        wave_id=cur_wave_id_direct,
-                    )
-
             for tid in real_targets:
                 tgt_ent = sim.get_entity(tid)
-                if tgt_ent is None:
-                    continue
-                if tgt_ent.current_hp <= 0.0:
-                    if callable(diag_direct_cb) and is_enemy_self_base_dmg:
-                        _emit_direct_diag(max(0.0, _calc_direct_raw(float(sim.port.max_hp(tid)))), tid)
+                if tgt_ent is None or tgt_ent.current_hp <= 0.0:
                     continue
                 tgt_max_hp = float(sim.port.max_hp(tid))
                 raw_dmg = _calc_direct_raw(tgt_max_hp)
@@ -1201,7 +1172,6 @@ class CombatOpsMixin:
                 tgt_ent.current_hp = max(0.0, float(tgt_ent.current_hp) - actual)
                 from ...effects import sync_hp_shared_subtargets
                 sync_hp_shared_subtargets(sim, tgt_ent)
-                _emit_direct_diag(raw_dmg, tid)
                 me.dispatch_event(
                     "OnHPChange",
                     owner_id=tid,

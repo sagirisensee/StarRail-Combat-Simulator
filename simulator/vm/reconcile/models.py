@@ -1069,7 +1069,6 @@ class LogMetadata:
     v2_has_modifier_stream: bool = False
     v2_modifier_events: Tuple[Tuple[float, str, str, str, int, bool, Tuple[str, ...]], ...] = ()
     v2_modifier_timeline: Tuple[Tuple[int, float, str, str, str, str, int, Tuple[str, ...]], ...] = ()
-    v2_rng_choices: Tuple[Mapping[str, Any], ...] = ()
     v2_pre_tech_initial_energies: Dict[int, float] = field(default_factory=dict)
     v2_aha_damages: Dict[float, List[Tuple[str, float]]] = field(default_factory=dict)
     v2_has_explicit_technique_users: bool = False

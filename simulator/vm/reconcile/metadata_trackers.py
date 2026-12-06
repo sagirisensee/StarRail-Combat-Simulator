@@ -86,7 +86,6 @@ class RosterAndSpawnTracker:
         self.v2_maze_skill_uids: List[int] = []
         self.v2_team_snapshots: List[Mapping[str, Any]] = []
         self.v2_pre_battle_team: List[Dict[str, Any]] = []
-        self.v2_relics_by_avatar: Dict[int, Mapping[str, Any]] = {}
         self.v2_enhanced_ids: Set[int] = set()
         self.v2_avatar_names: Dict[int, str] = {}
         self.v2_wave0_enemies: List[Mapping[str, Any]] = []
@@ -141,17 +140,6 @@ class RosterAndSpawnTracker:
         if isinstance(raw_enh, Mapping):
             for raw_u, raw_ev in raw_enh.items():
                 self._record_v2_enhanced_id(raw_u, raw_ev)
-        raw_rba = data.get("relics_by_avatar")
-        if isinstance(raw_rba, Mapping):
-            for raw_u, raw_rinfo in raw_rba.items():
-                if not isinstance(raw_rinfo, Mapping):
-                    continue
-                try:
-                    u_i = int(raw_u or 0)
-                except (TypeError, ValueError):
-                    continue
-                if u_i > 0:
-                    self.v2_relics_by_avatar[u_i] = dict(raw_rinfo)
         pb_team = [dict(t) for t in (data.get("team_pre_battle") or ()) if isinstance(t, Mapping)]
         if pb_team:
             pb_team.sort(key=lambda t: int(t.get("slot") or 0))
@@ -875,9 +863,6 @@ class PlayerTargetTracker:
         self._pending_hit_had_stance: bool = False
         self._last_special_sp_by_uid: Dict[int, float] = {}
         self._active_elation_insert: Optional[List[Any]] = None
-        self._wave_entry_insert_uids: Set[int] = set()
-        self._in_wave_entry_window: bool = False
-        self._wave_entry_inserts: List[Tuple[float, int, int]] = []
         self._last_special_sp: Optional[float] = None
         self._bp_draw_caster_uid: int = 0
         self._bp_draw_av: float = 0.0
@@ -1177,38 +1162,13 @@ class PlayerTargetTracker:
     def flush_active_elation_insert(self) -> None:
         if self._active_elation_insert is not None:
             av_k, a_uid, _last_t, branch = self._active_elation_insert
-            if self._in_wave_entry_window:
-                self._wave_entry_inserts.append((av_k, a_uid, branch))
-            else:
-                self.random_chance_triggers.append((av_k, a_uid))
-                self.random_config_draws.append((av_k, a_uid, branch))
-            self._active_elation_insert = None
-
-    def _commit_wave_entry_inserts(self) -> None:
-        if not self._in_wave_entry_window:
-            return
-        self._in_wave_entry_window = False
-        if not self._wave_entry_inserts:
-            return
-        drop_indices: Set[int] = set()
-        for uid in sorted(self._wave_entry_insert_uids):
-            cand = [idx for idx, (_, a_u, _) in enumerate(self._wave_entry_inserts) if a_u == uid]
-            if not cand:
-                continue
-            cand_b2 = [idx for idx in cand if self._wave_entry_inserts[idx][2] == 2]
-            drop_indices.add(cand_b2[-1] if cand_b2 else cand[-1])
-        for idx, (av_k, a_uid, branch) in enumerate(self._wave_entry_inserts):
-            if idx in drop_indices:
-                continue
             self.random_chance_triggers.append((av_k, a_uid))
             self.random_config_draws.append((av_k, a_uid, branch))
-        self._wave_entry_inserts.clear()
+            self._active_elation_insert = None
 
     def on_update_wave(self) -> None:
         self.flush_pending_player_atk()
         self.flush_active_elation_insert()
-        self._commit_wave_entry_inserts()
-        self._in_wave_entry_window = True
         self._cur_use_skill_uid = 0
         self._pending_hit_had_stance = False
 
@@ -1258,7 +1218,6 @@ class PlayerTargetTracker:
         self.flush_pending_neutral_enemy_hp()
         self.flush_pending_gluttony_shoot()
         self._last_enemy_max_hp_uid = 0
-        self._commit_wave_entry_inserts()
         self._bp_draw_caster_uid = 0
         self._seen_turn_begin = True
         self._cur_use_skill_uid = 0
@@ -1373,7 +1332,6 @@ class PlayerTargetTracker:
     ) -> None:
         self.flush_bp_draw_carry()
         self.flush_active_elation_insert()
-        self._commit_wave_entry_inserts()
         self.flush_pending_neutral_enemy_hp()
         self.flush_pending_gluttony_shoot()
         self._last_enemy_max_hp_uid = 0
@@ -1484,16 +1442,11 @@ class PlayerTargetTracker:
     ) -> None:
         self._pending_neutral_enemy_hps.clear()
         dtype = str(data.get("type") or "")
-        hit_had_stance = self._pending_hit_had_stance
         if dtype != "Break":
             self._pending_hit_had_stance = False
         if dtype in ("Ultimate", "Ultra") and self.pending_ally_ult_caster is not None:
             self._clear_pending_ally_ult()
         atk_ent = data.get("attacker") or {}
-        if not self._seen_turn_begin and atk_ent.get("team") == "Player":
-            a_uid_wave0 = int(atk_ent.get("uid") or 0)
-            if dtype == "Elation" and hit_had_stance and a_uid_wave0 > 0 and a_uid_wave0 != self._cur_use_skill_uid:
-                self._wave_entry_insert_uids.add(a_uid_wave0)
         if self._seen_turn_begin and atk_ent.get("team") == "Player":
             a_uid_ins = int(atk_ent.get("uid") or 0)
             ab_name_ins = str(data.get("ability_name") or "")
@@ -1665,12 +1618,35 @@ class PlayerTargetTracker:
             atk_ent.get("team") == "Player"
             and atk_uid_add > 0
             and dtype == "Additional"
-            and self.pending_tie_highest_hp_euid is not None
         ):
-            pick_item = (round(cur_av, 2), atk_uid_add, self.pending_tie_highest_hp_euid)
-            if pick_item not in self.enemy_retarget_picks:
-                self.enemy_retarget_picks.append(pick_item)
-            self.pending_tie_highest_hp_euid = None
+            if self.pending_tie_highest_hp_euid is not None:
+                pick_item = (round(cur_av, 2), atk_uid_add, self.pending_tie_highest_hp_euid)
+                if pick_item not in self.enemy_retarget_picks:
+                    self.enemy_retarget_picks.append(pick_item)
+                self.pending_tie_highest_hp_euid = None
+            elif last_enemy_hp:
+                tgt_add = data.get("target") or {}
+                v2_tgt_euid = int(tgt_add.get("uid") or 0) if tgt_add.get("team") == "Enemy" else 0
+                if v2_tgt_euid > 0:
+                    alive_hps: Dict[int, float] = {
+                        eu: hp
+                        for eu, hp in last_enemy_hp.items()
+                        if hp > 0.0
+                        and (sctx is None or sctx.v2_enemy_formation is None or eu in sctx.v2_enemy_formation)
+                    }
+                    if v2_tgt_euid not in alive_hps:
+                        hp_init = data.get("hp_initial")
+                        if hp_init is not None and float(hp_init) > 0.0:
+                            alive_hps[v2_tgt_euid] = float(hp_init)
+                    if v2_tgt_euid in alive_hps and len(alive_hps) >= 2:
+                        max_hp = max(alive_hps.values())
+                        if (
+                            alive_hps[v2_tgt_euid] >= max_hp - 1.0
+                            and sum(1 for v in alive_hps.values() if abs(v - max_hp) <= 1.0) >= 2
+                        ):
+                            pick_item = (round(cur_av, 2), atk_uid_add, v2_tgt_euid)
+                            if pick_item not in self.enemy_retarget_picks:
+                                self.enemy_retarget_picks.append(pick_item)
 
     def on_enemy_stance_and_delay(self, uid: int, ptype: Any, val: float) -> None:
         if ptype == "CurrentStance":

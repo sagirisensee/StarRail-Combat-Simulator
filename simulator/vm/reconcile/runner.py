@@ -70,11 +70,7 @@ def build_stage_for_id(
 
 
 def _require_complete_pre_battle_panels(meta: LogMetadata, log_path: str) -> None:
-    """V2 日志必须携带完整战前面板（新版 Veritas 录制或已回填），否则明确报错而非静默降级。
-
-    旧版 dll 录制缺失 `team_pre_battle` / `pre_battle_team.panel_stats` 时，必须先运行
-    `python scripts/backfill_v2_pre_battle.py --force --filter <case>` 回填，再参与对账。
-    """
+    """V2 日志必须携带最新版 Veritas 录制的完整战前面板，否则明确报错而非静默降级。"""
     pb_by_uid: Dict[int, Mapping[str, Any]] = {}
     for pb in getattr(meta, "v2_pre_battle_team", ()) or ():
         if not isinstance(pb, Mapping):
@@ -89,9 +85,7 @@ def _require_complete_pre_battle_panels(meta: LogMetadata, log_path: str) -> Non
     ]
     if missing:
         raise ValueError(
-            f"V2 日志缺少完整战前面板: {log_path} (uid={missing})；"
-            "请使用新版 Veritas 重新录制，或先运行 "
-            "`python scripts/backfill_v2_pre_battle.py --force --filter <case>` 回填后再对账。"
+            f"V2 日志缺少完整战前面板: {log_path} (uid={missing})；请使用新版 Veritas 重新录制后再对账。"
         )
 
 
@@ -153,7 +147,7 @@ def _run_single_pass(
     )
     def _pre_battle_rng_hook(sim_inst: Any) -> None:
         attach_retarget_shuffle_provider(sim_inst, meta)
-        if meta.v2_has_modifier_stream or meta.v2_rng_choices:
+        if meta.v2_has_modifier_stream:
             attach_v2_rng_truth_providers(sim_inst, meta)
         if callable(pre_battle_hook):
             pre_battle_hook(sim_inst)
@@ -248,7 +242,7 @@ def _run_single_pass(
     if not getattr(sim, "enemy_uid_map", None) and meta.enemy_uid_map:
         sim.enemy_uid_map = dict(meta.enemy_uid_map)
     attach_auto_rng_plugin(sim, meta)
-    if meta.v2_has_modifier_stream or meta.v2_rng_choices:
+    if meta.v2_has_modifier_stream:
         attach_v2_rng_truth_providers(sim, meta)
 
     if on_sim_ready is not None:

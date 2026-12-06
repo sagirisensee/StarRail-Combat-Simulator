@@ -1125,6 +1125,16 @@ class TaskExecutor(
                 cap = max(0, int(round(self._eval_num(task.get("MaxNumber"), eval_ctx, len(out)))))
                 if task.get("ByRandom") and out and cap > 0:
                     needs_param_rng = _retarget_tasks_depend_on_param_entity(sub_tasks)
+                    retarget_mods = _collect_task_modifier_names(sub_tasks) if needs_param_rng else ()
+
+                    def _call_retarget_prov(prov_fn: Callable[..., Any], *prov_args: Any) -> Any:
+                        prev_rt_mods = getattr(sim, "_pending_retarget_mods", None)
+                        sim._pending_retarget_mods = retarget_mods
+                        try:
+                            return prov_fn(*prov_args)
+                        finally:
+                            sim._pending_retarget_mods = prev_rt_mods
+
                     caster_ent = sim.get_entity(ctx.caster_id)
                     if caster_ent is not None and getattr(caster_ent, "is_enemy", False):
                         t_prov = getattr(sim, "target_provider", None)
@@ -1146,7 +1156,7 @@ class TaskExecutor(
                             if not picked_order and len(cand_ents) > cap:
                                 a_prov = getattr(sim, "ally_retarget_provider", None)
                                 if callable(a_prov):
-                                    picked = a_prov(caster_ent, cand_ents)
+                                    picked = _call_retarget_prov(a_prov, caster_ent, cand_ents)
                                     pname = getattr(picked, "name", picked) if picked is not None else None
                                     if isinstance(pname, str) and pname in out:
                                         picked_order.append(pname)
@@ -1157,7 +1167,7 @@ class TaskExecutor(
                             dark_cands = [sim.get_entity(cid) for cid in out]
                             dark_cands = [e for e in dark_cands if e is not None and getattr(e, "is_enemy", False)]
                             if dark_cands and callable(r_prov):
-                                picked = r_prov(caster_ent, dark_cands)
+                                picked = _call_retarget_prov(r_prov, caster_ent, dark_cands)
                                 pname = getattr(picked, "name", picked) if picked is not None else None
                                 if isinstance(pname, str) and pname in out:
                                     out = [pname] + [cid for cid in out if cid != pname]
@@ -1167,7 +1177,7 @@ class TaskExecutor(
                         dark_cands = [e for e in dark_cands if e is not None and getattr(e, "is_enemy", False)]
                         if len(dark_cands) > cap and callable(r_prov):
                             pick_caster = sim.get_entity(ctx.modifier_owner_id) if ctx.modifier_owner_id else caster_ent
-                            picked = r_prov(pick_caster or caster_ent, dark_cands)
+                            picked = _call_retarget_prov(r_prov, pick_caster or caster_ent, dark_cands)
                             pname = getattr(picked, "name", picked) if picked is not None else None
                             diag_cb = getattr(sim, "timeline_diag_cb", None)
                             if callable(diag_cb):
@@ -1183,7 +1193,7 @@ class TaskExecutor(
                             a_prov = getattr(sim, "ally_retarget_provider", None)
                             if len(light_cands) > cap and callable(a_prov):
                                 pick_caster = sim.get_entity(ctx.modifier_owner_id) if ctx.modifier_owner_id else caster_ent
-                                picked = a_prov(pick_caster or caster_ent, light_cands)
+                                picked = _call_retarget_prov(a_prov, pick_caster or caster_ent, light_cands)
                                 pname = getattr(picked, "name", picked) if picked is not None else None
                                 diag_cb = getattr(sim, "timeline_diag_cb", None)
                                 if callable(diag_cb):

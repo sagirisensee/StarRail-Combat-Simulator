@@ -180,7 +180,6 @@ def extract_log_metadata(
     v2_resists_raw: List[Tuple[float, Any, Any]] = []
     v2_mod_events_raw: List[Tuple[float, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_mod_timeline_raw: List[Tuple[int, float, str, Any, Any, str, int, bool, Tuple[str, ...]]] = []
-    v2_rng_choices_raw: List[Dict[str, Any]] = []
     v2_aha_dmgs_raw: List[Tuple[float, Any, float]] = []
 
     def _flush_turn() -> None:
@@ -287,8 +286,6 @@ def extract_log_metadata(
                         m_flags_raw,
                     )
                 )
-            elif ev == "OnRngChoice":
-                v2_rng_choices_raw.append(dict(data))
             elif ev == "OnUseSkill":
                 av_ent = data.get("avatar") or {}
                 skill = data.get("skill") or {}
@@ -594,14 +591,11 @@ def extract_log_metadata(
     for u in team_uids:
         pb = pre_battle_by_uid.get(u) or {}
         sn = snap_by_uid.get(u) or {}
-        rba = roster_tracker.v2_relics_by_avatar.get(u) or {}
         has_explicit_relics = (
             ("relic_sets" in pb)
             or ("relics" in pb)
             or ("relic_sets" in sn)
             or ("relics" in sn)
-            or ("sets" in rba)
-            or ("pieces" in rba)
         )
         if not has_explicit_relics:
             continue
@@ -610,7 +604,7 @@ def extract_log_metadata(
         elif "relic_sets" in sn:
             raw_sets = sn.get("relic_sets")
         else:
-            raw_sets = rba.get("sets")
+            raw_sets = None
         v2_relic_sets_by_uid[u] = extract_relic_set_pairs(raw_sets)
 
     auto_extra_maze_buff_ids, v2_entry_elem, v2_entry_toughness, v2_entry_actor_uid = (
@@ -896,7 +890,6 @@ def extract_log_metadata(
         v2_has_modifier_stream=v2_has_modifier_stream,
         v2_modifier_events=v2_modifier_events,
         v2_modifier_timeline=v2_modifier_timeline,
-        v2_rng_choices=tuple(v2_rng_choices_raw),
         v2_pre_tech_initial_energies=v2_pre_tech_initial_energies,
         v2_aha_damages=v2_aha_damages,
         v2_has_explicit_technique_users=v2_has_explicit_technique_users,
