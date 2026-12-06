@@ -126,6 +126,7 @@ def _is_alive_entity(sim: Any, ent: Any) -> bool:
         getattr(ent, "current_hp", 0.0) > 0
         or getattr(ent, "is_infinite_hp", False)
         or getattr(ent, "_in_deathrattle_limbo", False)
+        or getattr(ent, "_in_servant_init", False)
     )
 
 
@@ -258,6 +259,16 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
             and _is_alive_entity(sim, e)
         ]
 
+    def _dummies_of(eid: str) -> List[str]:
+        res: List[str] = []
+        for e in sim.entities:
+            if not getattr(e, "is_dummy", False) or not _is_alive_entity(sim, e):
+                continue
+            owner = getattr(e, "summoner_name", None) or getattr(e, "master_name", None)
+            if owner == eid or getattr(e, "master_name", None) == eid:
+                res.append(e.name)
+        return res
+
     def _summoner_of(eid: str) -> List[str]:
         ent = sim.get_entity(eid)
         if ent is not None:
@@ -359,6 +370,16 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
         cur = [ctx.param_entity2_id] if ctx.param_entity2_id else []
     elif base in ("AbilityTargetEntity", "InherentTargetEntity"):
         cur = list(ctx.ability_target_ids) if ctx.ability_target_ids else ([ctx.caster_id] if ctx.caster_id else [])
+    elif base == "AbilityTargetServantOrSummoner":
+        base_targets = list(ctx.ability_target_ids) if ctx.ability_target_ids else ([ctx.caster_id] if ctx.caster_id else [])
+        related: List[str] = []
+        for eid in base_targets:
+            ent = sim.get_entity(eid)
+            if ent is not None and getattr(ent, "is_memosprite", False):
+                related.extend(_summoner_of(eid))
+            else:
+                related.extend(_servants_of(eid))
+        cur = _dedup_preserve(related)
     elif base == "AbilityTargetGroup":
         cur = list(ctx.ability_target_ids)
     elif base == "AbilityTargetAndAdjoinEntity":
@@ -444,7 +465,7 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
             cur = list(ctx.attack_target_ids)
         else:
             cur = [ctx.param_entity_id] if ctx.param_entity_id else []
-    elif base in ("AttackTargetList", "ParamEntityAttackTargetList"):
+    elif base in ("AttackTargetList", "ParamEntityAttackTargetList", "AbilityAttackTargetList"):
         cur = list(ctx.attack_target_ids or ctx.ability_target_ids)
     elif base == "CurrentTurnOwnerEntity":
         t = getattr(sim, "current_turn_entity", None)
@@ -787,8 +808,31 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                     nxt.append(eid)
             cur = _dedup_preserve(nxt)
         elif mod == "GetDummyCharacter":
-            # 若存在配套 dummy/partner 实体则补充，否则空集
-            cur = [eid for eid in cur if getattr(sim.get_entity(eid), "is_dummy", False)]
+            nxt = []
+            for eid in cur:
+                if getattr(sim.get_entity(eid), "is_dummy", False):
+                    nxt.append(eid)
+                else:
+                    nxt.extend(_dummies_of(eid))
+            cur = _dedup_preserve(nxt)
+        elif mod == "GetServantAndDummyCharacter":
+            nxt = []
+            for eid in cur:
+                nxt.extend(_servants_of(eid))
+                nxt.extend(_dummies_of(eid))
+            cur = _dedup_preserve(nxt)
+        elif mod == "RemoveNonSelfCreateBattleEvent":
+            nxt = []
+            for eid in cur:
+                ent = sim.get_entity(eid)
+                if ent is None or not _is_battle_event(ent):
+                    nxt.append(eid)
+                    continue
+                creator = getattr(ent, "_creator_id", None) or getattr(ent, "master_name", None)
+                owner = getattr(ent, "summoner_name", None) or getattr(ent, "master_name", None)
+                if not creator or not owner or creator == owner:
+                    nxt.append(eid)
+            cur = nxt
         elif mod == "WithSummoner":
             nxt = list(cur)
             for eid in cur:
@@ -891,21 +935,24 @@ def resolve_target_alias(alias: str, ctx: ExecutionContext) -> List[str]:
         return _dedup_preserve(ctx.ability_target_ids) if ctx.ability_target_ids else ([ctx.caster_id] if ctx.caster_id else [])
     if s == "AbilityTargetGroup":
         return _dedup_preserve(ctx.ability_target_ids)
-    if "+" not in s and "-" not in s:
+    if "+" not in s and "-" not in s and "|" not in s:
         return _dedup_preserve(_resolve_single_token(s, ctx))
-    # 将 + / - 拆分为运算符和表达式项
-    tokens = re.split(r"(\s*[+-]\s*)", s)
+    # 将 + / - / | 拆分为运算符和表达式项
+    tokens = re.split(r"(\s*[+\|\-]\s*)", s)
     result: List[str] = []
     op = "+"
     for tok in tokens:
         s = tok.strip()
         if not s:
             continue
-        if s in ("+", "-"):
+        if s in ("+", "-", "|"):
             op = s
             continue
         items = _resolve_single_token(s, ctx)
-        if op == "+":
+        if op == "|":
+            if not result:
+                result = _dedup_preserve(items)
+        elif op == "+":
             result = _dedup_preserve(result + items)
         else:
             drop = set(items)

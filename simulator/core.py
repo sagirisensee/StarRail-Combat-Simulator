@@ -841,8 +841,19 @@ class TurnSimulator:
                 ctrl_type = vm_rt._pending_use_skill_one_more[active_entity.name].pop(0)
                 one_more_kind = ctrl_map.get(ctrl_type, ActionKind.BASIC)
                 sub_tgts_override: Optional[Tuple[str, ...]] = None
-                if getattr(active_entity, "is_battle_event", False):
+                is_controlled_servant = bool(
+                    getattr(active_entity, "is_memosprite", False)
+                    and getattr(getattr(active_entity, "kit", None), "is_player_controlled", False)
+                )
+                sub_decided_by_fn = False
+                has_decision_hook = (
+                    getattr(self, "intervention_hook", None) is not None
+                    or callable(getattr(self, "insert_action_decision_provider", None))
+                )
+                if getattr(active_entity, "is_battle_event", False) or (is_controlled_servant and has_decision_hook):
                     decide_fn = getattr(self, "decide_insert_action", None)
+                    if not callable(decide_fn) and getattr(self, "intervention_hook", None) is not None:
+                        decide_fn = getattr(self.intervention_hook, "decide_insert_action", None)
                     if not callable(decide_fn):
                         decide_fn = getattr(self, "insert_action_decision_provider", None)
                     if callable(decide_fn):
@@ -851,6 +862,7 @@ class TurnSimulator:
                             vm_rt._pending_use_skill_one_more[active_entity.name].clear()
                             break
                         one_more_kind = dec[0]
+                        sub_decided_by_fn = True
                         if dec[1] is not None:
                             sub_tgts_override = dec[1]
                 sub_defn = active_entity.kit.definition(one_more_kind)
@@ -875,7 +887,8 @@ class TurnSimulator:
                     )
 
                 def _after_chain_exec(sub_sid: int) -> None:
-                    self._invoke_auto_chained_skill(active_entity.name, sub_sid)
+                    if not sub_decided_by_fn:
+                        self._invoke_auto_chained_skill(active_entity.name, sub_sid)
 
                 def _after_chain_resolve() -> None:
                     if not vm_rt._pending_use_skill_one_more.get(active_entity.name):

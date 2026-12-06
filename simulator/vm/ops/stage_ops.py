@@ -12,6 +12,16 @@ from ..expr import dotnet_hash
 from ..target_alias import ExecutionContext
 from .predicates import _get_stage_runner, _str_val
 
+_WEAK_ELEMENT_BITMASK: Dict[str, int] = {
+    "Physical": 1,
+    "Fire": 2,
+    "Ice": 4,
+    "Thunder": 8,
+    "Wind": 16,
+    "Quantum": 32,
+    "Imaginary": 64,
+}
+
 
 class StageOpsMixin:
     """SummonMonster / SetMonsterPhase / LockHP / Weakness / DamageStance / InfiniteWave / ForceKill 算子。"""
@@ -115,7 +125,8 @@ class StageOpsMixin:
             setattr(ent, "_deferred_defeat_killer", "")
             was_limbo, was_deferred_die = clear_deathrattle_limbo(ent)
             ent.current_hp = 0.0
-            if not getattr(ent, "is_enemy", False) and prev_hp > 0.0:
+            mute_hp_change = bool(task.get("MuteHpChange", False))
+            if not mute_hp_change and not getattr(ent, "is_enemy", False) and prev_hp > 0.0:
                 emit_sim_event(
                     sim,
                     HPLostEvent(
@@ -1226,6 +1237,93 @@ class StageOpsMixin:
                     ent.damage_res = dres
                     if hasattr(ent, "_base_damage_res"):
                         ent._base_damage_res[elem] = float(ent._base_damage_res.get(elem, 0.0)) + res_delta
+
+    def _op_add_weak_by_team_attack_type(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        from ..stage_factory import normalize_element
+
+        sim = self.rt.sim
+        me = self.rt.modifier_engine
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        targets = targets or [ctx.modifier_owner_id or ctx.caster_id]
+        has_res_delta = "ResistanceDeltaValue" in task
+        res_delta = self._eval_num(task.get("ResistanceDeltaValue"), ctx, 0.0) if has_res_delta else 0.0
+        max_count = max(1, int(round(self._eval_num(task.get("AddWeakCountMax"), ctx, 1.0))))
+        ret_keys = [str(k) for k in (task.get("ReturnWeakType") or ()) if k]
+        prefer_raw = task.get("PreferWeak")
+        prefer_elem = normalize_element(
+            str(prefer_raw.get("DamageType") if isinstance(prefer_raw, Mapping) else (prefer_raw or ""))
+        )
+
+        avatars = [
+            e
+            for e in sim.entities
+            if not getattr(e, "is_enemy", False)
+            and not getattr(e, "is_countdown", False)
+            and not getattr(e, "is_battle_event", False)
+            and not getattr(e, "is_memosprite", False)
+        ]
+        alive_avatars = [e for e in avatars if float(getattr(e, "current_hp", 0.0) or 0.0) > 0.0]
+        team_elems: List[str] = []
+        for av in (alive_avatars or avatars):
+            el = normalize_element(str(getattr(av, "element", "") or ""))
+            if el in _WEAK_ELEMENT_BITMASK and el not in team_elems:
+                team_elems.append(el)
+
+        caster_id = ctx.caster_id or (ctx.modifier_instance.caster_id if ctx.modifier_instance is not None else "")
+        for tid in targets:
+            if not tid or tid == "__LEVEL__":
+                continue
+            ent = sim.get_entity(tid)
+            if ent is None:
+                continue
+            if ctx.modifier_instance is not None:
+                had_prev = (
+                    tid in ctx.modifier_instance.stacked_weaknesses
+                    or tid in ctx.modifier_instance.weak_resistance_deltas
+                )
+                if had_prev:
+                    ctx.modifier_instance.stacked_weaknesses.pop(tid, None)
+                    ctx.modifier_instance.weak_resistance_deltas.pop(tid, None)
+                    me.recompute_entity_weaknesses(tid)
+                    me.recompute_entity_damage_res(tid)
+            cur_weak = {normalize_element(str(w)) for w in getattr(ent, "weaknesses", ()) if w}
+            missing = [el for el in team_elems if el not in cur_weak]
+            if prefer_elem and prefer_elem in missing:
+                missing = [prefer_elem] + [el for el in missing if el != prefer_elem]
+            chosen = missing[:max_count]
+            if caster_id and ret_keys:
+                for idx, rk in enumerate(ret_keys):
+                    val = float(_WEAK_ELEMENT_BITMASK[chosen[idx]]) if idx < len(chosen) else 0.0
+                    self.rt.set_dynamic_value(caster_id, dotnet_hash(rk), val)
+            if not chosen:
+                self.execute_tasks(task.get("OnNoNewWeak", []), ctx)
+                continue
+            if ctx.modifier_instance is not None:
+                for el in chosen:
+                    ctx.modifier_instance.stacked_weaknesses.setdefault(tid, []).append(("Attach", (el,)))
+                    if has_res_delta and abs(res_delta) > 1e-12:
+                        ctx.modifier_instance.weak_resistance_deltas.setdefault(tid, []).append(
+                            ("Delta", el, res_delta)
+                        )
+                me.recompute_entity_weaknesses(tid)
+                if has_res_delta:
+                    me.recompute_entity_damage_res(tid)
+            else:
+                for el in chosen:
+                    if el not in getattr(ent, "weaknesses", []):
+                        ent.weaknesses.append(el)
+                    if hasattr(ent, "_base_weaknesses") and el not in ent._base_weaknesses:
+                        ent._base_weaknesses.append(el)
+                    if has_res_delta and abs(res_delta) > 1e-12:
+                        dres = dict(getattr(ent, "damage_res", {}) or {})
+                        dres[el] = float(dres.get(el, 0.0)) + res_delta
+                        ent.damage_res = dres
+                        if hasattr(ent, "_base_damage_res"):
+                            ent._base_damage_res[el] = float(ent._base_damage_res.get(el, 0.0)) + res_delta
 
     def _op_remove_stage_ability_by_name(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rt = self.rt

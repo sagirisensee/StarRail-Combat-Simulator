@@ -131,6 +131,7 @@ class ModifierOpsMixin:
                     or (
                         float(getattr(t_chk, "current_hp", 0.0)) <= 0.0
                         and not getattr(t_chk, "is_infinite_hp", False)
+                        and not getattr(t_chk, "_in_servant_init", False)
                     )
                     or getattr(t_chk, "_vm_limbo_pending", False)
                 ):
@@ -412,8 +413,18 @@ class ModifierOpsMixin:
     def _op_init_shield(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
         me = self.rt.modifier_engine
-        targets = self._resolve_targets(task.get("TargetType"), ctx) or [ctx.modifier_owner_id or ctx.caster_id]
-        val = max(0.0, self._eval_num(task.get("ShieldValue"), ctx, 0.0))
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        caster_id = ctx.caster_id or (ctx.modifier_instance.caster_id if ctx.modifier_instance is not None else "")
+        shield_mult = (
+            max(0.0, 1.0 + float(me.get_entity_property(caster_id, "ShieldAddedRatio") or 0.0))
+            if caster_id
+            else 1.0
+        )
+        val = max(0.0, self._eval_num(task.get("ShieldValue"), ctx, 0.0)) * shield_mult
         if ctx.modifier_instance is not None:
             ctx.modifier_instance.shield_value = val
             ctx.modifier_instance.shield_max = max(ctx.modifier_instance.shield_max, val)
@@ -435,10 +446,72 @@ class ModifierOpsMixin:
                     param_entity2_id=tid,
                 )
 
+    def _op_stack_shield(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        sim = self.rt.sim
+        me = self.rt.modifier_engine
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        raw_add = max(0.0, self._eval_num(task.get("StackValue"), ctx, 0.0))
+        raw_cap = max(0.0, self._eval_num(task.get("MaxStack"), ctx, 0.0))
+        caster_id = ctx.caster_id or (ctx.modifier_instance.caster_id if ctx.modifier_instance is not None else "")
+        shield_mult = (
+            max(0.0, 1.0 + float(me.get_entity_property(caster_id, "ShieldAddedRatio") or 0.0))
+            if caster_id
+            else 1.0
+        )
+        eff_add = raw_add * shield_mult
+        eff_cap = raw_cap * shield_mult
+        diag_cb = getattr(sim, "timeline_diag_cb", None)
+
+        def _notify_stack(tid: str, old_v: float, new_v: float, delta: float, mod_name: str) -> None:
+            if callable(diag_cb) and (abs(delta) > 1e-12 or new_v > 0.0):
+                diag_cb(
+                    "SHIELD",
+                    f"stack target={tid} add={eff_add:.2f} val={new_v:.2f} cap={eff_cap:.2f} mod={mod_name} ab={ctx.ability_name}",
+                )
+            if old_v <= 0.0 and new_v > 0.0:
+                me.dispatch_event(
+                    "OnListenInitShield",
+                    param_entity_id=caster_id or tid,
+                    param_entity2_id=tid,
+                )
+            elif abs(delta) > 1e-12:
+                me.dispatch_event(
+                    "OnListenShieldChange",
+                    param_entity_id=tid,
+                    change_value=delta,
+                )
+
+        if ctx.modifier_instance is not None:
+            old_v = float(ctx.modifier_instance.shield_value or 0.0)
+            new_v = min(eff_cap, old_v + eff_add) if raw_cap > 0.0 else (old_v + eff_add)
+            ctx.modifier_instance.shield_value = new_v
+            ctx.modifier_instance.shield_max = max(float(ctx.modifier_instance.shield_max or 0.0), new_v)
+            delta = new_v - old_v
+            for tid in targets:
+                me.sync_entity_shield(tid)
+                _notify_stack(tid, old_v, new_v, delta, ctx.modifier_instance.name)
+        else:
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                if ent is None:
+                    continue
+                old_v = float(getattr(ent, "shield", 0.0) or 0.0)
+                new_v = min(eff_cap, old_v + eff_add) if raw_cap > 0.0 else (old_v + eff_add)
+                ent.shield = new_v
+                _notify_stack(tid, old_v, new_v, new_v - old_v, "")
+
     def _op_remove_shield(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
         me = self.rt.modifier_engine
-        targets = self._resolve_targets(task.get("TargetType"), ctx) or [ctx.modifier_owner_id or ctx.caster_id]
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
         old_val = ctx.modifier_instance.shield_value if ctx.modifier_instance is not None else 0.0
         if ctx.modifier_instance is not None:
             ctx.modifier_instance.shield_value = 0.0
@@ -556,10 +629,12 @@ class ModifierOpsMixin:
                         getattr(ent, "current_hp", 0.0) > 0.0
                         or getattr(ent, "_vm_limbo_pending", False)
                         or getattr(ent, "_in_deathrattle_limbo", False)
+                        or getattr(ent, "_in_servant_init", False)
                     ):
                         old_hp = float(ent.current_hp)
                         max_hp = sim.port.max_hp(tid) or getattr(ent, "max_hp", 0.0)
                         ent.current_hp = max(0.0, min(float(max_hp), float(max_hp) * float(ratio)))
+                        setattr(ent, "_hp_explicitly_set", True)
                         if ent.current_hp > 0.0:
                             setattr(ent, "_vm_limbo_pending", False)
                             setattr(ent, "_vm_phase_change_pending", False)
@@ -579,10 +654,14 @@ class ModifierOpsMixin:
         if val >= 0.0:
             for tid in targets:
                 ent = sim.get_entity(tid)
-                if ent is not None and getattr(ent, "current_hp", 0.0) > 0.0:
+                if ent is not None and (
+                    getattr(ent, "current_hp", 0.0) > 0.0
+                    or getattr(ent, "_in_servant_init", False)
+                ):
                     old_hp = float(ent.current_hp)
                     max_hp = sim.port.max_hp(tid) or getattr(ent, "max_hp", val)
                     ent.current_hp = max(0.0, min(float(max_hp), float(val)))
+                    setattr(ent, "_hp_explicitly_set", True)
                     delta = float(ent.current_hp) - old_hp
                     if abs(delta) > 1e-6:
                         sync_hp_shared_subtargets(sim, ent)
@@ -754,27 +833,36 @@ class ModifierOpsMixin:
                 sim.notify_entity_ready(tid, allow_jump_natural=False)
 
         rq_list = getattr(sim, "_ready_queue", None)
-        pre_rq: Set[str] = set(rq_list) if isinstance(rq_list, list) else set()
+        pre_rq_rank: dict[str, int] = (
+            {name: i for i, name in enumerate(rq_list)} if isinstance(rq_list, list) else {}
+        )
         batch_prev_av: dict[str, float] = {}
 
         def _sort_newly_ready_batch() -> None:
             if len(targets) <= 1 or not isinstance(rq_list, list):
                 return
-            newly_ready = [name for name in rq_list if name in batch_prev_av and name not in pre_rq]
-            if len(newly_ready) < 2:
+            nat = getattr(sim, "_natural_due_names", None)
+            batch_ready = [
+                name
+                for name in rq_list
+                if name in batch_prev_av and (not isinstance(nat, set) or name not in nat)
+            ]
+            if len(batch_ready) < 2:
                 return
-            first_idx = min(rq_list.index(name) for name in newly_ready)
-            newly_set = set(newly_ready)
-            newly_ready.sort(
+            first_idx = min(rq_list.index(name) for name in batch_ready)
+            batch_set = set(batch_ready)
+            batch_ready.sort(
                 key=lambda name: (
+                    0 if name in pre_rq_rank else 1,
+                    pre_rq_rank.get(name, 0),
                     round(float(batch_prev_av.get(name, 0.0)), 4),
                     -float(getattr(sim.get_entity(name), "speed", 0.0) or 0.0),
                     int(getattr(sim.get_entity(name), "_spawn_seq", 0) or 0),
                 )
             )
-            rest_before = [name for name in rq_list[:first_idx] if name not in newly_set]
-            rest_after = [name for name in rq_list[first_idx:] if name not in newly_set]
-            rq_list[:] = rest_before + newly_ready + rest_after
+            rest_before = [name for name in rq_list[:first_idx] if name not in batch_set]
+            rest_after = [name for name in rq_list[first_idx:] if name not in batch_set]
+            rq_list[:] = rest_before + batch_ready + rest_after
 
         def _apply_post_action_turn_delta(tid: str, delta_dist: float) -> bool:
             if (
@@ -1526,7 +1614,11 @@ class ModifierOpsMixin:
                         mods.append(nm)
 
     def _op_attach_skill_type_disable(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
-        types = [str(x) for x in (task.get("Types") or ()) if x]
+        types = [
+            str(x)
+            for x in (*(task.get("Types") or ()), *(task.get("ControlSkillTypes") or ()))
+            if x
+        ]
         if not types:
             return
         if ctx.modifier_instance is not None:

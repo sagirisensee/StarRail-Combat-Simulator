@@ -54,6 +54,14 @@ class TestVMStage30511012Alignment(unittest.TestCase):
     def test_30511012_fuxuan_yunli_gepard(self) -> None:
         self._run_alignment("battle_20261207_044913.jsonl")
 
+    @pytest.mark.slow
+    def test_30511012_silwolf_welt_danhengpt(self) -> None:
+        self._run_alignment("battle_20261207_045350.jsonl")
+
+    @pytest.mark.slow
+    def test_30511012_moze_castorice_hyacine_sunday(self) -> None:
+        self._run_alignment("battle_20261207_045951.jsonl")
+
 
 if __name__ == "__main__":
     unittest.main()

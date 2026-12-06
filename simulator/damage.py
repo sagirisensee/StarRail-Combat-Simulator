@@ -87,7 +87,7 @@ class DamageRequest:
     extra_res_pen: float = 0.0          # 单次命中临时抗性穿透
     extra_vuln: float = 0.0             # 单次命中临时易伤
     extra_crit_dmg: float = 0.0         # 单次命中临时暴击伤害
-    scaling_stat: str = "atk"           # "atk" | "hp" | "def"
+    scaling_stat: str = "atk"           # "atk" | "hp" | "summoner_hp" | "def"
     is_true_damage: bool = False        # 真实伤害: 仅取基础区数值, 跳过双暴/增伤/防御/抗性/易伤/减伤全部乘区
     damage_type: Any = None             # DamageType 枚举 (供屏障转化等按类别结算的规则读取)
     vm_hit_hooks_applied: bool = False  # VM TaskExecutor 已执行 OnBeforeHitAll 时为 True，避免外部计算二次叠乘
@@ -148,6 +148,14 @@ class DamageCalculator:
             base_stat = float(getattr(req, "elation_level_base", 0.0) or 0.0)
         elif scaling == "hp":
             if sim_ctx and hasattr(sim_ctx, "port"):
+                base_stat = float(sim_ctx.port.max_hp(stat_src.name) or getattr(stat_src, "max_hp", 0.0))
+            else:
+                base_stat = getattr(stat_src, "max_hp", 0.0)
+        elif scaling == "summoner_hp":
+            master_nm = getattr(stat_src, "master_name", None)
+            if master_nm and sim_ctx and hasattr(sim_ctx, "port"):
+                base_stat = float(sim_ctx.port.max_hp(master_nm) or 0.0)
+            elif sim_ctx and hasattr(sim_ctx, "port"):
                 base_stat = float(sim_ctx.port.max_hp(stat_src.name) or getattr(stat_src, "max_hp", 0.0))
             else:
                 base_stat = getattr(stat_src, "max_hp", 0.0)

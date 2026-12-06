@@ -1,5 +1,5 @@
 # coding: utf-8
-"""全量 11 组 / 24 份 V2 实机对账黄金用例共享注册表。
+"""全量 11 组 / 26 份 V2 实机对账黄金用例共享注册表。
 
 由全部 `simulator/vm/test_vm_*_alignment.py` 单元测试与 `scripts/regression_matrix.py`
 共同导入，确保限额、配装覆盖与通过判定口径完全一致、消除漂移。
@@ -91,7 +91,7 @@ class GoldenCase:
         return {int(uid): tuple(str(x) for x in keys) for uid, keys in self.disabled_traces_spec}
 
 
-# 11 组对齐测试套件（覆盖 battle_logs/ 下全部 23 份 V2 实机日志）
+# 11 组对齐测试套件（覆盖 battle_logs/ 下全部 26 份 V2 实机日志）
 GOLDEN_CASES: Tuple[GoldenCase, ...] = (
     # 1. 1052096 (周本・万色返空主 DoT)
     GoldenCase(
@@ -154,6 +154,28 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
         require_dot_diffs=True,
         skill_levels_spec=((1104, (("Skill01", 1), ("Skill02", 3))),),
         disabled_traces_spec=((1104, ("PointB3",)),),
+    ),
+    GoldenCase(
+        "30511012",
+        30511012,
+        "battle_20261207_045350.jsonl",
+        turn_limit=1e-6,
+        total_limit=1e-6,
+        dot_limit=1e-6,
+        require_dot_diffs=False,
+        skill_levels_spec=((1004, (("Skill01", 1), ("Skill02", 6), ("Skill03", 6), ("SkillP01", 5))),),
+        disabled_traces_spec=((1004, ("PointB3",)),),
+    ),
+    GoldenCase(
+        "30511012",
+        30511012,
+        "battle_20261207_045951.jsonl",
+        turn_limit=1e-6,
+        total_limit=1e-6,
+        dot_limit=1e-6,
+        require_dot_diffs=False,
+        skill_levels_spec=((1223, (("Skill01", 1), ("Skill02", 2), ("Skill03", 2), ("SkillP01", 2))),),
+        disabled_traces_spec=((1223, ("PointB1", "PointB2", "PointB3")),),
     ),
     # 10. 30511021
     GoldenCase(

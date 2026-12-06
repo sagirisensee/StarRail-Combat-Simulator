@@ -11,7 +11,7 @@ from simulator.actions import ActionContext, ActionKind
 from simulator.core import TurnSimulator
 from simulator.effects import ReduceToughnessEffect
 from simulator.entity import Entity
-from simulator.events import ActionEndEvent, HealAppliedEvent, WeaknessBreakEvent
+from simulator.events import ActionEndEvent, DamageAppliedEvent, HealAppliedEvent, WeaknessBreakEvent
 from simulator.lifecycle import AbilityFrameSpec
 from simulator.vm.executor import (
     ExecutionContext,
@@ -21,7 +21,7 @@ from simulator.vm.executor import (
 )
 from simulator.vm.expr import dotnet_hash
 from simulator.vm.loader import CompiledCharacterSpec, GameDataLoader, prune_task_list
-from simulator.vm.runtime import ConfigAbilityKitAdapter, VMRuntime
+from simulator.vm.runtime import ConfigAbilityKitAdapter, ConfigAbilityLightConeAdapter, VMRuntime
 from simulator.vm.stage_prunable_types import ALL_SAFE_PRUNABLE_TYPES
 from simulator.vm.stage_sim_adapter import build_data_driven_stage
 
@@ -3721,6 +3721,597 @@ class TestVMOpcodeSemantics(unittest.TestCase):
         floats_disabled = rt4.loader.resolve_avatar_dynamic_floats(1104, cfg_b3, disabled_traces=("PointB3",))
         self.assertGreater(floats_enabled[h_b3], 0.0)
         self.assertEqual(floats_disabled[h_b3], 0.0)
+
+    def test_shield_stack_team_weakness_offpath_lc_and_callback_order(self) -> None:
+        """验证 StackShield、AddWeakByTeamAttackType/AbilityAttackTargetList、跨命途光锥拦截、OnListenBeforeAttack 与行迹优先挂载。"""
+        # 1. InitShield / StackShield / RemoveShield 受 ShieldAddedRatio 缩放与显式 TargetType 控制
+        _, rt1, ally1, _ = _make_sim_with_vm()
+        rt1.loader._global_mod_by_name["MSynth_ShieldAdded"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnStack",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.StackProperty",
+                            "TargetType": {"Alias": "ModifierOwnerEntity"},
+                            "Property": "ShieldAddedRatio",
+                            "PropertyValue": {"IsDynamic": False, "FixedValue": {"Value": 0.25}},
+                        }
+                    ],
+                }
+            ]
+        }
+        rt1.loader._global_mod_by_name["MSynth_StackShieldMod"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnCreate",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.InitShield",
+                            "TargetType": {"Alias": "ModifierOwnerEntity"},
+                            "ShieldValue": {"IsDynamic": False, "FixedValue": {"Value": 100.0}},
+                        }
+                    ],
+                }
+            ]
+        }
+        try:
+            ctx1 = ExecutionContext(runtime=rt1, caster_id=ally1.name, ability_name="TestShield")
+            rt1.modifier_engine.add_modifier(owner_id=ally1.name, caster_id=ally1.name, mod_name="MSynth_ShieldAdded", ability_name="TestShield", ctx=ctx1)
+            mod1 = rt1.modifier_engine.add_modifier(owner_id=ally1.name, caster_id=ally1.name, mod_name="MSynth_StackShieldMod", ability_name="TestShield", ctx=ctx1)
+            self.assertAlmostEqual(ally1.shield, 125.0, places=6)
+            ctx1_mod = ExecutionContext(
+                runtime=rt1,
+                caster_id=ally1.name,
+                ability_name="TestShield",
+                modifier_owner_id=ally1.name,
+                modifier_instance=mod1,
+            )
+            rt1.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.StackShield",
+                        "TargetType": {"Alias": "ModifierOwnerEntity"},
+                        "StackValue": {"IsDynamic": False, "FixedValue": {"Value": 80.0}},
+                        "MaxStack": {"IsDynamic": False, "FixedValue": {"Value": 140.0}},
+                    }
+                ],
+                ctx1_mod,
+            )
+            # 125 + 80*1.25 = 225 -> capped at 140*1.25 = 175
+            self.assertAlmostEqual(ally1.shield, 175.0, places=6)
+            rt1.execute_tasks(
+                [{"$type": "RPG.GameCore.RemoveShield", "TargetType": {"Alias": "ModifierOwnerEntity"}}],
+                ctx1_mod,
+            )
+            self.assertAlmostEqual(ally1.shield, 0.0, places=6)
+        finally:
+            rt1.loader._global_mod_by_name.pop("MSynth_ShieldAdded", None)
+            rt1.loader._global_mod_by_name.pop("MSynth_StackShieldMod", None)
+
+        # 2. AddWeakByTeamAttackType + AbilityAttackTargetList
+        _, rt2, ally2, enemy2 = _make_sim_with_vm()
+        ally2.element = "Imaginary"
+        rt2.loader._global_mod_by_name["MSynth_TeamWeak"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnCreate",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.AddWeakByTeamAttackType",
+                            "TargetType": {"Alias": "ModifierOwnerEntity"},
+                            "AddWeakCountMax": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                            "ResistanceDeltaValue": {"IsDynamic": False, "FixedValue": {"Value": -0.2}},
+                            "ReturnWeakType": ["_added_weak_mask"],
+                        }
+                    ],
+                }
+            ]
+        }
+        try:
+            ctx2 = ExecutionContext(runtime=rt2, caster_id=ally2.name, ability_name="TestTeamWeak", attack_target_ids=(enemy2.name,))
+            self.assertEqual(rt2.executor._resolve_targets({"Alias": "AbilityAttackTargetList"}, ctx2), [enemy2.name])
+            rt2.modifier_engine.add_modifier(owner_id=enemy2.name, caster_id=ally2.name, mod_name="MSynth_TeamWeak", ability_name="TestTeamWeak", ctx=ctx2)
+            self.assertIn("Imaginary", enemy2.weaknesses)
+            self.assertGreater(rt2.get_dynamic_value(ally2.name, dotnet_hash("_added_weak_mask")), 0.0)
+        finally:
+            rt2.loader._global_mod_by_name.pop("MSynth_TeamWeak", None)
+
+        # 3. Off-path Light Cone guard (AvatarBaseType mismatch skips mounting LC ability)
+        _, rt_lc, ally_lc, _ = _make_sim_with_vm()
+        rt_lc.loader.ensure_ability_index()
+        rt_lc.register_character(
+            ally_lc.name,
+            CompiledCharacterSpec(
+                unit_id=1004,
+                is_servant=False,
+                config={},
+                abilities={},
+                global_modifiers={},
+                global_templates={},
+                skill_levels={},
+                dynamic_floats={},
+            ),
+        )
+        lc_mismatch = ConfigAbilityLightConeAdapter(ally_lc.name, 23002, port=rt_lc.sim.port, superimposition=1)
+        lc_mismatch.on_battle_start()
+        self.assertNotIn((ally_lc.name, "Ability23002"), rt_lc.equip_dynamics)
+        lc_match = ConfigAbilityLightConeAdapter(ally_lc.name, 23004, port=rt_lc.sim.port, superimposition=1)
+        lc_match.on_battle_start()
+        self.assertIn((ally_lc.name, "Ability23004"), rt_lc.equip_dynamics)
+
+        # 4. OnListenBeforeAttack param_entity2_id + pre-stack hit-0 DMG% snapshot + 6. is_modifier_pursued recursion guard
+        from simulator.damage import DamageType
+
+        ally4 = Entity(name="攻击方", base_speed=100.0, base_atk=1000.0, max_hp=5000.0, current_hp=5000.0, base_crit_rate=0.0, base_crit_dmg=0.50)
+        enemy4a = Entity(name="木桩甲", base_speed=90.0, base_atk=500.0, max_hp=100_000.0, current_hp=100_000.0, level=80, is_enemy=True, weaknesses=["Physical"])
+        enemy4b = Entity(name="木桩乙", base_speed=90.0, base_atk=500.0, max_hp=100_000.0, current_hp=100_000.0, level=80, is_enemy=True, weaknesses=["Physical"])
+        sim4 = TurnSimulator(entities=[ally4, enemy4a, enemy4b], use_techniques=False, auto_ult=False)
+        rt4 = VMRuntime(sim4)
+        sim4.vm_runtime = rt4
+        dmgs4 = []
+        sim4.event_bus.subscribe(DamageAppliedEvent, dmgs4.append)
+        rt4.loader._global_mod_by_name["MSynth_LBA_AttackerBoost"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnStack",
+                    "CallbackConfig": [
+                        {"$type": "RPG.GameCore.StackProperty", "TargetType": {"Alias": "ModifierOwnerEntity"}, "Property": "AllDamageTypeAddedRatio", "PropertyValue": {"IsDynamic": False, "FixedValue": {"Value": 0.5}}}
+                    ],
+                }
+            ]
+        }
+        rt4.loader._global_mod_by_name["MSynth_LBADefender"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnListenBeforeAttack",
+                    "CallbackConfig": [
+                        {"$type": "RPG.GameCore.AddModifier", "TargetType": {"Alias": "ParamEntity"}, "ModifierName": {"Value": "MSynth_LBA_AttackerBoost"}},
+                        {"$type": "RPG.GameCore.SetDynamicValue", "TargetType": {"Alias": "ParamEntity2"}, "DynamicKey": {"Value": "_lba_hit"}, "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}}},
+                    ],
+                }
+            ]
+        }
+        rt4.loader._global_mod_by_name["MSynth_PursuedOnce"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnAfterHit",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.DamageByAttackProperty",
+                            "TargetType": {"Alias": "DamageDefenderEntity"},
+                            "AttackProperty": {
+                                "$type": "RPG.GameCore.AttackData",
+                                "DamageType": {"DamageType": "Physical"},
+                                "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 0.2}},
+                                "AttackType": "Pursued",
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+        try:
+            ctx4 = ExecutionContext(runtime=rt4, caster_id=ally4.name, ability_name="TestLBA")
+            ctx4_p = ExecutionContext(runtime=rt4, caster_id=ally4.name, ability_name="TestPursued")
+            rt4.modifier_engine.add_modifier(owner_id=enemy4a.name, caster_id=enemy4a.name, mod_name="MSynth_LBADefender", ability_name="TestLBA", ctx=ctx4)
+            rt4.modifier_engine.add_modifier(owner_id=ally4.name, caster_id=ally4.name, mod_name="MSynth_PursuedOnce", ability_name="TestPursued", ctx=ctx4_p)
+            sim4._action_seq = 1
+            rt4.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.DamageByAttackProperty",
+                        "TargetType": {"Alias": "AllEnemy"},
+                        "AttackProperty": {
+                            "$type": "RPG.GameCore.AttackData",
+                            "DamageType": {"DamageType": "Physical"},
+                            "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                            "AttackType": "Normal",
+                        },
+                    }
+                ],
+                ctx4,
+            )
+            self.assertEqual(rt4.get_dynamic_value(enemy4a.name, dotnet_hash("_lba_hit")), 1.0)
+            norm_hits = [d for d in dmgs4 if d.damage_type == DamageType.BASIC]
+            pursued_hits = [d for d in dmgs4 if d.damage_type == DamageType.ADDITIONAL]
+            # hit-0 uses pre-stack DMG% (1.0x), hit-1 uses post-stack DMG% (1.5x); Pursued fires once per target without recursing
+            self.assertAlmostEqual(norm_hits[1].damage / norm_hits[0].damage, 1.5, places=6)
+            self.assertEqual(len(pursued_hits), 2)
+        finally:
+            rt4.loader._global_mod_by_name.pop("MSynth_LBA_AttackerBoost", None)
+            rt4.loader._global_mod_by_name.pop("MSynth_LBADefender", None)
+            rt4.loader._global_mod_by_name.pop("MSynth_PursuedOnce", None)
+
+        # 5. extra_passive_abilities mounts before SkillP* so equal-priority OnAfterHit preserves ability_use_id order
+        sim5, rt5, ally5, _ = _make_sim_with_vm()
+        rt5.loader.ensure_ability_index()
+        ab_trace = {
+            "Name": "Ab_SynthTrace",
+            "OnStart": [{"$type": "RPG.GameCore.AddModifier", "TargetType": {"Alias": "Caster"}, "ModifierName": {"Value": "MSynth_OrderTrace"}}],
+            "Modifiers": {
+                "MSynth_OrderTrace": {
+                    "_CallbackList": [
+                        {
+                            "Event": "OnAfterHit",
+                            "CallbackConfig": [{"$type": "RPG.GameCore.SetDynamicValue", "TargetType": {"Alias": "Caster"}, "DynamicKey": {"Value": "_order_seq"}, "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}}}],
+                        }
+                    ]
+                }
+            },
+        }
+        ab_passive = {
+            "Name": "Ab_SynthPassive",
+            "OnStart": [{"$type": "RPG.GameCore.AddModifier", "TargetType": {"Alias": "Caster"}, "ModifierName": {"Value": "MSynth_OrderPassive"}}],
+            "Modifiers": {
+                "MSynth_OrderPassive": {
+                    "_CallbackList": [
+                        {
+                            "Event": "OnAfterHit",
+                            "CallbackConfig": [{"$type": "RPG.GameCore.SetDynamicValue", "TargetType": {"Alias": "Caster"}, "DynamicKey": {"Value": "_order_seq"}, "Value": {"IsDynamic": False, "FixedValue": {"Value": 2}}}],
+                        }
+                    ]
+                }
+            },
+        }
+        rt5.loader._ability_by_name["Ab_SynthTrace"] = ab_trace
+        rt5.loader._ability_by_name["Ab_SynthPassive"] = ab_passive
+        try:
+            spec5 = CompiledCharacterSpec(
+                unit_id=999999,
+                is_servant=False,
+                config={
+                    "AbilityList": [],
+                    "SkillAbilityList": [{"Skill": "SkillP01", "AbilityList": ["Ab_SynthPassive"]}],
+                    "SkillList": [{"Name": "SkillP01", "SkillType": "Passive", "UseType": "Passive", "EntryAbility": "Ab_SynthPassive"}],
+                },
+                abilities={"Ab_SynthTrace": ab_trace, "Ab_SynthPassive": ab_passive},
+                global_modifiers=rt5.loader._global_mod_by_name,
+                global_templates=rt5.loader._global_tpl_by_name,
+                skill_levels={},
+                dynamic_floats={},
+                extra_passive_abilities=("Ab_SynthTrace",),
+            )
+            kit5 = object.__new__(ConfigAbilityKitAdapter)
+            kit5.owner_id = ally5.name
+            kit5.port = sim5.port
+            kit5.unit_id = 999999
+            kit5.is_servant = False
+            kit5.enhanced = False
+            kit5._runtime = rt5
+            kit5._loader = rt5.loader
+            kit5.spec = spec5
+            kit5._skill_abilities = {"SkillP01": ["Ab_SynthPassive"]}
+            kit5._skill_entries = {"SkillP01": "Ab_SynthPassive"}
+            kit5._skill_target_infos = {}
+            kit5._hold_turn_skills = set()
+            kit5._registered = False
+            kit5._passives_triggered = False
+            kit5._ensure_registered()
+            mods5 = {m.name: m for m in rt5.modifier_engine.get_modifiers(ally5.name)}
+            m_trace = mods5.get("MSynth_OrderTrace")
+            m_pass = mods5.get("MSynth_OrderPassive")
+            self.assertIsNotNone(m_trace)
+            self.assertIsNotNone(m_pass)
+            self.assertLess(m_trace._spawn_order, m_pass._spawn_order)
+            rt5.modifier_engine.dispatch_event("OnAfterHit", owner_id=ally5.name)
+            self.assertEqual(rt5.get_dynamic_value(ally5.name, dotnet_hash("_order_seq")), 2.0)
+        finally:
+            rt5.loader._ability_by_name.pop("Ab_SynthTrace", None)
+            rt5.loader._ability_by_name.pop("Ab_SynthPassive", None)
+
+    def test_probe3_servant_alias_heal_base_pursued_parallel_and_be_hit_all(self) -> None:
+        """验证 AbilityTargetServantOrSummoner、HealByBaseValue、Pursued 映射、ParallelCount 与 OnBeforeBeingHitAll 暴伤注入。"""
+        from simulator.damage import DamageType
+        from simulator.vm.target_alias import resolve_target_alias
+
+        # 1. AbilityTargetServantOrSummoner：宿主 <-> 忆灵双向解析
+        ally1 = Entity(name="召唤师", base_speed=100.0, max_hp=5000.0, current_hp=5000.0)
+        servant1 = Entity(
+            name="忆灵",
+            base_speed=120.0,
+            max_hp=3000.0,
+            current_hp=3000.0,
+            is_memosprite=True,
+            master_name="召唤师",
+        )
+        enemy1 = Entity(name="木桩1", base_speed=90.0, max_hp=100_000.0, current_hp=100_000.0, is_enemy=True)
+        sim1 = TurnSimulator(entities=[ally1, servant1, enemy1], use_techniques=False, auto_ult=False)
+        rt1 = VMRuntime(sim1)
+        sim1.vm_runtime = rt1
+        self.assertEqual(
+            resolve_target_alias(
+                "AbilityTargetEntity + AbilityTargetServantOrSummoner",
+                ExecutionContext(runtime=rt1, caster_id=ally1.name, ability_target_ids=(ally1.name,)),
+            ),
+            ["召唤师", "忆灵"],
+        )
+        self.assertEqual(
+            resolve_target_alias(
+                "AbilityTargetEntity + AbilityTargetServantOrSummoner",
+                ExecutionContext(runtime=rt1, caster_id=ally1.name, ability_target_ids=(servant1.name,)),
+            ),
+            ["忆灵", "召唤师"],
+        )
+
+        # 2. HealByBaseValue 不乘治疗者 HealRatio，HealByHealerMaxHP 正常乘 HealRatio
+        healer2 = Entity(
+            name="治疗者",
+            base_speed=100.0,
+            max_hp=1000.0,
+            current_hp=1000.0,
+            base_outgoing_healing=0.24,
+        )
+        patient2 = Entity(name="伤员", base_speed=90.0, max_hp=5000.0, current_hp=1000.0)
+        enemy2 = Entity(name="木桩2", base_speed=90.0, max_hp=100_000.0, current_hp=100_000.0, is_enemy=True)
+        sim2 = TurnSimulator(entities=[healer2, patient2, enemy2], use_techniques=False, auto_ult=False)
+        rt2 = VMRuntime(sim2)
+        sim2.vm_runtime = rt2
+        ctx2 = ExecutionContext(runtime=rt2, caster_id=healer2.name, ability_target_ids=(patient2.name,))
+        rt2.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.HealHP",
+                    "TargetType": {"Alias": "AbilityTargetEntity"},
+                    "FormulaType": "HealByBaseValue",
+                    "ModifyValue": {"IsDynamic": False, "FixedValue": {"Value": 500.0}},
+                }
+            ],
+            ctx2,
+        )
+        self.assertAlmostEqual(patient2.current_hp, 1500.0, places=6)
+        rt2.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.HealHP",
+                    "TargetType": {"Alias": "AbilityTargetEntity"},
+                    "FormulaType": "HealByHealerMaxHP",
+                    "HealPercentage": {"IsDynamic": False, "FixedValue": {"Value": 0.5}},
+                }
+            ],
+            ctx2,
+        )
+        self.assertAlmostEqual(patient2.current_hp, 2120.0, places=6)
+
+        # 3. 顶层 AttackType == "Pursued" 无条件映射为 DamageType.ADDITIONAL
+        sim3, rt3, ally3, enemy3 = _make_sim_with_vm()
+        dmgs3: list[DamageAppliedEvent] = []
+        sim3.event_bus.subscribe(DamageAppliedEvent, dmgs3.append)
+        sim3._action_seq = 1
+        rt3.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.DamageByAttackProperty",
+                    "TargetType": {"Alias": "AbilityTargetEntity"},
+                    "AttackProperty": {
+                        "$type": "RPG.GameCore.AttackData",
+                        "DamageType": {"DamageType": "Physical"},
+                        "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 0.5}},
+                        "AttackType": "Pursued",
+                    },
+                }
+            ],
+            ExecutionContext(runtime=rt3, caster_id=ally3.name, ability_name="Ab_TopPursued", ability_target_ids=(enemy3.name,)),
+        )
+        self.assertEqual(len(dmgs3), 1)
+        self.assertEqual(dmgs3[0].damage_type, DamageType.ADDITIONAL)
+
+        # 4. TriggerParallelTaskListTemplate 按 ParallelCount 重复执行
+        sim4, rt4, ally4, _ = _make_sim_with_vm()
+        rt4.loader.ensure_ability_index()
+        rt4.loader._global_mod_by_name["MSynth_ParallelStack"] = {"MaxLayer": 5, "Stacking": "Multiple"}
+        rt4.loader._global_tpl_by_name["Synth_ParallelInc"] = [
+            {
+                "$type": "RPG.GameCore.AddModifier",
+                "TargetType": {"Alias": "Caster"},
+                "ModifierName": {"Value": "MSynth_ParallelStack"},
+                "Count": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+            }
+        ]
+        try:
+            rt4.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.TriggerParallelTaskListTemplate",
+                        "Templates": [
+                            {
+                                "Name": "Synth_ParallelInc",
+                                "ParallelCount": {"IsDynamic": False, "FixedValue": {"Value": 3}},
+                            }
+                        ],
+                    }
+                ],
+                ExecutionContext(runtime=rt4, caster_id=ally4.name, ability_name="Ab_ParallelTest"),
+            )
+            mods4 = rt4.modifier_engine.get_modifiers(ally4.name, "MSynth_ParallelStack")
+            self.assertEqual(len(mods4), 3)
+            self.assertEqual(sum(m.layer for m in mods4), 3)
+        finally:
+            rt4.loader._global_mod_by_name.pop("MSynth_ParallelStack", None)
+            rt4.loader._global_tpl_by_name.pop("Synth_ParallelInc", None)
+
+        # 5. OnBeforeBeingHitAll ModifyDamageData 注入 Attacker_CriticalDamage
+        sim5, rt5, ally5, enemy5 = _make_sim_with_vm()
+        ally5.base_crit_rate = 1.0
+        ally5.base_crit_dmg = 0.5
+        rt5.loader.ensure_ability_index()
+        rt5.loader._global_mod_by_name["MSynth_BeHitCritDmg"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnBeforeBeingHitAll",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.ModifyDamageData",
+                            "Attacker_CriticalDamage": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                        }
+                    ],
+                }
+            ]
+        }
+        dmgs5: list[DamageAppliedEvent] = []
+        sim5.event_bus.subscribe(DamageAppliedEvent, dmgs5.append)
+        atk_task5 = [
+            {
+                "$type": "RPG.GameCore.DamageByAttackProperty",
+                "TargetType": {"Alias": "AbilityTargetEntity"},
+                "AttackProperty": {
+                    "$type": "RPG.GameCore.AttackData",
+                    "DamageType": {"DamageType": "Physical"},
+                    "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                    "AttackType": "Normal",
+                },
+            }
+        ]
+        ctx5 = ExecutionContext(runtime=rt5, caster_id=ally5.name, ability_name="Ab_BeHitAllCrit", ability_target_ids=(enemy5.name,))
+        try:
+            sim5._action_seq = 1
+            rt5.execute_tasks(atk_task5, ctx5)
+            base_dmg = dmgs5[-1].damage
+            rt5.modifier_engine.add_modifier(
+                owner_id=enemy5.name,
+                caster_id=enemy5.name,
+                mod_name="MSynth_BeHitCritDmg",
+                ability_name="Ab_BeHitAllCrit",
+                ctx=ctx5,
+            )
+            sim5._action_seq = 2
+            rt5.execute_tasks(atk_task5, ctx5)
+            boosted_dmg = dmgs5[-1].damage
+            self.assertAlmostEqual(boosted_dmg / base_dmg, 2.5 / 1.5, places=6)
+        finally:
+            rt5.loader._global_mod_by_name.pop("MSynth_BeHitCritDmg", None)
+
+    def test_bootstrap_pre_tech_relic_isolation_pre_battle_halos_and_partial_aa_pre_rq_order(self) -> None:
+        """验证开局预热三项隔离：部分拉条保留先就绪队首顺位、战前召唤挂光环、关卡 OnListenCharacterCreate 不误触角色遗器。"""
+        # (a) 先单体 -25% 拉条让 a1 就绪，再群体 -24% 拉条让 a2 就绪：a1 须保持在 a2 前；-100% 仍保 LIFO
+        a1 = Entity(name="先就绪", base_speed=100.0, base_atk=1000.0, max_hp=5000.0, current_hp=5000.0, distance_remaining=2500.0)
+        a2 = Entity(name="后就绪", base_speed=100.0, base_atk=1000.0, max_hp=5000.0, current_hp=5000.0, distance_remaining=2400.0)
+        enemy = Entity(name="木桩", base_speed=10.0, base_atk=500.0, max_hp=50000.0, current_hp=50000.0, is_enemy=True)
+        sim = TurnSimulator(entities=[a1, a2, enemy], use_techniques=False, auto_ult=False)
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        ctx_a1 = ExecutionContext(runtime=rt, caster_id=a1.name, ability_name="SynthAA1")
+        rt.execute_tasks(
+            [{"$type": "RPG.GameCore.ModifyActionDelay", "TargetType": {"Alias": "Caster"}, "AddNormalizedValue": {"IsDynamic": False, "FixedValue": {"Value": -0.25}}}],
+            ctx_a1,
+        )
+        self.assertEqual(sim._ready_queue, [a1.name])
+
+        ctx_team = ExecutionContext(runtime=rt, caster_id=a1.name, ability_name="SynthAATeam")
+        rt.execute_tasks(
+            [{"$type": "RPG.GameCore.ModifyActionDelay", "TargetType": {"Alias": "AllLightTeam"}, "AddNormalizedValue": {"IsDynamic": False, "FixedValue": {"Value": -0.24}}}],
+            ctx_team,
+        )
+        self.assertEqual(sim._ready_queue, [a1.name, a2.name])
+
+        sim._ready_queue.clear()
+        sim._natural_due_names.clear()
+        a1.distance_remaining = 500.0
+        a2.distance_remaining = 4000.0
+        rt.execute_tasks(
+            [{"$type": "RPG.GameCore.ModifyActionDelay", "TargetType": {"Alias": "AllLightTeam"}, "AddNormalizedValue": {"IsDynamic": False, "FixedValue": {"Value": -1.0}}}],
+            ctx_team,
+        )
+        self.assertEqual(sim._ready_queue, [a2.name, a1.name])
+
+        # (b) 战前 _activate_spawned_enemies 为新生成部位/敌方补挂我方已挂载的 IsHaloStatus 子光环
+        # (c) 仅向 __LEVEL__ 预挂载修饰符派发 OnListenCharacterCreate 时不误触已挂载角色遗器监听
+        class _DummyKit:
+            def _ensure_registered(self, trigger_passives: bool = False) -> None:
+                return None
+
+            def on_battle_start(self) -> None:
+                return None
+
+            def on_event(self, _evt: object) -> None:
+                return None
+
+        ally_b = Entity(name="光环宿主", base_speed=120.0, base_atk=1000.0, max_hp=5000.0, current_hp=5000.0, element="Quantum", kit=_DummyKit())
+        sim_d, director = build_data_driven_stage(30325041, [ally_b], technique_users=[], auto_ult=False)
+        rt_d = sim_d.vm_runtime
+        self.assertIsNotNone(rt_d)
+        assert rt_d is not None
+        rt_d.loader._global_mod_by_name["MSynth_PreBattleHaloHost"] = {
+            "AdditionConfig": {
+                "SubModifierList": [
+                    {
+                        "Name": "MSynth_PreBattleBodyPartHalo",
+                        "TargetType": {"Alias": "AllEnemy"},
+                        "IsHaloStatus": True,
+                    }
+                ]
+            }
+        }
+        rt_d.loader._global_mod_by_name["MSynth_PreBattleBodyPartHalo"] = {}
+        rt_d.loader._global_mod_by_name["MSynth_LevelCharCreate"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnListenCharacterCreate",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                            "TargetType": {"Alias": "Caster"},
+                            "DynamicKey": {"Value": "_synth_level_create_cnt"},
+                            "AddValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                        }
+                    ],
+                }
+            ]
+        }
+        rt_d.loader._global_mod_by_name["MSynth_AllyRelicOnCreate"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnListenCharacterCreate",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                            "TargetType": {"Alias": "Caster"},
+                            "DynamicKey": {"Value": "_synth_ally_relic_cnt"},
+                            "AddValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                        }
+                    ],
+                }
+            ]
+        }
+        try:
+            rt_d.modifier_engine.add_modifier(
+                owner_id=ally_b.name,
+                mod_name="MSynth_PreBattleHaloHost",
+                caster_id=ally_b.name,
+                ability_name="SynthHalo",
+            )
+            rt_d.modifier_engine.add_modifier(
+                owner_id=ally_b.name,
+                mod_name="MSynth_AllyRelicOnCreate",
+                caster_id=ally_b.name,
+                ability_name="SynthRelic",
+            )
+            rt_d.modifier_engine.add_modifier(
+                owner_id="__LEVEL__",
+                mod_name="MSynth_LevelCharCreate",
+                caster_id="__LEVEL__",
+                ability_name="SynthLevel",
+            )
+            rt_d.modifier_engine.dispatch_event(
+                "OnListenCharacterCreate",
+                param_entity_id=ally_b.name,
+            )
+            self.assertAlmostEqual(rt_d.get_dynamic_value("__LEVEL__", dotnet_hash("_synth_level_create_cnt")), 1.0)
+            self.assertAlmostEqual(rt_d.get_dynamic_value(ally_b.name, dotnet_hash("_synth_ally_relic_cnt")), 0.0)
+
+            sim_d.battle_started = False
+            body_part = Entity(name="SynthBodyPart", base_speed=100.0, base_atk=500.0, max_hp=10000.0, current_hp=10000.0, is_enemy=True)
+            director._activate_spawned_enemies([body_part])
+            self.assertTrue(rt_d.modifier_engine.has_modifier("SynthBodyPart", "MSynth_PreBattleBodyPartHalo"))
+            self.assertAlmostEqual(rt_d.get_dynamic_value(ally_b.name, dotnet_hash("_synth_ally_relic_cnt")), 1.0)
+        finally:
+            for k in (
+                "MSynth_PreBattleHaloHost",
+                "MSynth_PreBattleBodyPartHalo",
+                "MSynth_LevelCharCreate",
+                "MSynth_AllyRelicOnCreate",
+            ):
+                rt_d.loader._global_mod_by_name.pop(k, None)
 
 
 if __name__ == "__main__":

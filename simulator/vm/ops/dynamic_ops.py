@@ -527,11 +527,21 @@ class DynamicOpsMixin:
             ent = sim.get_entity(tid)
             if ent is not None and prop == "BaseHP" and val > 0.0:
                 ent.base_max_hp = val
+                ent.base_white_hp = val
                 ent.max_hp = val
                 if ent.current_hp > ent.max_hp:
                     ent.current_hp = ent.max_hp
             elif ent is not None and prop == "ElationEchoPoint" and "MaxValue" in task:
                 setattr(ent, "_elation_echo_point_max", max(0.0, self._eval_num(task.get("MaxValue"), ctx, 0.0)))
+            if ent is not None and prop and ("MinValue" in task or "MaxValue" in task):
+                min_v = self._eval_num(task.get("MinValue"), ctx, 0.0) if "MinValue" in task else None
+                max_v = self._eval_num(task.get("MaxValue"), ctx, 0.0) if "MaxValue" in task else None
+                bounds = getattr(ent, "_reinit_property_bounds", None)
+                if not isinstance(bounds, dict):
+                    bounds = {}
+                    setattr(ent, "_reinit_property_bounds", bounds)
+                bounds[prop] = (min_v, max_v)
+                self.rt.modifier_engine._invalidate_stat_cache(tid)
 
     def _op_calc_elation_echo_add_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         targets = self._resolve_targets(task.get("HILNFHCPEAD"), ctx)

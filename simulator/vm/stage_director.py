@@ -838,6 +838,7 @@ class DataDrivenStageDirector:
                             owner_id="__LEVEL__",
                             param_entity_id=ent.name,
                         )
+                        rt.modifier_engine.attach_halos_to_new_entity(ent.name)
                     if getattr(ent, "is_enemy", False) and hasattr(self.sim, "port"):
                         _sync_entity_full_hp(self.sim, ent, was_full=True)
                     self._trigger_monster_passive_abilities(ent, rt)
@@ -868,6 +869,15 @@ class DataDrivenStageDirector:
                     ent.kit._ensure_monster_dynamic_values(rt)
             self.sim.add_entity(ent, trigger_battle_start=True)
             if rt is not None:
+                if not getattr(self.sim, "battle_started", False):
+                    rt.modifier_engine.dispatch_event(
+                        "OnListenCharacterCreate",
+                        owner_id="__LEVEL__",
+                        param_entity_id=ent.name,
+                    )
+                    rt.modifier_engine.attach_halos_to_new_entity(ent.name)
+                    if getattr(ent, "is_enemy", False) and hasattr(self.sim, "port"):
+                        _sync_entity_full_hp(self.sim, ent, was_full=True)
                 self._trigger_monster_passive_abilities(ent, rt)
         self._sync_enemy_order()
 
@@ -1334,7 +1344,11 @@ class DataDrivenStageDirector:
         pre_battle_hook: Optional[Any],
     ) -> None:
         """执行战前秘技前 4 个声明式阶段：绑定上下文/队长、挂载词条规则、波次/补怪与首波怪初始化。"""
-        from simulator.vm.runtime import ensure_vm_runtime
+        from simulator.vm.runtime import (
+            ConfigAbilityLightConeAdapter,
+            ConfigAbilityRelicAdapter,
+            ensure_vm_runtime,
+        )
 
         sim_inst = self.sim
         bootstrap = self.bootstrap_state
@@ -1358,6 +1372,20 @@ class DataDrivenStageDirector:
             kit = getattr(e, "kit", None)
             if kit is not None and hasattr(kit, "_ensure_registered"):
                 kit._ensure_registered(trigger_passives=False)
+        for e in allies_pre:
+            lc = getattr(e, "light_cone", None)
+            if isinstance(lc, ConfigAbilityLightConeAdapter):
+                if getattr(lc, "port", None) is None:
+                    lc.port = sim_inst.port
+                lc.on_battle_start()
+            for rh in getattr(e, "relic_handlers", ()):
+                if isinstance(rh, ConfigAbilityRelicAdapter):
+                    rh.port = sim_inst.port
+                    rh.on_battle_start()
+        for e in allies_pre:
+            kit = getattr(e, "kit", None)
+            if kit is not None and hasattr(kit, "_ensure_registered"):
+                kit._ensure_registered(trigger_passives=True)
         if (
             any(hasattr(getattr(e, "kit", None), "_ensure_registered") for e in allies_pre)
             and allies_pre
@@ -1376,9 +1404,13 @@ class DataDrivenStageDirector:
                 mod_name="StageAbility_MazeCommon_EnterBattle_MarkTeamLeader",
                 ability_name="StageAbility_MazeCommon_EnterBattle_CheckTeamLeader",
             )
-            if use_vm_enter_battle_stance and enter_battle_ab_name and entry_toughness > 0.0:
+            if use_vm_enter_battle_stance and enter_battle_ab_name and (entry_toughness > 0.0 or entry_elem == "NoWeakness"):
                 eb_caster = leader_ent
-                if entry_elem and str(getattr(eb_caster, "element", "") or "").capitalize() != entry_elem:
+                if (
+                    entry_elem
+                    and entry_elem not in ("IgnoreWeakness", "NoWeakness")
+                    and str(getattr(eb_caster, "element", "") or "").capitalize() != entry_elem
+                ):
                     for ent_cand in allies_pre:
                         if str(getattr(ent_cand, "element", "") or "").capitalize() == entry_elem:
                             eb_caster = ent_cand
@@ -1388,13 +1420,14 @@ class DataDrivenStageDirector:
                     ability_name=enter_battle_ab_name,
                     target_ids=(eb_caster.name,),
                 )
-                eb_mod_name = f"{enter_battle_ab_name}_Modifier"
-                for m_eb in rt.modifier_engine.get_modifiers(eb_caster.name):
-                    if m_eb.name == eb_mod_name:
-                        m_eb.dynamic_values[-1699110901] = 0.0
-                        m_eb.dynamic_values[1486738352] = float(entry_toughness)
-                        m_eb.dynamic_values[-1763421411] = float(entry_toughness)
-                        break
+                if entry_elem != "NoWeakness":
+                    eb_mod_name = f"{enter_battle_ab_name}_Modifier"
+                    for m_eb in rt.modifier_engine.get_modifiers(eb_caster.name):
+                        if m_eb.name == eb_mod_name:
+                            m_eb.dynamic_values[-1699110901] = 0.0
+                            m_eb.dynamic_values[1486738352] = float(entry_toughness)
+                            m_eb.dynamic_values[-1763421411] = float(entry_toughness)
+                            break
         bootstrap.mark_phase("bind_context_and_team_leader")
 
         # Phase 2: mount_common_rules_and_affixes
@@ -1430,7 +1463,7 @@ class DataDrivenStageDirector:
         bootstrap.mark_phase("mount_wave0_and_infinite_spawners")
 
         # Phase 4: init_wave0_enemies_and_monster_be
-        if (not use_vm_enter_battle_stance) and entry_elem and entry_toughness > 0.0:
+        if (not use_vm_enter_battle_stance) and entry_elem and entry_elem != "NoWeakness" and entry_toughness > 0.0:
             self._entry_weakness_break = (
                 entry_elem,
                 float(entry_toughness),
@@ -1468,7 +1501,7 @@ class DataDrivenStageDirector:
 
         # Phase 5: post_enter_stage_abilities_and_battle_events
         self.init_stage_abilities()
-        if (not bootstrap.pre_tech_active) and entry_elem and entry_toughness > 0.0:
+        if (not bootstrap.pre_tech_active) and entry_elem and entry_elem != "NoWeakness" and entry_toughness > 0.0:
             self._entry_weakness_break = (
                 entry_elem,
                 float(entry_toughness),
@@ -1656,20 +1689,28 @@ def build_data_driven_stage(
     use_vm_enter_battle_stance: bool = False
     if team:
         raw_elem = entry_element if entry_element else getattr(team[0], "element", None)
-        entry_elem = str(raw_elem).capitalize() if raw_elem else None
-        if entry_elem and entry_toughness > 0.0:
+        entry_elem = (
+            str(raw_elem)
+            if str(raw_elem or "") in ("IgnoreWeakness", "NoWeakness")
+            else (str(raw_elem).capitalize() if raw_elem else None)
+        )
+        if entry_elem and (entry_toughness > 0.0 or entry_elem == "NoWeakness"):
             elem_key = "Thunder" if entry_elem == "Lightning" else entry_elem
             cand_ab = f"StageAbility_MazeCommon_EnterBattle_{elem_key}"
             has_vm_team = any(hasattr(getattr(e, "kit", None), "_ensure_registered") for e in team)
-            has_elem_caster = any(str(getattr(e, "element", "") or "").capitalize() == entry_elem for e in team)
+            has_elem_caster = (
+                bool(team)
+                if entry_elem in ("IgnoreWeakness", "NoWeakness")
+                else any(str(getattr(e, "element", "") or "").capitalize() == entry_elem for e in team)
+            )
             if has_vm_team and has_elem_caster and runner.factory.game_loader is not None:
                 runner.factory.game_loader.ensure_ability_index()
                 if runner.factory.game_loader.get_ability(cand_ab) is not None:
                     enter_battle_ab_name = cand_ab
                     use_vm_enter_battle_stance = True
-            if not use_vm_enter_battle_stance:
+            if not use_vm_enter_battle_stance and entry_elem != "NoWeakness" and entry_toughness > 0.0:
                 for e in wave0_enemies:
-                    if entry_elem in getattr(e, "weaknesses", ()):
+                    if entry_elem == "IgnoreWeakness" or entry_elem in getattr(e, "weaknesses", ()):
                         e.current_toughness = max(0.0, e.current_toughness - float(entry_toughness))
 
     norm_tech_users = (

@@ -615,6 +615,30 @@ def run_trajectory_replay(
             return True
         return False
 
+    def _resolve_head_targets(head: TimelineItem) -> Optional[Tuple[str, ...]]:
+        uid_override_map = getattr(sim, "enemy_uid_map", None)
+        h_uids = getattr(head, "target_uids", None)
+        if uid_override_map and h_uids:
+            mapped_list = []
+            for u in h_uids:
+                if u not in uid_override_map:
+                    continue
+                ename = uid_override_map[u]
+                ent = sim.get_entity(ename)
+                mapped_list.append(ent.name if ent is not None else ename)
+            if mapped_list:
+                return tuple(mapped_list)
+        raw_tids = getattr(head, "target_ids", None)
+        if raw_tids:
+            mapped_raw = [
+                ent.name
+                for tid in raw_tids
+                if (ent := sim.get_entity(tid)) is not None
+            ]
+            if len(mapped_raw) == len(raw_tids):
+                return tuple(mapped_raw)
+        return None
+
     def _dispatch_ult_item(item: Any, now_av: float, *, post: bool = False) -> None:
         if director is not None and hasattr(director, "runner"):
             if not any(
@@ -642,7 +666,7 @@ def run_trajectory_replay(
             if callable(diag_cb):
                 pfx = "post, " if post else ""
                 diag_cb("ULT_EN", f"{item.actor} +{deficit:.2f} ({pfx}need={item.av:.2f}, now={now_av:.2f})")
-        ok = sim.cast_ultimate(item.actor, target_ids=getattr(item, "target_ids", None))
+        ok = sim.cast_ultimate(item.actor, target_ids=_resolve_head_targets(item) or getattr(item, "target_ids", None))
         if director is not None:
             director.after_step()
         result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, now_av if ok else None))
@@ -806,7 +830,7 @@ def run_trajectory_replay(
                 break
             if sim.scheduler.has_pending_ultimate(item.actor):
                 break
-            if not sim.request_ultimate(item.actor, target_ids=getattr(item, "target_ids", None)):
+            if not sim.request_ultimate(item.actor, target_ids=_resolve_head_targets(item) or getattr(item, "target_ids", None)):
                 break
             ult_queue.popleft()
             fired_master.add(u_idx)
@@ -819,30 +843,6 @@ def run_trajectory_replay(
             actor_queues[i.actor].append((idx, i))
         elif i.kind == "spirit":
             servant_insert_queues[i.actor].append((idx, i))
-
-    def _resolve_head_targets(head: TimelineItem) -> Optional[Tuple[str, ...]]:
-        uid_override_map = getattr(sim, "enemy_uid_map", None)
-        h_uids = getattr(head, "target_uids", None)
-        if uid_override_map and h_uids:
-            mapped_list = []
-            for u in h_uids:
-                if u not in uid_override_map:
-                    continue
-                ename = uid_override_map[u]
-                ent = sim.get_entity(ename)
-                mapped_list.append(ent.name if ent is not None else ename)
-            if mapped_list:
-                return tuple(mapped_list)
-        raw_tids = getattr(head, "target_ids", None)
-        if raw_tids:
-            mapped_raw = [
-                ent.name
-                for tid in raw_tids
-                if (ent := sim.get_entity(tid)) is not None
-            ]
-            if len(mapped_raw) == len(raw_tids):
-                return tuple(mapped_raw)
-        return None
 
     def _pop_actor_decision(actor_name: str, *, require_due: bool = False) -> Tuple[Optional[ActionKind], Optional[Tuple[str, ...]]]:
         q = actor_queues.get(actor_name)
@@ -1115,6 +1115,12 @@ def run_trajectory_replay(
         )
         if actor_ent.name in _sim_player_actors(sim) and not _act_disabled:
             override, target_ids = _pop_actor_decision(actor_ent.name, require_due=False)
+        elif (
+            getattr(actor_ent, "is_memosprite", False)
+            and getattr(getattr(actor_ent, "kit", None), "is_player_controlled", False)
+            and not _act_disabled
+        ):
+            override, target_ids = _pop_actor_decision(actor_ent.name, require_due=False)
         elif getattr(actor_ent, "is_battle_event", False) and not _act_disabled:
             prov = getattr(sim, "insert_action_decision_provider", None)
             if callable(prov):
@@ -1141,7 +1147,7 @@ def run_trajectory_replay(
             req_e = _required_ult_energy(ent)
             if float(ent.energy) < req_e - 1e-4:
                 ent.energy = req_e
-            ok = sim.cast_ultimate(item.actor, target_ids=getattr(item, "target_ids", None))
+            ok = sim.cast_ultimate(item.actor, target_ids=_resolve_head_targets(item) or getattr(item, "target_ids", None))
             if director is not None:
                 director.after_step()
             result.ult_records.append(MasterRecord(item.actor, item.skill_id, item.name, item.av, float(getattr(sim, "current_av", 0.0)) if ok else None))

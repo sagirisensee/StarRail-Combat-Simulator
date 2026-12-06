@@ -1141,7 +1141,7 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
                     return False
             return True
 
-        self.assertEqual(len(GOLDEN_CASES), 24)
+        self.assertEqual(len(GOLDEN_CASES), 26)
         for case in GOLDEN_CASES:
             with self.subTest(log=case.key):
                 log_path = os.path.join(ROOT_DIR, "battle_logs", case.log_file)

@@ -426,6 +426,7 @@ class ModifierEngine:
         sim = getattr(self.rt, "sim", None)
         ent = sim.get_entity(entity_name) if sim is not None else None
         is_enemy_ent = bool(getattr(ent, "is_enemy", False)) if ent is not None else False
+        reinit_bounds = getattr(ent, "_reinit_property_bounds", None) if ent is not None else None
         for mod in mods:
             if mod._stats_detached:
                 continue
@@ -439,6 +440,15 @@ class ModifierEngine:
             has_vuln = False
             has_def_debuff = False
             for prop_name, val in props.items():
+                if isinstance(reinit_bounds, dict) and prop_name in reinit_bounds:
+                    b_min, b_max = reinit_bounds[prop_name]
+                    if (
+                        b_min is not None
+                        and b_max is not None
+                        and abs(b_min) < 1e-12
+                        and abs(b_max) < 1e-12
+                    ):
+                        continue
                 fval = float(val)
                 if abs(fval) < 1e-12:
                     continue
@@ -1876,6 +1886,18 @@ class ModifierEngine:
                 total += float(m.convert_properties.get(base_prop_name, 0.0))
         return total
 
+    @staticmethod
+    def _clamp_reinit_property(ent: Any, prop_name: str, val: float) -> float:
+        """按 ReinitProperty 记录的 MinValue/MaxValue 上下限裁剪动态读取的属性值。"""
+        bounds = getattr(ent, "_reinit_property_bounds", None) if ent is not None else None
+        if isinstance(bounds, dict) and prop_name in bounds:
+            b_min, b_max = bounds[prop_name]
+            if b_min is not None:
+                val = max(float(b_min), val)
+            if b_max is not None:
+                val = min(float(b_max), val)
+        return float(val)
+
     def get_entity_property(
         self,
         entity_id: str,
@@ -1923,11 +1945,16 @@ class ModifierEngine:
                 if not m._destroyed
             )
         if prop_name == "HPDelta":
-            return sum(m.properties.get("HPDelta", 0.0) for m in self.get_modifiers(entity_id))
+            val = sum(m.properties.get("HPDelta", 0.0) for m in self.get_modifiers(entity_id))
+            return self._clamp_reinit_property(ent, "HPDelta", val)
+        if prop_name == "HPAddedRatio":
+            val = sum(float(m.properties.get("HPAddedRatio", 0.0)) for m in self.get_modifiers(entity_id))
+            return self._clamp_reinit_property(ent, "HPAddedRatio", val)
         if prop_name == "RallyHP":
             return sum(m.properties.get("RallyHP", 0.0) for m in self.get_modifiers(entity_id))
         if prop_name == "HPConvert":
-            return self._sum_convert_property(entity_id, "HPConvert", "MaxHP")
+            val = self._sum_convert_property(entity_id, "HPConvert", "MaxHP")
+            return self._clamp_reinit_property(ent, "HPConvert", val)
         if prop_name == "CurrentHP":
             return float(ent.current_hp)
         if prop_name == "NegativeHP":
@@ -2018,6 +2045,12 @@ class ModifierEngine:
             if getattr(ent, "is_memosprite", False) and getattr(ent, "master_name", None):
                 be_val = max(be_val, float(port.stat(ent.master_name, StatType.BREAK_EFFECT)))
             return be_val
+        if prop_name == "ShieldAddedRatio":
+            return sum(
+                float(m.properties.get("ShieldAddedRatio", 0.0) or 0.0)
+                for m in self.get_modifiers(entity_id)
+                if not m._destroyed
+            )
         mapping = PROPERTY_TO_STAT.get(prop_name)
         if mapping is not None:
             return float(port.stat(entity_id, mapping[0]))
@@ -2309,6 +2342,8 @@ class ModifierEngine:
         for mod in modifiers:
             if mod._destroyed:
                 continue
+            if event_name == "OnListenCharacterCreate" and param_entity_id and mod.owner_id == param_entity_id:
+                continue
             for cb in mod.config.get("_CallbackList", []):
                 if cb.get("Event") == event_name:
                     prio = int(cb.get("Priority", 0))
@@ -2379,6 +2414,8 @@ class ModifierEngine:
             cutoff = getattr(self, "_active_hit_order_cutoff", None) if event_name == "OnBeforeHitAll" else None
             for mod in list(bucket.values()):
                 if mod._destroyed or mod.uid == exclude_modifier_uid:
+                    continue
+                if event_name == "OnListenCharacterCreate" and param_entity_id and mod.owner_id == param_entity_id:
                     continue
                 if cutoff is not None and mod._spawn_order >= cutoff:
                     continue

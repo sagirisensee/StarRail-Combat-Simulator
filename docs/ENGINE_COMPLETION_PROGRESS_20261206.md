@@ -1,8 +1,8 @@
 # 引擎补全里程碑与全量归零进度台账（2026-12-06）
 
-- **Updated**: 2026-12-07 00:38 (Asia/Tokyo)
-- **Branch**: `dev` (on top of `dd968fc`)
-- **Status**: **Milestone 1A**、**Milestone 1A+**、**Milestone 1B（Batch 1）**、**Milestone 1C（Batch 1 + Batch 2 显式机械缺口清零）** 与 **Milestone 1D（Layer 2 阿哈旁路隔离解耦、`StateBridge` 实况读取与纯插队帧边界）** 已全部落地；全仓 **23/23** 份实机黄金日志保持 **`< 0.0001%` (`1e-6`) 全量归零**（`0 regressions`）且 `ult_energy_granted == 0.0`。
+- **Updated**: 2026-12-07 08:50 (Asia/Tokyo)
+- **Branch**: `dev` (on top of `8f9954b`)
+- **Status**: **Milestone 1A**、**Milestone 1A+**、**Milestone 1B（Batch 1）**、**Milestone 1C（Batch 1 + Batch 2 显式机械缺口清零）**、**Milestone 1D（Layer 2 阿哈旁路隔离解耦、`StateBridge` 实况读取与纯插队帧边界）** 与 **Milestone 2（存护/强控/离场领域短探测实机对齐）** 已全部落地；全仓 **26/26** 份实机黄金日志保持 **`< 0.0001%` (`1e-6`) 全量归零**（`0 regressions`）且 `ult_energy_granted == 0.0`。
 
 ---
 
@@ -17,8 +17,8 @@
 | **Milestone 1C (Batch 2)** | **已完成** | 转正最后 2 项显式机械缺口（`ChangeCharacterRowData` per-entity 技能行覆盖表 + `ConstructBodyPart` 身体部件实体与 `PartEntity{n}`/`AllPartEntity`/`TargetMapPartEntity`）；`MECHANICAL_GAP_TASK_TYPES` 归零为 `{}` |
 | **Milestone 1D** | **已完成** | 摘除 `DataDrivenStageDirector` / `StageOpsMixin` / `replay.py` 历史阿哈旁路方法并将 V2 回放期 `Elation_00_Skill41` 先知隔离进 Layer 4 [aha_replay.py](../simulator/vm/reconcile/aha_replay.py)；`StateBridge` 统一切换读取 `VMRuntime` 实况；`AbilityFrameSpec` 新增 `emit_before_action` |
 | **Milestone 1C/1D 延伸** | **按需推进** | 8 份非欢愉队阿哈日志（`Skill41`）原生 VM 化以退休 `AhaReplayOracle`（**Milestone 1D-2**）；26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES` 实机取证及 VersusBar / EvolveBuild 战场模式算子（待对应实机日志） |
-| **Milestone 2** | **待推进** | 存护护盾/反击、强控状态（冻结/纠缠/禁锢/控制抗性递推）、离场/领域等空白机制 1–3 回合 Veritas V2 短探测实机对齐 |
-| **Milestone 3** | **待推进** | 基于 23 份实机日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），搭建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 仿真接口 |
+| **Milestone 2** | **已完成** | 存护护盾/反击、强控状态（冻结/纠缠/禁锢/控制抗性递推）、离场/领域等空白机制 1–3 回合 Veritas V2 短探测实机对齐 |
+| **Milestone 3** | **待推进** | 基于 26 份实机日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），搭建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 仿真接口 |
 | **Milestone 4** | **待推进** | 将 [simulator/vm/ir_compiler.py](../simulator/vm/ir_compiler.py) 接入 `TaskExecutor` 执行热路径以支撑高频采样与自动搜轴 |
 
 ---
@@ -132,23 +132,43 @@
    - [simulator/lifecycle.py](../simulator/lifecycle.py#L72-L1095)：`AbilityFrameSpec` 新增 `emit_before_action: Optional[bool] = None`，允许 `emit_insert_start=True` 的纯插队帧按需跳过 `OnBeforeAction` 派发。
 - **测试**：[simulator/vm/test_stage_runner.py](../simulator/vm/test_stage_runner.py) 新增 `test_stage_director_decoupled_from_legacy_aha_bypass_and_state_bridge_reads_vm`，[simulator/test_kernel_lifecycle.py](../simulator/test_kernel_lifecycle.py) 新增 `test_pure_insert_frame_can_skip_on_before_action`。
 
+### 2.7 Milestone 2：空白机制短探测实机对齐（3 组探测日志全量归零）
+
+在关卡 `30511012` 新增 3 组定向 Veritas V2 短探测实机对账日志，全部达成 `< 0.0001%`（`1e-6`）零误差：
+
+| 探测日志 | 配队 | 验证空白机制 | `total_err` | `max_turn_err` | `turn` | `ult` | `hits` |
+|---|---|---|---:|---:|---:|---:|---:|
+| `20261207_044913` | `符玄 + 云璃 + 杰帕德` | 存护承伤/穷观阵、受击反击、冻结与效果抵抗、多目标受击对齐 | `0.000004%` | `0.000005%` | `8/8` | `1/1` | `0` |
+| `20261207_045350` | `银狼(增强) + 瓦尔特(增强) + 丹恒•腾荒` | 角色增强版档案（`enhanced_id=1`）、禁锢推条、护盾与秘技触发光锥 | `0.000000%` | `0.000004%` | `31/31` | `13/13` | `0` |
+| `20261207_045951` | `貊泽 + 遐蝶 + 风堇 + 星期日` | 离场状态/追击、忆灵别名与领域光环、`HealBase` 回血池与低速暴击面板 | `0.000005%` | `0.000005%` | `9/9` | `4/4` | `0` |
+
+核心通用基础设施与边界修复：
+- **增强角色与战前秘技规则**：完整打通 `enhanced_id` 档案解析、秘技 `NoWeakness` / `IgnoreWeakness` 入场规则及全队秘技光锥/遗器触发时序（[simulator/vm/runtime.py](../simulator/vm/runtime.py)、[simulator/vm/stage_director.py](../simulator/vm/stage_director.py)）。
+- **Pre-tech 引导与跨组回归隔离**：
+  - [simulator/vm/modifier_engine.py](../simulator/vm/modifier_engine.py)：`OnListenCharacterCreate` 在 `dispatch_event` / `dispatch_event_to_modifiers` 中过滤 `mod.owner_id == param_entity_id`，消除 `MRelic_312_Main` 等对装备者自身的误触发，同时保留跨角色及忆灵召唤创建监听（`MAvatar_Castorice_00_Passive`、`MRelic_124_Sub`）。
+  - [simulator/vm/stage_director.py](../simulator/vm/stage_director.py)：`sync_spawned_entities` 与 `_activate_spawned_enemies` 在战前召唤/部件构造阶段同步补发 `attach_halos_to_new_entity()` 与满血同步。
+  - [simulator/vm/ops/modifier_ops.py](../simulator/vm/ops/modifier_ops.py)：`ModifyActionDelay` 群体部分拉条 `_sort_newly_ready_batch()` 按 `pre_rq_rank` 保留既有队首就绪顺位，同时维持 `100%` 满拉条 LIFO 规则。
+- **测试**：[simulator/vm/test_vm_30511012_alignment.py](../simulator/vm/test_vm_30511012_alignment.py) 覆盖全部 3 组探测日志；[simulator/vm/test_vm_opcode_semantics.py](../simulator/vm/test_vm_opcode_semantics.py) 补充上述算子、预热隔离与拉条排序单测。
+
 ---
 
 ## 3. 全仓实测验证快照（2026-12-07）
 
 - **VM 静态覆盖率审计**（`python -m simulator.vm.audit_vm_coverage`）：
-  - 已注册 Task 节点数：**`215`** | 已注册 Predicate 节点数：**`177`** | 可裁剪表现节点数：**`345`** | 已登记机械缺口：**`0`** | 未支持 OpCode：**`0`** | 缺失 Predicate：**`0`**
+  - 已注册 Task 节点数：**`218`** | 已注册 Predicate 节点数：**`178`** | 可裁剪表现节点数：**`347`** | 已登记机械缺口：**`0`** | 未支持 OpCode：**`0`** | 缺失 Predicate：**`0`**
   - 各领域 Task 真覆盖率（仅计已实现 + 已裁剪）与已登记缺口/未定性（现全部仅余未定性混淆）：
-    - `BattleEvent`：`94.5%` (`279/355` 类，已登记 `7/3` 次/类)
-    - `Monster`：`99.7%` (`378/452` 类，已登记 `52/7` 次/类)
-    - `5StarAvatar`：`99.3%` (`131/151` 类，已登记 `20/5` 次/类)
+    - `BattleEvent`：`94.5%` (`280/355` 类，已登记未定性混淆 `7/3` 次/类)
+    - `Monster`：`99.7%` (`378/452` 类，已登记未定性混淆 `52/7` 次/类)
+    - `5StarAvatar`：`99.3%` (`132/151` 类，已登记未定性混淆 `20/5` 次/类)
     - `5StarLightCone`：`100.0%` (`39/39` 类，`0/0`)
     - `RelicSet`：`100.0%` (`20/20` 类，`0/0`)
-- **全量 23 份实机日志回归矩阵**（`python scripts/regression_matrix.py --serial`）：
-  - **`23/23 logs PASS`**（11 个测试套件，**`0 regressions`**, **`0 changed rows`**, `wall=67.21s`）
-  - 全部 23 份日志统一满足：`total_err <= 0.000008%`、`max_turn_err <= 0.000072%`、`hit_mismatches == 0`、`sp_granted == 0`、`ult_energy_granted == 0.0`，全量用例容差 `<= 1e-6`（`0.0001%`）。
+- **全量 26 份实机日志回归矩阵**（`python scripts/regression_matrix.py --serial`）：
+  - **`26/26 logs PASS`**（11 个测试套件，**`0 regressions`**, `wall=70.63s`）
+  - 全部 26 份日志统一满足：`total_err <= 0.000008%`、`max_turn_err <= 0.000072%`、`hit_mismatches == 0`、`sp_granted == 0`、`ult_energy_granted == 0.0`，全量用例容差 `<= 1e-6`（`0.0001%`）。
+- **核心调度与 VM 语义回归集**（`simulator/test_scheduler_mechanics.py` + `simulator/vm/test_vm_opcode_semantics.py` + `simulator/vm/test_reconcile_generator.py` + `simulator/test_framework_extensibility.py`）：
+  - **`88 passed, 44 subtests passed in 8.44s`**（退出码 `0`）。
 - **全量快速 + 慢速 Pytest 回归**（`python -m pytest -m "slow or not slow" -v`）：
-  - **`184 passed, 43 subtests passed in 94.89s (0:01:34)`**（退出码 `0`）。
+  - **`192 passed, 46 subtests passed in 97.60s (0:01:37)`**（退出码 `0`）。
 
 ---
 
@@ -159,8 +179,6 @@
 2. **Milestone 1C 延伸项（待实机证据按需推进）**：
    - 26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES`：优先从实机日志取证（如 `MBFDBNPKBBM` 疑似 `AddModifier` 变体、`NIDNKHHNCDD`/`OLCFDLCNOHH` 疑似 `KKGGBIEDPKJ` 谓词的写入端），**严禁以字段猜测定性**；
    - VersusBar / EvolveBuild 战场模式算子（`SetDynamicValueByVersusBar` 818、`ModifyVersusBarProperty` 532、`SetDynamicValueByEvolveBuild` 127、`ModifyEvolveBuildProperty` 96）需先取得对应模式的实机日志再实现。
-3. **Milestone 2（空白机制短探测实机对齐）**：
-   - 使用 1–3 回合 Veritas V2 短探测日志对账存护护盾/反击、强控状态（冻结/纠缠/禁锢与递增抗性）及离场/领域机制。
-4. **Milestone 3 & 4（无日志自由仿真与 IR 热路径加速）**：
-   - **Milestone 3**：利用 23 份日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），构建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 接口；
+3. **Milestone 3 & 4（无日志自由仿真与 IR 热路径加速）**：
+   - **Milestone 3**：利用 26 份日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），构建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 接口；
    - **Milestone 4**：将 [simulator/vm/ir_compiler.py](../simulator/vm/ir_compiler.py) 接入 `TaskExecutor` 热路径以支持高通量采样与自动搜轴。

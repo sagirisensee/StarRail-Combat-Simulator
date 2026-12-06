@@ -776,6 +776,14 @@ class TurnOpsMixin:
             sched = getattr(self.rt.sim, "scheduler", None)
             if sched is not None:
                 sched.continuous_action_hold = True
+            lc = getattr(self.rt, "lifecycle", None)
+            if (
+                lc is not None
+                and lc.in_attack_scope
+                and lc.pending_after_attack is not None
+                and lc.pending_after_attack.caster_id == tid
+            ):
+                lc.begin_merged_attack_scope(lc.pending_after_attack.atk_seq)
 
     def _op_merged_attack_scope(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         """执行官方 KJNHIELIFEK：开启/关闭跨 UseSkillOneMore 子技能的合并攻击窗口。"""
@@ -1579,9 +1587,11 @@ class TurnOpsMixin:
                 ov = item.get("Value")
                 overrides[str(pt)] = float(ov.get("Value", 0.0) if isinstance(ov, Mapping) else (ov or 0.0))
 
+        raw_spd = bec_row.get("Speed")
+        top_spd = float(raw_spd.get("Value", 0.0) if isinstance(raw_spd, Mapping) else (raw_spd or 0.0))
         base_hp = overrides.get("BaseHP", 1000.0)
         base_atk = overrides.get("BaseAttack", 100.0)
-        base_spd = overrides.get("BaseSpeed", 140.0)
+        base_spd = overrides.get("BaseSpeed", top_spd if top_spd > 0.0 else 140.0)
         if bool(bec_row.get("HardLevel", False)) and curve is not None:
             eff_hp = base_hp * float(curve.hp_ratio)
             eff_atk = base_atk * float(curve.atk_ratio)
@@ -1600,7 +1610,7 @@ class TurnOpsMixin:
         max_sp_val = float(char_cfg.get("MaxSP", 0.0) or overrides.get("MaxSP", 0.0) or 0.0) if char_cfg else float(overrides.get("MaxSP", 0.0) or 0.0)
 
         be_ent = sim.get_entity(be_name)
-        init_ov_spd = eff_spd if ("BaseSpeed" in overrides) else 0.0
+        init_ov_spd = eff_spd if ("BaseSpeed" in overrides or top_spd > 0.0) else 0.0
         if be_ent is None:
             be_ent = Entity(
                 name=be_name,

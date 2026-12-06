@@ -78,6 +78,7 @@ class _PreparedAttackData:
     eff_pct: float
     eff_flat: float
     eff_stance: float
+    first_hit_dmg_boost_offset: float = 0.0
 
 
 def _extract_damage_modifiers(
@@ -361,9 +362,13 @@ class CombatOpsMixin:
                 heal_data=heal_data,
             )
 
-            cur_outgoing = float(sim.port.stat(healer.name, StatType.OUTGOING_HEALING)) if healer is not None else 0.0
-            outgoing = cur_outgoing + heal_data["HealRatioAdded"]
-            final_heal = max(0.0, base_heal * (1.0 + outgoing))
+            if ftype == "HealByBaseValue":
+                # 官方 HealByBaseValue 按 ModifyValue 固定基础值结算，不乘治疗者 HealRatio（OUTGOING_HEALING）
+                final_heal = max(0.0, base_heal)
+            else:
+                cur_outgoing = float(sim.port.stat(healer.name, StatType.OUTGOING_HEALING)) if healer is not None else 0.0
+                outgoing = cur_outgoing + heal_data["HealRatioAdded"]
+                final_heal = max(0.0, base_heal * (1.0 + outgoing))
             hp_before = float(tgt.current_hp)
             cap = tgt.effective_hp_cap(float(sim.port.max_hp(tgt.name)))
             neg_hp = float(getattr(tgt, "_negative_hp", 0.0) or 0.0)
@@ -541,6 +546,8 @@ class CombatOpsMixin:
         scaling_stat = "atk"
         if formula_type == "ByMaxHP":
             scaling_stat = "hp"
+        elif formula_type == "BySummonerMaxHP":
+            scaling_stat = "summoner_hp"
         elif formula_type == "ByDefence":
             scaling_stat = "def"
 
@@ -556,27 +563,15 @@ class CombatOpsMixin:
             and int(getattr(rt, "_in_modifier_phase1_depth", 0) or 0) > 0
             and ctx.modifier_instance is not None
         )
-        is_self_break_pursued = (
+        is_modifier_pursued = (
             atk_type == "Pursued"
             and ctx.modifier_instance is not None
-            and ctx.caster_id == ctx.modifier_owner_id
-            and bool(getattr(sim.get_entity(ctx.caster_id), "is_enemy", False))
-        )
-        is_additional_pursued = (
-            atk_type == "Pursued"
-            and (
-                getattr(rt, "_in_after_attack", False)
-                or is_phase1_pursued
-                or is_self_break_pursued
-                or getattr(rt, "_in_maze_buff_on_add", False)
-                or (eff_attacker_id != ctx.caster_id)
-            )
         )
         dtype_map = {
             "Normal": DamageType.BASIC,
             "BPSkill": DamageType.SKILL,
             "Ultra": DamageType.ULTIMATE,
-            "Pursued": DamageType.ADDITIONAL if is_additional_pursued else DamageType.FOLLOW_UP,
+            "Pursued": DamageType.ADDITIONAL,
             "Insert": DamageType.FOLLOW_UP,
             "Servant": DamageType.SERVANT,
             "ElementDamage": DamageType.ADDITIONAL,
@@ -598,7 +593,7 @@ class CombatOpsMixin:
         is_nested_sub = (
             is_true_dmg
             or is_dot_dmg
-            or is_phase1_pursued
+            or is_modifier_pursued
             or is_break_dmg_formula
             or getattr(rt, "_in_after_attack", False)
             or is_equip_sub
@@ -644,6 +639,7 @@ class CombatOpsMixin:
         merged_seq = getattr(getattr(rt, "lifecycle", None), "merged_atk_seq", None)
         atk_seq = int(merged_seq) if merged_seq is not None else int(getattr(sim, "_action_seq", 0))
         atk_key = (atk_seq, spec.eff_attacker_id)
+        first_hit_dmg_boost_offset = 0.0
         if not spec.is_nested_sub and not spec.is_additional_dmg:
             acc_targets = rt._attack_targets_by_key.setdefault(atk_key, [])
             for tid in spec.targets:
@@ -666,14 +662,23 @@ class CombatOpsMixin:
                     "OnBeforeAttack",
                     owner_id=spec.eff_attacker_id,
                     attack_target_ids=tuple(spec.targets),
+                    current_skill_type=ctx.current_skill_type,
                     current_attack_type=spec.atk_type,
                 )
+                pre_lba_dmg = float(me.get_entity_property(spec.eff_attacker_id, "AllDamageTypeAddedRatio") or 0.0)
+                lba_target = spec.real_targets[0] if spec.real_targets else (spec.targets[0] if spec.targets else None)
                 me.dispatch_event(
                     "OnListenBeforeAttack",
                     param_entity_id=spec.eff_attacker_id,
+                    param_entity2_id=lba_target,
                     attack_target_ids=tuple(spec.targets),
+                    current_skill_type=ctx.current_skill_type,
                     current_attack_type=spec.atk_type,
                 )
+                post_lba_dmg = float(me.get_entity_property(spec.eff_attacker_id, "AllDamageTypeAddedRatio") or 0.0)
+                lba_dmg_delta = post_lba_dmg - pre_lba_dmg
+                if abs(lba_dmg_delta) > 1e-12:
+                    first_hit_dmg_boost_offset = -lba_dmg_delta
 
         dmg_data: Dict[str, Any] = {
             "Element": spec.element,
@@ -724,6 +729,7 @@ class CombatOpsMixin:
             eff_pct=eff_pct,
             eff_flat=eff_flat,
             eff_stance=eff_stance,
+            first_hit_dmg_boost_offset=first_hit_dmg_boost_offset,
         )
 
     def _resolve_enemy_sp_hit_base(self, caster_ent: Any, ability_name: str) -> float:
@@ -887,13 +893,18 @@ class CombatOpsMixin:
                 applied_def_red = True
             setattr(tgt_ent, "_vm_damage_reduction_active", True)
             setattr(tgt_ent, "_vm_base_damage_reduction", base_dmg_red)
-            extra_break_boost = float(hit_dmg_data.get("Attacker_BreakDamageExtraAddedRatio", 0.0)) + sum(
-                float(m.properties.get("BreakDamageExtraAddedRatio", 0.0))
-                for m in me.get_modifiers(atk_ent.name)
-                if not m._destroyed
+            extra_break_boost = (
+                float(hit_dmg_data.get("Attacker_BreakDamageExtraAddedRatio", 0.0))
+                + float(tgt_hit_data.get("Attacker_BreakDamageExtraAddedRatio", 0.0))
+                + sum(
+                    float(m.properties.get("BreakDamageExtraAddedRatio", 0.0))
+                    for m in me.get_modifiers(atk_ent.name)
+                    if not m._destroyed
+                )
             )
             base_mult_ratio = (
                 float(hit_dmg_data.get("Attacker_BaseDamageMultiRatio", 1.0) or 1.0)
+                * float(tgt_hit_data.get("Attacker_BaseDamageMultiRatio", 1.0) or 1.0)
                 * me.get_base_damage_multi_ratio(atk_ent.name)
             )
             eff_flat = base_val * (1.0 + max(-0.99, extra_break_boost)) * base_mult_ratio
@@ -1408,6 +1419,7 @@ class CombatOpsMixin:
                         param_entity_id=tid,
                         attack_target_ids=live_attack_targets,
                         damage_data=hit_dmg_data,
+                        current_skill_type=ctx.current_skill_type,
                         current_attack_type=spec.atk_type,
                     )
                     me.dispatch_event(
@@ -1416,6 +1428,7 @@ class CombatOpsMixin:
                         param_entity2_id=tid,
                         attack_target_ids=live_attack_targets,
                         damage_data=hit_dmg_data,
+                        current_skill_type=ctx.current_skill_type,
                         current_attack_type=spec.atk_type,
                     )
                 tgt_ent = sim.get_entity(tid)
@@ -1440,9 +1453,18 @@ class CombatOpsMixin:
                 )
                 prev_dmg_red = getattr(tgt_ent, "damage_reduction", 0.0) if tgt_ent is not None else 0.0
                 applied_def_red = False
+                tgt_extra_dmg_boost = 0.0
                 tgt_extra_vuln = 0.0
                 tgt_extra_def_ignore = 0.0
                 tgt_extra_res_pen = 0.0
+                tgt_extra_crit_dmg = 0.0
+                tgt_base_mult_ratio = 0.0
+                tgt_added_pct = 0.0
+                tgt_added_flat = 0.0
+                tgt_extra_stance_ratio = 0.0
+                tgt_extra_elation = 0.0
+                tgt_extra_elation_extra = 0.0
+                tgt_elation_pt_delta = 0.0
                 tgt_hit_data: Dict[str, Any] = {
                     "Element": spec.element,
                     "CustomName": spec.custom_name,
@@ -1458,8 +1480,21 @@ class CombatOpsMixin:
                         damage_data=tgt_hit_data,
                         current_attack_type=spec.atk_type,
                     )
+                    tgt_extra_dmg_boost = float(tgt_hit_data.get("Attacker_AllDamageTypeAddedRatio", 0.0))
                     tgt_extra_vuln = float(tgt_hit_data.get("Defender_AllDamageTypeTakenRatio", 0.0))
                     tgt_extra_def_ignore = -float(tgt_hit_data.get("Defender_DefenceAddedRatio", 0.0))
+                    tgt_extra_crit_dmg = float(tgt_hit_data.get("Attacker_CriticalDamageBase", 0.0)) + float(
+                        tgt_hit_data.get("Attacker_CriticalDamage", 0.0)
+                    )
+                    tgt_base_mult_ratio = float(tgt_hit_data.get("Attacker_BaseDamageMultiRatio", 0.0))
+                    tgt_added_pct = float(tgt_hit_data.get("AttackData_DamagePercentage", 0.0) or 0.0)
+                    tgt_added_flat = float(tgt_hit_data.get("AttackData_DamageValue", 0.0) or 0.0)
+                    tgt_extra_stance_ratio = float(tgt_hit_data.get("Attacker_StanceBreakAddedRatio", 0.0))
+                    tgt_extra_elation = float(tgt_hit_data.get("Attacker_ElationDamageAddedRatio", 0.0) or 0.0)
+                    tgt_extra_elation_extra = float(
+                        tgt_hit_data.get("Attacker_ElationDamageExtraAddedRatio", 0.0) or 0.0
+                    )
+                    tgt_elation_pt_delta = float(tgt_hit_data.get("AttackData_ElationPointNumDelta", 0.0) or 0.0)
                     tgt_res_mod = float(tgt_hit_data.get("Defender_AllDamageTypeResistance", 0.0))
                     def_red = float(tgt_hit_data.get("Defender_AllDamageReduce", 0.0))
                     if def_red > 0.0:
@@ -1469,7 +1504,7 @@ class CombatOpsMixin:
                         if m_red > 0.0:
                             red_mult *= max(0.0, 1.0 - m_red)
                         tgt_res_mod += float(m_def.properties.get("AllDamageTypeResistance", 0.0))
-                    tgt_extra_res_pen = -tgt_res_mod
+                    tgt_extra_res_pen = extract_dmg_data_res_pen(tgt_hit_data, spec.element) - tgt_res_mod
                     combined_red = max(0.0, 1.0 - red_mult)
                     if abs(combined_red - prev_dmg_red) > 1e-9:
                         tgt_ent.damage_reduction = combined_red
@@ -1490,6 +1525,7 @@ class CombatOpsMixin:
                             param_entity_id=tid,
                             attack_target_ids=tuple(spec.targets),
                             damage_data=hit_dmg_data,
+                            current_skill_type=ctx.current_skill_type,
                             current_attack_type=spec.atk_type,
                         )
                         me.dispatch_event(
@@ -1498,6 +1534,7 @@ class CombatOpsMixin:
                             param_entity2_id=tid,
                             attack_target_ids=tuple(spec.targets),
                             damage_data=hit_dmg_data,
+                            current_skill_type=ctx.current_skill_type,
                             current_attack_type=spec.atk_type,
                         )
                     me._active_before_hit_order_span = (_before_hit_start, me._next_order)
@@ -1508,6 +1545,7 @@ class CombatOpsMixin:
                             param_entity_id=spec.eff_attacker_id,
                             attack_target_ids=tuple(spec.targets),
                             damage_data=hit_dmg_data,
+                            current_skill_type=ctx.current_skill_type,
                             current_attack_type=spec.atk_type,
                         )
                         me.dispatch_event(
@@ -1516,6 +1554,7 @@ class CombatOpsMixin:
                             param_entity2_id=spec.eff_attacker_id,
                             attack_target_ids=tuple(spec.targets),
                             damage_data=hit_dmg_data,
+                            current_skill_type=ctx.current_skill_type,
                             current_attack_type=spec.atk_type,
                         )
                         me.notify_entangle_being_attacked(tid, spec.eff_attacker_id, attack_type=spec.atk_type)
@@ -1536,6 +1575,8 @@ class CombatOpsMixin:
                         hit_eff_pct,
                         hit_eff_flat,
                     ) = _extract_damage_modifiers(spec, hit_dmg_data, prep.hit_split)
+                    if idx == 0 and abs(prep.first_hit_dmg_boost_offset) > 1e-12:
+                        hit_extra_dmg_boost += prep.first_hit_dmg_boost_offset
                     perm_base_mult = me.get_base_damage_multi_ratio(spec.eff_attacker_id)
                     if abs(perm_base_mult - 1.0) > 1e-12 and not (spec.final_formula == "ByBaseDamage" and spec.pct == 0.0):
                         hit_eff_pct *= perm_base_mult
@@ -1577,8 +1618,10 @@ class CombatOpsMixin:
                     hit_eff_flat = eff_flat
                 hit_eff_stance = prep.eff_stance
                 if hit_eff_stance > 0.0 and spec.eff_attacker_id and spec.eff_attacker_id != "__LEVEL__":
-                    brk_eff = float(sim.port.stat(spec.eff_attacker_id, StatType.BREAK_EFFICIENCY)) + float(
-                        hit_dmg_data.get("Attacker_StanceBreakAddedRatio", 0.0)
+                    brk_eff = (
+                        float(sim.port.stat(spec.eff_attacker_id, StatType.BREAK_EFFICIENCY))
+                        + float(hit_dmg_data.get("Attacker_StanceBreakAddedRatio", 0.0))
+                        + tgt_extra_stance_ratio
                     )
                     if abs(brk_eff) > 1e-12:
                         hit_eff_stance *= max(0.0, 1.0 + brk_eff)
@@ -1591,6 +1634,9 @@ class CombatOpsMixin:
                     elation_point_num = 0.0
                     extra_elation = 0.0
                     extra_elation_extra = 0.0
+                    prim_elation_point_num = 0.0
+                    prim_extra_elation = 0.0
+                    prim_extra_elation_extra = 0.0
                     if spec.is_elation_dmg:
                         atk_ent = sim.get_entity(prop_src_id)
                         raw_lvl = getattr(atk_ent, "level", 80) if atk_ent is not None else 80
@@ -1616,6 +1662,18 @@ class CombatOpsMixin:
                         extra_elation_extra = float(
                             hit_dmg_data.get("Attacker_ElationDamageExtraAddedRatio", 0.0) or 0.0
                         )
+                        prim_base_elation_pt = (
+                            float(tgt_hit_data["AttackData_ElationPointNum"])
+                            if ("AttackData_ElationPointNum" not in hit_dmg_data and "AttackData_ElationPointNum" in tgt_hit_data)
+                            else base_elation_pt
+                        )
+                        prim_elation_point_num = (
+                            prim_base_elation_pt
+                            + float(hit_dmg_data.get("AttackData_ElationPointNumDelta", 0.0) or 0.0)
+                            + tgt_elation_pt_delta
+                        )
+                        prim_extra_elation = extra_elation + tgt_extra_elation
+                        prim_extra_elation_extra = extra_elation_extra + tgt_extra_elation_extra
                     self._last_damage_is_crit = False
                     before_tid_cap = captured[0]
                     elem_res_pen = (
@@ -1635,8 +1693,21 @@ class CombatOpsMixin:
                     split_entries = list(tgt_hit_data.get("HitDamageSplit_Targets") or ()) + list(
                         hit_dmg_data.get("HitDamageSplit_Targets") or ()
                     )
-                    primary_pct = hit_eff_pct * split_self_ratio if split_entries else hit_eff_pct
-                    primary_flat = hit_eff_flat * split_self_ratio if split_entries else hit_eff_flat
+                    prim_hit_pct = hit_eff_pct
+                    prim_hit_flat = hit_eff_flat
+                    if not spec.is_true_dmg:
+                        if abs(tgt_added_pct) > 1e-12 or abs(tgt_added_flat) > 1e-12:
+                            if spec.final_formula == "ByBaseDamage" and spec.pct == 0.0:
+                                prim_hit_flat += tgt_added_flat * prep.hit_split
+                            else:
+                                scale_mult = (hit_base_mult_ratio if hit_base_mult_ratio > 0 else 1.0) * perm_base_mult * prep.hit_split
+                                prim_hit_pct += tgt_added_pct * scale_mult
+                                prim_hit_flat += tgt_added_flat * scale_mult
+                        if tgt_base_mult_ratio > 0.0 and not (spec.final_formula == "ByBaseDamage" and spec.pct == 0.0):
+                            prim_hit_pct *= tgt_base_mult_ratio
+                            prim_hit_flat *= tgt_base_mult_ratio
+                    primary_pct = prim_hit_pct * split_self_ratio if split_entries else prim_hit_pct
+                    primary_flat = prim_hit_flat * split_self_ratio if split_entries else prim_hit_flat
                     try:
                         sim.port.attack(
                             spec.eff_attacker_id,
@@ -1648,11 +1719,11 @@ class CombatOpsMixin:
                             scaling_stat=spec.scaling_stat,
                             damage_type=spec.damage_type,
                             force_crit=(False if spec.is_non_crit else None),
-                            extra_dmg_boost=hit_extra_dmg_boost,
+                            extra_dmg_boost=hit_extra_dmg_boost + tgt_extra_dmg_boost,
                             extra_def_ignore=hit_extra_def_ignore + tgt_extra_def_ignore,
                             extra_res_pen=hit_extra_res_pen + tgt_extra_res_pen + elem_res_pen,
                             extra_vuln=hit_extra_vuln + tgt_extra_vuln,
-                            extra_crit_dmg=hit_extra_crit_dmg,
+                            extra_crit_dmg=hit_extra_crit_dmg + tgt_extra_crit_dmg,
                             vm_hit_hooks_applied=not spec.is_true_dmg,
                             source_entity=(
                                 getattr(ctx.modifier_instance, "caster_snapshot_entity", None)
@@ -1662,9 +1733,9 @@ class CombatOpsMixin:
                             property_source_id=(prop_src_id if prop_src_id != spec.eff_attacker_id else None),
                             is_elation_dmg=spec.is_elation_dmg,
                             elation_level_base=elation_level_base,
-                            elation_point_num=elation_point_num,
-                            extra_elation=extra_elation,
-                            extra_elation_extra=extra_elation_extra,
+                            elation_point_num=prim_elation_point_num,
+                            extra_elation=prim_extra_elation,
+                            extra_elation_extra=prim_extra_elation_extra,
                         )
                         for st_ids, st_ratio in split_entries:
                             if st_ratio > 1e-9:
@@ -1721,6 +1792,7 @@ class CombatOpsMixin:
                         param_entity_id=tid,
                         attack_target_ids=tuple(spec.targets),
                         damage_data=hit_dmg_data,
+                        current_skill_type=ctx.current_skill_type,
                         current_attack_type=spec.atk_type,
                     )
                     me.dispatch_event(
@@ -1729,6 +1801,7 @@ class CombatOpsMixin:
                         param_entity2_id=tid,
                         attack_target_ids=tuple(spec.targets),
                         damage_data=hit_dmg_data,
+                        current_skill_type=ctx.current_skill_type,
                         current_attack_type=spec.atk_type,
                     )
                     if not spec.is_additional_dmg:
@@ -1738,6 +1811,7 @@ class CombatOpsMixin:
                             param_entity_id=spec.eff_attacker_id,
                             attack_target_ids=tuple(spec.targets),
                             damage_data=hit_dmg_data,
+                            current_skill_type=ctx.current_skill_type,
                             current_attack_type=spec.atk_type,
                         )
                         me.dispatch_event(
@@ -1746,6 +1820,7 @@ class CombatOpsMixin:
                             param_entity2_id=spec.eff_attacker_id,
                             attack_target_ids=tuple(spec.targets),
                             damage_data=hit_dmg_data,
+                            current_skill_type=ctx.current_skill_type,
                             current_attack_type=spec.atk_type,
                         )
                 hit_cap = per_target_hits[-1][1]
@@ -1759,6 +1834,7 @@ class CombatOpsMixin:
                     param_entity_id=spec.eff_attacker_id,
                     attack_target_ids=tuple(spec.targets),
                     damage_data=per_dd,
+                    current_skill_type=ctx.current_skill_type,
                     current_attack_type=spec.atk_type,
                 )
                 if not spec.is_true_dmg:
@@ -1772,6 +1848,7 @@ class CombatOpsMixin:
                             param_entity_id=tid,
                             attack_target_ids=tuple(spec.targets),
                             damage_data=per_dd,
+                            current_skill_type=ctx.current_skill_type,
                             current_attack_type=spec.atk_type,
                         )
                     finally:
@@ -1867,9 +1944,15 @@ class CombatOpsMixin:
                             st_prev_vm_red_active = bool(getattr(st_ent, "_vm_damage_reduction_active", False))
                             st_prev_vm_base_red = float(getattr(st_ent, "_vm_base_damage_reduction", 0.0) or 0.0)
                             st_applied_red = False
+                            st_extra_dmg_boost = 0.0
                             st_extra_vuln = 0.0
                             st_extra_def_ignore = 0.0
                             st_extra_res_pen = 0.0
+                            st_extra_crit_dmg = 0.0
+                            st_base_mult_ratio = 0.0
+                            st_extra_elation = 0.0
+                            st_extra_elation_extra = 0.0
+                            st_elation_pt_delta = 0.0
                             if not spec.is_true_dmg:
                                 st_hit_data: Dict[str, Any] = {
                                     "Element": spec.element,
@@ -1886,8 +1969,18 @@ class CombatOpsMixin:
                                     damage_data=st_hit_data,
                                     current_attack_type=spec.atk_type,
                                 )
+                                st_extra_dmg_boost = float(st_hit_data.get("Attacker_AllDamageTypeAddedRatio", 0.0))
                                 st_extra_vuln = float(st_hit_data.get("Defender_AllDamageTypeTakenRatio", 0.0))
                                 st_extra_def_ignore = -float(st_hit_data.get("Defender_DefenceAddedRatio", 0.0))
+                                st_extra_crit_dmg = float(st_hit_data.get("Attacker_CriticalDamageBase", 0.0)) + float(
+                                    st_hit_data.get("Attacker_CriticalDamage", 0.0)
+                                )
+                                st_base_mult_ratio = float(st_hit_data.get("Attacker_BaseDamageMultiRatio", 0.0))
+                                st_extra_elation = float(st_hit_data.get("Attacker_ElationDamageAddedRatio", 0.0) or 0.0)
+                                st_extra_elation_extra = float(
+                                    st_hit_data.get("Attacker_ElationDamageExtraAddedRatio", 0.0) or 0.0
+                                )
+                                st_elation_pt_delta = float(st_hit_data.get("AttackData_ElationPointNumDelta", 0.0) or 0.0)
                                 st_res_mod = float(st_hit_data.get("Defender_AllDamageTypeResistance", 0.0))
                                 st_def_red = float(st_hit_data.get("Defender_AllDamageReduce", 0.0))
                                 if st_def_red > 0.0:
@@ -1899,7 +1992,7 @@ class CombatOpsMixin:
                                     st_res_mod += float(m_def.properties.get("AllDamageTypeResistance", 0.0))
                                 if float(st_hit_data.get("AttackData_ConstFinalDamage", 1.0)) <= 0.0:
                                     st_red_mult = 0.0
-                                st_extra_res_pen = -st_res_mod
+                                st_extra_res_pen = extract_dmg_data_res_pen(st_hit_data, spec.element) - st_res_mod
                                 st_combined_red = max(0.0, 1.0 - st_red_mult)
                                 if abs(st_combined_red - st_prev_red) > 1e-9:
                                     st_ent.damage_reduction = st_combined_red
@@ -1911,17 +2004,21 @@ class CombatOpsMixin:
                                     spec.eff_attacker_id,
                                     st_id,
                                     element=spec.element,
-                                    atk_multiplier=sp_eff_pct * st_ratio,
-                                    flat_damage=sp_eff_flat * st_ratio,
+                                    atk_multiplier=(
+                                        sp_eff_pct * st_base_mult_ratio if st_base_mult_ratio > 0.0 else sp_eff_pct
+                                    ) * st_ratio,
+                                    flat_damage=(
+                                        sp_eff_flat * st_base_mult_ratio if st_base_mult_ratio > 0.0 else sp_eff_flat
+                                    ) * st_ratio,
                                     toughness_damage=0.0,
                                     scaling_stat=spec.scaling_stat,
                                     damage_type=spec.damage_type,
                                     force_crit=(False if spec.is_non_crit else None),
-                                    extra_dmg_boost=sp_extra_dmg_boost,
+                                    extra_dmg_boost=sp_extra_dmg_boost + st_extra_dmg_boost,
                                     extra_def_ignore=sp_extra_def_ignore + st_extra_def_ignore,
                                     extra_res_pen=sp_extra_res_pen + st_extra_res_pen + sp_elem_res_pen,
                                     extra_vuln=sp_extra_vuln + st_extra_vuln,
-                                    extra_crit_dmg=sp_extra_crit_dmg,
+                                    extra_crit_dmg=sp_extra_crit_dmg + st_extra_crit_dmg,
                                     vm_hit_hooks_applied=True,
                                     source_entity=(
                                         getattr(ctx.modifier_instance, "caster_snapshot_entity", None)
@@ -1931,9 +2028,9 @@ class CombatOpsMixin:
                                     property_source_id=(prop_src_id if prop_src_id != spec.eff_attacker_id else None),
                                     is_elation_dmg=spec.is_elation_dmg,
                                     elation_level_base=sp_elation_level_base,
-                                    elation_point_num=sp_elation_point_num,
-                                    extra_elation=sp_extra_elation,
-                                    extra_elation_extra=sp_extra_elation_extra,
+                                    elation_point_num=sp_elation_point_num + st_elation_pt_delta,
+                                    extra_elation=sp_extra_elation + st_extra_elation,
+                                    extra_elation_extra=sp_extra_elation_extra + st_extra_elation_extra,
                                 )
                                 sim.resolver.resolve_all()
                             finally:

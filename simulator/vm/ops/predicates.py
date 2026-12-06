@@ -85,6 +85,7 @@ def _is_alive(sim: Any, eid: str) -> bool:
         getattr(e, "current_hp", 0.0) > 0
         or getattr(e, "is_infinite_hp", False)
         or getattr(e, "_in_deathrattle_limbo", False)
+        or getattr(e, "_in_servant_init", False)
     )
 
 
@@ -585,6 +586,13 @@ class PredicateOpsMixin:
             entry_elem = getattr(sim, "_entry_element", None)
             if not entry_elem:
                 return True
+            if str(entry_elem) in ("IgnoreWeakness", "NoWeakness"):
+                me = self.rt.modifier_engine
+                return bool(
+                    me.get_modifiers(caster_ent.name, "StageAbility_MazeCommon_EnterBattle_IgnoreWeakness_Modifier")
+                    or me.get_modifiers(caster_ent.name, "StageAbility_MazeCommon_EnterBattle_NoWeakness_Modifier")
+                    or me.get_modifiers(caster_ent.name, "StageAbility_MazeCommon_EnterBattle_MarkTeamLeader")
+                )
             c_elem = normalize_element(str(getattr(caster_ent, "element", "")))
             if c_elem != normalize_element(str(entry_elem)):
                 return False
@@ -1530,6 +1538,66 @@ class PredicateOpsMixin:
                             return True
                     except KeyError:
                         pass
+            return False
+
+        if t == "RPG.GameCore.ByIsTopActionDelayTarget":
+            targets = set(self._resolve_targets(pred.get("TargetType"), ctx))
+            compare_pool = self._resolve_targets(pred.get("CompareTargetType"), ctx)
+            if pred.get("ExcludeTargetType"):
+                excl = set(self._resolve_targets(pred.get("ExcludeTargetType"), ctx))
+                compare_pool = [tid for tid in compare_pool if tid not in excl]
+            pool_set: Set[str] = set()
+            for tid in compare_pool:
+                ent = sim.get_entity(tid)
+                if (
+                    ent is not None
+                    and _is_alive(sim, tid)
+                    and not getattr(ent, "is_departed", False)
+                    and getattr(ent, "have_action_delay", True)
+                ):
+                    pool_set.add(tid)
+            if hasattr(sim, "get_action_order"):
+                ordered = sim.get_action_order()
+            else:
+                ordered = sorted(
+                    (e for e in sim.entities if _is_alive(sim, e.name)),
+                    key=lambda e: (
+                        float(getattr(e, "remaining_av", 0.0) or 0.0),
+                        int(getattr(e, "_spawn_seq", 0) or 0),
+                    ),
+                )
+            top_id: Optional[str] = None
+            for ent in ordered:
+                if ent.name in pool_set:
+                    top_id = ent.name
+                    break
+            return bool(top_id is not None and top_id in targets)
+
+        if t == "RPG.GameCore.ByCheckTargetHPCanBeDamage":
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            runner = _get_stage_runner(sim)
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                if ent is None or not _is_alive(sim, tid):
+                    continue
+                if getattr(ent, "_vm_limbo_pending", False) or getattr(ent, "_in_deathrattle_limbo", False):
+                    continue
+                cur_hp = float(getattr(ent, "current_hp", 0.0) or 0.0)
+                max_hp = float(getattr(ent, "max_hp", 0.0) or 0.0)
+                max_floor = 0.0
+                locks = getattr(ent, "_locked_hp_thresholds", None)
+                if isinstance(locks, dict) and locks:
+                    max_floor = max(max_floor, max(float(v) for v in locks.values()))
+                if runner is not None:
+                    try:
+                        mrs = runner.get_enemy_state(tid)
+                        if mrs.lock_hp_ratio is not None and mrs.lock_hp_ratio > 0.0:
+                            max_floor = max(max_floor, float(mrs.lock_hp_ratio) * max_hp)
+                    except KeyError:
+                        pass
+                if max_floor > 0.0 and cur_hp <= max_floor + 1e-6:
+                    continue
+                return True
             return False
 
         if t == "RPG.GameCore.ByIsEntityActionState":

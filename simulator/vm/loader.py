@@ -39,6 +39,12 @@ _CLIENT_ONLY_ABILITY_DYNAMIC_FLOAT_DEFAULTS: Dict[int, float] = {
     1681150302: 5.0,
 }
 
+# 上游 TurnBasedGameData JSON 导出器未包含部分 Ability DynamicValues.Floats (ReadInfo.Type == "None") 的默认常量初值：
+# -2014921304: 固定循环段数 5（Avatar_Moze_00_Insert_Phase01 / Rank06Extra 5*0.08 + 0.60 = 1.00，Feixiao BEAbility 等）
+_ABILITY_NONE_DYNAMIC_FLOAT_DEFAULTS: Dict[int, float] = {
+    -2014921304: 5.0,
+}
+
 # 上游 TurnBasedGameData JSON 导出器未包含部分 GlobalModifier DynamicValues.Floats (ReadInfo.Type == "None") 的默认常量初值：
 # -905709724: MCommon_CTRL_Frozen 的解冻延后倍率 (0.5，与 MCommon_Element_Frozen 字面量 0.5 一致)
 MODIFIER_DYNAMIC_FLOAT_DEFAULTS: Dict[int, float] = {
@@ -176,6 +182,7 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "RPG.GameCore.ResetCharacterCustomTeamFormation",
     "RPG.GameCore.SetEntityForbidCameraDither",
     "RPG.GameCore.BlockCameraDitherUpdate",
+    "RPG.GameCore.EnableHugeMonsterHalfDither",
     "RPG.GameCore.SwitchBattleArea",
     "RPG.GameCore.SetCharacterPartsVisibility",
     "RPG.GameCore.CharacterReplaceAnimatorController",
@@ -215,6 +222,7 @@ _CORE_PRUNABLE_PRESENTATION_TYPES: Set[str] = {
     "RPG.GameCore.MonsterEnergyBarTutorialConfig",
     "RPG.GameCore.BossInfoBarCustomizedTutorialConfig",
     "RPG.GameCore.OverrideSelectDarkTeamEntityCamera",
+    "RPG.GameCore.OverrideSkillReadyCamera",
     "RPG.GameCore.SetEffectAnimatorParameter",
     "RPG.GameCore.SetBossPluralityHP",
     "RPG.GameCore.RefreshChangePhaseUI",
@@ -1444,12 +1452,12 @@ class GameDataLoader:
                     out[h] = float(fv)
                 continue
             ri = entry.get("ReadInfo")
-            if (
-                isinstance(ri, Mapping)
-                and ri.get("Type") == "ClientOnly"
-                and h in _CLIENT_ONLY_ABILITY_DYNAMIC_FLOAT_DEFAULTS
-            ):
-                out[h] = _CLIENT_ONLY_ABILITY_DYNAMIC_FLOAT_DEFAULTS[h]
+            if isinstance(ri, Mapping):
+                rtype = ri.get("Type")
+                if rtype == "ClientOnly" and h in _CLIENT_ONLY_ABILITY_DYNAMIC_FLOAT_DEFAULTS:
+                    out[h] = _CLIENT_ONLY_ABILITY_DYNAMIC_FLOAT_DEFAULTS[h]
+                elif rtype == "None" and h in _ABILITY_NONE_DYNAMIC_FLOAT_DEFAULTS:
+                    out[h] = _ABILITY_NONE_DYNAMIC_FLOAT_DEFAULTS[h]
         return out
 
     def load_character(

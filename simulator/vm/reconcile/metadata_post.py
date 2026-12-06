@@ -847,6 +847,8 @@ _ENTER_BATTLE_ELEM_MAP: Dict[str, str] = {
     "Wind": "Wind",
     "Quantum": "Quantum",
     "Imaginary": "Imaginary",
+    "IgnoreWeakness": "IgnoreWeakness",
+    "NoWeakness": "NoWeakness",
 }
 
 
@@ -922,6 +924,8 @@ def resolve_v2_maze_buffs_and_entry(
     if deltas:
         deltas.sort()
         entry_toughness = deltas[len(deltas) // 2]
+    elif entry_element == "NoWeakness":
+        entry_toughness = 0.0
 
     if entry_element and team_uids:
         av_elems = _get_avatar_damage_types()

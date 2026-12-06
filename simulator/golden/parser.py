@@ -107,16 +107,18 @@ def _get_common_ultra_skill_ids() -> FrozenSet[int]:
 
 
 _FRIEND_SELECT_SKILL_IDS: Optional[FrozenSet[int]] = None
+_ENEMY_SELECT_ULTRA_SKILL_IDS: Optional[FrozenSet[int]] = None
 
 
 def _get_friend_select_skill_ids(*, ultra_only: bool = False) -> FrozenSet[int]:
     """收集官方配置中以单名我方为目标 (FriendSelect) 的技能 SkillID（可限制仅 Ultra）。"""
-    global _FRIEND_SELECT_SKILL_IDS, _FRIEND_SELECT_ULTRA_SKILL_IDS
+    global _FRIEND_SELECT_SKILL_IDS, _FRIEND_SELECT_ULTRA_SKILL_IDS, _ENEMY_SELECT_ULTRA_SKILL_IDS
     cached = _FRIEND_SELECT_ULTRA_SKILL_IDS if ultra_only else _FRIEND_SELECT_SKILL_IDS
     if cached is not None:
         return cached
     sids: Set[int] = set()
     ultra_sids: Set[int] = set()
+    enemy_ultra_sids: Set[int] = set()
     try:
         from simulator.vm.loader import GameDataLoader
 
@@ -139,19 +141,20 @@ def _get_friend_select_skill_ids(*, ultra_only: bool = False) -> FrozenSet[int]:
                 continue
             all_triggers: Set[str] = set()
             ultra_triggers: Set[str] = set()
+            enemy_ultra_triggers: Set[str] = set()
             for sk in (cfg.get("SkillList") or ()):
-                if (
-                    isinstance(sk, dict)
-                    and isinstance(sk.get("TargetInfo"), dict)
-                    and sk["TargetInfo"].get("TargetType") == "FriendSelect"
-                ):
+                if isinstance(sk, dict) and isinstance(sk.get("TargetInfo"), dict):
+                    ttype = sk["TargetInfo"].get("TargetType")
                     tname = str(sk.get("Name") or "")
                     if not tname:
                         continue
-                    all_triggers.add(tname)
-                    if sk.get("SkillType") == "Ultra":
-                        ultra_triggers.add(tname)
-            if not all_triggers:
+                    if ttype == "FriendSelect":
+                        all_triggers.add(tname)
+                        if sk.get("SkillType") == "Ultra":
+                            ultra_triggers.add(tname)
+                    elif ttype == "EnemySelect" and sk.get("SkillType") == "Ultra":
+                        enemy_ultra_triggers.add(tname)
+            if not all_triggers and not enemy_ultra_triggers:
                 continue
             for raw_sid in (av.get("SkillList") or ()):
                 sid = int(raw_sid)
@@ -163,6 +166,8 @@ def _get_friend_select_skill_ids(*, ultra_only: bool = False) -> FrozenSet[int]:
                     sids.add(sid)
                 if tkey in ultra_triggers:
                     ultra_sids.add(sid)
+                if tkey in enemy_ultra_triggers:
+                    enemy_ultra_sids.add(sid)
         loader._ensure_servants()
         loader._ensure_servant_skills()
         if loader._servants and loader._servant_skills:
@@ -199,12 +204,20 @@ def _get_friend_select_skill_ids(*, ultra_only: bool = False) -> FrozenSet[int]:
         sids.update(ultra_sids)
     _FRIEND_SELECT_SKILL_IDS = frozenset(sids)
     _FRIEND_SELECT_ULTRA_SKILL_IDS = frozenset(ultra_sids)
+    _ENEMY_SELECT_ULTRA_SKILL_IDS = frozenset(enemy_ultra_sids)
     return _FRIEND_SELECT_ULTRA_SKILL_IDS if ultra_only else _FRIEND_SELECT_SKILL_IDS
 
 
 def _get_friend_select_ultra_skill_ids() -> FrozenSet[int]:
     """收集官方配置中以单名我方为目标 (FriendSelect) 的终结技 SkillID。"""
     return _get_friend_select_skill_ids(ultra_only=True)
+
+
+def _get_enemy_select_ultra_skill_ids() -> FrozenSet[int]:
+    """收集官方配置中以单名敌方为目标 (EnemySelect) 的终结技 SkillID。"""
+    if _ENEMY_SELECT_ULTRA_SKILL_IDS is None:
+        _get_friend_select_skill_ids()
+    return _ENEMY_SELECT_ULTRA_SKILL_IDS or frozenset()
 
 
 def _parse_event_time_ms(ev: Mapping[str, Any]) -> Optional[float]:
@@ -402,6 +415,8 @@ def parse_golden_jsonl(path: str) -> BattleSequence:
                     continue
                 avatar = data.get("avatar") or {}
                 if avatar.get("team") == "Enemy":
+                    continue
+                if (data.get("caster") or {}).get("entity_type") in ("BattleEvent", "LevelEntity"):
                     continue
                 if current is None:
                     open_turn(0.0, "环境/插队")
@@ -848,6 +863,8 @@ def extract_player_target_plan(path: str) -> List[Tuple[int, Tuple[str, ...], Tu
             sid = int(s.get("skill_config_id") or 0)
             if sid <= 0 or stype in ("Maze", "MazeNormal") or not seen_battle_begin:
                 continue
+            if (d.get("caster") or {}).get("entity_type") in ("BattleEvent", "LevelEntity"):
+                continue
             if av.get("team") == "Player" and stype in ("Normal", "BPSkill", "Ultra"):
                 if sid in SPIRIT_TRAJECTORY_SKILLS:
                     continue
@@ -1014,6 +1031,11 @@ def extract_timeline(path: str) -> List[TimelineItem]:
                                     t_ids = p_targets
                                 if p_uids:
                                     t_uids = p_uids
+                            elif kind == "ult" and s.config_id in _get_enemy_select_ultra_skill_ids():
+                                if p_targets:
+                                    t_ids = p_targets[:1]
+                                if p_uids:
+                                    t_uids = p_uids[:1]
                             target_idx = match_idx + 1
                     is_between = (kind == "ult" and (round(float(t.av), 2), int(s.config_id)) in between_sub_ults)
                     items.append(TimelineItem(float(t.av), kind, s.actor, s.config_id, s.name, target_ids=t_ids, turn_owner=t.owner, turn_seq=turn_seq, target_uids=t_uids, between_enemy_sub_actions=is_between))

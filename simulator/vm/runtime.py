@@ -846,29 +846,35 @@ class VMRuntime:
         for k in [k for k in self.control_skill_mapping if k[0] == sv_name]:
             self.control_skill_mapping.pop(k, None)
         self.turn_control_skill_snapshot.pop(sv_name, None)
+        setattr(sv_entity, "_reinit_property_bounds", {})
+        setattr(sv_entity, "_hp_explicitly_set", False)
+        setattr(sv_entity, "_in_servant_init", True)
         seen_init: set[str] = set()
-        for ab_name in sv_spec.config.get("AbilityList", []):
-            if "PassiveSkill" in ab_name and ab_name not in seen_init:
-                seen_init.add(ab_name)
-                self.trigger_ability(caster_id=sv_name, ability_name=ab_name, target_ids=(sv_name,))
-        sv_entry_map = {
-            s.get("Name", ""): s.get("EntryAbility", "")
-            for s in sv_spec.config.get("SkillList", [])
-            if isinstance(s, dict)
-        }
-        for item in sv_spec.config.get("SkillAbilityList", []):
-            sk = item.get("Skill", "")
-            if sk.startswith("SkillP"):
-                entry_ab = sv_entry_map.get(sk, "")
-                candidates = [entry_ab] if entry_ab else [
-                    a for a in item.get("AbilityList", [])
-                    if ("Passive" in a or "BattleCry" in a or "DeathRattle" in a)
-                    and not any(bad in a for bad in ("Insert", "Resummon", "Camera"))
-                ]
-                for ab_name in candidates:
-                    if ab_name and ab_name not in seen_init:
-                        seen_init.add(ab_name)
-                        self.trigger_ability(caster_id=sv_name, ability_name=ab_name, target_ids=(sv_name,))
+        try:
+            for ab_name in sv_spec.config.get("AbilityList", []):
+                if "PassiveSkill" in ab_name and ab_name not in seen_init:
+                    seen_init.add(ab_name)
+                    self.trigger_ability(caster_id=sv_name, ability_name=ab_name, target_ids=(sv_name,))
+            sv_entry_map = {
+                s.get("Name", ""): s.get("EntryAbility", "")
+                for s in sv_spec.config.get("SkillList", [])
+                if isinstance(s, dict)
+            }
+            for item in sv_spec.config.get("SkillAbilityList", []):
+                sk = item.get("Skill", "")
+                if sk.startswith("SkillP"):
+                    entry_ab = sv_entry_map.get(sk, "")
+                    candidates = [entry_ab] if entry_ab else [
+                        a for a in item.get("AbilityList", [])
+                        if ("Passive" in a or "BattleCry" in a or "DeathRattle" in a)
+                        and not any(bad in a for bad in ("Insert", "Resummon", "Camera"))
+                    ]
+                    for ab_name in candidates:
+                        if ab_name and ab_name not in seen_init:
+                            seen_init.add(ab_name)
+                            self.trigger_ability(caster_id=sv_name, ability_name=ab_name, target_ids=(sv_name,))
+        finally:
+            setattr(sv_entity, "_in_servant_init", False)
 
         # 基础速度为 0 的忆灵不进入自然跑道（由官方 AvatarServantConfig.SpeedBase=0 / SpeedOverride 决定）
         if float(getattr(sv_entity, "base_speed", 0.0)) <= 0.0:
@@ -878,7 +884,10 @@ class VMRuntime:
         self.modifier_engine.on_entity_created(sv_name)
         full_hp = float(self.sim.port.max_hp(sv_name))
         if full_hp > 0:
-            sv_entity.current_hp = full_hp
+            if not getattr(sv_entity, "_hp_explicitly_set", False):
+                sv_entity.current_hp = full_hp
+            elif sv_entity.current_hp > full_hp:
+                sv_entity.current_hp = full_hp
 
         # 发布官方 SpiritSummonedEvent 并通知关卡机制插件 (如血噬)
         emit_sim_event(self.sim, SpiritSummonedEvent(
@@ -1344,6 +1353,7 @@ class ConfigAbilityKitAdapter(KitHandler):
             if disabled_traces:
                 load_kwargs["disabled_traces"] = disabled_traces
             self.spec = self._loader.load_character(self.unit_id, **load_kwargs)
+        self.is_player_controlled: bool = bool(self.spec.config.get("IsPlayerControlled", False))
         self._skill_abilities: Dict[str, List[str]] = {
             item.get("Skill", ""): list(item.get("AbilityList", []))
             for item in self.spec.config.get("SkillAbilityList", [])
@@ -1385,6 +1395,11 @@ class ConfigAbilityKitAdapter(KitHandler):
         if trigger_passives and not self._passives_triggered:
             self._passives_triggered = True
             seen_init: set[str] = set()
+            # 官方引擎按 ability_use_id 先挂载 SkillTree/Rank 行迹与星魂能力，再挂载角色自身 PassiveSkill
+            for ab_name in getattr(self.spec, "extra_passive_abilities", ()):
+                if ab_name and ab_name not in seen_init:
+                    seen_init.add(ab_name)
+                    rt.trigger_ability(caster_id=self.owner_id, ability_name=ab_name, target_ids=(self.owner_id,))
             for ab_name in self.spec.config.get("AbilityList", []):
                 if "PassiveSkill" in ab_name and ab_name not in seen_init:
                     seen_init.add(ab_name)
@@ -1409,10 +1424,6 @@ class ConfigAbilityKitAdapter(KitHandler):
                     if ab_name and ab_name not in seen_init:
                         seen_init.add(ab_name)
                         rt.trigger_ability(caster_id=self.owner_id, ability_name=ab_name, target_ids=(self.owner_id,))
-            for ab_name in getattr(self.spec, "extra_passive_abilities", ()):
-                if ab_name and ab_name not in seen_init:
-                    seen_init.add(ab_name)
-                    rt.trigger_ability(caster_id=self.owner_id, ability_name=ab_name, target_ids=(self.owner_id,))
         return rt
 
     def _has_runtime_modifier(self, mod_name: str) -> bool:
@@ -1602,7 +1613,7 @@ class ConfigAbilityKitAdapter(KitHandler):
                 cost = self._resolve_sp_cost(sk_key, 0)
                 t_mode = self._resolve_target_mode(sk_key, TargetMode.SINGLE_ALLY)
                 return AbilityDefinition(kind=kind, name="忆灵技", target_mode=t_mode, cost=cost, is_auto=False, skill_id=sk_id)
-            if kind in (ActionKind.SKILL, ActionKind.MEMOSPRITE_SKILL):
+            if kind in (ActionKind.BASIC, ActionKind.SKILL, ActionKind.MEMOSPRITE_SKILL):
                 sk_key = self._resolve_control_skill_key("ControlSkill01", "Skill01")
                 sk_id = self._resolve_skill_id(sk_key, 7 if sk_key == "Skill11" else 1)
                 cost = self._resolve_sp_cost(sk_key, 0)
@@ -1669,7 +1680,7 @@ class ConfigAbilityKitAdapter(KitHandler):
             if ctx.kind == ActionKind.SKILL and self._has_servant_skill02():
                 sk_key = self._resolve_control_skill_key("ControlSkill02", "Skill02")
                 sk_type = "Servant"
-            elif ctx.kind in (ActionKind.SKILL, ActionKind.MEMOSPRITE_SKILL):
+            elif ctx.kind in (ActionKind.BASIC, ActionKind.SKILL, ActionKind.MEMOSPRITE_SKILL):
                 sk_key = self._resolve_control_skill_key("ControlSkill01", "Skill01")
                 sk_type = "Servant"
             else:
@@ -1706,44 +1717,56 @@ class ConfigAbilityKitAdapter(KitHandler):
                 and float(getattr(e, "current_hp", 0.0)) > 0.0
             ]
             chosen_ent = None
-            tp = getattr(rt.sim, "target_provider", None)
-            if tp is not None and picked_ents and sk_key not in self._hold_turn_skills:
-                actor_ent = rt.sim.get_entity(self.owner_id)
-                if actor_ent is not None:
-                    chosen_ent = tp(actor_ent, picked_ents, 0)
-            if chosen_ent is not None and chosen_ent in picked_ents:
-                eff_targets = (chosen_ent.name,)
-            elif ctx.target_ids:
+            explicit_ult_targets: Tuple[str, ...] = ()
+            if ctx.kind == ActionKind.ULTIMATE and ctx.target_ids:
+                picked_names = {e.name for e in picked_ents}
                 norm_ctx_tids = tuple(
                     getattr(rt.sim.get_entity(tid), "name", tid) for tid in ctx.target_ids
                 )
-                if str(t_info.get("SubTargetType", "")) == "TargetAdjoinEntity" and len(norm_ctx_tids) >= 2:
-                    pos_map = {e.name: idx for idx, e in enumerate(picked_ents)}
-                    valid_tids = [tid for tid in norm_ctx_tids if tid in pos_map]
-                    valid_tids.sort(key=lambda tid: pos_map[tid])
-                    if len(valid_tids) == 3:
-                        eff_targets = (valid_tids[1],)
-                    elif len(valid_tids) == 2:
-                        if pos_map[valid_tids[0]] == 0:
-                            eff_targets = (valid_tids[0],)
-                        elif pos_map[valid_tids[1]] == len(picked_ents) - 1:
+                alive_ctx_tids = tuple(tid for tid in norm_ctx_tids if tid in picked_names)
+                if alive_ctx_tids:
+                    explicit_ult_targets = alive_ctx_tids[:1]
+            if explicit_ult_targets:
+                eff_targets = explicit_ult_targets
+            else:
+                tp = getattr(rt.sim, "target_provider", None)
+                if tp is not None and picked_ents and sk_key not in self._hold_turn_skills:
+                    actor_ent = rt.sim.get_entity(self.owner_id)
+                    if actor_ent is not None:
+                        chosen_ent = tp(actor_ent, picked_ents, 0)
+                if chosen_ent is not None and chosen_ent in picked_ents:
+                    eff_targets = (chosen_ent.name,)
+                elif ctx.target_ids:
+                    norm_ctx_tids = tuple(
+                        getattr(rt.sim.get_entity(tid), "name", tid) for tid in ctx.target_ids
+                    )
+                    if str(t_info.get("SubTargetType", "")) == "TargetAdjoinEntity" and len(norm_ctx_tids) >= 2:
+                        pos_map = {e.name: idx for idx, e in enumerate(picked_ents)}
+                        valid_tids = [tid for tid in norm_ctx_tids if tid in pos_map]
+                        valid_tids.sort(key=lambda tid: pos_map[tid])
+                        if len(valid_tids) == 3:
                             eff_targets = (valid_tids[1],)
+                        elif len(valid_tids) == 2:
+                            if pos_map[valid_tids[0]] == 0:
+                                eff_targets = (valid_tids[0],)
+                            elif pos_map[valid_tids[1]] == len(picked_ents) - 1:
+                                eff_targets = (valid_tids[1],)
+                            else:
+                                eff_targets = (norm_ctx_tids[0],)
                         else:
-                            eff_targets = (norm_ctx_tids[0],)
+                            eff_targets = norm_ctx_tids[:1]
                     else:
                         eff_targets = norm_ctx_tids[:1]
                 else:
-                    eff_targets = norm_ctx_tids[:1]
-            else:
-                chosen_ent = max(
-                    picked_ents,
-                    key=lambda e: (
-                        bool(getattr(e, "is_boss", False)),
-                        float(getattr(e, "max_hp", 0.0)),
-                        float(getattr(e, "current_hp", 0.0)),
-                    ),
-                ) if picked_ents else None
-                eff_targets = (chosen_ent.name,) if chosen_ent is not None else ()
+                    chosen_ent = max(
+                        picked_ents,
+                        key=lambda e: (
+                            bool(getattr(e, "is_boss", False)),
+                            float(getattr(e, "max_hp", 0.0)),
+                            float(getattr(e, "current_hp", 0.0)),
+                        ),
+                    ) if picked_ents else None
+                    eff_targets = (chosen_ent.name,) if chosen_ent is not None else ()
         elif t_type == "FriendSelect" and ctx.target_ids:
             eff_targets = ctx.target_ids[:1]
             diag_cb_fs = getattr(rt.sim, "timeline_diag_cb", None)
@@ -1856,10 +1879,14 @@ class ConfigAbilityRelicAdapter(RelicSetHandler):
     def __init__(self, owner_id: str, set_id: int, port: Any = None, *, pieces: int = 4, spec: Any = None) -> None:
         super().__init__(owner_id, port, pieces=pieces, spec=spec)
         self.set_id = int(set_id)
+        self._battle_started: bool = False
 
     def on_battle_start(self) -> None:
+        if self._battle_started:
+            return
         if not self.port or not hasattr(self.port, "sim"):
             return
+        self._battle_started = True
         rt = ensure_vm_runtime(self.port.sim)
         res = rt.loader.get_relic_ability(self.set_id, self.pieces)
         if res is None:
@@ -1875,11 +1902,27 @@ class ConfigAbilityLightConeAdapter(LightConeHandler):
     def __init__(self, owner_id: str, equip_id: int, port: Any = None, *, superimposition: int = 1, spec: Any = None) -> None:
         super().__init__(owner_id, port, superimposition=superimposition, spec=spec)
         self.equip_id = int(equip_id)
+        self._battle_started: bool = False
 
     def on_battle_start(self) -> None:
+        if self._battle_started:
+            return
         if not self.port or not hasattr(self.port, "sim"):
             return
+        self._battle_started = True
         rt = ensure_vm_runtime(self.port.sim)
+        owner_spec = rt.entity_specs.get(self.owner_id)
+        if owner_spec is not None and not owner_spec.is_servant and int(owner_spec.unit_id or 0) > 0:
+            rt.loader._ensure_equipments()
+            eq_row = (rt.loader._equipments or {}).get(int(self.equip_id))
+            eq_path = str((eq_row or {}).get("AvatarBaseType") or "")
+            av_row = rt.loader.get_avatar_config(
+                int(owner_spec.unit_id),
+                enhanced=getattr(owner_spec, "enhanced", False),
+            )
+            av_path = str((av_row or {}).get("AvatarBaseType") or "")
+            if eq_path and av_path and eq_path != av_path:
+                return
         res = rt.loader.get_equipment_ability(self.equip_id, self.superimposition)
         if res is None:
             return

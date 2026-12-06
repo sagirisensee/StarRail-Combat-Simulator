@@ -664,6 +664,22 @@ class TaskExecutor(
                                     seen_parts.add(cand)
                                     nxt_parts.append(cand)
                         cur = nxt_parts
+                    elif st == "RPG.GameCore.TargetMapAttackTargetList":
+                        atk_map = getattr(self.rt, "_attack_targets_by_key", None) or {}
+                        act_seq = int(getattr(sim, "_action_seq", 0))
+                        fallback_tgts = ctx.skill_target_ids or ctx.param_skill_targets or ctx.ability_target_ids
+                        nxt_atk: List[str] = []
+                        seen_atk: Set[str] = set()
+                        for tid in cur:
+                            if ctx.attack_target_ids and (not ctx.caster_id or ctx.caster_id == tid):
+                                cands = list(ctx.attack_target_ids)
+                            else:
+                                cands = list(atk_map.get((act_seq, tid)) or fallback_tgts or ())
+                            for cand in cands:
+                                if cand and cand not in seen_atk:
+                                    seen_atk.add(cand)
+                                    nxt_atk.append(cand)
+                        cur = nxt_atk
                     else:
                         cur = self._resolve_targets(step, ctx)
                 return cur
@@ -957,7 +973,12 @@ class TaskExecutor(
                 if self.strict:
                     raise KeyError(f"找不到 Parallel TaskListTemplate: {tname}")
                 continue
-            self.execute_tasks(tpl_tasks, sub_ctx)
+            if isinstance(entry, Mapping) and entry.get("ParallelCount") is not None:
+                cnt = max(0, min(64, int(round(self._eval_num(entry.get("ParallelCount"), sub_ctx, 1.0)))))
+            else:
+                cnt = 1
+            for _ in range(cnt):
+                self.execute_tasks(tpl_tasks, sub_ctx)
 
     def _op_task_template_fetch_param_sequence(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         pname = str(task.get("ParamName") or "")
@@ -1415,7 +1436,11 @@ class TaskExecutor(
         odds_list = task.get("OddsList") or []
         if tlist:
             weights = [self._eval_num(o, ctx, 0.0) for o in odds_list[:len(tlist)]] if odds_list else []
-            target_id = ctx.param_entity_id or ctx.modifier_owner_id or ""
+            target_id = (
+                ctx.param_entity_id
+                or ctx.modifier_owner_id
+                or (ctx.ability_target_ids[0] if ctx.ability_target_ids else "")
+            )
             best_idx = 0
             prev_rc_hint = getattr(self.rt.sim, "_pending_randcfg_branch_mods", None)
             self.rt.sim._pending_randcfg_branch_mods = tuple(_collect_task_modifier_names(b) for b in tlist)
@@ -1615,6 +1640,7 @@ class TaskExecutor(
         "RPG.GameCore.StackProperty": ModifierOpsMixin._op_stack_property,
         "RPG.GameCore.DispelStatus": ModifierOpsMixin._op_dispel_status,
         "RPG.GameCore.InitShield": ModifierOpsMixin._op_init_shield,
+        "RPG.GameCore.StackShield": ModifierOpsMixin._op_stack_shield,
         "RPG.GameCore.RemoveShield": ModifierOpsMixin._op_remove_shield,
         "RPG.GameCore.ModifyShieldMax": ModifierOpsMixin._op_modify_shield,
         "RPG.GameCore.ModifyShield": ModifierOpsMixin._op_modify_shield,
@@ -1745,6 +1771,7 @@ class TaskExecutor(
         "RPG.GameCore.FireWaveProjectile": _op_fire_projectile,
         "RPG.GameCore.LoopTargetList": _op_loop_target_list,
         "RPG.GameCore.GoNextTargetInList": _op_noop,
+        "RPG.GameCore.RandomSelectInTargetList": _op_noop,
         "RPG.GameCore.PerformDelayExecute": _op_perform_delay_execute,
         "RPG.GameCore.ApplyOperation": _op_apply_operation,
         "BIKKDNAMGMG": _op_bikkdnamgmg,
@@ -1760,6 +1787,7 @@ class TaskExecutor(
         "RPG.GameCore.SetStanceCount": StageOpsMixin._op_set_stance_count,
         "RPG.GameCore.TriggerBreak": StageOpsMixin._op_trigger_break,
         "RPG.GameCore.AddWeakness": StageOpsMixin._op_add_weakness,
+        "RPG.GameCore.AddWeakByTeamAttackType": StageOpsMixin._op_add_weak_by_team_attack_type,
         "RPG.GameCore.RemoveStageAbilityByName": StageOpsMixin._op_remove_stage_ability_by_name,
         "RPG.GameCore.TriggerCustomString": StageOpsMixin._op_trigger_custom_string,
         "RPG.GameCore.SetDynamicValueByTotalHPFromMonsterID": DynamicOpsMixin._op_set_dynamic_value_by_total_hp_from_monster_id,

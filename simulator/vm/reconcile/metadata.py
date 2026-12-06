@@ -181,6 +181,7 @@ def extract_log_metadata(
     v2_mod_events_raw: List[Tuple[float, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_mod_timeline_raw: List[Tuple[int, float, str, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_aha_dmgs_raw: List[Tuple[float, Any, float]] = []
+    v2_enter_battle_owner_uid: int = 0
 
     def _flush_turn() -> None:
         if not enemy_tracker.flush_turn(sctx.cur_av):
@@ -262,6 +263,16 @@ def extract_log_metadata(
                 m_layer_raw = int(data.get("layer") or 0)
                 m_is_stack = ev == "OnModifierStack"
                 m_flags_raw = tuple(str(f) for f in (data.get("behavior_flags") or ()) if f)
+                if (
+                    not battle_started
+                    and v2_enter_battle_owner_uid == 0
+                    and m_name_raw.startswith("StageAbility_MazeCommon_EnterBattle_")
+                    and m_name_raw.endswith("_Modifier")
+                    and m_name_raw != "StageAbility_MazeCommon_EnterBattle_MarkTeamLeader"
+                ):
+                    m_owner_raw = data.get("owner") or {}
+                    if m_owner_raw.get("team") == "Player":
+                        v2_enter_battle_owner_uid = int(m_owner_raw.get("uid") or 0)
                 v2_mod_events_raw.append(
                     (
                         round(sctx.cur_av, 2),
@@ -312,9 +323,12 @@ def extract_log_metadata(
                 elif av_ent.get("team") == "Player":
                     in_enemy_action_ad_window = False
                     enemy_tracker.pause_if_active(sctx.cur_av)
-                    uid = int(av_ent.get("uid") or 0)
+                    caster_ent = data.get("caster") or {}
+                    is_be_caster = str(caster_ent.get("entity_type") or "") in ("BattleEvent", "LevelEntity")
+                    uid = 0 if is_be_caster else int(av_ent.get("uid") or 0)
                     sk_id = int(skill.get("skill_config_id") or 0)
-                    roster_tracker.on_player_use_skill(uid, sk_id)
+                    if not is_be_caster:
+                        roster_tracker.on_player_use_skill(uid, sk_id)
                     cname = (
                         f"BattleEvent_{sk_id // 100}"
                         if (uid == 0 and sk_id >= 1000000)
@@ -649,8 +663,14 @@ def extract_log_metadata(
             )
             if has_delta:
                 entry_toughness = v2_entry_toughness
+            elif v2_entry_elem == "NoWeakness":
+                entry_toughness = 0.0
+        elif v2_entry_elem == "NoWeakness":
+            entry_toughness = 0.0
     if v2_entry_actor_uid is not None:
         entry_actor_uid = v2_entry_actor_uid
+    if entry_actor_uid is None and v2_enter_battle_owner_uid > 0:
+        entry_actor_uid = v2_enter_battle_owner_uid
     if roster_tracker.v2_has_explicit_entry_element:
         entry_element = roster_tracker.v2_explicit_entry_element
     if roster_tracker.v2_explicit_entry_toughness is not None:
