@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
-  "git_commit": "cc1740c",
+  "git_commit": "7be5218",
   "git_dirty": false,
-  "updated_at": "2026-12-05T15:51:46+00:00",
+  "updated_at": "2026-12-06T08:37:35+00:00",
   "suite_count": 11,
   "log_count": 23,
   "cases": {
@@ -450,7 +450,7 @@
       "check_ult_energy": false,
       "status": "PASS",
       "total_err": 2.4455776538999006e-08,
-      "max_turn_err": 2.509569152491979e-07,
+      "max_turn_err": 2.509569153943409e-07,
       "worst_turn_av": 464.93,
       "first_bad_av": null,
       "max_dot_err": 0.0,
@@ -483,7 +483,7 @@
       "check_ult_energy": false,
       "status": "PASS",
       "total_err": 2.5092474882225326e-08,
-      "max_turn_err": 7.178397640057567e-07,
+      "max_turn_err": 7.178397641204181e-07,
       "worst_turn_av": 467.82,
       "first_bad_av": null,
       "max_dot_err": 0.0,
