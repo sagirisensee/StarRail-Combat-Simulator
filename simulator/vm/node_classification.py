@@ -51,27 +51,10 @@ class NodeClassification:
 
 # ---------------------------------------------------------------------------
 # 机械语义缺口：确属战斗数值语义、但当前尚未实现（不得静默当作表现层裁剪）。
-# 每条必须写明「官方语义」与「未实现原因 / 后续接入点」。
+# Milestone 1C Batch 2 已将 ChangeCharacterRowData 与 ConstructBodyPart 转正为真实执行器，
+# 本表当前为空；保留此结构与 strict=True fail-fast 门禁供后续新缺口显式登记。
 # ---------------------------------------------------------------------------
-MECHANICAL_GAP_TASK_TYPES: Dict[str, str] = {
-    "RPG.GameCore.ChangeCharacterRowData": (
-        "官方语义：运行时改写目标角色的技能行数据（Skills[].TriggerKey 对应的 "
-        "SPNeedSet / ParamList[i]）。影响战技点消耗与技能参数，属机械语义。"
-        "未实现原因：本模拟器在实体创建期一次性把 SkillParam ReadInfo 播撒进 "
-        "entity_dynamics，需引入 per-entity 技能行覆盖表并同步重播已播撒的动态变量，"
-        "以及改造 turn_ops/stage_runner/modifier_ops 五处 SkillParam 读取点；"
-        "当前 23 份黄金日志均未触发该节点，先留痕为显式缺口。"
-    ),
-    "RPG.GameCore.ConstructBodyPart": (
-        "官方语义：按 MonsterID 构造 PartEntity{n} 身体部件实体（靶点别名 "
-        "PartEntity1/2/3，见 Monster_AML_Boss_00_Passive01 紧随其后的 "
-        "AddModifier(TargetAlias=PartEntity1)），并以 TeamLocationOffset 排入敌方阵型；"
-        "配套谓词 ByIsBodyPart / ByIsBodyPartOwner 与选择器 TargetMapPartEntity 已实现，"
-        "但 PartEntity{n} 别名解析与按裸 MonsterID 迭代蓝图构造实体尚未接入。"
-        "未实现原因：需要复用 stage 波次蓝图构造器并新增 PartEntity 别名注册，"
-        "当前无任一黄金日志含部件 Boss，先留痕为显式缺口。"
-    ),
-}
+MECHANICAL_GAP_TASK_TYPES: Dict[str, str] = {}
 
 # ---------------------------------------------------------------------------
 # 混淆 $type：当前无法仅凭字段结构确定语义，保持显式 no-op（不得当作表现层裁剪）。

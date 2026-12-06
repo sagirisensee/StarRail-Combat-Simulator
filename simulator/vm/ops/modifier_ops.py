@@ -1649,7 +1649,12 @@ class ModifierOpsMixin:
                         ri = (entry.get("ReadInfo") or {}) if isinstance(entry, Mapping) else {}
                         if ri.get("Type") == "SkillParam" and str(ri.get("TriggerKey") or "") in matched_keys:
                             h = int(h_str)
-                            val = float(new_floats.get(h, 0.0))
+                            ov = self.rt.get_skill_param_override(
+                                eid,
+                                str(ri.get("TriggerKey") or ""),
+                                int(ri.get("Index", 0) or 0),
+                            )
+                            val = float(ov) if ov is not None else float(new_floats.get(h, 0.0))
                             spec.dynamic_floats[h] = val
                             dyn[h] = val
 
@@ -1997,6 +2002,48 @@ class ModifierOpsMixin:
                     setattr(ent, "_static_crazy_ai_behaviors", static_list)
                 static_list.append(entry)
             self.rt.modifier_engine.recompute_entity_crazy_ai_behaviors(tid)
+
+    def _op_change_character_row_data(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        targets = (
+            self._resolve_targets(task.get("TargetType"), ctx)
+            if task.get("TargetType") is not None
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        sp_need_set = (
+            float(self._eval_num(task["SPNeedSet"], ctx, 0.0))
+            if "SPNeedSet" in task and task["SPNeedSet"] is not None
+            else None
+        )
+        skill_overrides: List[Tuple[str, Optional[float], Dict[int, float]]] = []
+        for sk in task.get("Skills") or ():
+            if not isinstance(sk, Mapping):
+                continue
+            tkey = str(sk.get("TriggerKey") or "")
+            if not tkey:
+                continue
+            sk_sp = (
+                float(self._eval_num(sk["SPNeedSet"], ctx, 0.0))
+                if "SPNeedSet" in sk and sk["SPNeedSet"] is not None
+                else None
+            )
+            pmap: Dict[int, float] = {}
+            raw_plist = sk.get("ParamList")
+            if isinstance(raw_plist, Mapping):
+                for raw_k, raw_v in raw_plist.items():
+                    try:
+                        raw_i = int(raw_k)
+                    except (TypeError, ValueError):
+                        continue
+                    zero_idx = (raw_i - 1) if raw_i >= 1 else 0
+                    pmap[zero_idx] = float(self._eval_num(raw_v, ctx, 0.0))
+            skill_overrides.append((tkey, sk_sp, pmap))
+        for tid in targets:
+            if tid:
+                self.rt.apply_character_row_data_override(
+                    tid,
+                    sp_need_set=sp_need_set,
+                    skill_overrides=skill_overrides,
+                )
 
     def _op_set_entity_relation_group(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         rel = str(task.get("Relation") or "HPShare")

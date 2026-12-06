@@ -247,6 +247,7 @@ class StateBridge:
 
     def get_stage_snapshot(self) -> Optional[StageStateSnapshot]:
         """Read current stage/BattleEvent snapshot from ``StageRunner`` or director."""
+        rt = self.vm_runtime
         runner = self.stage_runner
         if runner is not None:
             st = runner.state
@@ -255,13 +256,15 @@ class StateBridge:
             for be_id, be_st in st.battle_events.items():
                 if turn_left_h in be_st.dynamic_values:
                     turns_left[int(be_id)] = float(be_st.dynamic_values[turn_left_h])
+            ep = float(getattr(rt, "elation_points", st.elation_points)) if rt is not None else float(st.elation_points)
+            in_el = bool(getattr(rt, "in_elation_time", st.in_elation_time)) if rt is not None else bool(st.in_elation_time)
             return StageStateSnapshot(
                 stage_id=int(runner.built_stage.stage_id),
                 wave_index=int(st.wave_index),
                 current_av=float(getattr(self.sim, "current_av", st.current_av)),
                 current_cycle=int(getattr(self.sim, "current_cycle", st.current_cycle)),
-                elation_points=float(st.elation_points),
-                in_elation_time=bool(st.in_elation_time),
+                elation_points=ep,
+                in_elation_time=in_el,
                 battle_event_turns_left=turns_left,
                 living_enemies=tuple(e.name for e in runner.living_enemies()),
             )
@@ -275,13 +278,15 @@ class StateBridge:
             be_turns: Dict[int, float] = {}
             if hasattr(director, "aha_extra_turns"):
                 be_turns[int(getattr(director, "stage_id", 0))] = float(len(director.aha_extra_turns))
+            ep = float(getattr(rt, "elation_points", 0.0) or 0.0) if rt is not None else 0.0
+            in_el = bool(getattr(rt, "in_elation_time", False)) if rt is not None else False
             return StageStateSnapshot(
                 stage_id=int(getattr(director, "stage_id", 0)),
                 wave_index=max(0, int(getattr(director, "wave", 1)) - 1),
                 current_av=float(getattr(self.sim, "current_av", 0.0)),
                 current_cycle=int(getattr(self.sim, "current_cycle", 0)),
-                elation_points=float(getattr(director, "laugh_points", 0.0)),
-                in_elation_time=bool(getattr(director, "in_elation_time", False)),
+                elation_points=ep,
+                in_elation_time=in_el,
                 battle_event_turns_left=be_turns,
                 living_enemies=living,
             )
@@ -294,6 +299,9 @@ class StateBridge:
             sp_mgr = getattr(self.sim, "sp", None)
             return float(getattr(sp_mgr, "current_sp", 0))
         if low in ("elation_points", "laugh_points"):
+            rt = self.vm_runtime
+            if rt is not None and hasattr(rt, "elation_points"):
+                return float(getattr(rt, "elation_points", 0.0) or 0.0)
             snap = self.get_stage_snapshot()
             return snap.elation_points if snap is not None else 0.0
 

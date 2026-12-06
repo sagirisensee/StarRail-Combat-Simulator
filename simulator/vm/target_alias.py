@@ -517,6 +517,25 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
         cur = _dedup_preserve(([oid] if oid else []) + _adjoin_of(oid, "both"))
     elif base in ("ParamEntityAdjoinEntity", "ProjectileHitEntityAdjoinEntity"):
         cur = _adjoin_of(ctx.param_entity_id, "both")
+    elif base in ("AllPartEntity", "CasterPartEntityList"):
+        owner_id = ctx.modifier_owner_id or ctx.caster_id
+        owner_ent = sim.get_entity(owner_id) if owner_id else None
+        if owner_ent is not None and getattr(owner_ent, "is_body_part", False):
+            owner_id = getattr(owner_ent, "body_part_owner", owner_id) or owner_id
+        parts_map = getattr(rt, "body_parts_by_owner", {}).get(owner_id, {})
+        cur = [
+            pname
+            for _, pname in sorted(parts_map.items())
+            if (e := sim.get_entity(pname)) is not None and _is_alive_entity(sim, e)
+        ]
+    elif base.startswith("PartEntity") and base[10:].isdigit():
+        pid = int(base[10:])
+        owner_id = ctx.modifier_owner_id or ctx.caster_id
+        owner_ent = sim.get_entity(owner_id) if owner_id else None
+        if owner_ent is not None and getattr(owner_ent, "is_body_part", False):
+            owner_id = getattr(owner_ent, "body_part_owner", owner_id) or owner_id
+        pname = rt.get_body_part(owner_id, pid) if hasattr(rt, "get_body_part") else None
+        cur = [pname] if (pname and sim.get_entity(pname) is not None) else []
     elif base in ("GridFight_AllBackEnd", "GridFight_AllBackEndActived", "GridFight_AllBackEndActivedRoleOnly"):
         cur = []
     elif base == "AllTeamMember":

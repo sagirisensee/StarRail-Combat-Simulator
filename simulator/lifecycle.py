@@ -72,6 +72,7 @@ class AbilityFrameSpec:
     custom_strings: Optional[Dict[str, str]] = None
     emit_ultra_prepare: bool = False
     emit_insert_start: bool = False
+    emit_before_action: Optional[bool] = None
     emit_before_skill: bool = False
     emit_listen_before_skill: bool = False
     pass_skill_targets_to_before_hooks: bool = False
@@ -1084,7 +1085,12 @@ class ExecutionLifecycle:
                         param_skill_targets=insert_start_tgts,
                         param_strings=((spec.ability_name,) if spec.ability_name else ()),
                     )
-                if spec.emit_before_skill or spec.emit_action_end_hooks or spec.emit_insert_start:
+                should_emit_before_action = (
+                    spec.emit_before_action
+                    if spec.emit_before_action is not None
+                    else (spec.emit_before_skill or spec.emit_action_end_hooks or spec.emit_insert_start)
+                )
+                if should_emit_before_action:
                     me.dispatch_event(
                         "OnBeforeAction",
                         owner_id=spec.caster_id,

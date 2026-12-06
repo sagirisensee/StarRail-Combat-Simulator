@@ -200,70 +200,11 @@ def attach_auto_rng_plugin(
 
     sim.card_buff_selection_provider = _card_buff_selection_provider
 
-    # 4. 自动阿哈回合处理器（由实时 BattleEvent 伤害与状态变化推导）
+    # 4. V2 回放期非欢愉队阿哈（Elation_00_Skill41）隔离适配器（仅挂接通用外部中断钩子）
     if meta.aha_turns:
-        triggered_aha: Set[int] = set()
+        from .aha_replay import AhaReplayOracle
 
-        def _auto_aha_handler(director: Any) -> None:
-            director.suppress_aha_sprout_advance = True
-            av = float(getattr(sim, "current_av", 0.0))
-            for idx, rec in enumerate(meta.aha_turns):
-                if idx in triggered_aha:
-                    continue
-                if av >= rec.av - 1e-6:
-                    triggered_aha.add(idx)
-                    if hasattr(sim, "_action_seq"):
-                        sim._action_seq += 1
-                    # 直接按实机日志记录的敌方扣血总量施加（优先 V2 BattleEvent 伤害，其次状态扣血解析）
-                    dmg_by_enemy: Dict[str, float] = {}
-                    lethal_names: Set[str] = {
-                        meta.enemy_uid_map.get(u, str(u)) for u in rec.lethal_enemy_uids
-                    }
-                    v2_dmgs = meta.v2_aha_damages.get(round(rec.av, 2))
-                    if v2_dmgs:
-                        for ename, dmg in v2_dmgs:
-                            dmg_by_enemy[ename] = dmg_by_enemy.get(ename, 0.0) + float(dmg)
-                    else:
-                        for euid, dmg in rec.enemy_damages:
-                            ename = meta.enemy_uid_map.get(euid)
-                            if not ename:
-                                continue
-                            dmg_by_enemy[ename] = dmg_by_enemy.get(ename, 0.0) + float(dmg)
-
-                    for ename, tot_d in dmg_by_enemy.items():
-                        eff_d = (tot_d + 10000.0) if ename in lethal_names else tot_d
-                        if hasattr(director, "apply_aha_hp_damage"):
-                            director.apply_aha_hp_damage(ename, eff_d)
-                    for owner, sp_cnt in rec.ally_sp_gain_counts.items():
-                        hp_cnt = rec.ally_chip_hits.count(owner)
-                        extra_memo_chips = max(0, sp_cnt - hp_cnt)
-                        for _ in range(extra_memo_chips):
-                            living_memos = [
-                                e for e in getattr(sim, "entities", ())
-                                if getattr(e, "is_memosprite", False)
-                                and getattr(e, "current_hp", 0.0) > 0
-                            ]
-                            m_ent = next(
-                                (
-                                    e for e in living_memos
-                                    if owner in (
-                                        getattr(e, "master_name", None),
-                                        getattr(e, "summoner_name", None),
-                                        getattr(e, "owner_name", None),
-                                    )
-                                ),
-                                living_memos[0] if len(living_memos) == 1 else None,
-                            )
-                            if m_ent is not None and hasattr(director, "apply_aha_ally_chip_hit"):
-                                director.apply_aha_ally_chip_hit(m_ent.name)
-                    for aname in rec.ally_chip_hits:
-                        if hasattr(director, "apply_aha_ally_chip_hit"):
-                            director.apply_aha_ally_chip_hit(aname)
-                    if hasattr(director, "flush_ally_talent_heals"):
-                        director.flush_ally_talent_heals()
-
-        sim.aha_special_handler = _auto_aha_handler
-        sim.aha_interrupt_avs = [a.av for a in meta.aha_turns]
+        sim._replay_interrupt_oracle = AhaReplayOracle(sim, meta)
 
     # 5. 受击目标 & 扩散目标（直接消费 V2 敌方 OnUseSkill/OnDamage 真值 + 辅助单点目标）
     recs_by_av: Dict[float, List[EnemyHitRecord]] = {}

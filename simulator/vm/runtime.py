@@ -80,6 +80,11 @@ class VMRuntime:
         self.triggered_custom_strings: List[str] = []
         self.action_delay_links: Dict[str, List[Dict[str, Any]]] = {}
         self.skill_property_overrides: Dict[str, List[Dict[str, Any]]] = {}
+        self.character_row_sp_need_overrides: Dict[str, float] = {}
+        self.skill_row_sp_need_overrides: Dict[Tuple[str, str], float] = {}
+        self.skill_row_param_overrides: Dict[Tuple[str, str], Dict[int, float]] = {}
+        self.body_parts_by_owner: Dict[str, Dict[int, str]] = {}
+        self.body_part_names_by_owner: Dict[str, Dict[str, str]] = {}
         self.entity_boost_points: Dict[str, float] = {}
         self.entity_skill_tags: Dict[str, Dict[str, Set[Tuple[int, int]]]] = {}
         self.entity_removed_skill_tags: Dict[str, Dict[str, Set[Tuple[int, int]]]] = {}
@@ -298,7 +303,145 @@ class VMRuntime:
         ent = self.sim.get_entity(entity_name)
         if ent is not None and getattr(spec, "uses_special_sp", False):
             ent.uses_special_sp = True
+        if entity_name in self.character_row_sp_need_overrides and ent is not None:
+            sp_val = float(self.character_row_sp_need_overrides[entity_name])
+            ent.max_energy = sp_val
+            if hasattr(ent, "max_special_sp"):
+                setattr(ent, "max_special_sp", sp_val)
+        elif (entity_name, "Skill03") in self.skill_row_sp_need_overrides and ent is not None:
+            sp_val = float(self.skill_row_sp_need_overrides[(entity_name, "Skill03")])
+            ent.max_energy = sp_val
+            if hasattr(ent, "max_special_sp"):
+                setattr(ent, "max_special_sp", sp_val)
+        floats_cfg = (spec.config.get("DynamicValues") or {}).get("Floats") or {}
+        for (ov_eid, ov_tkey), ov_params in self.skill_row_param_overrides.items():
+            if ov_eid == entity_name and ov_params:
+                self._sync_skill_param_dynamics(entity_name, floats_cfg, ov_tkey, ov_params)
         self.record_entity_team(ent)
+
+    def get_skill_param_override(self, entity_id: str, trigger_key: str, index: int) -> Optional[float]:
+        return self.skill_row_param_overrides.get((entity_id, trigger_key), {}).get(int(index))
+
+    def get_skill_sp_need_override(self, entity_id: str, trigger_key: str) -> Optional[float]:
+        ov = self.skill_row_sp_need_overrides.get((entity_id, trigger_key))
+        if ov is not None:
+            return ov
+        if trigger_key == "Skill03" and entity_id in self.character_row_sp_need_overrides:
+            return self.character_row_sp_need_overrides[entity_id]
+        return None
+
+    def _sync_skill_param_dynamics(
+        self,
+        target_id: str,
+        floats_cfg: Mapping[str, Any],
+        trigger_key: str,
+        param_map: Mapping[int, float],
+    ) -> None:
+        if not isinstance(floats_cfg, Mapping):
+            return
+        spec = self.entity_specs.get(target_id)
+        for h_str, entry in floats_cfg.items():
+            if not isinstance(entry, Mapping):
+                continue
+            ri = entry.get("ReadInfo") or {}
+            if ri.get("Type") != "SkillParam" or str(ri.get("TriggerKey") or "") != trigger_key:
+                continue
+            idx = int(ri.get("Index", 0) or 0)
+            if idx not in param_map:
+                continue
+            try:
+                h = int(h_str)
+            except ValueError:
+                continue
+            val = float(param_map[idx])
+            if spec is not None:
+                spec.dynamic_floats[h] = val
+            self.set_dynamic_value(target_id, h, val)
+
+    def apply_character_row_data_override(
+        self,
+        entity_id: str,
+        *,
+        sp_need_set: Optional[float] = None,
+        skill_overrides: Sequence[Tuple[str, Optional[float], Mapping[int, float]]] = (),
+    ) -> None:
+        if not entity_id:
+            return
+        ent = self.sim.get_entity(entity_id) if entity_id != "__LEVEL__" else None
+        if sp_need_set is not None:
+            sp_val = float(sp_need_set)
+            self.character_row_sp_need_overrides[entity_id] = sp_val
+            if ent is not None:
+                ent.max_energy = sp_val
+                if hasattr(ent, "max_special_sp"):
+                    setattr(ent, "max_special_sp", sp_val)
+        for tkey, sk_sp_need, raw_params in skill_overrides:
+            if not tkey:
+                continue
+            if sk_sp_need is not None:
+                sk_val = float(sk_sp_need)
+                self.skill_row_sp_need_overrides[(entity_id, tkey)] = sk_val
+                if tkey == "Skill03" and sp_need_set is None and ent is not None:
+                    ent.max_energy = sk_val
+                    if hasattr(ent, "max_special_sp"):
+                        setattr(ent, "max_special_sp", sk_val)
+            if raw_params:
+                param_map = {int(k): float(v) for k, v in raw_params.items()}
+                self.skill_row_param_overrides.setdefault((entity_id, tkey), {}).update(param_map)
+                spec = self.entity_specs.get(entity_id)
+                if spec is not None:
+                    floats_cfg = (spec.config.get("DynamicValues") or {}).get("Floats") or {}
+                    self._sync_skill_param_dynamics(entity_id, floats_cfg, tkey, param_map)
+                for sv_ent in list(getattr(self.sim, "entities", ())):
+                    if getattr(sv_ent, "master_name", None) == entity_id and sv_ent.name != entity_id:
+                        sv_spec = self.entity_specs.get(sv_ent.name)
+                        if sv_spec is not None:
+                            sv_floats = (sv_spec.config.get("DynamicValues") or {}).get("Floats") or {}
+                            self._sync_skill_param_dynamics(sv_ent.name, sv_floats, tkey, param_map)
+                if ent is not None and getattr(ent, "is_enemy", False):
+                    kit = getattr(ent, "kit", None)
+                    runner = getattr(kit, "runner", None) if kit is not None else None
+                    if runner is not None:
+                        try:
+                            mrs = runner.get_enemy_state(entity_id)
+                            stage_loader = runner.factory.stage_loader
+                            trow = stage_loader.monster_templates.get(mrs.blueprint.monster_template_id, {})
+                            json_path = stage_loader.resolve_monster_json_config_path(trow)
+                            if json_path:
+                                char_cfg = stage_loader._load_char_config(json_path)
+                                m_floats = (char_cfg.get("DynamicValues") or {}).get("Floats") or {}
+                                self._sync_skill_param_dynamics(entity_id, m_floats, tkey, param_map)
+                        except Exception:
+                            pass
+
+    def register_body_part(
+        self,
+        owner_id: str,
+        part_id: int,
+        part_entity_name: str,
+        *,
+        part_name: str = "",
+    ) -> None:
+        pid = int(part_id)
+        self.body_parts_by_owner.setdefault(owner_id, {})[pid] = part_entity_name
+        if part_name:
+            self.body_part_names_by_owner.setdefault(owner_id, {})[part_name] = part_entity_name
+        owner_ent = self.sim.get_entity(owner_id)
+        if owner_ent is not None:
+            setattr(owner_ent, "is_body_part_owner", True)
+        part_ent = self.sim.get_entity(part_entity_name)
+        if part_ent is not None:
+            setattr(part_ent, "is_body_part", True)
+            setattr(part_ent, "body_part_owner", owner_id)
+            setattr(part_ent, "body_part_id", pid)
+            if part_name:
+                setattr(part_ent, "body_part_name", part_name)
+
+    def get_body_part(self, owner_id: str, part_id: int) -> Optional[str]:
+        pid = int(part_id)
+        if pid == 0:
+            return owner_id if self.sim.get_entity(owner_id) is not None else None
+        return self.body_parts_by_owner.get(owner_id, {}).get(pid)
 
     def register_equip_ability(self, owner_id: str, ability_name: str, dyn_floats: Dict[int, float]) -> None:
         self.equip_dynamics[(owner_id, ability_name)] = dict(dyn_floats)

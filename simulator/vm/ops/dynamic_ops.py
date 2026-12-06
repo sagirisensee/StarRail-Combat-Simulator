@@ -639,6 +639,10 @@ class DynamicOpsMixin:
                     if prop_type in ("BPNeed", "BPAdd", "SPBase") and val < 0.0:
                         val = 0.0
                     break
+            if prop_type == "SPNeed" and sk_key:
+                ov_sp = self.rt.get_skill_sp_need_override(read_tid, sk_key)
+                if ov_sp is not None:
+                    val = float(ov_sp)
             for ov in self.rt.skill_property_overrides.get(read_tid, ()):
                 if ov.get("PropertyType") == prop_type and (
                     not ov.get("SkillName") or ov.get("SkillName") == sk_key

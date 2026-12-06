@@ -3210,21 +3210,28 @@ class TestVMOpcodeSemantics(unittest.TestCase):
         finally:
             rt.loader._global_mod_by_name.pop("MSynth_CrazyAI", None)
 
-        # 2. 真实机械缺口显式留痕，且 strict=True 下命中仍 fail-fast（strict=False 跳过）。
+        # 2. 机械缺口已于 Batch 2 全部转正；保留 MECHANICAL_GAP_TASK_TYPES + strict=True fail-fast 门禁。
+        self.assertEqual(MECHANICAL_GAP_TASK_TYPES, {})
+        for promoted_gap in ("RPG.GameCore.ChangeCharacterRowData", "RPG.GameCore.ConstructBodyPart"):
+            cls_gap = classify_task_type(promoted_gap, dispatch_keys=dispatch)
+            self.assertEqual(cls_gap.category, NodeCategory.MECHANICAL_DISPATCH)
+            self.assertIn(promoted_gap, dispatch)
+            self.assertNotIn(promoted_gap, PRUNABLE_PRESENTATION_TYPES)
+
         ctx = ExecutionContext(runtime=rt, caster_id=ally.name, ability_name="Test1CGap")
-        for gap in ("RPG.GameCore.ChangeCharacterRowData", "RPG.GameCore.ConstructBodyPart"):
-            self.assertIn(gap, MECHANICAL_GAP_TASK_TYPES)
-            self.assertGreater(len(MECHANICAL_GAP_TASK_TYPES[gap]), 40)
-            self.assertNotIn(gap, dispatch)
-            self.assertNotIn(gap, PRUNABLE_PRESENTATION_TYPES)
+        synth_gap = "RPG.GameCore._SyntheticGapForTest"
+        MECHANICAL_GAP_TASK_TYPES[synth_gap] = "synthetic gap for strict fail-fast check"
+        try:
             with self.assertRaisesRegex(NotImplementedError, "已知机械缺口"):
-                rt.execute_tasks([{"$type": gap}], ctx)
+                rt.execute_tasks([{"$type": synth_gap}], ctx)
             prev_strict = rt.executor.strict
             rt.executor.strict = False
             try:
-                rt.execute_tasks([{"$type": gap}], ctx)
+                rt.execute_tasks([{"$type": synth_gap}], ctx)
             finally:
                 rt.executor.strict = prev_strict
+        finally:
+            MECHANICAL_GAP_TASK_TYPES.pop(synth_gap, None)
 
         # 3. 未定性混淆节点必须是显式 no-op，绝不进入表现层裁剪表。
         for unresolved in ("NKLOMENKLHK", "MBFDBNPKBBM", "NIDNKHHNCDD"):
@@ -3263,6 +3270,138 @@ class TestVMOpcodeSemantics(unittest.TestCase):
             [t["$type"] for t in pruned],
             ["RPG.GameCore.StackCrazyAIBehavior", "RPG.GameCore.SetMonsterPhase"],
         )
+
+    def test_milestone_1c_batch2_change_character_row_data_and_construct_body_part(self) -> None:
+        """Milestone 1C Batch 2：ChangeCharacterRowData 行覆盖/重播 与 ConstructBodyPart/PartEntity{n}/TargetMapPartEntity。"""
+        sim, rt, ally, enemy = _make_sim_with_vm()
+        rt.loader.ensure_ability_index()
+        h_p0 = dotnet_hash("Skill03_Param0")
+        h_p4 = dotnet_hash("Skill03_Param4")
+        spec = CompiledCharacterSpec(
+            unit_id=1407,
+            is_servant=False,
+            config={
+                "DynamicValues": {
+                    "Floats": {
+                        str(h_p0): {"ReadInfo": {"Type": "SkillParam", "TriggerKey": "Skill03", "Index": 0}},
+                        str(h_p4): {"ReadInfo": {"Type": "SkillParam", "TriggerKey": "Skill03", "Index": 4}},
+                    }
+                }
+            },
+            abilities={},
+            global_modifiers={},
+            global_templates={},
+            skill_levels={140703: 10},
+            dynamic_floats={h_p0: 100.0, h_p4: 0.0},
+        )
+        rt.register_character(ally.name, spec)
+        ctx = ExecutionContext(runtime=rt, caster_id=ally.name, ability_name="TestRowData")
+
+        # 1. ChangeCharacterRowData: SPNeedSet + 1-based ParamList ("1" -> 0, "5" -> 4)
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.ChangeCharacterRowData",
+                    "TargetType": {"Alias": "Caster"},
+                    "SPNeedSet": {"IsDynamic": False, "FixedValue": {"Value": 12}},
+                    "Skills": [
+                        {
+                            "TriggerKey": "Skill03",
+                            "SPNeedSet": {"IsDynamic": False, "FixedValue": {"Value": 12}},
+                            "ParamList": {
+                                "1": {"IsDynamic": False, "FixedValue": {"Value": 222.0}},
+                                "5": {"IsDynamic": False, "FixedValue": {"Value": 0.34}},
+                            },
+                        }
+                    ],
+                },
+                {
+                    "$type": "RPG.GameCore.SetDynamicValueBySkillProperty",
+                    "ReadTargetType": {"Alias": "Caster"},
+                    "SkillTriggerKey": "Skill03",
+                    "PropertyType": "SPNeed",
+                    "DynamicKey": "_row_sp_need",
+                },
+            ],
+            ctx,
+        )
+        self.assertAlmostEqual(ally.max_energy, 12.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, h_p0), 222.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, h_p4), 0.34)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_row_sp_need")), 12.0)
+
+        # AddBattleExtraPropertyAddition 重算技能等级后，ChangeCharacterRowData 覆盖仍保持生效
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.AddBattleExtraPropertyAddition",
+                    "PropertyAdditionList": [
+                        {
+                            "PropertyName": "AvatarExtraSkillLevel",
+                            "Value": {"IsDynamic": False, "FixedValue": {"Value": -1}},
+                            "CharacterConfigIDFilter": [1407],
+                            "SkillTriggerKeyList": ["Skill03"],
+                        }
+                    ],
+                }
+            ],
+            ctx,
+        )
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, h_p0), 222.0)
+        self.assertAlmostEqual(rt.get_dynamic_value(ally.name, h_p4), 0.34)
+
+        # 2. ConstructBodyPart + PartEntity0/1/2/3 + AllPartEntity + TargetMapPartEntity + RemovePartReplaceWithOwner
+        ctx_e = ExecutionContext(runtime=rt, caster_id=enemy.name, ability_name="TestBodyParts")
+        rt.execute_tasks(
+            [
+                {"$type": "RPG.GameCore.ConstructBodyPart", "PartName": "R_Hand", "MonsterID": {"IsDynamic": False, "FixedValue": {"Value": 0}}, "TeamLocationOffset": -3},
+                {"$type": "RPG.GameCore.ConstructBodyPart", "PartName": "Middle", "MonsterID": {"IsDynamic": False, "FixedValue": {"Value": 0}}, "IdentifyType": 2, "TeamLocationOffset": -2},
+                {"$type": "RPG.GameCore.ConstructBodyPart", "PartName": "L_Hand", "MonsterID": {"IsDynamic": False, "FixedValue": {"Value": 0}}, "IdentifyType": 3, "TeamLocationOffset": -1},
+            ],
+            ctx_e,
+        )
+        ex = rt.executor
+        self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByIsBodyPartOwner", "TargetType": {"Alias": "Caster"}}, ctx_e))
+        self.assertEqual(ex._resolve_targets({"$type": "RPG.GameCore.TargetAlias", "Alias": "PartEntity0"}, ctx_e), [enemy.name])
+        p1 = ex._resolve_targets({"$type": "RPG.GameCore.TargetAlias", "Alias": "PartEntity1"}, ctx_e)
+        p2 = ex._resolve_targets({"$type": "RPG.GameCore.TargetAlias", "Alias": "PartEntity2"}, ctx_e)
+        p3 = ex._resolve_targets({"$type": "RPG.GameCore.TargetAlias", "Alias": "PartEntity3"}, ctx_e)
+        self.assertEqual(len(p1), 1)
+        self.assertEqual(len(p2), 1)
+        self.assertEqual(len(p3), 1)
+        self.assertNotEqual(p1[0], p2[0])
+        self.assertNotEqual(p2[0], p3[0])
+        for pa in ("PartEntity1", "PartEntity2", "PartEntity3"):
+            self.assertTrue(ex.eval_predicate({"$type": "RPG.GameCore.ByIsBodyPart", "TargetType": {"Alias": pa}}, ctx_e))
+        self.assertEqual(
+            ex._resolve_targets({"$type": "RPG.GameCore.TargetAlias", "Alias": "AllPartEntity"}, ctx_e),
+            [p1[0], p2[0], p3[0]],
+        )
+        self.assertEqual(
+            ex._resolve_targets(
+                {
+                    "$type": "RPG.GameCore.TargetSequence",
+                    "Sequence": [
+                        {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        {"$type": "RPG.GameCore.TargetMapPartEntity", "PartID": 2},
+                    ],
+                },
+                ctx_e,
+            ),
+            p2,
+        )
+        self.assertEqual(
+            ex._resolve_targets(
+                {
+                    "$type": "RPG.GameCore.TargetAlias",
+                    "Alias": "AllPartEntity.RemovePartReplaceWithOwner",
+                },
+                ctx_e,
+            ),
+            [enemy.name],
+        )
+        enemy_order = [e.name for e in sim.entities if e.is_enemy]
+        self.assertEqual(enemy_order, [p1[0], p2[0], p3[0], enemy.name])
 
 
 if __name__ == "__main__":

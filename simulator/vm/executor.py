@@ -636,6 +636,34 @@ class TaskExecutor(
                         cur = sorted(cur, key=_elation_prio)
                     elif st == "RPG.GameCore.TargetMapTeamFormation":
                         pass
+                    elif st == "RPG.GameCore.TargetMapPartEntity":
+                        part_id_raw = step.get("PartID")
+                        has_pid = part_id_raw is not None
+                        part_id = int(part_id_raw) if has_pid else 0
+                        nxt_parts: List[str] = []
+                        seen_parts: Set[str] = set()
+                        for tid in cur:
+                            t_ent = sim.get_entity(tid)
+                            owner_tid = (
+                                getattr(t_ent, "body_part_owner", None) or tid
+                                if (t_ent is not None and getattr(t_ent, "is_body_part", False))
+                                else tid
+                            )
+                            if has_pid:
+                                pname = self.rt.get_body_part(owner_tid, part_id) if hasattr(self.rt, "get_body_part") else None
+                                cands = [pname] if (pname and sim.get_entity(pname) is not None) else []
+                            else:
+                                pmap = getattr(self.rt, "body_parts_by_owner", {}).get(owner_tid, {})
+                                cands = [
+                                    pname
+                                    for _, pname in sorted(pmap.items())
+                                    if sim.get_entity(pname) is not None
+                                ]
+                            for cand in cands:
+                                if cand not in seen_parts:
+                                    seen_parts.add(cand)
+                                    nxt_parts.append(cand)
+                        cur = nxt_parts
                     else:
                         cur = self._resolve_targets(step, ctx)
                 return cur
@@ -1736,6 +1764,8 @@ class TaskExecutor(
         "RPG.GameCore.TriggerCustomString": StageOpsMixin._op_trigger_custom_string,
         "RPG.GameCore.SetDynamicValueByTotalHPFromMonsterID": DynamicOpsMixin._op_set_dynamic_value_by_total_hp_from_monster_id,
         "RPG.GameCore.StackCrazyAIBehavior": ModifierOpsMixin._op_stack_crazy_ai_behavior,
+        "RPG.GameCore.ChangeCharacterRowData": ModifierOpsMixin._op_change_character_row_data,
+        "RPG.GameCore.ConstructBodyPart": StageOpsMixin._op_construct_body_part,
     }
 
     def execute_tasks(self, tasks: Sequence[Mapping[str, Any]], ctx: ExecutionContext) -> None:

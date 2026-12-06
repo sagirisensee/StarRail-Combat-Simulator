@@ -887,6 +887,46 @@ class TestKernelLifecycle(unittest.TestCase):
         finally:
             me.check_property_changes = orig_check  # type: ignore[method-assign]
 
+    def test_pure_insert_frame_can_skip_on_before_action(self) -> None:
+        """纯插队帧（emit_before_action=False）只广播插队边界事件，不错误触发 OnBeforeAction。"""
+        ally = Entity(name="纯插队角色", base_speed=120.0, base_atk=1000.0, max_hp=4000.0, current_hp=4000.0)
+        sim = TurnSimulator(entities=[ally], use_techniques=False, auto_ult=False)
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+
+        dispatched: List[str] = []
+        orig_dispatch = rt.modifier_engine.dispatch_event
+
+        def _spy(event_name: str, **kwargs: object) -> None:
+            dispatched.append(event_name)
+            orig_dispatch(event_name, **kwargs)  # type: ignore[arg-type]
+
+        rt.modifier_engine.dispatch_event = _spy  # type: ignore[method-assign]
+        try:
+            rt.lifecycle.run_ability_frame(
+                AbilityFrameSpec(
+                    caster_id=ally.name,
+                    ability_name="",
+                    target_ids=(ally.name,),
+                    emit_insert_start=True,
+                    emit_before_action=False,
+                    emit_before_skill=False,
+                    emit_action_end_hooks=False,
+                    emit_insert_finish=True,
+                )
+            )
+            self.assertEqual(
+                dispatched,
+                [
+                    "OnListenInsertAbilityStart",
+                    "OnListenInsertAbilityFinish",
+                    "OnListenInsertActionFinish",
+                ],
+            )
+            rt.lifecycle.assert_clean()
+        finally:
+            rt.modifier_engine.dispatch_event = orig_dispatch  # type: ignore[method-assign]
+
 
 if __name__ == "__main__":
     unittest.main()

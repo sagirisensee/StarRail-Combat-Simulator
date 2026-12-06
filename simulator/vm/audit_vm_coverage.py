@@ -78,6 +78,7 @@ STRUCTURAL_DATA_TYPES: Set[str] = {
     "RPG.GameCore.TargetMapActionBarAdjoinEntityList",
     "RPG.GameCore.TargetMapAllTeamMember",
     "RPG.GameCore.TargetMapDynamicEntityParam",
+    "RPG.GameCore.TargetMapPartEntity",
     "RPG.GameCore.SortByModifierDynamicFloat",
     "RPG.GameCore.LinearProjectileData",
     "RPG.GameCore.HalfBoomerangProjectileData",

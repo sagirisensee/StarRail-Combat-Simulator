@@ -789,6 +789,112 @@ class StageRunner:
 
         return spawned
 
+    @staticmethod
+    def insert_relative_to_owner(
+        items: List[Any],
+        item: Any,
+        owner_name: str,
+        team_location_offset: Optional[int],
+        *,
+        entity_of: Callable[[Any], Entity] = lambda x: x,
+    ) -> None:
+        """按 TeamLocationOffset 将部件实体插入宿主左侧（<0）或右侧（>=0），并保持偏移单调序。"""
+        if item in items:
+            items.remove(item)
+        if team_location_offset is None:
+            items.append(item)
+            return
+        off = int(team_location_offset)
+        owner_idx = next(
+            (i for i, cur in enumerate(items) if entity_of(cur).name == owner_name),
+            len(items),
+        )
+        if off < 0:
+            left_parts = [
+                (i, int(getattr(entity_of(cur), "_team_location_offset", 0)))
+                for i, cur in enumerate(items[:owner_idx])
+                if getattr(entity_of(cur), "is_body_part", False)
+                and getattr(entity_of(cur), "body_part_owner", None) == owner_name
+                and getattr(entity_of(cur), "_team_location_offset", None) is not None
+            ]
+            if left_parts:
+                greater_eq = [i for i, sib_off in left_parts if sib_off >= off]
+                insert_idx = greater_eq[0] if greater_eq else owner_idx
+            else:
+                insert_idx = max(0, min(owner_idx, owner_idx + off + 1))
+        else:
+            right_parts = [
+                (i, int(getattr(entity_of(cur), "_team_location_offset", 0)))
+                for i, cur in enumerate(items[owner_idx + 1 :], start=owner_idx + 1)
+                if getattr(entity_of(cur), "is_body_part", False)
+                and getattr(entity_of(cur), "body_part_owner", None) == owner_name
+                and getattr(entity_of(cur), "_team_location_offset", None) is not None
+            ]
+            if right_parts:
+                greater = [i for i, sib_off in right_parts if sib_off > off]
+                insert_idx = greater[0] if greater else (right_parts[-1][0] + 1)
+            else:
+                base_right = owner_idx + 1
+                insert_idx = max(base_right, min(len(items), owner_idx + off))
+        insert_idx = max(0, min(len(items), insert_idx))
+        items.insert(insert_idx, item)
+
+    def execute_construct_body_part(
+        self,
+        owner_name: str,
+        *,
+        monster_id: int,
+        part_id: int,
+        part_name: str = "",
+        team_location_offset: Optional[int] = None,
+        linked_hit_by_part: bool = False,
+    ) -> Optional[Entity]:
+        """Execute ``RPG.GameCore.ConstructBodyPart`` from official ConfigAbility AST."""
+        widx = self.state.wave_index
+        bp: Optional[EnemyEntityBlueprint] = None
+        try:
+            bp = self.built_stage.get_summon_blueprint(int(monster_id), wave_index=widx)
+        except KeyError:
+            src_wave = self.built_stage.source_spec.waves[widx]
+            try:
+                m_spec = self.factory.stage_loader.compile_monster(
+                    int(monster_id), level=src_wave.monster_level
+                )
+                bp = EnemyEntityBlueprint.from_compiled_monster(m_spec)
+            except Exception:
+                bp = None
+        if bp is None:
+            return None
+
+        if not hasattr(self, "_summon_seq_by_name"):
+            self._summon_seq_by_name: Dict[str, int] = {}
+        self._summon_seq_by_name[bp.name] = self._summon_seq_by_name.get(bp.name, 0) + 1
+        part_ent_name = f"{bp.name}_{self._summon_seq_by_name[bp.name]}"
+        while part_ent_name in self._enemy_by_name:
+            self._summon_seq_by_name[bp.name] += 1
+            part_ent_name = f"{bp.name}_{self._summon_seq_by_name[bp.name]}"
+
+        ent = bp.to_entity(name=part_ent_name)
+        setattr(ent, "is_body_part", True)
+        setattr(ent, "body_part_owner", owner_name)
+        setattr(ent, "body_part_id", int(part_id))
+        setattr(ent, "body_part_name", part_name)
+        setattr(ent, "summoner_name", owner_name)
+        setattr(ent, "_linked_hit_by_part", bool(linked_hit_by_part))
+        setattr(ent, "_team_location_offset", team_location_offset)
+        self._spawn_counter = getattr(self, "_spawn_counter", 0) + 1
+        setattr(ent, "_runner_spawn_order", self._spawn_counter)
+
+        mrs = self._register_enemy(ent, bp)
+        self.insert_relative_to_owner(
+            self.state.enemies,
+            mrs,
+            owner_name,
+            team_location_offset,
+            entity_of=lambda m: m.entity,
+        )
+        return ent
+
     # ------------------------------------------------------------------
     # 官方 Stage/Monster Predicate & Task 桥接求值
     # ------------------------------------------------------------------

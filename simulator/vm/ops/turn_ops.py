@@ -1361,9 +1361,13 @@ class TurnOpsMixin:
                 idx = int(ri.get("Index", 0) or 0)
                 if rtype == "SkillParam":
                     tkey = str(ri.get("TriggerKey", ""))
-                    plist = skill_params.get(tkey, [])
-                    if 0 <= idx < len(plist):
-                        init_dyn[int(h_str)] = float(plist[idx])
+                    ov = rt.get_skill_param_override(be_name, tkey, idx)
+                    if ov is not None:
+                        init_dyn[int(h_str)] = float(ov)
+                    else:
+                        plist = skill_params.get(tkey, [])
+                        if 0 <= idx < len(plist):
+                            init_dyn[int(h_str)] = float(plist[idx])
                 elif rtype == "BattleEvent":
                     if 0 <= idx < len(param_list):
                         init_dyn[int(h_str)] = float(param_list[idx])
@@ -1553,9 +1557,13 @@ class TurnOpsMixin:
             idx = int(ri.get("Index", 0) or 0)
             if rtype == "SkillParam":
                 tkey = str(ri.get("TriggerKey", ""))
-                plist = skill_params.get(tkey, [])
-                if 0 <= idx < len(plist):
-                    init_dyn[int(h_str)] = float(plist[idx])
+                ov = rt.get_skill_param_override(be_name, tkey, idx)
+                if ov is not None:
+                    init_dyn[int(h_str)] = float(ov)
+                else:
+                    plist = skill_params.get(tkey, [])
+                    if 0 <= idx < len(plist):
+                        init_dyn[int(h_str)] = float(plist[idx])
             elif rtype == "BattleEvent":
                 if 0 <= idx < len(param_list):
                     init_dyn[int(h_str)] = float(param_list[idx])
@@ -1951,9 +1959,15 @@ class TurnOpsMixin:
             if ri.get("Type") == "SkillParam":
                 tkey = str(ri.get("TriggerKey", ""))
                 idx = int(ri.get("Index", 0) or 0)
-                plist = ac_skill_params.get(tkey, [])
-                if 0 <= idx < len(plist):
-                    ac_dyn_floats[int(h_str)] = float(plist[idx])
+                ov = rt.get_skill_param_override(new_name, tkey, idx)
+                if ov is None and source is not None:
+                    ov = rt.get_skill_param_override(source.name, tkey, idx)
+                if ov is not None:
+                    ac_dyn_floats[int(h_str)] = float(ov)
+                else:
+                    plist = ac_skill_params.get(tkey, [])
+                    if 0 <= idx < len(plist):
+                        ac_dyn_floats[int(h_str)] = float(plist[idx])
 
         skill01_ab = ""
         passive_ab = ""

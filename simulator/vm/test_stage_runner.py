@@ -744,6 +744,34 @@ class TestStageRunner(unittest.TestCase):
             msg=lines_out,
         )
 
+    def test_stage_director_decoupled_from_legacy_aha_bypass_and_state_bridge_reads_vm(self) -> None:
+        """Milestone 1D：StageDirector 已摘除历史阿哈旁路方法，StateBridge 读取 VMRuntime 实时欢愉点。"""
+        from simulator.vm.state_bridge import StateBridge
+
+        ally = _make_dummy_vm_ally("欢愉主角", "Fire")
+        sim, director = build_data_driven_stage(30126122, [ally], auto_ult=False)
+        for legacy_attr in (
+            "apply_aha_hp_damage",
+            "apply_aha_ally_chip_hit",
+            "flush_ally_talent_heals",
+            "laugh_points",
+            "aha_special_damage",
+            "_check_aha_special_damage_events",
+            "mark_interrupt_av_checked",
+        ):
+            self.assertFalse(hasattr(director, legacy_attr), f"{legacy_attr} should be removed")
+
+        rt = sim.vm_runtime
+        rt.modify_elation_points(18.0, mode="set", source="Test1D")
+        rt.in_elation_time = True
+        bridge = StateBridge(sim)
+        snap = bridge.get_stage_snapshot()
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertAlmostEqual(snap.elation_points, 18.0)
+        self.assertTrue(snap.in_elation_time)
+        self.assertAlmostEqual(bridge.get_resource(ally.name, "elation_points"), 18.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -223,17 +223,10 @@ class DataDrivenStageDirector:
         )
         self._ai_cache: Dict[int, CompiledMonsterAISpec] = dict(ai_by_monster_id or {})
         self._last_cycle: int = sim.current_cycle
-        self.aha_special_damage: float = 0.0
-        self._pending_aha_turn: bool = False
-        self._published_aha_turn_avs: set[float] = set()
         self._wave_start_av: float = 0.0
         self._triggered_aha_cycles: set[tuple[int, int]] = set()
         self.aha_extra_turns: list[dict[str, Any]] = []
-        self.laugh_points: int = 0
-        self._fired_aha_interrupts: set[int] = set()
         self._battle_event_timers: Dict[str, Tuple[str, str]] = {}
-        self._triggered_aha_137: bool = False
-        self._triggered_aha_150: bool = False
 
         setattr(self.sim, "_stage_director", self)
         self.bootstrap_state = StageBootstrapState()
@@ -576,17 +569,18 @@ class DataDrivenStageDirector:
         key = (self.wave, cur_cycle)
         if key not in self._triggered_aha_cycles:
             self._triggered_aha_cycles.add(key)
+            rt = getattr(self.sim, "vm_runtime", None)
+            rem_ep = int(round(float(getattr(rt, "elation_points", 0.0) or 0.0))) if rt is not None else 0
             record = {
                 "cycle": cur_cycle,
                 "av": round(self.sim.current_av, 2),
                 "fixed_laugh_points": 20,
                 "consumed_laugh_points": 0,
-                "remaining_laugh_points": getattr(self, "laugh_points", 0),
+                "remaining_laugh_points": rem_ep,
             }
             self.aha_extra_turns.append(record)
             if cur_cycle >= 1:
                 self.sim._turn_seq = getattr(self.sim, "_turn_seq", 0) + 1
-                self._published_aha_turn_avs.add(round(float(self.sim.current_av), 2))
                 emit_sim_event(
                     self.sim,
                     TurnBeginEvent(
@@ -607,13 +601,13 @@ class DataDrivenStageDirector:
                     cycle=cur_cycle,
                     fixed_laugh_points=20,
                     consumed_laugh_points=0,
-                    remaining_laugh_points=getattr(self, "laugh_points", 0),
+                    remaining_laugh_points=rem_ep,
                     description=f"[AhaExtraTurn] 第 {cur_cycle} 轮开始：阿哈获得 1 个固定计入 20 笑点的额外回合（不消耗笑点）",
-                )
+                ),
             )
 
     def peek_next_interrupt_av(self, now0: float, landing_av: float) -> Optional[float]:
-        """返回 (now0, landing_av) 区间内最早的关卡轮次边界或待触发阿哈事件 AV。"""
+        """返回 (now0, landing_av) 区间内最早的关卡轮次边界事件 AV。"""
         best: Optional[float] = None
         if self._has_cycle_aha_extra_turn:
             c = 1
@@ -625,55 +619,12 @@ class DataDrivenStageDirector:
                         best = cyc_av
                     break
                 c += 1
-        for idx, cand in enumerate(getattr(self.sim, "aha_interrupt_avs", ())):
-            if idx in self._fired_aha_interrupts:
-                continue
-            cand_f = float(cand)
-            if now0 + 1e-6 < cand_f < landing_av - 1e-6:
-                if best is None or cand_f < best:
-                    best = cand_f
+        oracle = getattr(self.sim, "_replay_interrupt_oracle", None)
+        if oracle is not None:
+            o_av = oracle.peek_next_av(now0, landing_av)
+            if o_av is not None and (best is None or o_av < best):
+                best = o_av
         return best
-
-    def mark_interrupt_av_checked(self, av: float) -> None:
-        for idx, cand in enumerate(getattr(self.sim, "aha_interrupt_avs", ())):
-            if abs(float(cand) - av) <= 1e-5:
-                self._fired_aha_interrupts.add(idx)
-
-    def flush_ally_talent_heals(self) -> None:
-        rt = getattr(self.sim, "vm_runtime", None)
-        if rt is not None:
-            hit_enemies = list(getattr(self, "_aha_hit_enemies", ()))
-            if hit_enemies:
-                self._aha_hit_enemies.clear()
-                for ename in hit_enemies:
-                    e_obj = self.sim.get_entity(ename)
-                    if e_obj is not None and e_obj.current_hp > 0.0:
-                        rt.modifier_engine.dispatch_event(
-                            "OnAfterBeingAttacked",
-                            owner_id=ename,
-                            param_entity_id="阿哈",
-                        )
-                    e_obj = self.sim.get_entity(ename)
-                    if e_obj is not None and e_obj.current_hp > 0.0:
-                        rt.modifier_engine.dispatch_event(
-                            "OnAfterBeingAttackedEnd",
-                            owner_id=ename,
-                            param_entity_id="阿哈",
-                        )
-            rt.modifier_engine.dispatch_event("OnListenBeforeTurnPhase1End", param_entity_id="__LEVEL__")
-            rt.end_being_attacked("阿哈")
-            if getattr(self, "_pending_aha_turn", False):
-                self._pending_aha_turn = False
-                if not getattr(self, "_suppress_aha_turn_reset", False):
-                    rt.modifier_engine.dispatch_event("OnListenTurnEnd", param_entity_id="阿哈")
-                    cur_ent = getattr(self.sim, "_current_turn_entity", None)
-                    if cur_ent is not None:
-                        rt.modifier_engine.dispatch_event("OnListenTurnBegin", param_entity_id=cur_ent.name)
-
-    def _check_aha_special_damage_events(self) -> None:
-        handler = getattr(self.sim, "aha_special_handler", None)
-        if handler is not None:
-            handler(self)
 
     def _trigger_monster_passive_abilities(self, ent: Entity, rt: Any) -> None:
         """触发怪物的入场被动能力：AbilityList 中的 *PassiveSkillInitiate 与 SkillList 中的 Passive 技能入口。"""
@@ -816,7 +767,9 @@ class DataDrivenStageDirector:
             self._entry_weakness_break = None
 
     def on_turn_begin(self, event: TurnBeginEvent) -> None:
-        self._check_aha_special_damage_events()
+        oracle = getattr(self.sim, "_replay_interrupt_oracle", None)
+        if oracle is not None:
+            oracle.on_av_reached(float(self.sim.current_av), self)
         actor_ent = self.sim.get_entity(event.actor_name)
         if actor_ent is not None and getattr(actor_ent, "is_countdown", False):
             sched = getattr(self.sim, "scheduler", None)
@@ -904,6 +857,20 @@ class DataDrivenStageDirector:
                 runner=self.runner,
             )
 
+    def _activate_spawned_enemies(self, spawned: Sequence[Entity]) -> None:
+        widx = self.runner.state.wave_index
+        self.attach_kits_to_entities(spawned, widx)
+        rt = getattr(self.sim, "vm_runtime", None)
+        for ent in spawned:
+            if getattr(ent, "kit", None) is not None:
+                ent.kit.port = self.port
+                if rt is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
+                    ent.kit._ensure_monster_dynamic_values(rt)
+            self.sim.add_entity(ent, trigger_battle_start=True)
+            if rt is not None:
+                self._trigger_monster_passive_abilities(ent, rt)
+        self._sync_enemy_order()
+
     def summon_enemy(
         self,
         caster_name: str,
@@ -918,19 +885,33 @@ class DataDrivenStageDirector:
             summon_id_provider=getattr(self.sim, "summon_id_provider", None),
             current_av=float(getattr(self.sim, "current_av", 0.0)),
         )
-        widx = self.runner.state.wave_index
-        self.attach_kits_to_entities(spawned, widx)
-        rt = getattr(self.sim, "vm_runtime", None)
-        for ent in spawned:
-            if getattr(ent, "kit", None) is not None:
-                ent.kit.port = self.port
-                if rt is not None and hasattr(ent.kit, "_ensure_monster_dynamic_values"):
-                    ent.kit._ensure_monster_dynamic_values(rt)
-            self.sim.add_entity(ent, trigger_battle_start=True)
-            if rt is not None:
-                self._trigger_monster_passive_abilities(ent, rt)
-        self._sync_enemy_order()
+        self._activate_spawned_enemies(spawned)
         return spawned
+
+    def construct_body_part(
+        self,
+        owner_name: str,
+        *,
+        monster_id: int,
+        part_id: int,
+        part_name: str = "",
+        team_location_offset: Optional[int] = None,
+        linked_hit_by_part: bool = False,
+    ) -> Optional[Entity]:
+        ent = self.runner.execute_construct_body_part(
+            owner_name,
+            monster_id=monster_id,
+            part_id=part_id,
+            part_name=part_name,
+            team_location_offset=team_location_offset,
+            linked_hit_by_part=linked_hit_by_part,
+        )
+        if ent is not None:
+            rt = getattr(self.sim, "vm_runtime", None)
+            if rt is not None and hasattr(rt, "register_body_part"):
+                rt.register_body_part(owner_name, part_id, ent.name, part_name=part_name)
+            self._activate_spawned_enemies([ent])
+        return ent
 
     def _resolve_enemy_target(self, target_name: str) -> Optional[Entity]:
         ent = self.sim.get_entity(target_name)
@@ -950,145 +931,6 @@ class DataDrivenStageDirector:
             if e.is_enemy and e.current_hp > 0 and e.name == target_name:
                 return e
         return None
-
-    def apply_aha_hp_damage(self, target_name: str, dmg: float) -> float:
-        self._pending_aha_turn = True
-        av_key = round(float(self.sim.current_av), 2)
-        if av_key not in self._published_aha_turn_avs:
-            self._published_aha_turn_avs.add(av_key)
-            self.sim._turn_seq = getattr(self.sim, "_turn_seq", 0) + 1
-            emit_sim_event(
-                self.sim,
-                TurnBeginEvent(
-                    av=av_key,
-                    cycle=int(self.sim.current_cycle),
-                    actor_id="阿哈",
-                    actor_name="阿哈",
-                    speed=0.0,
-                    turn_id=self.sim._turn_seq,
-                ),
-            )
-        ent = self._resolve_enemy_target(target_name)
-        if ent is None or ent.current_hp <= 0:
-            return 0.0
-        if not hasattr(self, "_aha_hit_enemies"):
-            self._aha_hit_enemies: set[str] = set()
-        self._aha_hit_enemies.add(ent.name)
-        if dmg <= 0.0:
-            return 0.0
-        kit = getattr(ent, "kit", None)
-        effective_dmg = dmg
-        vm_rt = getattr(self.sim, "vm_runtime", None)
-        gluttony_div = 1.0
-        if vm_rt is not None:
-            from simulator.vm.expr import dotnet_hash
-
-            h_ft = dotnet_hash("MDF_FirstTriggered")
-            h_p4 = dotnet_hash("MDF_Param4")
-            for mod in vm_rt.modifier_engine.get_modifiers(ent.name):
-                if "Gluttony" in mod.name and float(mod.dynamic_values.get(h_ft, 0.0)) == 1.0:
-                    p4 = float(mod.dynamic_values.get(h_p4, 0.0))
-                    if p4 > 0.0:
-                        gluttony_div = 1.0 + p4
-                        break
-        raw_aha_dmg = effective_dmg / gluttony_div
-        if kit is not None and hasattr(kit, "intercept_incoming_damage"):
-            raw_aha_dmg = kit.intercept_incoming_damage(ent.name, raw_aha_dmg)
-        if raw_aha_dmg > 0.0 and kit is not None and hasattr(kit, "intercept_hp_loss"):
-            raw_aha_dmg = kit.intercept_hp_loss(ent.name, raw_aha_dmg)
-        actual = min(ent.current_hp, raw_aha_dmg)
-        ent.current_hp = max(0.0, ent.current_hp - raw_aha_dmg)
-        self.aha_special_damage += dmg
-        if actual > 0.0:
-            if vm_rt is not None:
-                vm_rt.modifier_engine.notify_entangle_being_attacked(
-                    ent.name,
-                    "阿哈",
-                    attack_type="ElationDamage",
-                )
-                vm_rt.modifier_engine.dispatch_event(
-                    "OnHPChange",
-                    owner_id=ent.name,
-                    param_entity_id="阿哈",
-                    change_value=-float(actual),
-                    current_attack_type="ElationDamage",
-                    param_flags=("IsHPChangeByDamage",),
-                )
-                try:
-                    mrs = self.runner.get_enemy_state(ent.name)
-                    if getattr(mrs, "_limbo_pending", False):
-                        setattr(mrs, "_limbo_pending", False)
-                        vm_rt.modifier_engine.dispatch_event("OnLimboWaitHeal", owner_id=ent.name, param_entity_id="阿哈")
-                except KeyError:
-                    pass
-        if ent.current_hp <= 0.0:
-            vm_rt = getattr(self.sim, "vm_runtime", None)
-            if vm_rt is not None:
-                vm_rt.modifier_engine.dispatch_event("OnBeforeDying", owner_id=ent.name, param_entity_id="阿哈")
-                vm_rt.modifier_engine.destroy_all_for_entity(ent.name)
-            emit_sim_event(
-                self.sim,
-                EnemyDefeatedEvent(
-                    av=float(self.sim.current_av),
-                    cycle=int(self.sim.current_cycle),
-                    attacker_name="阿哈",
-                    target_name=ent.name,
-                ),
-            )
-            self.runner.state.enemies = [
-                m for m in self.runner.state.enemies if m.entity.name != ent.name
-            ]
-            self.sim.entities[:] = [
-                e for e in self.sim.entities if e is not ent
-            ]
-        return actual
-
-    def apply_aha_ally_chip_hit(self, target_name: str) -> None:
-        """阿哈回合伴生 1.0 基础伤害 (Lv.95 DEF 减免) 与 +2.0 基础受击回能。"""
-        self._pending_aha_turn = True
-        ent = self.sim.get_entity(target_name)
-        if ent is None or ent.current_hp <= 0:
-            return
-        sm = getattr(self.sim, "status_mgr", None)
-        def_val = (
-            sm.calculate_stat(ent.name, getattr(ent, "base_def", 1000.0), StatType.DEF)
-            if sm is not None
-            else getattr(ent, "base_def", 1000.0)
-        )
-        atk_lvl_coeff = 95 * 10 + 200
-        dmg = 1.0 * atk_lvl_coeff / (atk_lvl_coeff + max(0.0, def_val))
-        actual = min(max(0.0, ent.current_hp - 1.0), dmg) if ent.current_hp > 1.0 else 0.0
-        ent.current_hp = max(1.0, ent.current_hp - dmg) if ent.current_hp > 0.0 else 0.0
-        if actual > 0.0:
-            vm_rt = getattr(self.sim, "vm_runtime", None)
-            if vm_rt is not None:
-                vm_rt.lifecycle.open_enemy_attack = "阿哈"
-                vm_rt.modifier_engine.dispatch_event("OnBeforeBeingHitAll", owner_id=ent.name, param_entity_id="阿哈")
-                emit_sim_event(self.sim, HPLostEvent(
-                    av=round(self.sim.current_av, 2),
-                    cycle=self.sim.current_cycle,
-                    entity_name=ent.name,
-                    amount=actual,
-                    hp_left=ent.current_hp,
-                    cause="attack_damage",
-                ))
-                vm_rt.modifier_engine.dispatch_event("OnAfterBeingHitAll", owner_id=ent.name, param_entity_id="阿哈")
-        energy_target = ent
-        if getattr(ent, "is_memosprite", False) and getattr(ent, "max_energy", 0.0) <= 0.0:
-            master_name = getattr(ent, "master_name", None)
-            if master_name:
-                m_ent = self.sim.get_entity(master_name)
-                if m_ent is not None:
-                    energy_target = m_ent
-        if hasattr(energy_target, "gain_sp"):
-            energy_target.gain_sp(2.0)
-        elif hasattr(energy_target, "energy") and hasattr(energy_target, "max_energy"):
-            err = (
-                sm.calculate_stat(energy_target.name, getattr(energy_target, "base_err", 1.0), StatType.ERR)
-                if sm is not None
-                else getattr(energy_target, "base_err", 1.0)
-            )
-            energy_target.energy = min(energy_target.max_energy, energy_target.energy + 2.0 * err)
 
     def trigger_monster_phase_transition(
         self,
@@ -1327,9 +1169,11 @@ class DataDrivenStageDirector:
         )
 
     def after_step(self) -> None:
-        # 0. Aha cycle check & special damage check
+        # 0. Aha cycle check & generic replay interrupt hook
         self._check_cycle_aha_extra_turn()
-        self._check_aha_special_damage_events()
+        oracle = getattr(self.sim, "_replay_interrupt_oracle", None)
+        if oracle is not None:
+            oracle.on_av_reached(float(self.sim.current_av), self)
 
         # 1. Cycle boundary check
         cur_cycle = self.sim.current_cycle

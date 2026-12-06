@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, List, Mapping, Optional
 
 from ...events import EnemyDefeatedEvent, HPLostEvent, WeaknessBreakEvent
 from ...lifecycle import clear_deathrattle_limbo, emit_sim_event
@@ -183,8 +183,6 @@ class StageOpsMixin:
         if getattr(rt, "_skip_vm_summon_monster", False):
             return
         director = getattr(sim, "_stage_director", None)
-        if director is not None and hasattr(director, "flush_ally_talent_heals"):
-            director.flush_ally_talent_heals()
         data_list = task.get("SummonMonsterDataList") or []
         if data_list and isinstance(data_list[0], Mapping) and data_list[0].get("LocationType") == "FormationRecord":
             runner = _get_stage_runner(sim)
@@ -1258,4 +1256,99 @@ class StageOpsMixin:
         runner = _get_stage_runner(self.rt.sim)
         if runner is not None:
             runner.emit_custom_event(cs)
+
+    def _op_construct_body_part(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
+        rt = self.rt
+        sim = rt.sim
+        owner_id = ctx.modifier_owner_id or ctx.caster_id
+        if not owner_id or owner_id == "__LEVEL__":
+            return
+        monster_id = int(round(self._eval_num(task.get("MonsterID"), ctx, 0.0)))
+        existing_parts = rt.body_parts_by_owner.get(owner_id, {})
+        if task.get("IdentifyType") is not None:
+            raw_id = task["IdentifyType"]
+            part_id = int(round(self._eval_num(raw_id, ctx, 1.0))) if isinstance(raw_id, Mapping) else int(raw_id)
+        else:
+            part_id = 1
+            while part_id in existing_parts:
+                part_id += 1
+        part_name = str(task.get("PartName") or f"Part{part_id}")
+        loc_off = int(task["TeamLocationOffset"]) if task.get("TeamLocationOffset") is not None else None
+        linked_hit = bool(task.get("LinkedHitByPart", False))
+
+        ent = None
+        director = getattr(sim, "_stage_director", None)
+        if director is not None and hasattr(director, "construct_body_part") and monster_id > 0:
+            ent = director.construct_body_part(
+                owner_id,
+                monster_id=monster_id,
+                part_id=part_id,
+                part_name=part_name,
+                team_location_offset=loc_off,
+                linked_hit_by_part=linked_hit,
+            )
+        else:
+            owner_ent = sim.get_entity(owner_id)
+            base_name = f"{owner_id}_{part_name}"
+            part_ent_name = base_name
+            seq = 2
+            while sim.get_entity(part_ent_name) is not None:
+                part_ent_name = f"{base_name}_{seq}"
+                seq += 1
+            if monster_id > 0:
+                try:
+                    from ..stage_data_loader import StageDataLoader
+                    from ..stage_factory import EnemyEntityBlueprint
+
+                    sdl = StageDataLoader(rt.loader.data_root)
+                    lvl = int(getattr(owner_ent, "level", 80) or 80) if owner_ent is not None else 80
+                    m_spec = sdl.compile_monster(monster_id, level=lvl)
+                    bp = EnemyEntityBlueprint.from_compiled_monster(m_spec)
+                    part_ent_name = bp.name
+                    seq = 2
+                    while sim.get_entity(part_ent_name) is not None:
+                        part_ent_name = f"{bp.name}_{seq}"
+                        seq += 1
+                    ent = bp.to_entity(name=part_ent_name)
+                except Exception:
+                    ent = None
+            if ent is None:
+                from ...entity import Entity
+
+                mhp = float(getattr(owner_ent, "max_hp", 10000.0) or 10000.0) if owner_ent is not None else 10000.0
+                spd = float(getattr(owner_ent, "base_speed", 100.0) or 100.0) if owner_ent is not None else 100.0
+                atk = float(getattr(owner_ent, "base_atk", 500.0) or 500.0) if owner_ent is not None else 500.0
+                tough = float(getattr(owner_ent, "max_toughness", 30.0) or 30.0) if owner_ent is not None else 30.0
+                lvl = int(getattr(owner_ent, "level", 80) or 80) if owner_ent is not None else 80
+                ent = Entity(
+                    name=part_ent_name,
+                    level=lvl,
+                    base_speed=spd,
+                    base_atk=atk,
+                    max_hp=mhp,
+                    current_hp=mhp,
+                    max_toughness=tough,
+                    current_toughness=tough,
+                    is_enemy=bool(getattr(owner_ent, "is_enemy", True)) if owner_ent is not None else True,
+                    weaknesses=list(getattr(owner_ent, "weaknesses", ()) or ()),
+                )
+            setattr(ent, "monster_id", monster_id)
+            setattr(ent, "is_body_part", True)
+            setattr(ent, "body_part_owner", owner_id)
+            setattr(ent, "body_part_id", int(part_id))
+            setattr(ent, "body_part_name", part_name)
+            setattr(ent, "summoner_name", owner_id)
+            setattr(ent, "_linked_hit_by_part", linked_hit)
+            setattr(ent, "_team_location_offset", loc_off)
+            sim.add_entity(ent, trigger_battle_start=False)
+            if loc_off is not None:
+                from ..stage_runner import StageRunner
+
+                StageRunner.insert_relative_to_owner(sim.entities, ent, owner_id, loc_off)
+                if hasattr(sim, "_rebuild_entity_cache"):
+                    sim._rebuild_entity_cache()
+
+        if ent is not None:
+            rt.register_body_part(owner_id, part_id, ent.name, part_name=part_name)
+            rt.named_targets["LastSummonMonsters"] = [ent.name]
 

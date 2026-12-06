@@ -1033,8 +1033,6 @@ def run_trajectory_replay(
                     break
                 if dir_av is not None and (ult_av is None or dir_av <= ult_av + 1e-6):
                     sim.advance_clock(dir_av - now0)
-                    if hasattr(director, "mark_interrupt_av_checked"):
-                        director.mark_interrupt_av_checked(dir_av)
                     director.after_step()
                     _fire_due_ults()
                 else:
