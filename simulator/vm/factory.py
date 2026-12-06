@@ -216,6 +216,8 @@ def build_vm_entity(
     enhanced: bool = False,
     pre_battle_panel: Optional[Mapping[str, Any]] = None,
     display_name: Optional[str] = None,
+    skill_levels: Optional[Mapping[str, int]] = None,
+    disabled_traces: Optional[Sequence[str]] = None,
 ) -> Entity:
     """构建单个挂载官方 VM 适配器 (`Kit`/`LightCone`/`Relic`) 的战斗实体。"""
     if db is not None:
@@ -373,7 +375,15 @@ def build_vm_entity(
                 if "relic_sets" in pre_battle_panel or "relics" in pre_battle_panel:
                     relics = extract_relic_set_pairs(pre_battle_panel.get("relic_sets"))
 
-    ent.kit = ConfigAbilityKitAdapter(name, aid, eidolon=eid, loader=vm_loader, enhanced=enhanced)
+    ent.kit = ConfigAbilityKitAdapter(
+        name,
+        aid,
+        eidolon=eid,
+        skill_levels=skill_levels,
+        loader=vm_loader,
+        enhanced=enhanced,
+        disabled_traces=disabled_traces,
+    )
     if getattr(getattr(ent.kit, "spec", None), "uses_special_sp", False):
         ent.uses_special_sp = True
     if lc_id is not None:
@@ -392,6 +402,8 @@ def build_vm_team(
     enhanced_avatars: Optional[Sequence[int] | set[int]] = None,
     pre_battle_panels: Optional[Mapping[int, Mapping[str, Any]]] = None,
     display_names: Optional[Mapping[int, str]] = None,
+    skill_levels_by_uid: Optional[Mapping[int, Mapping[str, int]]] = None,
+    disabled_traces_by_uid: Optional[Mapping[int, Sequence[str]]] = None,
 ) -> List[Entity]:
     """按传入顺序构建整支 VM 队伍，严格保留站位顺序。"""
     if db is not None:
@@ -408,6 +420,8 @@ def build_vm_team(
         ov = loadouts.get(uid) if loadouts is not None else None
         pb = pre_battle_panels.get(uid) if pre_battle_panels is not None else None
         dname = display_names.get(uid) if display_names is not None else None
+        sk_lv = skill_levels_by_uid.get(uid) if skill_levels_by_uid is not None else None
+        dis_tr = disabled_traces_by_uid.get(uid) if disabled_traces_by_uid is not None else None
         team.append(
             build_vm_entity(
                 item,
@@ -418,6 +432,8 @@ def build_vm_team(
                 enhanced=(uid in enh_set),
                 pre_battle_panel=pb,
                 display_name=dname,
+                skill_levels=sk_lv,
+                disabled_traces=dis_tr,
             )
         )
     return team

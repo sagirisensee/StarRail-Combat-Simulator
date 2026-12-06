@@ -256,6 +256,7 @@ class ModifierEngine:
         self._active_listener_events: Set[Tuple[int, str]] = set()
         self._pending_prop_deltas: Dict[str, Dict[str, Tuple[float, float, bool]]] = {}
         self._one_more_per_turn_owners: Set[str] = set()
+        self._turn_end_ticked_turn_key: Optional[Tuple[str, int]] = None
 
     def _get_cfg_callbacks(
         self, cfg: Dict[str, Any]
@@ -878,9 +879,31 @@ class ModifierEngine:
         if eff_life is not None and eff_life < 0:
             eff_life = None
 
+        # 注入上游缺失的 Modifier DynamicValues 默认浮点常量，随后允许外部 AddModifier 传参覆盖
+        from .loader import MODIFIER_DYNAMIC_FLOAT_DEFAULTS
+
+        parsed_dyn: Dict[int, float] = {}
+        cfg_floats = (cfg.get("DynamicValues") or {}).get("Floats")
+        if isinstance(cfg_floats, Mapping):
+            for h_str, entry in cfg_floats.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                if "Value" in entry or "FixedValue" in entry:
+                    continue
+                ri = entry.get("ReadInfo")
+                if isinstance(ri, Mapping) and ri.get("Type", "None") not in ("", "None"):
+                    continue
+                try:
+                    h_int = int(h_str)
+                except (TypeError, ValueError):
+                    continue
+                if h_int in MODIFIER_DYNAMIC_FLOAT_DEFAULTS:
+                    parsed_dyn[h_int] = MODIFIER_DYNAMIC_FLOAT_DEFAULTS[h_int]
+
         # 解析传入 DynamicValues 与 DynamicStrings
-        parsed_dyn: Dict[int, float] = dict(resolved_dynamics) if resolved_dynamics else {}
-        if dynamic_values and not resolved_dynamics:
+        if resolved_dynamics:
+            parsed_dyn.update(resolved_dynamics)
+        elif dynamic_values:
             eval_caster = ctx.caster_id if ctx is not None else caster_id
             for k, v in dynamic_values.items():
                 val = eval_dynamic_float(
@@ -1112,7 +1135,12 @@ class ModifierEngine:
             if mod.life_time is not None and mod.life_step_moment == "TurnEnd" and (is_new or stacking not in ("ReplaceButKeepLifeTime", "Prolong")):
                 sim = getattr(self.rt, "sim", None)
                 cur = getattr(sim, "_current_turn_entity", None)
-                if cur is not None and getattr(cur, "name", None) == owner_id:
+                if (
+                    cur is not None
+                    and getattr(cur, "name", None) == owner_id
+                    and getattr(self, "_turn_end_ticked_turn_key", None)
+                    != (owner_id, int(getattr(sim, "_turn_id", 0) or 0))
+                ):
                     skip_set = getattr(self, "_skip_turn_end_uids", None)
                     if skip_set is None:
                         skip_set = set()
@@ -1835,6 +1863,19 @@ class ModifierEngine:
             "ElationDamageExtraAddedRatio": float(port.stat(entity_id, StatType.ELATION_EXTRA)),
         }
 
+    def _sum_convert_property(self, entity_id: str, convert_prop_name: str, base_prop_name: str) -> float:
+        """汇总实体当前生效的 *Convert 属性值，OnStack 期间尊重 _deferred_prev_props_by_uid 快照。"""
+        total = 0.0
+        for m in self.get_modifiers(entity_id):
+            if m._stats_detached:
+                continue
+            deferred = self._deferred_prev_props_by_uid.get(m.uid)
+            if deferred is not None:
+                total += float(deferred.get(convert_prop_name, 0.0))
+            else:
+                total += float(m.convert_properties.get(base_prop_name, 0.0))
+        return total
+
     def get_entity_property(
         self,
         entity_id: str,
@@ -1864,7 +1905,7 @@ class ModifierEngine:
         if prop_name == "Speed":
             return float(ent.speed)
         if prop_name == "SpeedConvert":
-            return sum(m.convert_properties.get("Speed", 0.0) for m in self.get_modifiers(entity_id))
+            return self._sum_convert_property(entity_id, "SpeedConvert", "Speed")
         if prop_name == "MaxHP":
             return float(ent.max_hp) if used_override else float(port.max_hp(entity_id))
         if prop_name == "BaseHP":
@@ -1886,7 +1927,7 @@ class ModifierEngine:
         if prop_name == "RallyHP":
             return sum(m.properties.get("RallyHP", 0.0) for m in self.get_modifiers(entity_id))
         if prop_name == "HPConvert":
-            return sum(m.convert_properties.get("MaxHP", 0.0) for m in self.get_modifiers(entity_id))
+            return self._sum_convert_property(entity_id, "HPConvert", "MaxHP")
         if prop_name == "CurrentHP":
             return float(ent.current_hp)
         if prop_name == "NegativeHP":
@@ -1902,9 +1943,9 @@ class ModifierEngine:
         if prop_name in ("CriticalDamageBase", "CriticalDamage"):
             return float(ent.crit_dmg)
         if prop_name == "CriticalDamageConvert":
-            return sum(m.convert_properties.get("CriticalDamageBase", 0.0) for m in self.get_modifiers(entity_id))
+            return self._sum_convert_property(entity_id, "CriticalDamageConvert", "CriticalDamageBase")
         if prop_name == "AttackConvert":
-            return sum(m.convert_properties.get("Attack", 0.0) for m in self.get_modifiers(entity_id))
+            return self._sum_convert_property(entity_id, "AttackConvert", "Attack")
         if prop_name in ("SpeedAddedRatio", "SpeedDelta"):
             return sum(float(m.properties.get(prop_name, 0.0)) for m in self.get_modifiers(entity_id))
         if prop_name == "ElationDamageAddedRatio":
@@ -1914,10 +1955,7 @@ class ModifierEngine:
                 port.stat(entity_id, StatType.ELATION, exclude_tags=(StatusTag.EXCLUDE_FROM_STAT_TRANSFERS,))
             )
         if prop_name == "ElationDamageAddedRatioConvert":
-            return sum(
-                m.convert_properties.get("ElationDamageAddedRatioBase", 0.0)
-                for m in self.get_modifiers(entity_id)
-            )
+            return self._sum_convert_property(entity_id, "ElationDamageAddedRatioConvert", "ElationDamageAddedRatioBase")
         if prop_name == "ElationDamageExtraAddedRatio":
             return float(port.stat(entity_id, StatType.ELATION_EXTRA))
         if prop_name == "ElationEchoPoint":
@@ -1937,9 +1975,9 @@ class ModifierEngine:
         if prop_name == "HealRatioBase":
             return float(port.stat(entity_id, StatType.OUTGOING_HEALING))
         if prop_name == "HealRatioConvert":
-            return sum(m.convert_properties.get("HealRatioBase", 0.0) for m in self.get_modifiers(entity_id))
+            return self._sum_convert_property(entity_id, "HealRatioConvert", "HealRatioBase")
         if prop_name == "StatusProbabilityConvert":
-            return sum(m.convert_properties.get("StatusProbabilityBase", 0.0) for m in self.get_modifiers(entity_id))
+            return self._sum_convert_property(entity_id, "StatusProbabilityConvert", "StatusProbabilityBase")
         if prop_name == "BaseSpeed":
             return float(ent.base_speed)
         if prop_name == "Shield":
@@ -1958,10 +1996,7 @@ class ModifierEngine:
         if prop_name == "AllDamageTypeAddedRatio":
             return float(port.stat(entity_id, StatType.DMG_BOOST))
         if prop_name == "BreakDamageAddedRatioConvert":
-            return sum(
-                m.convert_properties.get("BreakDamageAddedRatioBase", 0.0)
-                for m in self.get_modifiers(entity_id)
-            )
+            return self._sum_convert_property(entity_id, "BreakDamageAddedRatioConvert", "BreakDamageAddedRatioBase")
         if prop_name == "BreakDamageAddedRatioBase":
             be_val = float(
                 port.stat(entity_id, StatType.BREAK_EFFECT, exclude_tags=(StatusTag.EXCLUDE_FROM_STAT_TRANSFERS,))
@@ -2236,6 +2271,9 @@ class ModifierEngine:
     def tick_life_step(self, moment: str, actor_id: str) -> None:
         """按官方 LifeStepMoment 衰减 Modifier 剩余回合数（如 ModifierPhase1End / TurnEnd）。"""
         skip_set = getattr(self, "_skip_turn_end_uids", None) if moment == "TurnEnd" else None
+        if moment == "TurnEnd":
+            sim = getattr(self.rt, "sim", None)
+            self._turn_end_ticked_turn_key = (actor_id, int(getattr(sim, "_turn_id", 0) or 0))
         for mod in list(self.by_uid.values()):
             if mod._destroyed or mod.life_time is None or mod.life_time < 0.0:
                 continue
@@ -2460,16 +2498,24 @@ class ModifierEngine:
                     self._active_listener_events.add(guard_key)
                     try:
                         if event_name == "OnPhase1":
-                            with self.rt.lifecycle.attack_scope():
-                                self.rt.execute_tasks(tasks, ctx)
+                            self.rt._in_modifier_phase1_depth = int(getattr(self.rt, "_in_modifier_phase1_depth", 0) or 0) + 1
+                            try:
+                                with self.rt.lifecycle.attack_scope():
+                                    self.rt.execute_tasks(tasks, ctx)
+                            finally:
+                                self.rt._in_modifier_phase1_depth = max(0, int(getattr(self.rt, "_in_modifier_phase1_depth", 1) or 1) - 1)
                         else:
                             self.rt.execute_tasks(tasks, ctx)
                     finally:
                         self._active_listener_events.discard(guard_key)
                 else:
                     if event_name == "OnPhase1":
-                        with self.rt.lifecycle.attack_scope():
-                            self.rt.execute_tasks(tasks, ctx)
+                        self.rt._in_modifier_phase1_depth = int(getattr(self.rt, "_in_modifier_phase1_depth", 0) or 0) + 1
+                        try:
+                            with self.rt.lifecycle.attack_scope():
+                                self.rt.execute_tasks(tasks, ctx)
+                        finally:
+                            self.rt._in_modifier_phase1_depth = max(0, int(getattr(self.rt, "_in_modifier_phase1_depth", 1) or 1) - 1)
                     else:
                         self.rt.execute_tasks(tasks, ctx)
 

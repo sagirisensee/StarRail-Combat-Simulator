@@ -41,12 +41,18 @@ class TestVMStage30511012Alignment(unittest.TestCase):
             loader=self.loader,
             loadouts=case.loadouts,
             force_data_driven=True,
+            skill_levels_by_uid=case.skill_levels_by_uid,
+            disabled_traces_by_uid=case.disabled_traces_by_uid,
         )
         assert_golden_alignment(self, rep, case)
 
     @pytest.mark.slow
     def test_30511012_dahlia_fugue_firefly_lingsha(self) -> None:
         self._run_alignment("battle_20261128_033442.jsonl")
+
+    @pytest.mark.slow
+    def test_30511012_fuxuan_yunli_gepard(self) -> None:
+        self._run_alignment("battle_20261207_044913.jsonl")
 
 
 if __name__ == "__main__":

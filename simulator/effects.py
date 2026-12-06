@@ -804,7 +804,10 @@ class EffectResolver:
                 )
                 if not is_dot:
                     effect.request.extra_dmg_boost += float(dmg_data.get("Attacker_AllDamageTypeAddedRatio", 0.0))
-                    effect.request.extra_crit_dmg += float(dmg_data.get("Attacker_CriticalDamageBase", 0.0))
+                    effect.request.extra_crit_dmg += (
+                        float(dmg_data.get("Attacker_CriticalDamageBase", 0.0))
+                        + float(dmg_data.get("Attacker_CriticalDamage", 0.0))
+                    )
                 effect.request.extra_def_ignore += -float(dmg_data.get("Defender_DefenceAddedRatio", 0.0))
                 effect.request.extra_res_pen += extract_dmg_data_res_pen(dmg_data, req_elem)
                 effect.request.extra_res_pen += vm_rt.modifier_engine.get_element_res_pen(

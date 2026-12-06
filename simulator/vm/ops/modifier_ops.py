@@ -873,6 +873,7 @@ class ModifierOpsMixin:
                 sim._pending_turn_reset_distance = None
                 setattr(cur_turn, "_vm_skip_current_turn", True)
                 setattr(cur_turn, "_vm_skip_reset_dist_on_turn_end", True)
+                setattr(cur_turn, "_vm_turn_set_delay_dist", None)
             if links and tid in links:
                 self._sync_action_delay_links(tid)
 
@@ -942,14 +943,19 @@ class ModifierOpsMixin:
                             rq[:] = batch_in_rq + rest
                 else:
                     sim.port.set_distance(tid, 0.0)
+                if cur_turn is not None and tid == cur_turn.name:
+                    setattr(cur_turn, "_vm_turn_set_delay_dist", None)
             else:
                 if has_norm:
-                    sim.port.set_distance(tid, max(0.0, val * 10000.0))
+                    target_dist = max(0.0, val * 10000.0)
                 else:
                     ent = sim.get_entity(tid)
                     spd = float(getattr(ent, "speed", 0.0) or 0.0) if ent is not None else 0.0
                     dist = val * 10.0 * spd if spd > 0.0 else val * 10000.0
-                    sim.port.set_distance(tid, max(0.0, dist))
+                    target_dist = max(0.0, dist)
+                sim.port.set_distance(tid, target_dist)
+                if cur_turn is not None and tid == cur_turn.name:
+                    setattr(cur_turn, "_vm_turn_set_delay_dist", float(target_dist))
             self._emit_delay_diag(tid, old_dist, old_av, f"set({val:.4g})", ctx)
         links = getattr(self.rt, "action_delay_links", None)
         if links:

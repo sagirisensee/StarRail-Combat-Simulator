@@ -868,22 +868,22 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
         self.assertEqual([(h.set_id, h.pieces) for h in ent_missing.relic_handlers], [(119, 4), (316, 2)])
         self.assertEqual(ent_missing.light_cone.equip_id, 23043)
 
-    def test_real_log_024926_pre_battle_and_relics_metadata(self) -> None:
-        log_path = os.path.join(ROOT_DIR, "battle_logs", "battle_20261206_024926.jsonl")
-        if not os.path.exists(log_path):
-            self.skipTest(f"Missing live log: {log_path}")
+    def test_real_log_v2_pre_battle_and_relics_metadata(self) -> None:
+        log_path = os.path.join(ROOT_DIR, "battle_logs", "battle_20261207_044913.jsonl")
+        self.assertTrue(os.path.exists(log_path), f"Missing golden log: {log_path}")
         meta = extract_log_metadata(log_path)
-        self.assertEqual(len(meta.v2_pre_battle_team), 4)
-        self.assertIn(1310, meta.enhanced_avatars)
+        self.assertEqual(len(meta.v2_pre_battle_team), 3)
         self.assertEqual(
             meta.v2_relic_sets_by_uid,
             {
-                1225: [(110, 4), (316, 2)],
-                1310: [(119, 4), (316, 2)],
-                1321: [(119, 4), (316, 2)],
-                1506: [(129, 4), (325, 2)],
+                1208: [(106, 2), (113, 2), (312, 2)],
+                1221: [(120, 4), (306, 2)],
+                1104: [(128, 2)],
             },
         )
+        enh_log = os.path.join(ROOT_DIR, "battle_logs", "battle_20261203_030952.jsonl")
+        meta_enh = extract_log_metadata(enh_log)
+        self.assertIn(1310, meta_enh.enhanced_avatars)
 
     def test_real_log_155925_reconcile_without_char_db(self) -> None:
         import json
@@ -1141,7 +1141,7 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
                     return False
             return True
 
-        self.assertEqual(len(GOLDEN_CASES), 23)
+        self.assertEqual(len(GOLDEN_CASES), 24)
         for case in GOLDEN_CASES:
             with self.subTest(log=case.key):
                 log_path = os.path.join(ROOT_DIR, "battle_logs", case.log_file)

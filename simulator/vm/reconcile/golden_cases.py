@@ -1,5 +1,5 @@
 # coding: utf-8
-"""全量 11 组 / 23 份 V2 实机对账黄金用例共享注册表。
+"""全量 11 组 / 24 份 V2 实机对账黄金用例共享注册表。
 
 由全部 `simulator/vm/test_vm_*_alignment.py` 单元测试与 `scripts/regression_matrix.py`
 共同导入，确保限额、配装覆盖与通过判定口径完全一致、消除漂移。
@@ -50,6 +50,8 @@ class GoldenCase:
     require_dot_diffs: bool = False
     check_ult_energy: bool = True
     loadouts_spec: Optional[Tuple[LoadoutSpec, ...]] = None
+    skill_levels_spec: Optional[Tuple[Tuple[int, Tuple[Tuple[str, int], ...]], ...]] = None
+    disabled_traces_spec: Optional[Tuple[Tuple[int, Tuple[str, ...]], ...]] = None
 
     @property
     def log_tag(self) -> str:
@@ -75,6 +77,18 @@ class GoldenCase:
     @property
     def loadouts_cli(self) -> str:
         return format_loadouts_cli(self.loadouts_spec)
+
+    @property
+    def skill_levels_by_uid(self) -> Optional[Dict[int, Dict[str, int]]]:
+        if not self.skill_levels_spec:
+            return None
+        return {int(uid): {str(k): int(v) for k, v in pairs} for uid, pairs in self.skill_levels_spec}
+
+    @property
+    def disabled_traces_by_uid(self) -> Optional[Dict[int, Tuple[str, ...]]]:
+        if not self.disabled_traces_spec:
+            return None
+        return {int(uid): tuple(str(x) for x in keys) for uid, keys in self.disabled_traces_spec}
 
 
 # 11 组对齐测试套件（覆盖 battle_logs/ 下全部 23 份 V2 实机日志）
@@ -129,6 +143,17 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
         total_limit=1e-6,
         dot_limit=1e-6,
         require_dot_diffs=False,
+    ),
+    GoldenCase(
+        "30511012",
+        30511012,
+        "battle_20261207_044913.jsonl",
+        turn_limit=1e-6,
+        total_limit=1e-6,
+        dot_limit=1e-6,
+        require_dot_diffs=True,
+        skill_levels_spec=((1104, (("Skill01", 1), ("Skill02", 3))),),
+        disabled_traces_spec=((1104, ("PointB3",)),),
     ),
     # 10. 30511021
     GoldenCase(

@@ -18,7 +18,7 @@ import json
 import os
 import pickle
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .expr import dotnet_hash
 
@@ -37,6 +37,12 @@ _ABILITY_INDEX_MEM_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 # 仅对参与伤害/削韧分段（MaxLoopCount / HitSplitRatio）的缺失条目补齐实机精确段数。
 _CLIENT_ONLY_ABILITY_DYNAMIC_FLOAT_DEFAULTS: Dict[int, float] = {
     1681150302: 5.0,
+}
+
+# 上游 TurnBasedGameData JSON 导出器未包含部分 GlobalModifier DynamicValues.Floats (ReadInfo.Type == "None") 的默认常量初值：
+# -905709724: MCommon_CTRL_Frozen 的解冻延后倍率 (0.5，与 MCommon_Element_Frozen 字面量 0.5 一致)
+MODIFIER_DYNAMIC_FLOAT_DEFAULTS: Dict[int, float] = {
+    -905709724: 0.5,
 }
 
 # 关卡/怪物纯表现、镜头、音效与元评分节点（供 stage_prunable_types 与 PRUNABLE_PRESENTATION_TYPES 复用唯一真源）
@@ -575,6 +581,7 @@ class CompiledCharacterSpec:
     uses_special_sp: bool = False
     enhanced: bool = False
     ability_stance_lists: Dict[str, Tuple[float, ...]] = field(default_factory=dict)
+    disabled_traces: FrozenSet[str] = field(default_factory=frozenset)
 
 
 def _build_ability_stance_lists(
@@ -1257,6 +1264,7 @@ class GameDataLoader:
         skill_levels: Optional[Mapping[int, int]] = None,
         *,
         enhanced: bool = False,
+        disabled_traces: Optional[Sequence[str]] = None,
     ) -> Dict[int, float]:
         """解析角色 ConfigCharacter.DynamicValues.Floats 中的所有 ReadInfo 为 {hash: float}。"""
         self._ensure_avatars()
@@ -1289,6 +1297,7 @@ class GameDataLoader:
 
         # PointB1.. -> TreeRow (取最高等级，严格区分基础/加强形态)
         tree_map = self._get_avatar_tree_map(int(avatar_id), enhanced=enhanced)
+        disabled_set = {str(x).strip() for x in (disabled_traces or ()) if str(x).strip()}
 
         out: Dict[int, float] = {}
         floats = config_dict.get("DynamicValues", {}).get("Floats", {})
@@ -1314,7 +1323,7 @@ class GameDataLoader:
                 else:
                     out[h] = 0.0
             elif rtype == "SkillTreeParam":
-                rows = tree_map.get(tkey, [])
+                rows = [] if tkey in disabled_set else tree_map.get(tkey, [])
                 if rows:
                     plist = rows[-1].get("ParamList", [])
                     out[h] = float(plist[idx].get("Value", 0.0)) if idx < len(plist) else 0.0
@@ -1450,6 +1459,7 @@ class GameDataLoader:
         eidolon: int = 0,
         trained_levels: Optional[Mapping[str, int]] = None,
         enhanced: bool = False,
+        disabled_traces: Optional[Sequence[str]] = None,
     ) -> CompiledCharacterSpec:
         """编译指定角色的配置、技能 AST、Modifier 与全参数上下文。"""
         def _clone_spec(spec: CompiledCharacterSpec) -> CompiledCharacterSpec:
@@ -1469,13 +1479,16 @@ class GameDataLoader:
                 uses_special_sp=spec.uses_special_sp,
                 enhanced=spec.enhanced,
                 ability_stance_lists=spec.ability_stance_lists,
+                disabled_traces=spec.disabled_traces,
             )
 
+        disabled_set = frozenset(str(x).strip() for x in (disabled_traces or ()) if str(x).strip())
         cache_key = (
             int(avatar_id),
             int(eidolon),
             tuple(sorted((str(k), int(v)) for k, v in (trained_levels or {}).items())),
             bool(enhanced),
+            tuple(sorted(disabled_set)),
         )
         cached = self._compiled_char_cache.get(cache_key)
         if cached is not None:
@@ -1489,7 +1502,7 @@ class GameDataLoader:
         cfg = self._read_json(av["JsonPath"])
         eff_levels = self.compute_effective_skill_levels(avatar_id, eidolon, trained_levels, enhanced=enhanced)
         dyn_floats = self.resolve_avatar_dynamic_floats(
-            avatar_id, cfg, eidolon=eidolon, skill_levels=eff_levels, enhanced=enhanced
+            avatar_id, cfg, eidolon=eidolon, skill_levels=eff_levels, enhanced=enhanced, disabled_traces=disabled_set
         )
 
         # 收集该角色关联的所有 Ability（包含 SkillAbilityList 与 AbilityList）
@@ -1506,9 +1519,14 @@ class GameDataLoader:
         extra_passives: List[str] = []
         extra_seen: Set[str] = set()
         tree_map = self._get_avatar_tree_map(int(avatar_id), enhanced=enhanced)
-        for rows in tree_map.values():
+        for tk, rows in tree_map.items():
+            if tk in disabled_set:
+                continue
             for row in rows:
                 ab_n = str(row.get("AbilityName") or "").strip()
+                anchor_n = str(row.get("Anchor") or "").strip()
+                if ab_n in disabled_set or (anchor_n and anchor_n in disabled_set):
+                    continue
                 if ab_n and ab_n not in base_ability_set and ab_n not in extra_seen:
                     extra_seen.add(ab_n)
                     extra_passives.append(ab_n)
@@ -1559,6 +1577,7 @@ class GameDataLoader:
             uses_special_sp=uses_special_sp,
             enhanced=bool(enhanced),
             ability_stance_lists=ability_stance_lists,
+            disabled_traces=disabled_set,
         )
         self._compiled_char_cache[cache_key] = spec
         return _clone_spec(spec)

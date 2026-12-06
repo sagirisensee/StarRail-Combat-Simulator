@@ -116,6 +116,8 @@ def _run_single_case(payload: Tuple[GoldenCase, Optional[float]]) -> Dict[str, A
             loadouts=case.loadouts,
             force_data_driven=True,
             av_budget=av_budget,
+            skill_levels_by_uid=case.skill_levels_by_uid,
+            disabled_traces_by_uid=case.disabled_traces_by_uid,
         )
     except Exception as exc:
         return _make_error_row(case, "CRASH", f"{type(exc).__name__}: {exc}", time.perf_counter() - t0)
@@ -183,7 +185,17 @@ def _git_info() -> Tuple[str, bool]:
             stderr=subprocess.DEVNULL,
             text=True,
         )
-        dirty = bool(status_out.strip())
+        registered_logs = {c.log_file for c in GOLDEN_CASES}
+        dirty_lines = []
+        for raw_line in status_out.splitlines():
+            if not raw_line.strip():
+                continue
+            if raw_line.startswith("?? battle_logs/"):
+                fname = raw_line[len("?? battle_logs/") :].strip()
+                if fname.endswith(".jsonl") and fname not in registered_logs:
+                    continue
+            dirty_lines.append(raw_line)
+        dirty = bool(dirty_lines)
     except Exception:
         dirty = False
 

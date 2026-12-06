@@ -227,6 +227,9 @@ class PredicateOpsMixin:
             return False
 
         if t == "RPG.GameCore.BySkillPointActivated":
+            spec = self.rt.entity_specs.get(ctx.caster_id)
+            if spec is not None and spec.disabled_traces:
+                return str(pred.get("PointTriggerKey") or "") not in spec.disabled_traces
             return True
 
         if t == "RPG.GameCore.ByCompareTarget":

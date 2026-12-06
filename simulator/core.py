@@ -1120,12 +1120,17 @@ class TurnSimulator:
             active_entity._vm_immediate_jump = False
         if getattr(active_entity, "_vm_skip_reset_dist_on_turn_end", False):
             active_entity._vm_skip_reset_dist_on_turn_end = False
+            active_entity._vm_turn_set_delay_dist = None
             self._pending_turn_reset_distance = None
             if active_entity.distance_remaining <= 0.0:
                 self.notify_entity_ready(active_entity.name, allow_jump_natural=_jump_natural)
         else:
             _pending_dist = getattr(self, "_pending_turn_reset_distance", None)
             reset_dist = 10000.0 if _pending_dist is None else _pending_dist
+            _set_delay_dist = getattr(active_entity, "_vm_turn_set_delay_dist", None)
+            if _set_delay_dist is not None:
+                active_entity._vm_turn_set_delay_dist = None
+                reset_dist = max(0.0, float(reset_dist) + float(_set_delay_dist))
             self._pending_turn_reset_distance = None
             if getattr(active_entity, "_action_state_false_keys", None):
                 setattr(active_entity, "_saved_distance_before_action_state_false", float(reset_dist))

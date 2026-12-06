@@ -1320,13 +1320,14 @@ class ConfigAbilityKitAdapter(KitHandler):
         port: Any = None,
         *,
         eidolon: int = 0,
-        skill_levels: Optional[dict] = None,
+        skill_levels: Optional[Mapping[str, int]] = None,
         runtime: Optional[VMRuntime] = None,
         loader: Optional[GameDataLoader] = None,
         is_servant: bool = False,
         enhanced: bool = False,
+        disabled_traces: Optional[Sequence[str]] = None,
     ) -> None:
-        super().__init__(owner_id, port, eidolon=eidolon, skill_levels=skill_levels)
+        super().__init__(owner_id, port, eidolon=eidolon, skill_levels=(dict(skill_levels) if skill_levels is not None else None))
         self.unit_id = int(avatar_or_servant_id)
         self.is_servant = is_servant
         self.enhanced = bool(enhanced)
@@ -1335,12 +1336,14 @@ class ConfigAbilityKitAdapter(KitHandler):
         if is_servant:
             self.spec = self._loader.load_servant(self.unit_id, eidolon=eidolon, trained_levels=skill_levels)
         else:
-            self.spec = self._loader.load_character(
-                self.unit_id,
-                eidolon=eidolon,
-                trained_levels=skill_levels,
-                enhanced=self.enhanced,
-            )
+            load_kwargs: Dict[str, Any] = {
+                "eidolon": eidolon,
+                "trained_levels": skill_levels,
+                "enhanced": self.enhanced,
+            }
+            if disabled_traces:
+                load_kwargs["disabled_traces"] = disabled_traces
+            self.spec = self._loader.load_character(self.unit_id, **load_kwargs)
         self._skill_abilities: Dict[str, List[str]] = {
             item.get("Skill", ""): list(item.get("AbilityList", []))
             for item in self.spec.config.get("SkillAbilityList", [])

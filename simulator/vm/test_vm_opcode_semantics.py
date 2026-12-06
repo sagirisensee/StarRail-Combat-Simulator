@@ -3403,6 +3403,325 @@ class TestVMOpcodeSemantics(unittest.TestCase):
         enemy_order = [e.name for e in sim.entities if e.is_enemy]
         self.assertEqual(enemy_order, [p1[0], p2[0], p3[0], enemy.name])
 
+    def test_damage_tag_crit_damage_split_reduce_and_by_defence(self) -> None:
+        """验证 OnAttackerPrepareDamageData / DamageTag / Attacker_CriticalDamage / 友方分摊减伤 / ExtraFormulaType ByDefence。"""
+        from simulator.events import DamageAppliedEvent
+
+        # 1. OnAttackerPrepareDamageData + ByCompareDamageTag + Attacker_CriticalDamage
+        sim, rt, ally, enemy = _make_sim_with_vm()
+        rt.loader.ensure_ability_index()
+        ally.base_crit_rate = 1.0
+        dmgs = []
+        sim.event_bus.subscribe(DamageAppliedEvent, lambda e: dmgs.append(e))
+        rt.loader._global_mod_by_name["MSynth_TagCritBuff"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnAttackerPrepareDamageData",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {"$type": "RPG.GameCore.ByCompareDamageTag", "DamageTagList": [34]},
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"Alias": "Caster"},
+                                    "DynamicKey": "_prep_tag_seen",
+                                    "Value": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "Event": "OnBeforeHit",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {"$type": "RPG.GameCore.ByCompareDamageTag", "DamageTagList": [34]},
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.ModifyDamageData",
+                                    "Attacker_CriticalDamage": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+        try:
+            ctx = ExecutionContext(runtime=rt, caster_id=ally.name, ability_name="TestTagCrit", ability_target_ids=(enemy.name,))
+            atk_task = {
+                "$type": "RPG.GameCore.DamageByAttackProperty",
+                "TargetType": {"Alias": "AbilityTargetEntity"},
+                "AttackProperty": {
+                    "DamageType": {"DamageType": "Physical"},
+                    "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                    "DamageTag": [34],
+                    "AttackType": "Pursued",
+                },
+            }
+            rt.execute_tasks([atk_task], ctx)
+            base_crit_dmg = dmgs[-1].damage
+            rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_TagCritBuff", ability_name="TestTagCrit", ctx=ctx)
+            rt.execute_tasks([atk_task], ctx)
+            buffed_crit_dmg = dmgs[-1].damage
+            self.assertAlmostEqual(rt.get_dynamic_value(ally.name, dotnet_hash("_prep_tag_seen")), 1.0)
+            self.assertAlmostEqual(buffed_crit_dmg / base_crit_dmg, 3.5 / 2.5, places=9)
+        finally:
+            rt.loader._global_mod_by_name.pop("MSynth_TagCritBuff", None)
+
+        # 2. Ally OnBeforeBeingHitAll + HitDamageSplit + split target AllDamageReduce
+        ally_b = Entity(name="队友B", base_speed=100.0, base_atk=1000.0, base_def=ally.base_def, max_hp=5000.0, current_hp=5000.0)
+        sim2 = TurnSimulator(entities=[ally, ally_b, enemy], use_techniques=False, auto_ult=False)
+        rt2 = VMRuntime(sim2)
+        sim2.vm_runtime = rt2
+        ally.current_hp = 5000.0
+        ally.base_crit_rate = 0.0
+        rt2.loader._global_mod_by_name["MSynth_AllySplit"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnBeforeBeingHitAll",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.HitDamageSplit",
+                            "SplitTarget": {"Alias": ally_b.name},
+                            "SelfSplitRatio": {"IsDynamic": False, "FixedValue": {"Value": 0.6}},
+                            "TargetSplitRatio": {"IsDynamic": False, "FixedValue": {"Value": 0.4}},
+                        }
+                    ],
+                }
+            ]
+        }
+        rt2.loader._global_mod_by_name["MSynth_DmgRed"] = {"_CallbackList": [{"Event": "OnStack", "CallbackConfig": [{"$type": "RPG.GameCore.StackProperty", "TargetType": {"Alias": "ModifierOwnerEntity"}, "Property": "AllDamageReduce", "PropertyValue": {"IsDynamic": False, "FixedValue": {"Value": 0.2}}}]}]}
+        try:
+            ctx2 = ExecutionContext(runtime=rt2, caster_id=ally.name, ability_name="TestSplit")
+            rt2.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_AllySplit", ability_name="TestSplit", ctx=ctx2)
+            rt2.modifier_engine.add_modifier(owner_id=ally_b.name, caster_id=ally_b.name, mod_name="MSynth_DmgRed", ability_name="TestSplit", ctx=ctx2)
+            ctx_e2 = ExecutionContext(runtime=rt2, caster_id=enemy.name, ability_name="EnemyHit", ability_target_ids=(ally.name,))
+            rt2.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.DamageByAttackProperty",
+                        "TargetType": {"Alias": "AbilityTargetEntity"},
+                        "AttackProperty": {"DamageType": {"DamageType": "Fire"}, "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 1.0}}, "AttackType": "Normal"},
+                    }
+                ],
+                ctx_e2,
+            )
+            lost_a = 5000.0 - ally.current_hp
+            lost_b = 5000.0 - ally_b.current_hp
+            self.assertGreater(lost_a, 0.0)
+            self.assertAlmostEqual(lost_b / lost_a, (0.4 * 0.8) / 0.6, places=9)
+        finally:
+            rt2.loader._global_mod_by_name.pop("MSynth_AllySplit", None)
+            rt2.loader._global_mod_by_name.pop("MSynth_DmgRed", None)
+
+        # 3. ExtraFormulaType: "ByDefence"
+        sim3, rt3, ally3, enemy3 = _make_sim_with_vm()
+        ally3.base_crit_rate = 0.0
+        ally3.base_def = 2000.0
+        ally3.base_atk = 1000.0
+        dmgs3 = []
+        sim3.event_bus.subscribe(DamageAppliedEvent, lambda e: dmgs3.append(e))
+        ctx3 = ExecutionContext(runtime=rt3, caster_id=ally3.name, ability_name="TestByDef", ability_target_ids=(enemy3.name,))
+        rt3.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.DamageByAttackProperty",
+                    "TargetType": {"Alias": "AbilityTargetEntity"},
+                    "AttackProperty": {
+                        "DamageType": {"DamageType": "Ice"},
+                        "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 0.5}},
+                        "ExtraFormulaType": "ByDefence",
+                        "ExtraDamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 1.0}},
+                        "AttackType": "Normal",
+                    },
+                }
+            ],
+            ctx3,
+        )
+        # Base = 1000*0.5 + 2000*1.0 = 2500
+        self.assertAlmostEqual(dmgs3[-1].breakdown.base_dmg, 2500.0, places=6)
+
+    def test_frozen_phase1_convert_refresh_turn_end_and_disabled_traces(self) -> None:
+        """验证 Frozen Phase1 冻结附加直伤/0.5 行动延迟、*Convert 非递归刷新、TurnEnd 过期不漏跳过、SetActionDelay 叠加、敌方自伤后置以及 disabled_traces。"""
+        from simulator.damage import DamageType
+        from simulator.events import DamageAppliedEvent, TurnBeginEvent
+
+        # 1. MCommon_CTRL_Frozen OnPhase1: non-crit Additional damage + default 0.5 ModifyCurrentSkillDelayCost
+        sim, rt, ally, enemy = _make_sim_with_vm()
+        rt.loader.ensure_ability_index()
+        ally.base_crit_rate = 1.0
+        dmgs = []
+        sim.event_bus.subscribe(DamageAppliedEvent, lambda e: dmgs.append(e))
+        ctx_frz = ExecutionContext(runtime=rt, caster_id=ally.name, ability_name="TestFreeze")
+        mod_frz = rt.modifier_engine.add_modifier(
+            owner_id=enemy.name,
+            caster_id=ally.name,
+            mod_name="MCommon_CTRL_Frozen",
+            ability_name="TestFreeze",
+            life_time=1,
+            resolved_dynamics={1847111574: 0.5, 1136577993: 0.0},
+            ctx=ctx_frz,
+        )
+        self.assertIsNotNone(mod_frz)
+        sim._current_turn_entity = enemy
+        rt.on_turn_begin(TurnBeginEvent(av=50.0, cycle=0, actor_id=enemy.name, actor_name=enemy.name, turn_id=1, speed=enemy.speed))
+        self.assertEqual(len(dmgs), 1)
+        self.assertFalse(dmgs[0].is_crit)
+        self.assertEqual(dmgs[0].damage_type, DamageType.ADDITIONAL)
+        self.assertAlmostEqual(sim._pending_turn_reset_distance, 5000.0, places=6)
+
+        # 2. *Convert (HPConvert) OnStack refresh uses deferred snapshot (no recursive self-conversion)
+        rt.loader._global_mod_by_name["MSynth_HPConv"] = {
+            "Stacking": "ReplaceByCaster",
+            "_CallbackList": [
+                {
+                    "Event": "OnStack",
+                    "CallbackConfig": [
+                        {"$type": "RPG.GameCore.SetDynamicValueByProperty", "DynamicKey": "_mh", "ReadTargetType": {"Alias": "Caster"}, "Value": "MaxHP"},
+                        {"$type": "RPG.GameCore.SetDynamicValueByProperty", "DynamicKey": "_hc", "ReadTargetType": {"Alias": "Caster"}, "Value": "HPConvert"},
+                        {
+                            "$type": "RPG.GameCore.StackProperty",
+                            "TargetType": {"Alias": "ModifierOwnerEntity"},
+                            "Property": "HPConvert",
+                            "PropertyValue": {
+                                "IsDynamic": True,
+                                "PostfixExpr": {
+                                    "OpCodes": base64.b64encode(bytes([1, 0, 1, 1, 3, 0, 0, 4, 17])).decode("ascii"),
+                                    "FixedValues": [{"Value": 0.1}],
+                                    "DynamicHashes": [dotnet_hash("_mh"), dotnet_hash("_hc")],
+                                },
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        try:
+            ctx_hc = ExecutionContext(runtime=rt, caster_id=ally.name, ability_name="TestHPConv")
+            rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_HPConv", ability_name="TestHPConv", ctx=ctx_hc)
+            self.assertAlmostEqual(rt.modifier_engine.get_entity_property(ally.name, "HPConvert"), 500.0, places=6)
+            rt.modifier_engine.add_modifier(owner_id=ally.name, caster_id=ally.name, mod_name="MSynth_HPConv", ability_name="TestHPConv", ctx=ctx_hc)
+            self.assertAlmostEqual(rt.modifier_engine.get_entity_property(ally.name, "HPConvert"), 500.0, places=6)
+        finally:
+            rt.loader._global_mod_by_name.pop("MSynth_HPConv", None)
+
+        # 3. TurnEnd expiry callback adding a 1-turn TurnEnd modifier does not leak into _skip_turn_end_uids + SetActionDelay stacks with TurnEnd reset
+        sim2, rt2, ally2, enemy2 = _make_sim_with_vm()
+        rt2.loader._global_mod_by_name["MSynth_PostExpiry"] = {"Stacking": "Replace"}
+        rt2.loader._global_mod_by_name["MSynth_ExpiringTrigger"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnDestroy",
+                    "CallbackConfig": [
+                        {"$type": "RPG.GameCore.AddModifier", "TargetType": {"Alias": "ModifierOwnerEntity"}, "ModifierName": "MSynth_PostExpiry", "LifeTime": {"IsDynamic": False, "FixedValue": {"Value": 1}}}
+                    ],
+                }
+            ]
+        }
+        try:
+            ctx_t = ExecutionContext(runtime=rt2, caster_id=ally2.name, ability_name="TestTurnEnd")
+            rt2.modifier_engine.add_modifier(owner_id=enemy2.name, caster_id=ally2.name, mod_name="MSynth_ExpiringTrigger", ability_name="TestTurnEnd", life_time=1, ctx=ctx_t)
+            sim2._current_turn_entity = enemy2
+            sim2._turn_id = 5
+            rt2.modifier_engine.tick_life_step("TurnEnd", enemy2.name)
+            self.assertTrue(rt2.modifier_engine.has_modifier(enemy2.name, "MSynth_PostExpiry"))
+            sim2._turn_id = 6
+            rt2.modifier_engine.tick_life_step("TurnEnd", enemy2.name)
+            self.assertFalse(rt2.modifier_engine.has_modifier(enemy2.name, "MSynth_PostExpiry"))
+
+            enemy2.distance_remaining = 0.0
+            sim2._current_turn_entity = enemy2
+            rt2.execute_tasks(
+                [{"$type": "RPG.GameCore.SetActionDelay", "TargetType": {"Alias": "Caster"}, "NormalizedValue": {"IsDynamic": False, "FixedValue": {"Value": 1.0}}}],
+                ExecutionContext(runtime=rt2, caster_id=enemy2.name, ability_name="TestSetDelay"),
+            )
+            sim2._end_current_turn(enemy2)
+            self.assertAlmostEqual(enemy2.distance_remaining, 20000.0, places=6)
+        finally:
+            rt2.loader._global_mod_by_name.pop("MSynth_PostExpiry", None)
+            rt2.loader._global_mod_by_name.pop("MSynth_ExpiringTrigger", None)
+
+        # 4. is_enemy_self_base_dmg dispatches OnAfterBeingAttacked
+        sim3, rt3, _, enemy3 = _make_sim_with_vm()
+        rt3.loader._global_mod_by_name["MSynth_EnemyHitCount"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnAfterBeingAttacked",
+                    "CallbackConfig": [
+                        {"$type": "RPG.GameCore.SetDynamicValueByAddValue", "TargetType": {"Alias": "ModifierOwnerEntity"}, "Key": "_self_base_hits", "AddValue": {"IsDynamic": False, "FixedValue": {"Value": 1}}}
+                    ],
+                }
+            ]
+        }
+        try:
+            ctx_e3 = ExecutionContext(runtime=rt3, caster_id=enemy3.name, ability_name="TestSelfBaseDmg")
+            mod_e3 = rt3.modifier_engine.add_modifier(owner_id=enemy3.name, caster_id=enemy3.name, mod_name="MSynth_EnemyHitCount", ability_name="TestSelfBaseDmg", ctx=ctx_e3)
+            rt3.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.DamageByAttackProperty",
+                        "TargetType": {"Alias": "Caster"},
+                        "AttackProperty": {
+                            "DamageType": {"DamageType": "Fire"},
+                            "FormulaType": "ByMaxHP",
+                            "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 0.1}},
+                            "FinalFormulaType": "ByBaseDamage",
+                            "AttackType": "Normal",
+                        },
+                    }
+                ],
+                ctx_e3,
+            )
+            self.assertAlmostEqual(rt3.get_dynamic_value(enemy3.name, dotnet_hash("_self_base_hits")), 1.0, places=6)
+            ctx_e3_mod = ExecutionContext(runtime=rt3, caster_id=enemy3.name, ability_name="TestSelfBaseDmgMod", modifier_instance=mod_e3)
+            rt3.execute_tasks(
+                [
+                    {
+                        "$type": "RPG.GameCore.DamageByAttackProperty",
+                        "TargetType": {"Alias": "Caster"},
+                        "AttackProperty": {
+                            "DamageType": {"DamageType": "Fire"},
+                            "FormulaType": "ByMaxHP",
+                            "DamagePercentage": {"IsDynamic": False, "FixedValue": {"Value": 0.1}},
+                            "FinalFormulaType": "ByBaseDamage",
+                            "AttackType": "Pursued",
+                        },
+                    }
+                ],
+                ctx_e3_mod,
+            )
+            self.assertAlmostEqual(rt3.get_dynamic_value(enemy3.name, dotnet_hash("_self_base_hits")), 1.0, places=6)
+        finally:
+            rt3.loader._global_mod_by_name.pop("MSynth_EnemyHitCount", None)
+
+        # 5. disabled_traces + BySkillPointActivated + resolve_avatar_dynamic_floats
+        sim4, rt4, ally4, _ = _make_sim_with_vm()
+        rt4.loader.ensure_ability_index()
+        spec_dt = CompiledCharacterSpec(
+            unit_id=1104,
+            is_servant=False,
+            config={},
+            abilities={},
+            global_modifiers={},
+            global_templates={},
+            skill_levels={},
+            dynamic_floats={},
+            disabled_traces=frozenset({"PointB3"}),
+        )
+        rt4.register_character(ally4.name, spec_dt)
+        ctx_dt = ExecutionContext(runtime=rt4, caster_id=ally4.name, ability_name="TestDisabledTrace")
+        self.assertFalse(rt4.executor.eval_predicate({"$type": "RPG.GameCore.BySkillPointActivated", "PointTriggerKey": "PointB3"}, ctx_dt))
+        self.assertTrue(rt4.executor.eval_predicate({"$type": "RPG.GameCore.BySkillPointActivated", "PointTriggerKey": "PointB2"}, ctx_dt))
+        h_b3 = dotnet_hash("PointB3_Val")
+        cfg_b3 = {"DynamicValues": {"Floats": {str(h_b3): {"ReadInfo": {"Type": "SkillTreeParam", "TriggerKey": "PointB3", "Index": 0}}}}}
+        floats_enabled = rt4.loader.resolve_avatar_dynamic_floats(1104, cfg_b3)
+        floats_disabled = rt4.loader.resolve_avatar_dynamic_floats(1104, cfg_b3, disabled_traces=("PointB3",))
+        self.assertGreater(floats_enabled[h_b3], 0.0)
+        self.assertEqual(floats_disabled[h_b3], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,6 +107,8 @@ def _run_single_pass(
     initial_energies: Optional[Mapping[Union[int, str], float]] = None,
     technique_users: Optional[Sequence[str]] = None,
     stage_factory: Optional[StageFactory] = None,
+    skill_levels_by_uid: Optional[Mapping[int, Mapping[str, int]]] = None,
+    disabled_traces_by_uid: Optional[Mapping[int, Sequence[str]]] = None,
 ) -> ReconcileReport:
     effective_loadouts = loadouts
     v2_pre_battle_by_uid: Dict[int, Mapping[str, Any]] = {}
@@ -144,6 +146,8 @@ def _run_single_pass(
         enhanced_avatars=meta.enhanced_avatars,
         pre_battle_panels=v2_pre_battle_by_uid or None,
         display_names=getattr(meta, "v2_avatar_names", None) or None,
+        skill_levels_by_uid=skill_levels_by_uid,
+        disabled_traces_by_uid=disabled_traces_by_uid,
     )
     def _pre_battle_rng_hook(sim_inst: Any) -> None:
         attach_retarget_shuffle_provider(sim_inst, meta)
@@ -553,6 +557,8 @@ def reconcile_log(
     pre_battle_hook: Optional[Callable[[Any], None]] = None,
     initial_energies: Optional[Mapping[Union[int, str], float]] = None,
     technique_users: Optional[Sequence[str]] = None,
+    skill_levels_by_uid: Optional[Mapping[int, Mapping[str, int]]] = None,
+    disabled_traces_by_uid: Optional[Mapping[int, Sequence[str]]] = None,
 ) -> ReconcileReport:
     """对任意 V2 战斗日志执行纯单遍真值 VM 对账并返回逐动诊断报告。"""
     char_db = (
@@ -606,4 +612,6 @@ def reconcile_log(
         initial_energies=effective_initial_energies,
         technique_users=effective_tech_users,
         stage_factory=stage_factory,
+        skill_levels_by_uid=skill_levels_by_uid,
+        disabled_traces_by_uid=disabled_traces_by_uid,
     )
