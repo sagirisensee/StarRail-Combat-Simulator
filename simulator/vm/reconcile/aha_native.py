@@ -13,6 +13,7 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from simulator.events import TurnBeginEvent
 from simulator.lifecycle import AbilityFrameSpec, emit_sim_event
+from simulator.vm.expr import dotnet_hash
 from simulator.vm.reconcile.models import AhaTurnRecord, LogMetadata
 from simulator.vm.target_alias import ExecutionContext
 
@@ -35,6 +36,8 @@ class AhaTurnDriver:
         self._active: bool = False
         self._queue: List[Tuple[str, str, bool]] = []
         self._cursor: int = 0
+        self._current_bounce: Optional[Tuple[str, str, bool]] = None
+        self._consumed_cycle_turns: set[int] = set()
         self._prev_rc: Optional[Callable[..., Any]] = None
         self._prev_ally: Optional[Callable[..., Any]] = None
         self._prev_enemy: Optional[Callable[..., Any]] = None
@@ -82,17 +85,25 @@ class AhaTurnDriver:
             return
         self._install_providers()
         av_key = round(float(sim.current_av), 2)
-        self._queue = list(self.meta.v2_aha_bounces.get(round(float(rec.av), 2), ()))
+        self._queue = (
+            list(rec.resolved_bounces)
+            if getattr(rec, "resolved_bounces", None)
+            else list(self.meta.v2_aha_bounces.get(round(float(rec.av), 2), ()))
+        )
         self._cursor = 0
+        self._current_bounce = None
         if hasattr(sim, "_action_seq"):
             sim._action_seq += 1
         self._begin_turn(av_key)
         prev_in_elation = bool(getattr(rt, "in_elation_time", False))
         prev_override = float(getattr(rt, "elation_time_override_points", 0.0) or 0.0)
-        cycle_points = self._cycle_fixed_points(director, float(sim.current_av))
+        h_no_consume = dotnet_hash("ElationTime_IsNoConsume")
+        prev_no_consume = float(rt.entity_dynamics.get(be_name, {}).get(h_no_consume, 0.0) or 0.0)
+        cycle_points = self._consume_cycle_fixed_points(director, float(sim.current_av))
         if cycle_points > 0.0:
             rt.in_elation_time = True
             rt.elation_time_override_points = cycle_points
+            rt.set_dynamic_value(be_name, h_no_consume, 1.0)
         try:
             self._active = True
             rt.lifecycle.run_ability_frame(
@@ -114,16 +125,23 @@ class AhaTurnDriver:
             )
         finally:
             self._active = False
+            self._current_bounce = None
             rt.in_elation_time = prev_in_elation
             rt.elation_time_override_points = prev_override
+            if cycle_points > 0.0:
+                rt.set_dynamic_value(be_name, h_no_consume, prev_no_consume)
             self._end_turn()
 
-    @staticmethod
-    def _cycle_fixed_points(director: Any, av: float) -> float:
-        """周期阿哈额外回合固定计入的笑点（来自关卡导演记录的官方 BattleEvent 参数）。"""
-        for rec in getattr(director, "aha_extra_turns", ()) or ():
+    def _consume_cycle_fixed_points(self, director: Any, av: float) -> float:
+        """周期阿哈额外回合（cycle >= 1）固定计入的笑点（来自关卡导演记录的官方 BattleEvent 参数）。"""
+        for idx, rec in enumerate(getattr(director, "aha_extra_turns", ()) or ()):
+            if idx in self._consumed_cycle_turns:
+                continue
             try:
+                if int(rec.get("cycle", 0) or 0) < 1:
+                    continue
                 if abs(float(rec.get("av", -1.0)) - av) <= 0.05:
+                    self._consumed_cycle_turns.add(idx)
                     return float(rec.get("fixed_laugh_points", 0.0) or 0.0)
             except (TypeError, ValueError):
                 continue
@@ -189,6 +207,20 @@ class AhaTurnDriver:
         for ent in getattr(sim, "entities", ()):
             if getattr(ent, "is_battle_event", False) and int(getattr(ent, "avatar_id", 0) or 0) == self.BE_EVENT_ID:
                 self._be_name = str(ent.name)
+                # 由本驱动补建的非欢愉队伍阿哈载体不走自然行动条（时点由关卡周期 / 日志中断控制）
+                ent.have_action_delay = False
+                ent.distance_remaining = 1e12
+                keys = getattr(ent, "_action_state_false_keys", None)
+                if keys is None:
+                    keys = set()
+                    setattr(ent, "_action_state_false_keys", keys)
+                keys.add("__aha_driver_parked__")
+                ready_q = getattr(sim, "_ready_queue", None)
+                if isinstance(ready_q, list) and ent.name in ready_q:
+                    ready_q.remove(ent.name)
+                nat_due = getattr(sim, "_natural_due_names", None)
+                if isinstance(nat_due, set):
+                    nat_due.discard(ent.name)
                 return self._be_name
         return None
 
@@ -201,26 +233,34 @@ class AhaTurnDriver:
         self._prev_ally = getattr(sim, "ally_retarget_provider", None)
         self._prev_enemy = getattr(sim, "enemy_retarget_provider", None)
 
-        def _next_kind() -> Optional[str]:
-            if self._cursor < len(self._queue):
-                return self._queue[self._cursor][0]
-            return None
-
         def _rc_provider(caster_id: str, ability_name: str, tlist: List[Any], weights: List[float]) -> Optional[int]:
-            if self._active:
-                kind = _next_kind()
-                if kind is not None:
-                    branch = 0 if kind == "light" else 1
-                    if branch < len(tlist):
-                        return branch
+            if (
+                self._active
+                and caster_id == self._be_name
+                and str(ability_name or "").startswith("BattleEventAbility_Elation_00_Skill41")
+                and self._cursor < len(self._queue)
+            ):
+                item = self._queue[self._cursor]
+                branch = 0 if item[0] == "light" else 1
+                if branch < len(tlist):
+                    self._cursor += 1
+                    self._current_bounce = item
+                    return branch
             if callable(self._prev_rc):
                 return self._prev_rc(caster_id, ability_name, tlist, weights)
             return None
 
         def _ally_provider(caster: Any, candidates: List[Any]) -> Any:
-            if self._active and _next_kind() == "light":
-                want = self._queue[self._cursor][1]
-                is_servant = bool(self._queue[self._cursor][2])
+            cur = self._current_bounce
+            if (
+                self._active
+                and cur is not None
+                and cur[0] == "light"
+                and getattr(caster, "name", "") == self._be_name
+            ):
+                want = cur[1]
+                is_servant = bool(cur[2])
+                self._current_bounce = None
                 if is_servant:
                     for cand in candidates:
                         if not getattr(cand, "is_memosprite", False):
@@ -231,27 +271,30 @@ class AhaTurnDriver:
                             str(getattr(cand, "summoner_name", "") or ""),
                         }
                         if want in aliases:
-                            self._cursor += 1
                             return cand
                     for cand in candidates:
                         if getattr(cand, "name", "") == want:
-                            self._cursor += 1
                             return cand
                 else:
                     for cand in candidates:
                         if getattr(cand, "name", "") == want and not getattr(cand, "is_memosprite", False):
-                            self._cursor += 1
                             return cand
             if callable(self._prev_ally):
                 return self._prev_ally(caster, candidates)
             return None
 
         def _enemy_provider(caster: Any, candidates: List[Any]) -> Any:
-            if self._active and _next_kind() == "dark":
-                want = self._queue[self._cursor][1]
+            cur = self._current_bounce
+            if (
+                self._active
+                and cur is not None
+                and cur[0] == "dark"
+                and getattr(caster, "name", "") == self._be_name
+            ):
+                want = cur[1]
+                self._current_bounce = None
                 for cand in candidates:
                     if getattr(cand, "name", "") == want:
-                        self._cursor += 1
                         return cand
             if callable(self._prev_enemy):
                 return self._prev_enemy(caster, candidates)

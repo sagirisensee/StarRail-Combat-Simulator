@@ -1004,8 +1004,9 @@ class AhaTurnRecord:
     ally_sp_gain_counts: Dict[str, int] = field(default_factory=dict)
     lethal_enemy_uids: Set[int] = field(default_factory=set)
     shielded_enemy_uids: Set[int] = field(default_factory=set)
-    # 弹射序列（事件同序）：("dark", 敌方UID) / ("light", (我方名, UID))
+    # 弹射序列（事件同序）：("dark", 敌方UID) / ("light", (我方名, UID, 是否忆灵))
     bounce_seq: List[Tuple[str, Any]] = field(default_factory=list)
+    resolved_bounces: List[Tuple[str, str, bool]] = field(default_factory=list)
 
 
 @dataclass
