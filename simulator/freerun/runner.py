@@ -20,13 +20,17 @@ from simulator.actions import ActionKind
 from simulator.db.character_db import CharacterDB
 from simulator.db.tables import RELIC_SUB_RULES
 from simulator.events import (
+    ActionEndEvent,
     ActionExecuteEvent,
     DamageAppliedEvent,
+    HealAppliedEvent,
+    ShieldAppliedEvent,
     SpiritSummonedEvent,
 )
 from simulator.freerun.policy import PolicyController, TeamPolicy, UltWindow
 from simulator.freerun.rng import CritMode, FreeRunRNG
 from simulator.freerun.roster import MemberSpec, RosterEntry, V2LogRoster, build_freerun_team
+from simulator.freerun.scoring import wave_cycle_from_elapsed
 from simulator.vm.factory import DEFAULT_CHAR_DB_PATH
 from simulator.vm.loader import GameDataLoader
 from simulator.vm.stage_director import build_data_driven_stage
@@ -142,6 +146,8 @@ class FreeRunConfig:
     check_invariants: bool = False
     score_only: bool = False
     early_stop_av: Optional[float] = None
+    early_stop_moc_cycles: Optional[int] = None
+    early_stop_final_wave_av: Optional[float] = None
 
     def with_overrides(self, **kwargs: Any) -> "FreeRunConfig":
         return replace(self, **kwargs)
@@ -191,7 +197,137 @@ class FreeRunConfig:
             check_invariants=bool(data.get("check_invariants", False)),
             score_only=bool(data.get("score_only", False)),
             early_stop_av=float(data["early_stop_av"]) if data.get("early_stop_av") is not None else None,
+            early_stop_moc_cycles=(
+                int(data["early_stop_moc_cycles"]) if data.get("early_stop_moc_cycles") is not None else None
+            ),
+            early_stop_final_wave_av=(
+                float(data["early_stop_final_wave_av"]) if data.get("early_stop_final_wave_av") is not None else None
+            ),
         )
+
+
+def _safe_finite(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) and abs(f) < 1e30 else default
+    except Exception:
+        return default
+
+
+def _classify_target_scope(
+    t_type: str,
+    sub_target_type: str,
+    skill_effect: str,
+    target_mode: str,
+) -> str:
+    if t_type == "AllEnemy" or skill_effect == "AoEAttack":
+        return "all_enemies"
+    if t_type == "AllTeamMember":
+        return "all_allies"
+    if t_type == "Caster":
+        return "self"
+    if t_type == "FriendSelect":
+        return "single_ally"
+    if sub_target_type == "TargetAdjoinEntity" or skill_effect == "Blast":
+        return "blast"
+    if skill_effect == "Bounce":
+        return "bounce"
+    if t_type == "EnemySelect" or skill_effect == "SingleAttack":
+        return "single_enemy"
+    tm = str(target_mode or "").strip().lower()
+    if tm in ("all_enemies", "all_allies", "single_ally", "self", "blast", "bounce", "single_enemy"):
+        return tm
+    return ""
+
+
+def _capture_action_state_after(sim_inst: Any) -> Dict[str, Any]:
+    """捕获单步结算完毕后的我方/敌方即时快照（供审查台战场状态与回放使用）。"""
+    sp_mgr = getattr(sim_inst, "sp", None)
+    cur_sp = int(getattr(sp_mgr, "current_sp", 0) or 0)
+    max_sp = int(getattr(sp_mgr, "max_sp", 5) or 5)
+    vm_rt = getattr(sim_inst, "vm_runtime", None)
+    me = getattr(vm_rt, "modifier_engine", None) if vm_rt is not None else None
+    port = getattr(sim_inst, "port", None)
+
+    allies: List[Dict[str, Any]] = []
+    enemies: List[Dict[str, Any]] = []
+
+    for ent in getattr(sim_inst, "entities", ()) or ():
+        if (
+            getattr(ent, "_is_stage_controller", False)
+            or getattr(ent, "is_countdown", False)
+            or getattr(ent, "is_battle_event", False)
+        ):
+            continue
+        is_enemy = bool(getattr(ent, "is_enemy", False))
+        is_inf = bool(getattr(ent, "is_infinite_hp", False))
+        cur_hp = round(_safe_finite(getattr(ent, "current_hp", 0.0)), 1)
+        if is_enemy and cur_hp <= 0.0 and not is_inf:
+            continue
+
+        raw_max_hp = (
+            port.max_hp(ent.name) if (port is not None and not is_inf) else getattr(ent, "max_hp", 1.0)
+        )
+        max_hp = 0.0 if is_inf else round(max(1.0, _safe_finite(raw_max_hp, 1.0)), 1)
+        shield = round(_safe_finite(getattr(ent, "shield", 0.0)), 1)
+
+        raw_mods: List[Dict[str, Any]] = []
+        if me is not None:
+            for m in me.by_owner.get(ent.name, ()) or ():
+                if getattr(m, "_destroyed", False):
+                    continue
+                lt_val = getattr(m, "life_time", None)
+                raw_mods.append(
+                    {
+                        "id": str(getattr(m, "name", "") or ""),
+                        "layer": int(getattr(m, "layer", 1) or 1),
+                        "max_layer": int(getattr(m, "max_layer", 1) or 1),
+                        "life_time": round(_safe_finite(lt_val), 1) if lt_val is not None else None,
+                        "caster": str(getattr(m, "caster_id", "") or ""),
+                    }
+                )
+
+        if not is_enemy:
+            rem_av_raw = _safe_finite(getattr(ent, "remaining_av", 0.0), -1.0)
+            allies.append(
+                {
+                    "name": str(ent.name),
+                    "avatar_id": int(getattr(ent, "avatar_id", 0) or 0),
+                    "element": str(getattr(ent, "element", "") or "Physical"),
+                    "is_memosprite": bool(getattr(ent, "is_memosprite", False)),
+                    "master_name": getattr(ent, "master_name", None),
+                    "alive": bool(cur_hp > 0.0 or is_inf),
+                    "current_hp": cur_hp,
+                    "max_hp": max_hp,
+                    "shield": shield,
+                    "energy": round(_safe_finite(getattr(ent, "energy", 0.0)), 1),
+                    "max_energy": round(_safe_finite(getattr(ent, "max_energy", 0.0)), 1),
+                    "speed": round(_safe_finite(getattr(ent, "speed", 0.0)), 2),
+                    "remaining_av": round(rem_av_raw, 2) if 0.0 <= rem_av_raw < 1e8 else None,
+                    "modifiers": raw_mods,
+                }
+            )
+        else:
+            enemies.append(
+                {
+                    "name": str(ent.name),
+                    "is_boss": bool(getattr(ent, "is_boss", False)),
+                    "current_hp": cur_hp,
+                    "max_hp": max_hp,
+                    "shield": shield,
+                    "current_toughness": round(_safe_finite(getattr(ent, "current_toughness", 0.0)), 1),
+                    "max_toughness": round(_safe_finite(getattr(ent, "max_toughness", 0.0)), 1),
+                    "is_broken": bool(getattr(ent, "is_broken", False)),
+                    "modifiers": raw_mods,
+                }
+            )
+
+    return {
+        "sp": cur_sp,
+        "max_sp": max_sp,
+        "allies": allies,
+        "enemies": enemies,
+    }
 
 
 @dataclass(frozen=True)
@@ -207,6 +343,16 @@ class ActionRecord:
     action_type: str
     skill_config_id: int
     damage: float = 0.0
+    targets: Tuple[str, ...] = ()
+    target_scope: str = ""
+    sp_after: Optional[int] = None
+    sp_delta: int = 0
+    damage_by_type: Tuple[Tuple[str, float], ...] = ()
+    damage_by_target: Tuple[Tuple[str, float], ...] = ()
+    energy_changes: Tuple[Dict[str, Any], ...] = ()
+    heal_total: float = 0.0
+    shield_total: float = 0.0
+    state_after: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -236,6 +382,11 @@ class BattleResult:
     hits_taken: int = 0  # 敌方命中我方的去重受击次数（按 (action_id, target) 去重）
     support_skills: int = 0  # 计入消耗战技点的我方战技施放次数（零费战技/忆灵技不计入）
     early_stopped: bool = False
+    challenge_mode: str = "Other"
+    moc_cycles: int = 0
+    global_cycle: int = 0
+    wave_avs: Tuple[float, ...] = ()
+    final_wave_av: float = 0.0
 
     def summary_text(self, *, include_timeline: bool = False) -> str:
         status = "通关" if self.cleared else ("团灭" if self.team_wiped else "到达预算上限")
@@ -410,6 +561,8 @@ def _compute_remaining_hp_share(sim: Any, director: Optional[Any], cleared: bool
     wave_share = (cur_hp / max_hp) if max_hp > 0.0 else 0.0
     if director is not None and getattr(director, "runner", None) is not None:
         runner = director.runner
+        num_waves = max(1, int(runner.built_stage.num_waves))
+        remaining_waves = max(0, num_waves - (int(runner.state.wave_index) + 1))
         if runner.built_stage.source_spec.stage_infinite_group_id is not None:
             wave_bp = runner.built_stage.waves[runner.state.wave_index]
             limit = min(len(wave_bp.enemies), runner.state.infinite_wave_max_count)
@@ -419,9 +572,8 @@ def _compute_remaining_hp_share(sim: Any, director: Optional[Any], cleared: bool
                     max(0.0, float(getattr(e, "current_hp", 0.0))) / max(1.0, float(getattr(e, "max_hp", 1.0)))
                     for e in enemies
                 )
-                return max(0.0, min(1.0, (active_share_sum + float(unspawned)) / float(limit)))
-        num_waves = max(1, int(runner.built_stage.num_waves))
-        remaining_waves = max(0, num_waves - (int(runner.state.wave_index) + 1))
+                cur_wave_share = max(0.0, min(1.0, (active_share_sum + float(unspawned)) / float(limit)))
+                return max(0.0, min(1.0, (cur_wave_share + float(remaining_waves)) / float(num_waves)))
         return max(0.0, min(1.0, (wave_share + float(remaining_waves)) / float(num_waves)))
     return max(0.0, min(1.0, wave_share))
 
@@ -461,14 +613,84 @@ def run_battle(
     damage_by_type: Dict[str, float] = {}
     ult_counts: Dict[str, int] = {}
     action_counts: Dict[str, int] = {}
-    dmg_by_action_id: Dict[int, float] = {}
-    raw_actions: List[Tuple[int, float, int, int, str, bool, str, int]] = []
+    raw_actions: List[Dict[str, Any]] = []
+    open_stack: List[int] = []
+    aid_to_row: Dict[int, int] = {}
+    pending_pre_ult: Dict[str, float] = {}
+    active_sim_ref: List[Any] = []
     total_damage = 0.0
     hits_taken = 0
     seen_enemy_hits: set[Tuple[int, str]] = set()
     support_skills = 0
     downed_allies: set[str] = set()
     first_down_av: Optional[float] = None
+
+    def _snapshot_ally_energies(sim_inst: Any) -> Tuple[List[str], Dict[str, float]]:
+        order: List[str] = []
+        energies: Dict[str, float] = {}
+        for ent in getattr(sim_inst, "entities", ()) or ():
+            if (
+                getattr(ent, "is_enemy", False)
+                or getattr(ent, "is_countdown", False)
+                or getattr(ent, "is_battle_event", False)
+                or getattr(ent, "_is_stage_controller", False)
+            ):
+                continue
+            max_en = _safe_finite(getattr(ent, "max_energy", 0.0))
+            if max_en <= 0.0 and getattr(ent, "is_memosprite", False):
+                continue
+            order.append(str(ent.name))
+            energies[str(ent.name)] = _safe_finite(getattr(ent, "energy", 0.0))
+        return order, energies
+
+    def _close_row(r_idx: int) -> None:
+        if r_idx < 0 or r_idx >= len(raw_actions) or not active_sim_ref:
+            return
+        row = raw_actions[r_idx]
+        if row["closed"]:
+            return
+        sim_inst = active_sim_ref[0]
+        sp_after = int(getattr(getattr(sim_inst, "sp", None), "current_sp", 0) or 0)
+        row["sp_after"] = sp_after
+        row["sp_delta"] = sp_after - int(row["sp_before"])
+
+        cur_order, cur_en = _snapshot_ally_energies(sim_inst)
+        bef_en: Dict[str, float] = row["energy_before"]
+        seen_names: List[str] = []
+        actor_name = str(row["actor_name"])
+        if actor_name in cur_en or actor_name in bef_en:
+            seen_names.append(actor_name)
+        for nm in cur_order:
+            if nm not in seen_names:
+                seen_names.append(nm)
+        for nm in bef_en:
+            if nm not in seen_names:
+                seen_names.append(nm)
+        changes: List[Dict[str, Any]] = []
+        for nm in seen_names:
+            b_val = _safe_finite(bef_en.get(nm, 0.0))
+            a_val = _safe_finite(cur_en.get(nm, b_val))
+            delta = a_val - b_val
+            if abs(delta) >= 0.05:
+                changes.append(
+                    {
+                        "actor": nm,
+                        "before": round(b_val, 1),
+                        "after": round(a_val, 1),
+                        "delta": round(delta, 1),
+                    }
+                )
+        row["energy_changes"] = tuple(changes)
+        row["state_after"] = _capture_action_state_after(sim_inst)
+        row["closed"] = True
+
+    def _flush_open_rows() -> None:
+        while open_stack:
+            r_idx = open_stack.pop()
+            aid_val = int(raw_actions[r_idx].get("aid") or 0)
+            if aid_val > 0 and aid_to_row.get(aid_val) == r_idx:
+                aid_to_row.pop(aid_val, None)
+            _close_row(r_idx)
 
     def _track_downs(sim_inst: Any) -> None:
         nonlocal first_down_av
@@ -489,9 +711,44 @@ def run_battle(
     def _pre_battle_wire(sim_inst: Any) -> None:
         active_rng.attach(sim_inst)
         policy_ctrl.bind(sim_inst)
+        if not score_only:
+            active_sim_ref[:] = [sim_inst]
+            sim_inst._on_before_ult_cost = lambda actor_name, old_e: pending_pre_ult.__setitem__(
+                str(actor_name), float(old_e)
+            )
+
+            def _on_targets_resolved(
+                aid: int,
+                eff_targets: Tuple[str, ...],
+                t_type: str,
+                sub_target_type: str,
+                skill_effect: str,
+            ) -> None:
+                r_idx = aid_to_row.get(int(aid)) if int(aid) > 0 else None
+                if r_idx is None and open_stack:
+                    r_idx = open_stack[-1]
+                if r_idx is None or r_idx < 0 or r_idx >= len(raw_actions):
+                    return
+                row = raw_actions[r_idx]
+                if row["resolved_set"]:
+                    return
+                row["resolved_set"] = True
+                row["resolved_targets"] = tuple(str(x) for x in (eff_targets or ()) if x)
+                row["t_type"] = str(t_type or "")
+                row["sub_target_type"] = str(sub_target_type or "")
+                row["skill_effect"] = str(skill_effect or "")
+
+            sim_inst._on_action_targets_resolved = _on_targets_resolved
 
         def _on_spirit_summoned(ev: SpiritSummonedEvent) -> None:
             servant_master[ev.spirit_name] = ev.owner_name
+
+        def _active_row_idx(aid: int) -> Optional[int]:
+            if aid > 0 and aid in aid_to_row:
+                return aid_to_row[aid]
+            if open_stack:
+                return open_stack[-1]
+            return None
 
         def _on_dmg(ev: DamageAppliedEvent) -> None:
             nonlocal total_damage, hits_taken
@@ -499,9 +756,9 @@ def run_battle(
             atk_ent = sim_inst.get_entity(ev.attacker_name)
             if tgt is None:
                 return
+            aid = int(getattr(ev, "action_id", 0) or 0)
             if not getattr(tgt, "is_enemy", False):
                 if atk_ent is not None and getattr(atk_ent, "is_enemy", False):
-                    aid = int(getattr(ev, "action_id", 0) or 0)
                     if aid > 0:
                         hit_key = (aid, str(getattr(tgt, "name", "")))
                         if hit_key not in seen_enemy_hits:
@@ -509,6 +766,12 @@ def run_battle(
                             hits_taken += 1
                     else:
                         hits_taken += 1
+                    if not score_only:
+                        r_idx = _active_row_idx(aid)
+                        if r_idx is not None:
+                            tname = str(getattr(tgt, "name", "") or "")
+                            if tname and tname not in raw_actions[r_idx]["dmg_targets"]:
+                                raw_actions[r_idx]["dmg_targets"].append(tname)
                 return
             if atk_ent is not None and getattr(atk_ent, "is_enemy", False):
                 return
@@ -528,21 +791,76 @@ def run_battle(
                 dtype_val = getattr(getattr(ev, "damage_type", None), "value", None) or str(
                     getattr(ev, "damage_tag", "Direct") or "Direct"
                 )
-                damage_by_type[str(dtype_val)] = damage_by_type.get(str(dtype_val), 0.0) + dmg
-                aid = int(getattr(ev, "action_id", 0) or 0)
-                if aid > 0:
-                    dmg_by_action_id[aid] = dmg_by_action_id.get(aid, 0.0) + dmg
+                dtype_str = str(dtype_val)
+                damage_by_type[dtype_str] = damage_by_type.get(dtype_str, 0.0) + dmg
+                r_idx = _active_row_idx(aid)
+                if r_idx is not None:
+                    row = raw_actions[r_idx]
+                    row["damage"] += dmg
+                    dbt = row["dmg_by_type"]
+                    dbt[dtype_str] = dbt.get(dtype_str, 0.0) + dmg
+                    tname = str(getattr(tgt, "name", "") or "")
+                    if tname:
+                        dbtgt = row["dmg_by_target"]
+                        dbtgt[tname] = dbtgt.get(tname, 0.0) + dmg
+                        if tname not in row["dmg_targets"]:
+                            row["dmg_targets"].append(tname)
 
         def _on_action(ev: ActionExecuteEvent) -> None:
             nonlocal support_skills
             ent = sim_inst.get_entity(ev.actor_name)
             is_en = bool(getattr(ent, "is_enemy", False)) if ent is not None else False
             if not score_only:
+                sched = getattr(sim_inst, "scheduler", None)
+                if open_stack and (getattr(sched, "_action_frame_depth", 0) == 0 or int(raw_actions[open_stack[-1]]["aid"]) == 0):
+                    if getattr(sched, "_action_frame_depth", 0) == 0:
+                        _flush_open_rows()
+                    else:
+                        top_idx = open_stack.pop()
+                        _close_row(top_idx)
+
                 wave_num = int(getattr(sim_inst, "current_wave", 1) or 1)
                 aid = int(getattr(ev, "action_id", 0) or 0)
+                _, en_before = _snapshot_ally_energies(sim_inst)
+                ak = str(getattr(getattr(ev, "action_kind", None), "name", "") or "").upper()
+                if (ak == "ULTIMATE" or str(ev.action_type).startswith("Ultimate")) and ev.actor_name in pending_pre_ult:
+                    en_before[ev.actor_name] = pending_pre_ult.pop(ev.actor_name)
+                r_idx = len(raw_actions)
                 raw_actions.append(
-                    (aid, float(ev.av), int(ev.cycle), wave_num, ev.actor_name, is_en, ev.action_type, int(ev.skill_config_id))
+                    {
+                        "aid": aid,
+                        "av": float(ev.av),
+                        "cycle": int(ev.cycle),
+                        "wave": wave_num,
+                        "actor_name": str(ev.actor_name),
+                        "is_enemy": is_en,
+                        "action_type": str(ev.action_type),
+                        "skill_config_id": int(ev.skill_config_id),
+                        "event_targets": tuple(str(x) for x in (getattr(ev, "target_ids", ()) or ()) if x),
+                        "target_mode": str(getattr(ev, "target_mode", "") or ""),
+                        "resolved_set": False,
+                        "resolved_targets": (),
+                        "t_type": "",
+                        "sub_target_type": "",
+                        "skill_effect": "",
+                        "dmg_targets": [],
+                        "dmg_by_type": {},
+                        "dmg_by_target": {},
+                        "damage": 0.0,
+                        "heal_total": 0.0,
+                        "shield_total": 0.0,
+                        "energy_before": en_before,
+                        "sp_before": int(getattr(getattr(sim_inst, "sp", None), "current_sp", 0) or 0),
+                        "sp_after": None,
+                        "sp_delta": 0,
+                        "energy_changes": (),
+                        "state_after": None,
+                        "closed": False,
+                    }
                 )
+                open_stack.append(r_idx)
+                if aid > 0:
+                    aid_to_row[aid] = r_idx
             if not is_en:
                 action_counts[ev.actor_name] = action_counts.get(ev.actor_name, 0) + 1
                 ak = str(getattr(getattr(ev, "action_kind", None), "name", "") or "").upper()
@@ -563,6 +881,43 @@ def run_battle(
         sim_inst.event_bus.subscribe(DamageAppliedEvent, _on_dmg)
         sim_inst.event_bus.subscribe(ActionExecuteEvent, _on_action)
 
+        if not score_only:
+            def _on_heal(ev: HealAppliedEvent) -> None:
+                tgt = sim_inst.get_entity(ev.target_name)
+                if tgt is not None and getattr(tgt, "is_enemy", False):
+                    return
+                if open_stack:
+                    raw_actions[open_stack[-1]]["heal_total"] += max(0.0, _safe_finite(ev.amount))
+
+            def _on_shield(ev: ShieldAppliedEvent) -> None:
+                tgt = sim_inst.get_entity(ev.target_name)
+                if tgt is not None and getattr(tgt, "is_enemy", False):
+                    return
+                if open_stack:
+                    raw_actions[open_stack[-1]]["shield_total"] += max(0.0, _safe_finite(ev.amount))
+
+            def _on_action_end(ev: ActionEndEvent) -> None:
+                aid = int(getattr(ev, "action_id", 0) or 0)
+                match_idx: Optional[int] = aid_to_row.pop(aid, None) if aid > 0 else None
+                if match_idx is None and open_stack:
+                    if str(raw_actions[open_stack[-1]]["actor_name"]) == str(ev.actor_name):
+                        match_idx = open_stack[-1]
+                if match_idx is not None and match_idx in open_stack:
+                    while open_stack:
+                        top_idx = open_stack.pop()
+                        top_aid = int(raw_actions[top_idx].get("aid") or 0)
+                        if top_aid > 0 and aid_to_row.get(top_aid) == top_idx:
+                            aid_to_row.pop(top_aid, None)
+                        _close_row(top_idx)
+                        if top_idx == match_idx:
+                            break
+                elif match_idx is not None:
+                    _close_row(match_idx)
+
+            sim_inst.event_bus.subscribe(HealAppliedEvent, _on_heal)
+            sim_inst.event_bus.subscribe(ShieldAppliedEvent, _on_shield)
+            sim_inst.event_bus.subscribe(ActionEndEvent, _on_action_end)
+
     sim, director = build_data_driven_stage(
         config.stage_id,
         team,
@@ -576,6 +931,43 @@ def run_battle(
         pre_battle_hook=_pre_battle_wire,
     )
 
+    challenge_mode = str(getattr(director, "challenge_mode", "Other") or "Other")
+    is_moc_stage = bool(getattr(director, "_is_moc", False))
+    max_waves = max(1, int(getattr(director, "max_waves", 1) or 1))
+    tracked_wave = _current_wave_num(sim, director)
+    wave_start_av = 0.0
+    wave_avs: List[float] = []
+    accumulated_moc_cycles = 0
+
+    def _sync_wave_transition(cur_av_val: float) -> int:
+        nonlocal tracked_wave, wave_start_av, accumulated_moc_cycles
+        new_wave = _current_wave_num(sim, director)
+        if new_wave > tracked_wave:
+            w_elapsed = max(0.0, float(cur_av_val) - wave_start_av)
+            wave_avs.append(w_elapsed)
+            accumulated_moc_cycles += wave_cycle_from_elapsed(w_elapsed)
+            for _ in range(new_wave - tracked_wave - 1):
+                wave_avs.append(0.0)
+            wave_start_av = float(cur_av_val)
+            tracked_wave = new_wave
+        return tracked_wave
+
+    def _exceeds_moc_early_stop(av_point: float, cur_wave: int) -> bool:
+        if config.early_stop_moc_cycles is None:
+            return False
+        w_el = max(0.0, float(av_point) - wave_start_av)
+        proj_moc_cycles = accumulated_moc_cycles + wave_cycle_from_elapsed(w_el)
+        if proj_moc_cycles > int(config.early_stop_moc_cycles):
+            return True
+        if (
+            cur_wave >= max_waves
+            and proj_moc_cycles == int(config.early_stop_moc_cycles)
+            and config.early_stop_final_wave_av is not None
+            and w_el > float(config.early_stop_final_wave_av) + 1e-9
+        ):
+            return True
+        return False
+
     prev_av = float(sim.current_av)
     if config.check_invariants:
         _assert_step_invariants(sim, prev_av)
@@ -585,11 +977,14 @@ def run_battle(
     wiped = _is_team_wiped(sim)
 
     if not cleared and not wiped and not getattr(policy_ctrl, "should_stop", False):
-        w_start = _current_wave_num(sim, director)
+        w_start = tracked_wave
         policy_ctrl.poll_window(UltWindow.BATTLE_START)
         if director is not None:
             director.after_step()
+        if not score_only:
+            _flush_open_rows()
         _track_downs(sim)
+        _sync_wave_transition(float(sim.current_av))
         if config.check_invariants:
             _assert_step_invariants(sim, float(sim.current_av))
         cleared = _is_stage_cleared(sim, director)
@@ -598,10 +993,15 @@ def run_battle(
             not cleared
             and not wiped
             and not getattr(policy_ctrl, "should_stop", False)
-            and _current_wave_num(sim, director) > w_start
+            and tracked_wave > w_start
         ):
             policy_ctrl.poll_window(UltWindow.WAVE_START)
+            if director is not None:
+                director.after_step()
+            if not score_only:
+                _flush_open_rows()
             _track_downs(sim)
+            _sync_wave_transition(float(sim.current_av))
             if config.check_invariants:
                 _assert_step_invariants(sim, float(sim.current_av))
             cleared = _is_stage_cleared(sim, director)
@@ -615,16 +1015,27 @@ def run_battle(
         if config.early_stop_av is not None and landing_av > float(config.early_stop_av) + 1e-9:
             early_stopped = True
             break
+        if _exceeds_moc_early_stop(landing_av, tracked_wave):
+            early_stopped = True
+            break
         if config.max_cycles is not None:
-            landing_cycle = 0 if landing_av <= 150.0 else 1 + int((landing_av - 150.0) // 100.0)
+            if is_moc_stage:
+                landing_cycle = accumulated_moc_cycles + wave_cycle_from_elapsed(
+                    max(0.0, landing_av - wave_start_av)
+                )
+            else:
+                landing_cycle = 0 if landing_av <= 150.0 else 1 + int((landing_av - 150.0) // 100.0)
             if landing_cycle > int(config.max_cycles):
                 break
-        wave_before = _current_wave_num(sim, director)
+        wave_before = tracked_wave
         acted = sim.step()
         if director is not None:
             director.after_step()
+        if not score_only:
+            _flush_open_rows()
         _track_downs(sim)
         if acted is None:
+            _sync_wave_transition(float(sim.current_av))
             if config.check_invariants:
                 _assert_step_invariants(sim, prev_av)
             cleared = _is_stage_cleared(sim, director)
@@ -632,14 +1043,12 @@ def run_battle(
             break
         steps += 1
         prev_av = float(sim.current_av)
+        _sync_wave_transition(prev_av)
         if config.check_invariants:
             _assert_step_invariants(sim, prev_av)
         cleared = _is_stage_cleared(sim, director)
         wiped = _is_team_wiped(sim)
-        if not cleared and config.early_stop_av is not None and prev_av > float(config.early_stop_av) + 1e-9:
-            early_stopped = True
-            break
-        wave_after = _current_wave_num(sim, director)
+        wave_after = tracked_wave
         if (
             wave_after > wave_before
             and not cleared
@@ -649,30 +1058,72 @@ def run_battle(
             policy_ctrl.poll_window(UltWindow.WAVE_START)
             if director is not None:
                 director.after_step()
+            if not score_only:
+                _flush_open_rows()
             _track_downs(sim)
             prev_av = float(sim.current_av)
+            _sync_wave_transition(prev_av)
             if config.check_invariants:
                 _assert_step_invariants(sim, prev_av)
             cleared = _is_stage_cleared(sim, director)
             wiped = _is_team_wiped(sim)
+        if not cleared and (
+            (config.early_stop_av is not None and prev_av > float(config.early_stop_av) + 1e-9)
+            or _exceeds_moc_early_stop(prev_av, tracked_wave)
+        ):
+            early_stopped = True
+            break
 
+    if not score_only:
+        _flush_open_rows()
     _track_downs(sim)
     final_av = float(sim.current_av)
     eff_av = max(1.0, final_av)
-    timeline = () if score_only else tuple(
-        ActionRecord(
-            seq=i + 1,
-            av=av,
-            cycle=cyc,
-            wave=wv,
-            actor_name=aname,
-            is_enemy=is_en,
-            action_type=atype,
-            skill_config_id=sk_id,
-            damage=dmg_by_action_id.get(aid, 0.0) if aid > 0 else 0.0,
+    _sync_wave_transition(final_av)
+    final_wave_av = max(0.0, final_av - wave_start_av)
+    wave_avs.append(final_wave_av)
+    moc_cycles = accumulated_moc_cycles + wave_cycle_from_elapsed(final_wave_av)
+    global_cycle = int(sim.current_cycle)
+    final_cycle = moc_cycles if is_moc_stage else global_cycle
+
+    def _build_action_record(i: int, row: Dict[str, Any]) -> ActionRecord:
+        merged_tgts: List[str] = []
+        primary_src = row["resolved_targets"] or row["event_targets"]
+        for t in primary_src:
+            if t and t not in merged_tgts:
+                merged_tgts.append(t)
+        for t in row["dmg_targets"]:
+            if t and t not in merged_tgts:
+                merged_tgts.append(t)
+        scope = _classify_target_scope(
+            row["t_type"],
+            row["sub_target_type"],
+            row["skill_effect"],
+            row["target_mode"],
         )
-        for i, (aid, av, cyc, wv, aname, is_en, atype, sk_id) in enumerate(raw_actions)
-    )
+        return ActionRecord(
+            seq=i + 1,
+            av=row["av"],
+            cycle=row["cycle"],
+            wave=row["wave"],
+            actor_name=row["actor_name"],
+            is_enemy=row["is_enemy"],
+            action_type=row["action_type"],
+            skill_config_id=row["skill_config_id"],
+            damage=row["damage"],
+            targets=tuple(merged_tgts),
+            target_scope=scope,
+            sp_after=row["sp_after"],
+            sp_delta=int(row["sp_delta"]),
+            damage_by_type=tuple((k, float(v)) for k, v in row["dmg_by_type"].items()),
+            damage_by_target=tuple((k, float(v)) for k, v in row["dmg_by_target"].items()),
+            energy_changes=tuple(row["energy_changes"]),
+            heal_total=float(row["heal_total"]),
+            shield_total=float(row["shield_total"]),
+            state_after=row["state_after"],
+        )
+
+    timeline = () if score_only else tuple(_build_action_record(i, row) for i, row in enumerate(raw_actions))
     final_wave = (
         int(director.runner.state.wave_index) + 1
         if director is not None and getattr(director, "runner", None) is not None
@@ -686,7 +1137,7 @@ def run_battle(
         cleared=cleared,
         team_wiped=wiped,
         final_av=final_av,
-        final_cycle=int(sim.current_cycle),
+        final_cycle=final_cycle,
         final_wave=final_wave,
         steps=steps,
         total_damage=total_damage,
@@ -703,6 +1154,11 @@ def run_battle(
         hits_taken=hits_taken,
         support_skills=support_skills,
         early_stopped=early_stopped,
+        challenge_mode=challenge_mode,
+        moc_cycles=moc_cycles,
+        global_cycle=global_cycle,
+        wave_avs=tuple(round(float(x), 4) for x in wave_avs),
+        final_wave_av=final_wave_av,
     )
 
 

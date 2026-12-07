@@ -13,12 +13,13 @@
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
-@dataclass
+@dataclass(slots=True)
 class ExecutionContext:
     """一次 Ability / Modifier 回调或 Task 执行的运行时上下文。"""
     runtime: Any
@@ -57,50 +58,56 @@ class ExecutionContext:
     change_clamped_add: float = 0.0
     attack_attacker_id: Optional[str] = None
     param_entity_stack: Tuple[Optional[str], ...] = ()
+    _set_delay_zero_batch: Optional[List[str]] = None
+    _set_delay_zero_prev_av: Optional[Dict[str, float]] = None
 
     def clone(self, **overrides: Any) -> "ExecutionContext":
-        data = {
-            "runtime": self.runtime,
-            "caster_id": self.caster_id,
-            "ability_name": self.ability_name,
-            "modifier_owner_id": self.modifier_owner_id,
-            "modifier_instance": self.modifier_instance,
-            "ability_target_ids": self.ability_target_ids,
-            "skill_target_ids": self.skill_target_ids,
-            "attack_target_ids": self.attack_target_ids,
-            "param_entity_id": self.param_entity_id,
-            "param_entity2_id": self.param_entity2_id,
-            "param_skill_targets": self.param_skill_targets,
-            "template_param_targets": self.template_param_targets,
-            "template_param_target_spec": self.template_param_target_spec,
-            "template_param_parent_ctx": self.template_param_parent_ctx,
-            "local_dynamics": dict(self.local_dynamics),
-            "damage_data": self.damage_data,
-            "heal_data": self.heal_data,
-            "callback_modifier_name": self.callback_modifier_name,
-            "callback_behavior_flags": self.callback_behavior_flags,
-            "callback_status_type": self.callback_status_type,
-            "change_value": self.change_value,
-            "change_value2": self.change_value2,
-            "param_flags": self.param_flags,
-            "current_skill_type": self.current_skill_type,
-            "current_attack_type": self.current_attack_type,
-            "template_dynamics": self.template_dynamics,
-            "callback_modifier_instance": self.callback_modifier_instance,
-            "custom_strings": dict(self.custom_strings),
-            "template_param_sequences": self.template_param_sequences,
-            "param_strings": self.param_strings,
-            "change_reason": self.change_reason,
-            "custom_event_type": self.custom_event_type,
-            "change_raw_delta": self.change_raw_delta,
-            "change_clamped_add": self.change_clamped_add,
-            "attack_attacker_id": self.attack_attacker_id,
-            "param_entity_stack": self.param_entity_stack,
-        }
+        cloned = object.__new__(ExecutionContext)
+        cloned.runtime = self.runtime
+        cloned.caster_id = self.caster_id
+        cloned.ability_name = self.ability_name
+        cloned.modifier_owner_id = self.modifier_owner_id
+        cloned.modifier_instance = self.modifier_instance
+        cloned.ability_target_ids = self.ability_target_ids
+        cloned.skill_target_ids = self.skill_target_ids
+        cloned.attack_target_ids = self.attack_target_ids
+        cloned.param_entity_id = self.param_entity_id
+        cloned.param_entity2_id = self.param_entity2_id
+        cloned.param_skill_targets = self.param_skill_targets
+        cloned.template_param_targets = self.template_param_targets
+        cloned.template_param_target_spec = self.template_param_target_spec
+        cloned.template_param_parent_ctx = self.template_param_parent_ctx
+        cloned.local_dynamics = dict(self.local_dynamics) if self.local_dynamics else {}
+        cloned.damage_data = self.damage_data
+        cloned.heal_data = self.heal_data
+        cloned.callback_modifier_name = self.callback_modifier_name
+        cloned.callback_behavior_flags = self.callback_behavior_flags
+        cloned.callback_status_type = self.callback_status_type
+        cloned.change_value = self.change_value
+        cloned.change_value2 = self.change_value2
+        cloned.param_flags = self.param_flags
+        cloned.current_skill_type = self.current_skill_type
+        cloned.current_attack_type = self.current_attack_type
+        cloned.template_dynamics = self.template_dynamics
+        cloned.callback_modifier_instance = self.callback_modifier_instance
+        cloned.custom_strings = dict(self.custom_strings) if self.custom_strings else {}
+        cloned.template_param_sequences = self.template_param_sequences
+        cloned.param_strings = self.param_strings
+        cloned.change_reason = self.change_reason
+        cloned.custom_event_type = self.custom_event_type
+        cloned.change_raw_delta = self.change_raw_delta
+        cloned.change_clamped_add = self.change_clamped_add
+        cloned.attack_attacker_id = self.attack_attacker_id
+        cloned._set_delay_zero_batch = self._set_delay_zero_batch
+        cloned._set_delay_zero_prev_av = self._set_delay_zero_prev_av
         if "param_entity_id" in overrides and "param_entity_stack" not in overrides:
-            data["param_entity_stack"] = self.param_entity_stack + (self.param_entity_id,)
-        data.update(overrides)
-        return ExecutionContext(**data)
+            cloned.param_entity_stack = self.param_entity_stack + (self.param_entity_id,)
+        else:
+            cloned.param_entity_stack = self.param_entity_stack
+        if overrides:
+            for key, val in overrides.items():
+                setattr(cloned, key, val)
+        return cloned
 
 
 def _dedup_preserve(items: Sequence[str]) -> List[str]:
@@ -229,7 +236,7 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                             )
                         )
                     )
-                    and any(m.owner_id == e.name for m in rt.modifier_engine.all_modifiers())
+                    and bool(rt.modifier_engine.by_owner.get(e.name))
                 ):
                     continue
             if not include_countdown and _is_battle_event(e):
@@ -912,6 +919,25 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
     return cur
 
 
+_COMPOUND_SPLIT_RE = re.compile(r"(\s*[+\|\-]\s*)")
+
+
+@lru_cache(maxsize=2048)
+def _parse_compound_alias(alias: str) -> Tuple[Tuple[str, str], ...]:
+    tokens = _COMPOUND_SPLIT_RE.split(alias)
+    terms: List[Tuple[str, str]] = []
+    op = "+"
+    for tok in tokens:
+        part = tok.strip()
+        if not part:
+            continue
+        if part in ("+", "-", "|"):
+            op = part
+            continue
+        terms.append((op, part))
+    return tuple(terms)
+
+
 def resolve_target_alias(alias: str, ctx: ExecutionContext) -> List[str]:
     """求值完整 TargetAlias 组合表达式（支持 `+` 与 `-`）。"""
     if not alias:
@@ -937,18 +963,9 @@ def resolve_target_alias(alias: str, ctx: ExecutionContext) -> List[str]:
         return _dedup_preserve(ctx.ability_target_ids)
     if "+" not in s and "-" not in s and "|" not in s:
         return _dedup_preserve(_resolve_single_token(s, ctx))
-    # 将 + / - / | 拆分为运算符和表达式项
-    tokens = re.split(r"(\s*[+\|\-]\s*)", s)
     result: List[str] = []
-    op = "+"
-    for tok in tokens:
-        s = tok.strip()
-        if not s:
-            continue
-        if s in ("+", "-", "|"):
-            op = s
-            continue
-        items = _resolve_single_token(s, ctx)
+    for op, term in _parse_compound_alias(s):
+        items = _resolve_single_token(term, ctx)
         if op == "|":
             if not result:
                 result = _dedup_preserve(items)
@@ -966,7 +983,7 @@ def resolve_target_type(target_spec: Any, ctx: ExecutionContext) -> List[str]:
         return [ctx.caster_id] if ctx.caster_id else []
     if isinstance(target_spec, str):
         return resolve_target_alias(target_spec, ctx)
-    if not isinstance(target_spec, dict) and not isinstance(target_spec, Mapping):
+    if type(target_spec) is not dict and not isinstance(target_spec, Mapping):
         return []
 
     t = target_spec.get("$type", "")
@@ -998,7 +1015,7 @@ def resolve_target_type(target_spec: Any, ctx: ExecutionContext) -> List[str]:
         return []
     if t == "RPG.GameCore.TargetFetchUniqueNameEntity":
         un_obj = target_spec.get("UniqueName")
-        if isinstance(un_obj, dict) or isinstance(un_obj, Mapping):
+        if type(un_obj) is dict or isinstance(un_obj, Mapping):
             uname = str(un_obj.get("RawString") or un_obj.get("Value") or "")
         else:
             uname = str(un_obj or "")
@@ -1025,7 +1042,7 @@ def resolve_target_type(target_spec: Any, ctx: ExecutionContext) -> List[str]:
         return [ctx.caster_id] if ctx.caster_id else []
     if t == "RPG.GameCore.TargetFetchMonsterByID":
         mid_spec = target_spec.get("MonsterID")
-        if isinstance(mid_spec, Mapping):
+        if type(mid_spec) is dict or isinstance(mid_spec, Mapping):
             from .expr import eval_dynamic_float
 
             target_mid = int(

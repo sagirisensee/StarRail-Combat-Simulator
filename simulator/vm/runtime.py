@@ -42,6 +42,9 @@ _BUILTIN_SKILL_STANCE_HASH_INDEX: Dict[int, int] = {
 }
 
 
+_TPL_MISSING = object()
+
+
 class VMRuntime:
     """挂载在 TurnSimulator 上的官方 ConfigAbility 统一运行时。"""
 
@@ -51,6 +54,7 @@ class VMRuntime:
         self.modifier_engine = ModifierEngine(self)
         self.executor = TaskExecutor(self, strict=strict)
         self.entity_specs: Dict[str, CompiledCharacterSpec] = {}
+        self._template_cache: Dict[Tuple[str, str], Any] = {}
         # entity_name -> {hash_int: float}
         self.entity_dynamics: Dict[str, Dict[int, float]] = {}
         # 动态注册目标名 (如 RobinS_Partner02 -> [entity_name])
@@ -299,6 +303,7 @@ class VMRuntime:
 
     def register_character(self, entity_name: str, spec: CompiledCharacterSpec) -> None:
         self.entity_specs[entity_name] = spec
+        self._template_cache.clear()
         self.entity_dynamics[entity_name] = dict(spec.dynamic_floats)
         ent = self.sim.get_entity(entity_name)
         if ent is not None and getattr(spec, "uses_special_sp", False):
@@ -628,18 +633,34 @@ class VMRuntime:
         return float(self.elation_points or 0.0)
 
     def find_template(self, tpl_name: str, ability_name: str = "") -> Optional[List[Dict[str, Any]]]:
+        cache_key = (ability_name, tpl_name)
+        cached = self._template_cache.get(cache_key)
+        if cached is not None:
+            return None if cached is _TPL_MISSING else cached
+
+        found: Optional[List[Dict[str, Any]]] = None
         if ability_name:
             ab = self.loader.get_ability(ability_name)
             if ab:
                 for tpl in ab.get("TaskListTemplate", []):
                     if tpl.get("Name") == tpl_name:
-                        return tpl.get("TaskList", [])
-        for spec in self.entity_specs.values():
-            for ab in spec.abilities.values():
-                for tpl in ab.get("TaskListTemplate", []):
-                    if tpl.get("Name") == tpl_name:
-                        return tpl.get("TaskList", [])
-        return self.loader.get_global_template(tpl_name)
+                        found = tpl.get("TaskList", [])
+                        break
+        if found is None:
+            for spec in self.entity_specs.values():
+                for ab in spec.abilities.values():
+                    for tpl in ab.get("TaskListTemplate", []):
+                        if tpl.get("Name") == tpl_name:
+                            found = tpl.get("TaskList", [])
+                            break
+                    if found is not None:
+                        break
+                if found is not None:
+                    break
+        if found is None:
+            found = self.loader.get_global_template(tpl_name)
+        self._template_cache[cache_key] = _TPL_MISSING if found is None else found
+        return found
 
     def execute_tasks(self, tasks: Sequence[Mapping[str, Any]], ctx: ExecutionContext) -> None:
         self.executor.execute_tasks(tasks, ctx)
@@ -1246,6 +1267,7 @@ class VMRuntime:
                         action_kind=ActionKind.ULTIMATE,
                         skill_config_id=sk_id,
                         action_id=sim._action_seq,
+                        target_ids=eff_tgts,
                     ),
                 )
                 self.lifecycle.run_ability_frame(
@@ -1848,6 +1870,18 @@ class ConfigAbilityKitAdapter(KitHandler):
         row = self._resolve_skill_row(sk_key)
         sp_obj = (row.get("SPBase") or {}) if row else {}
         base_en = float(sp_obj.get("Value", 0.0)) if isinstance(sp_obj, dict) else 0.0
+
+        on_tgts = getattr(rt.sim, "_on_action_targets_resolved", None)
+        if callable(on_tgts):
+            cur_aid = int(getattr(ctx, "action_id", 0) or getattr(rt.sim, "_action_seq", 0) or 0)
+            row_eff = str(row.get("SkillEffect") or "") if isinstance(row, Mapping) else ""
+            on_tgts(
+                cur_aid,
+                tuple(eff_targets),
+                str(t_type or ""),
+                str(t_info.get("SubTargetType") or ""),
+                row_eff,
+            )
 
         # 只执行 Phase01/Phase02（跳过 _Camera）
         entry_ab = self._skill_entries.get(sk_key, "")

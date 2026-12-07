@@ -31,7 +31,9 @@ from .ops import (
 )
 from .ops.predicates import _compare_values, _str_val
 from .stage_prunable_types import is_safe_prunable_type
-from .target_alias import ExecutionContext, resolve_target_type
+from .target_alias import ExecutionContext, resolve_target_alias, resolve_target_type
+
+_COMPILED_TASKS_CACHE: Dict[int, Tuple[List[Any], int, Tuple[Tuple[Callable[..., Any], Mapping[str, Any]], ...]]] = {}
 
 
 def _collect_task_modifier_names(node: Any) -> Tuple[str, ...]:
@@ -92,7 +94,7 @@ _NON_PARAM_DEFAULT_TARGET_TASKS = frozenset(
 def _retarget_obj_mentions_param_entity(obj: Any) -> bool:
     if isinstance(obj, str):
         return obj in _PARAM_ENTITY_ALIASES
-    if isinstance(obj, Mapping):
+    if type(obj) is dict or isinstance(obj, Mapping):
         for v in obj.values():
             if _retarget_obj_mentions_param_entity(v):
                 return True
@@ -107,7 +109,7 @@ def _retarget_tasks_depend_on_param_entity(tasks: Any) -> bool:
     if not isinstance(tasks, (list, tuple)):
         return True
     for item in tasks:
-        if not isinstance(item, Mapping):
+        if type(item) is not dict and not isinstance(item, Mapping):
             continue
         t = str(item.get("$type") or "")
         if t in ("RPG.GameCore.IncludeTaskListTemplate", "RPG.GameCore.IncludeGlobalTaskListTemplate"):
@@ -126,7 +128,7 @@ def _retarget_tasks_depend_on_param_entity(tasks: Any) -> bool:
 
 
 def _pred_has_random_chance(pred: Any) -> bool:
-    if not isinstance(pred, (dict, Mapping)):
+    if type(pred) is not dict and not isinstance(pred, Mapping):
         return False
     pt = pred.get("$type", "")
     if pt == "RPG.GameCore.ByRandomChance":
@@ -356,7 +358,7 @@ class TaskExecutor(
             if g_spec is not None:
                 return self._resolve_targets(g_spec, ctx)
             return resolve_target_type(target_spec, ctx)
-        if not isinstance(target_spec, dict) and not isinstance(target_spec, Mapping):
+        if type(target_spec) is not dict and not isinstance(target_spec, Mapping):
             return []
 
         t = target_spec.get("$type", "")
@@ -365,7 +367,7 @@ class TaskExecutor(
             g_spec = self.rt.resolve_global_target_alias(alias_str)
             if g_spec is not None:
                 return self._resolve_targets(g_spec, ctx)
-            return resolve_target_type(target_spec, ctx)
+            return resolve_target_alias(alias_str, ctx)
 
         if t == "RPG.GameCore.TargetSequence" and "Sequence" in target_spec:
             steps = target_spec.get("Sequence") or []
@@ -377,7 +379,7 @@ class TaskExecutor(
                 me = self.rt.modifier_engine
                 sim = self.rt.sim
                 for step in steps[1:]:
-                    if not isinstance(step, dict) and not isinstance(step, Mapping):
+                    if type(step) is not dict and not isinstance(step, Mapping):
                         continue
                     st = step.get("$type", "")
                     if st == "RPG.GameCore.TargetFilter":
@@ -731,12 +733,12 @@ class TaskExecutor(
         ad_prov = getattr(self.rt.sim, "action_delay_chance_provider", None)
         if (
             callable(ad_prov)
-            and (isinstance(pred, dict) or isinstance(pred, Mapping))
+            and (type(pred) is dict or isinstance(pred, Mapping))
             and pred.get("$type") == "RPG.GameCore.ByRandomChance"
             and len(succ_l) == 1
             and len(fail_l) == 1
-            and (isinstance(succ_l[0], dict) or isinstance(succ_l[0], Mapping))
-            and (isinstance(fail_l[0], dict) or isinstance(fail_l[0], Mapping))
+            and (type(succ_l[0]) is dict or isinstance(succ_l[0], Mapping))
+            and (type(fail_l[0]) is dict or isinstance(fail_l[0], Mapping))
             and succ_l[0].get("$type") == "RPG.GameCore.ModifyActionDelay"
             and fail_l[0].get("$type") == "RPG.GameCore.ModifyActionDelay"
             and succ_l[0].get("AddNormalizedValue") is not None
@@ -752,7 +754,7 @@ class TaskExecutor(
                 if picked_ad is not None:
                     cond = bool(picked_ad)
         if cond is None:
-            if isinstance(pred, Mapping) and pred.get("$type") == "RPG.GameCore.ByRandomChance":
+            if (type(pred) is dict or isinstance(pred, Mapping)) and pred.get("$type") == "RPG.GameCore.ByRandomChance":
                 prev_chance_hint = getattr(self.rt.sim, "_pending_chance_hint_mods", None)
                 self.rt.sim._pending_chance_hint_mods = _collect_task_modifier_names(succ_l)
                 try:
@@ -786,7 +788,7 @@ class TaskExecutor(
     def _op_switch_case(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         branches = task.get("TaskList") or task.get("CaseTaskList") or ()
         for branch in branches:
-            if not isinstance(branch, Mapping):
+            if type(branch) is not dict and not isinstance(branch, Mapping):
                 continue
             pred = branch.get("Predicate")
             if pred is None or self.eval_predicate(pred, ctx):
@@ -815,7 +817,7 @@ class TaskExecutor(
         )
         cases = task.get("CaseTaskList") if "CaseTaskList" in task else task.get("CaseList", ())
         for c in cases:
-            if not isinstance(c, Mapping):
+            if type(c) is not dict and not isinstance(c, Mapping):
                 continue
             c_spec = c.get("Case") if "Case" in c else c.get("Value")
             c_val = self._eval_num(c_spec, ctx, 0.0)
@@ -852,7 +854,7 @@ class TaskExecutor(
 
         src = task.get("Source")
         elem = ""
-        if isinstance(src, Mapping):
+        if type(src) is dict or isinstance(src, Mapping):
             src_type = str(src.get("SourceType") or "")
             if src_type == "ReadTargetType" or "ReadTargetType" in src:
                 tgts = self._resolve_targets(src.get("ReadTargetType"), ctx)
@@ -866,12 +868,12 @@ class TaskExecutor(
                     elem = _norm_elem(dt)
         elif isinstance(src, str) and src:
             elem = _norm_elem(src)
-        if not elem and isinstance(ctx.damage_data, Mapping):
+        if not elem and (type(ctx.damage_data) is dict or isinstance(ctx.damage_data, Mapping)):
             elem = _norm_elem(ctx.damage_data.get("Element") or ctx.damage_data.get("DamageType"))
 
         cases = task.get("CaseTaskList") if "CaseTaskList" in task else task.get("CaseList", ())
         for c in cases:
-            if not isinstance(c, Mapping):
+            if type(c) is not dict and not isinstance(c, Mapping):
                 continue
             c_val = _norm_elem(c.get("Case") if "Case" in c else c.get("Value"))
             if c_val and elem and c_val.lower() == elem.lower():
@@ -918,13 +920,13 @@ class TaskExecutor(
         tpl_dyn = dict(sub_dyn)
         sub_strs = dict(ctx.custom_strings)
         for k, v in (task.get("DynamicStrings") or {}).items():
-            if isinstance(v, Mapping) and v.get("Custom"):
+            if (type(v) is dict or isinstance(v, Mapping)) and v.get("Custom"):
                 sub_strs[str(k)] = ctx.custom_strings.get(str(v.get("Key") or ""), "")
             else:
                 sub_strs[str(k)] = _str_val(v)
         sub_seqs = dict(ctx.template_param_sequences)
         param_seqs = task.get("TemplateParamSequences")
-        if isinstance(param_seqs, Mapping):
+        if type(param_seqs) is dict or isinstance(param_seqs, Mapping):
             sub_seqs.update(param_seqs)
         has_param_target = "ParamTarget" in task
         param_tgts = self._resolve_targets(task.get("ParamTarget"), ctx) if has_param_target else []
@@ -948,7 +950,7 @@ class TaskExecutor(
         if tpl_tasks is None and ctx.modifier_instance is not None:
             mod_cfg = getattr(ctx.modifier_instance, "config", None) or {}
             for t_item in mod_cfg.get("TaskListTemplate") or ():
-                if isinstance(t_item, Mapping) and str(t_item.get("Name") or "") == tpl_name:
+                if (type(t_item) is dict or isinstance(t_item, Mapping)) and str(t_item.get("Name") or "") == tpl_name:
                     tpl_tasks = t_item.get("TaskList") or []
                     break
         if tpl_tasks is None:
@@ -962,10 +964,10 @@ class TaskExecutor(
         tpl_entries = list(task.get("Templates") or [])
         if not tpl_entries and (task.get("Name") or task.get("TemplateName")):
             tpl_entries = [{"Name": task.get("Name") or task.get("TemplateName")}]
-        first_tpl = _str_val(tpl_entries[0].get("Name") if tpl_entries and isinstance(tpl_entries[0], Mapping) else (tpl_entries[0] if tpl_entries else ""))
+        first_tpl = _str_val(tpl_entries[0].get("Name") if tpl_entries and (type(tpl_entries[0]) is dict or isinstance(tpl_entries[0], Mapping)) else (tpl_entries[0] if tpl_entries else ""))
         sub_ctx = self._build_template_sub_ctx(task, ctx, tpl_name=first_tpl)
         for entry in tpl_entries:
-            tname = _str_val(entry.get("Name") if isinstance(entry, Mapping) else entry)
+            tname = _str_val(entry.get("Name") if (type(entry) is dict or isinstance(entry, Mapping)) else entry)
             if not tname:
                 continue
             tpl_tasks = rt.find_template(tname, ctx.ability_name)
@@ -973,7 +975,7 @@ class TaskExecutor(
                 if self.strict:
                     raise KeyError(f"找不到 Parallel TaskListTemplate: {tname}")
                 continue
-            if isinstance(entry, Mapping) and entry.get("ParallelCount") is not None:
+            if (type(entry) is dict or isinstance(entry, Mapping)) and entry.get("ParallelCount") is not None:
                 cnt = max(0, min(64, int(round(self._eval_num(entry.get("ParallelCount"), sub_ctx, 1.0)))))
             else:
                 cnt = 1
@@ -983,7 +985,7 @@ class TaskExecutor(
     def _op_task_template_fetch_param_sequence(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         pname = str(task.get("ParamName") or "")
         entry = ctx.template_param_sequences.get(pname) if pname else None
-        seq_tasks = entry.get("TaskList") if isinstance(entry, Mapping) else (entry if isinstance(entry, list) else ())
+        seq_tasks = entry.get("TaskList") if (type(entry) is dict or isinstance(entry, Mapping)) else (entry if isinstance(entry, list) else ())
         if seq_tasks:
             self.execute_tasks(seq_tasks, ctx)
 
@@ -1063,7 +1065,7 @@ class TaskExecutor(
     def _task_has_wait_timestamp(self, task: Any) -> bool:
         if isinstance(task, list):
             return any(self._task_has_wait_timestamp(x) for x in task)
-        if not (isinstance(task, dict) or isinstance(task, Mapping)):
+        if type(task) is not dict and not isinstance(task, Mapping):
             return False
         if task.get("$type") == "RPG.GameCore.WaitParallelTimeStamp":
             return True
@@ -1084,7 +1086,7 @@ class TaskExecutor(
             }]
         resolved_calls: List[tuple[str, str, tuple[str, ...], float]] = []
         for item in entries:
-            if not (isinstance(item, dict) or isinstance(item, Mapping)):
+            if type(item) is not dict and not isinstance(item, Mapping):
                 continue
             ab_name = _str_val(item.get("AbilityName"))
             if not ab_name or ab_name.endswith("_Camera") or "_Camera_" in ab_name:
@@ -1178,7 +1180,7 @@ class TaskExecutor(
                     continue
                 t_item = tasks_seq[pos]
                 frame[1] = pos + 1
-                if not (isinstance(t_item, dict) or isinstance(t_item, Mapping)):
+                if type(t_item) is not dict and not isinstance(t_item, Mapping):
                     continue
                 tt = t_item.get("$type", "")
                 if tt == "RPG.GameCore.WaitParallelTimeStamp":
@@ -1206,7 +1208,7 @@ class TaskExecutor(
         sim = rt.sim
 
         def _targets_dying_state(tspec: Any) -> bool:
-            if not (isinstance(tspec, dict) or isinstance(tspec, Mapping)):
+            if type(tspec) is not dict and not isinstance(tspec, Mapping):
                 return False
             if tspec.get("$type") == "RPG.GameCore.TargetQuery" and any(
                 tok in str(tspec.get("AliveStateMask") or "")
@@ -1796,15 +1798,53 @@ class TaskExecutor(
         "RPG.GameCore.ConstructBodyPart": StageOpsMixin._op_construct_body_part,
     }
 
+    def _compile_task_list(
+        self, tasks: List[Any]
+    ) -> Optional[Tuple[Tuple[Callable[..., Any], Mapping[str, Any]], ...]]:
+        compiled: List[Tuple[Callable[..., Any], Mapping[str, Any]]] = []
+        dispatch = self._TASK_DISPATCH
+        for task in tasks:
+            if not isinstance(task, dict):
+                return None
+            t = task.get("$type", "")
+            if not t or t in PRUNABLE_PRESENTATION_TYPES or t.endswith("ClientOnly"):
+                continue
+            handler = dispatch.get(t)
+            if handler is not None:
+                compiled.append((handler, task))
+                continue
+            if t in IGNORED_MECHANICAL_TASK_STUBS or t in IGNORED_OBFUSCATED_TASK_STUBS or is_safe_prunable_type(t):
+                continue
+            return None
+        return tuple(compiled)
+
     def execute_tasks(self, tasks: Sequence[Mapping[str, Any]], ctx: ExecutionContext) -> None:
+        if not tasks:
+            return
         n_tasks = len(tasks)
+        has_rc_provider = n_tasks >= 2 and callable(getattr(self.rt.sim, "random_chance_target_provider", None))
+        if not has_rc_provider and isinstance(tasks, list):
+            cache_key = id(tasks)
+            cached = _COMPILED_TASKS_CACHE.get(cache_key)
+            if cached is not None and cached[0] is tasks and cached[1] == n_tasks:
+                compiled: Optional[Tuple[Tuple[Callable[..., Any], Mapping[str, Any]], ...]] = cached[2]
+            else:
+                compiled = self._compile_task_list(tasks)
+                if compiled is not None:
+                    if len(_COMPILED_TASKS_CACHE) >= 8192:
+                        _COMPILED_TASKS_CACHE.clear()
+                    _COMPILED_TASKS_CACHE[cache_key] = (tasks, n_tasks, compiled)
+            if compiled is not None:
+                for handler, task in compiled:
+                    handler(self, task, ctx)
+                return
+
         for i, task in enumerate(tasks):
-            if isinstance(task, dict) or isinstance(task, Mapping):
+            if type(task) is dict or isinstance(task, Mapping):
                 if (
-                    n_tasks >= 2
+                    has_rc_provider
                     and i + 1 < n_tasks
                     and task.get("$type") in ("RPG.GameCore.LoopExecuteTaskList", "RPG.GameCore.PredicateTaskList")
-                    and callable(getattr(self.rt.sim, "random_chance_target_provider", None))
                 ):
                     matched_hint: Optional[Tuple[Tuple[str, ...], int, ExecutionContext]] = None
                     for kh in _find_random_chance_written_dyn_hashes(task):

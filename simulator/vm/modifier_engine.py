@@ -189,16 +189,16 @@ class VMModifierInstance:
 
     def resolve_bound_value(self, hash_val: int) -> Optional[float]:
         add_cfg = self.config.get("AdditionConfig")
-        if not isinstance(add_cfg, Mapping):
+        if type(add_cfg) is not dict and not isinstance(add_cfg, Mapping):
             return None
         vbinds = add_cfg.get("ValueBindList")
         if not isinstance(vbinds, list):
             return None
         for entry in vbinds:
-            if not isinstance(entry, Mapping):
+            if type(entry) is not dict and not isinstance(entry, Mapping):
                 continue
             dk = entry.get("DynamicKey")
-            if not isinstance(dk, dict) and not isinstance(dk, Mapping):
+            if type(dk) is not dict and not isinstance(dk, Mapping):
                 continue
             h = int(dk["Hash"]) if "Hash" in dk else (dotnet_hash(str(dk["Value"])) if "Value" in dk else None)
             if h == hash_val:
@@ -235,12 +235,16 @@ class ModifierEngine:
         self._next_order = 1
         # owner_id -> list[VMModifierInstance]
         self.by_owner: Dict[str, List[VMModifierInstance]] = {}
+        self._by_owner_name: Dict[Tuple[str, str], List[VMModifierInstance]] = {}
         self.by_uid: Dict[int, VMModifierInstance] = {}
         self._by_event: Dict[str, Dict[int, VMModifierInstance]] = {}
         self._by_event_owner: Dict[Tuple[str, str], Dict[int, VMModifierInstance]] = {}
         self._apc_mods_by_owner: Dict[str, List[VMModifierInstance]] = {}
         self._stat_cache_by_owner: Dict[str, Dict[Tuple[bool, Optional[str]], Dict[StatType, Tuple[float, float]]]] = {}
         self._dvc_mods: Dict[int, VMModifierInstance] = {}
+        self._dvc_by_hash: Dict[int, Dict[int, Tuple[VMModifierInstance, List[Tuple[int, Dict[str, Any]]]]]] = {}
+        self._dvc_hashes_by_uid: Dict[int, Tuple[int, ...]] = {}
+        self._epc_mods: Dict[int, VMModifierInstance] = {}
         self._cfg_cb_cache: Dict[int, Tuple[Dict[str, Any], Dict[str, Tuple[Tuple[int, int, List[Dict[str, Any]]], ...]]]] = {}
         self._cb_atk_dmg_cache: Dict[Tuple[int, int], Tuple[Mapping[str, Any], bool]] = {}
         self._mod_cfg_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -294,7 +298,7 @@ class ModifierEngine:
         stack: List[Any] = list(tasks or ())
         while stack:
             node = stack.pop()
-            if isinstance(node, Mapping):
+            if type(node) is dict or isinstance(node, Mapping):
                 if node.get("$type") == "RPG.GameCore.DamageByAttackProperty":
                     found = True
                     break
@@ -303,7 +307,7 @@ class ModifierEngine:
                     if sub:
                         stack.extend(sub)
                 tpl_seqs = node.get("TemplateParamSequences")
-                if isinstance(tpl_seqs, Mapping):
+                if type(tpl_seqs) is dict or isinstance(tpl_seqs, Mapping):
                     for seq_val in tpl_seqs.values():
                         if seq_val is not None:
                             stack.append(seq_val)
@@ -316,14 +320,22 @@ class ModifierEngine:
         return list(self.by_uid.values())
 
     def get_modifiers(self, owner_id: str, name: Optional[str] = None) -> List[VMModifierInstance]:
-        mods = self.by_owner.get(owner_id, [])
-        if name is None:
+        if name is not None:
+            mods = self._by_owner_name.get((owner_id, name))
+            if not mods:
+                return []
             return [m for m in mods if not m._destroyed]
-        return [m for m in mods if not m._destroyed and m.name == name]
+        mods = self.by_owner.get(owner_id)
+        if not mods:
+            return []
+        return [m for m in mods if not m._destroyed]
 
     def has_modifier(self, owner_id: str, name: str, caster_id: Optional[str] = None) -> bool:
-        for m in self.get_modifiers(owner_id, name):
-            if caster_id is None or m.caster_id == caster_id:
+        mods = self._by_owner_name.get((owner_id, name))
+        if not mods:
+            return False
+        for m in mods:
+            if not m._destroyed and (caster_id is None or m.caster_id == caster_id):
                 return True
         return False
 
@@ -894,14 +906,14 @@ class ModifierEngine:
 
         parsed_dyn: Dict[int, float] = {}
         cfg_floats = (cfg.get("DynamicValues") or {}).get("Floats")
-        if isinstance(cfg_floats, Mapping):
+        if type(cfg_floats) is dict or isinstance(cfg_floats, Mapping):
             for h_str, entry in cfg_floats.items():
-                if not isinstance(entry, Mapping):
+                if type(entry) is not dict and not isinstance(entry, Mapping):
                     continue
                 if "Value" in entry or "FixedValue" in entry:
                     continue
                 ri = entry.get("ReadInfo")
-                if isinstance(ri, Mapping) and ri.get("Type", "None") not in ("", "None"):
+                if (type(ri) is dict or isinstance(ri, Mapping)) and ri.get("Type", "None") not in ("", "None"):
                     continue
                 try:
                     h_int = int(h_str)
@@ -925,21 +937,21 @@ class ModifierEngine:
 
         parsed_strs: Dict[str, str] = {}
         cfg_strs = cfg.get("DynamicStrings")
-        if isinstance(cfg_strs, dict) or isinstance(cfg_strs, Mapping):
+        if type(cfg_strs) is dict or isinstance(cfg_strs, Mapping):
             for k, v in cfg_strs.items():
-                if isinstance(v, dict) or isinstance(v, Mapping):
+                if type(v) is dict or isinstance(v, Mapping):
                     parsed_strs[str(k)] = str(v.get("Value") or v.get("RawString") or "")
                 elif v is not None:
                     parsed_strs[str(k)] = str(v)
-        if isinstance(dynamic_strings, dict) or isinstance(dynamic_strings, Mapping):
+        if type(dynamic_strings) is dict or isinstance(dynamic_strings, Mapping):
             for k, v in dynamic_strings.items():
-                if (isinstance(v, dict) or isinstance(v, Mapping)) and v.get("Custom"):
+                if (type(v) is dict or isinstance(v, Mapping)) and v.get("Custom"):
                     ck = str(v.get("Key") or "")
                     cval = ctx.custom_strings.get(ck) if ctx is not None else None
                     if cval is None:
                         cval = getattr(self.rt, "entity_dynamic_strings", {}).get(caster_id, {}).get(ck, "")
                     parsed_strs[str(k)] = str(cval)
-                elif isinstance(v, dict) or isinstance(v, Mapping):
+                elif type(v) is dict or isinstance(v, Mapping):
                     raw_v = v.get("Value") if "Value" in v else v.get("RawString", "")
                     raw_s = str(raw_v or "")
                     if ctx is not None and raw_s in ctx.custom_strings:
@@ -1109,7 +1121,7 @@ class ModifierEngine:
                 custom_strings=parsed_strs,
             )
             self.by_owner.setdefault(owner_id, []).append(mod)
-            self._invalidate_stat_cache(owner_id)
+            self._by_owner_name.setdefault((owner_id, mod_name), []).append(mod)
             self.by_uid[uid] = mod
             for ev_name in self._get_cfg_callbacks(cfg):
                 self._by_event.setdefault(ev_name, {})[uid] = mod
@@ -1117,13 +1129,29 @@ class ModifierEngine:
             apcs_cfg = cfg.get("OnAbilityPropertyChange")
             if isinstance(apcs_cfg, list) and apcs_cfg:
                 self._apc_mods_by_owner.setdefault(owner_id, []).append(mod)
-            if cfg.get("OnDynamicValueChange"):
+            dvcs_cfg = cfg.get("OnDynamicValueChange")
+            if isinstance(dvcs_cfg, list) and dvcs_cfg:
                 self._dvc_mods[uid] = mod
+                by_h: Dict[int, List[Tuple[int, Dict[str, Any]]]] = {}
+                for idx_dvc, dvc in enumerate(dvcs_cfg):
+                    if not isinstance(dvc, dict):
+                        continue
+                    k = dvc.get("Key", {})
+                    target_h = int(k.get("Hash", 0)) if isinstance(k, dict) else 0
+                    by_h.setdefault(target_h, []).append((idx_dvc, dvc))
+                if by_h:
+                    self._dvc_hashes_by_uid[uid] = tuple(by_h.keys())
+                    for th, items in by_h.items():
+                        self._dvc_by_hash.setdefault(th, {})[uid] = (mod, items)
+            epcs_cfg = cfg.get("OnElationPointChange")
+            if isinstance(epcs_cfg, list) and epcs_cfg:
+                self._epc_mods[uid] = mod
 
         had_defer_entry = mod.uid in self._deferred_prev_props_by_uid
         prev_defer_entry = self._deferred_prev_props_by_uid.get(mod.uid)
         self._deferred_prev_props_by_uid[mod.uid] = prev_props
-        self._invalidate_stat_cache(owner_id)
+        if prev_props or mod.properties:
+            self._invalidate_stat_cache(owner_id)
         if mod_name == "OneMorePerTurn" and owner_id:
             self._one_more_per_turn_owners.add(owner_id)
         try:
@@ -1169,7 +1197,7 @@ class ModifierEngine:
                 attack_target_ids=ctx.attack_target_ids if ctx is not None else (),
                 current_skill_type=ctx.current_skill_type if ctx is not None else "",
                 current_attack_type=ctx.current_attack_type if ctx is not None else "",
-                custom_strings=dict(mod.custom_strings),
+                custom_strings=dict(mod.custom_strings) if mod.custom_strings else {},
             )
             if is_new:
                 self.dispatch_modifier_callbacks(mod, "OnCreate", mod_ctx)
@@ -1193,8 +1221,10 @@ class ModifierEngine:
                 self._invalidate_stat_cache(owner_id)
             self._apc_defer_depth += 1
             try:
+                had_mod_props = bool(mod.properties)
                 mod.properties.clear()
-                self._invalidate_stat_cache(owner_id)
+                if had_mod_props and mod.uid not in self._deferred_prev_props_by_uid:
+                    self._invalidate_stat_cache(owner_id)
                 mod.convert_properties.clear()
                 self._apply_static_modifier_props(mod)
                 self.dispatch_modifier_callbacks(mod, "OnStack", mod_ctx)
@@ -1215,7 +1245,8 @@ class ModifierEngine:
                     self._deferred_prev_props_by_uid[mod.uid] = prev_defer_entry
                 else:
                     self._deferred_prev_props_by_uid.pop(mod.uid, None)
-                self._invalidate_stat_cache(owner_id)
+                if prev_props or mod.properties or prev_defer_entry:
+                    self._invalidate_stat_cache(owner_id)
                 self._apply_modifier_side_effects(mod, old_max_hp=old_max_hp_add)
 
                 # 触发全局 OnModifierAdd / OnListenModifierAdd / OnModifierOnStack / OnListenModifierOnStack
@@ -1282,7 +1313,8 @@ class ModifierEngine:
                     self._deferred_prev_props_by_uid[mod.uid] = prev_defer_entry
                 else:
                     self._deferred_prev_props_by_uid.pop(mod.uid, None)
-                self._invalidate_stat_cache(owner_id)
+                if prev_props or mod.properties or prev_defer_entry:
+                    self._invalidate_stat_cache(owner_id)
 
         if self._apc_defer_depth == 0 or is_transient_replace_dip:
             self._flush_dirty_apc()
@@ -1606,9 +1638,17 @@ class ModifierEngine:
         old_max_hp_rem: Optional[float] = (
             sm_rem._calc_entity_max_hp(owner_ent) if (had_max_hp and sm_rem is not None) else None
         )
+        had_deferred_props = mod.uid in self._deferred_prev_props_by_uid
         mod._stats_detached = True
         self.by_uid.pop(mod.uid, None)
         self._dvc_mods.pop(mod.uid, None)
+        self._epc_mods.pop(mod.uid, None)
+        for th in self._dvc_hashes_by_uid.pop(mod.uid, ()):
+            hb = self._dvc_by_hash.get(th)
+            if hb is not None:
+                hb.pop(mod.uid, None)
+                if not hb:
+                    self._dvc_by_hash.pop(th, None)
         for ev_name in self._get_cfg_callbacks(mod.config):
             bucket = self._by_event.get(ev_name)
             if bucket is not None:
@@ -1620,13 +1660,22 @@ class ModifierEngine:
                     self._by_event_owner.pop((ev_name, mod.owner_id), None)
         if mod.owner_id in self.by_owner:
             self.by_owner[mod.owner_id] = [m for m in self.by_owner[mod.owner_id] if m.uid != mod.uid]
+        on_key = (mod.owner_id, mod.name)
+        on_list = self._by_owner_name.get(on_key)
+        if on_list is not None:
+            rem_on = [m for m in on_list if m.uid != mod.uid]
+            if rem_on:
+                self._by_owner_name[on_key] = rem_on
+            else:
+                self._by_owner_name.pop(on_key, None)
         if mod.owner_id in self._apc_mods_by_owner:
             rem_apc = [m for m in self._apc_mods_by_owner[mod.owner_id] if m.uid != mod.uid]
             if rem_apc:
                 self._apc_mods_by_owner[mod.owner_id] = rem_apc
             else:
                 self._apc_mods_by_owner.pop(mod.owner_id, None)
-        self._invalidate_stat_cache(mod.owner_id)
+        if mod.properties or had_deferred_props:
+            self._invalidate_stat_cache(mod.owner_id)
         if owner_alive:
             if had_max_hp and sm_rem is not None and old_max_hp_rem is not None:
                 sm_rem.sync_entity_hp_after_max_hp_change(
@@ -2095,7 +2144,7 @@ class ModifierEngine:
                 return float(spec)
             if isinstance(spec, dict) and not spec.get("IsDynamic") and "FixedValue" in spec:
                 fv = spec["FixedValue"]
-                if isinstance(fv, Mapping):
+                if type(fv) is dict or isinstance(fv, Mapping):
                     return float(fv.get("Value", default))
                 return float(fv)
             return eval_dynamic_float(spec, lambda h: self._resolve_mod_hash(mod_inst, h), default)
@@ -2203,6 +2252,57 @@ class ModifierEngine:
                 if now_in:
                     self.rt.execute_tasks(rng.get("OnEnterRange", []), mod_ctx)
 
+    def _run_dvc_items(
+        self,
+        mod: VMModifierInstance,
+        dvc_items: Sequence[Tuple[int, Dict[str, Any]]],
+        owner_id: str,
+        old_val: float,
+        new_val: float,
+        *,
+        check_scope: bool,
+    ) -> None:
+        changed = abs(float(new_val) - float(old_val)) > 1e-9
+        mod_ctx: Optional[ExecutionContext] = None
+        for idx_dvc, dvc in dvc_items:
+            if check_scope:
+                scope = dvc.get("ContextScope", "")
+                if scope == "ContextCaster" and mod.caster_id != owner_id:
+                    continue
+                if scope != "ContextCaster" and mod.owner_id != owner_id:
+                    continue
+            dvc_key = (mod.uid, idx_dvc)
+            if dvc_key in self._checking_dvc:
+                continue
+            if mod_ctx is None:
+                mod_ctx = ExecutionContext(
+                    runtime=self.rt,
+                    caster_id=mod.caster_id,
+                    ability_name=mod.ability_name,
+                    modifier_owner_id=mod.owner_id,
+                    modifier_instance=mod,
+                    change_value=float(new_val - old_val),
+                    custom_strings=dict(mod.custom_strings) if mod.custom_strings else {},
+                )
+            self._checking_dvc.add(dvc_key)
+            try:
+                for idx_rng, rng in enumerate(dvc.get("Ranges", [])):
+                    lo = eval_dynamic_float(rng.get("Min"), lambda h: self._resolve_mod_hash(mod, h), -1e18)
+                    hi = eval_dynamic_float(rng.get("Max"), lambda h: self._resolve_mod_hash(mod, h), 1e18)
+                    state_key = ("dvc", idx_dvc, idx_rng)
+                    was_in = mod.range_states.get(state_key, (lo <= old_val <= hi))
+                    now_in = (lo <= new_val <= hi)
+                    mod.range_states[state_key] = now_in
+                    if now_in and not was_in:
+                        self.rt.execute_tasks(rng.get("OnEnterRange", []), mod_ctx)
+                        self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
+                    elif now_in and was_in and changed:
+                        self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
+                    elif not now_in and was_in:
+                        self.rt.execute_tasks(rng.get("OnExitRange", []), mod_ctx)
+            finally:
+                self._checking_dvc.discard(dvc_key)
+
     def check_dynamic_value_changes(
         self,
         owner_id: str,
@@ -2212,65 +2312,37 @@ class ModifierEngine:
         *,
         modifier: Optional[VMModifierInstance] = None,
     ) -> None:
-        """触发订阅了 OnDynamicValueChange 的监听（如晴歌 HyperValue 同步、Modifier 局部动态值监听）。"""
+        """触发订阅了 OnDynamicValueChange 的监听（按 key_hash 精确索引，O(1) 跳过未订阅变更）。"""
         if modifier is None:
-            if not self._dvc_mods:
+            bucket = self._dvc_by_hash.get(key_hash)
+            if not bucket:
                 return
-            mods_to_scan = list(self._dvc_mods.values())
-        else:
-            mods_to_scan = [modifier]
-        changed = abs(float(new_val) - float(old_val)) > 1e-9
-        for mod in mods_to_scan:
-            if mod is None or mod._destroyed:
-                continue
-            dvcs = mod.config.get("OnDynamicValueChange")
-            if not isinstance(dvcs, list):
-                continue
-            mod_ctx = ExecutionContext(
-                runtime=self.rt,
-                caster_id=mod.caster_id,
-                ability_name=mod.ability_name,
-                modifier_owner_id=mod.owner_id,
-                modifier_instance=mod,
-                change_value=float(new_val - old_val),
-                custom_strings=dict(mod.custom_strings),
-            )
-            for idx_dvc, dvc in enumerate(dvcs):
-                k = dvc.get("Key", {})
-                target_h = int(k.get("Hash", 0)) if isinstance(k, dict) else 0
-                if target_h != key_hash:
+            for mod, dvc_items in list(bucket.values()):
+                if mod is None or mod._destroyed:
                     continue
-                if modifier is None:
-                    scope = dvc.get("ContextScope", "")
-                    if scope == "ContextCaster" and mod.caster_id != owner_id:
-                        continue
-                    if scope != "ContextCaster" and mod.owner_id != owner_id:
-                        continue
-                dvc_key = (mod.uid, idx_dvc)
-                if dvc_key in self._checking_dvc:
-                    continue
-                self._checking_dvc.add(dvc_key)
-                try:
-                    for idx_rng, rng in enumerate(dvc.get("Ranges", [])):
-                        lo = eval_dynamic_float(rng.get("Min"), lambda h: self._resolve_mod_hash(mod, h), -1e18)
-                        hi = eval_dynamic_float(rng.get("Max"), lambda h: self._resolve_mod_hash(mod, h), 1e18)
-                        state_key = ("dvc", idx_dvc, idx_rng)
-                        was_in = mod.range_states.get(state_key, (lo <= old_val <= hi))
-                        now_in = (lo <= new_val <= hi)
-                        mod.range_states[state_key] = now_in
-                        if now_in and not was_in:
-                            self.rt.execute_tasks(rng.get("OnEnterRange", []), mod_ctx)
-                            self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
-                        elif now_in and was_in and changed:
-                            self.rt.execute_tasks(rng.get("OnChange", []), mod_ctx)
-                        elif not now_in and was_in:
-                            self.rt.execute_tasks(rng.get("OnExitRange", []), mod_ctx)
-                finally:
-                    self._checking_dvc.discard(dvc_key)
+                self._run_dvc_items(mod, dvc_items, owner_id, old_val, new_val, check_scope=True)
+            return
+
+        if modifier._destroyed:
+            return
+        dvcs = modifier.config.get("OnDynamicValueChange")
+        if not isinstance(dvcs, list) or not dvcs:
+            return
+        matched: List[Tuple[int, Dict[str, Any]]] = []
+        for idx_dvc, dvc in enumerate(dvcs):
+            k = dvc.get("Key", {})
+            target_h = int(k.get("Hash", 0)) if isinstance(k, dict) else 0
+            if target_h == key_hash:
+                matched.append((idx_dvc, dvc))
+        if not matched:
+            return
+        self._run_dvc_items(modifier, matched, owner_id, old_val, new_val, check_scope=False)
 
     def check_elation_point_changes(self, old_val: float, new_val: float, delta: float) -> None:
         """触发订阅了 OnElationPointChange 的 Modifier 监听（如 BattleEvent 20049 蓄能同步）。"""
-        for mod in list(self.by_uid.values()):
+        if not self._epc_mods:
+            return
+        for mod in list(self._epc_mods.values()):
             if mod._destroyed:
                 continue
             epcs = mod.config.get("OnElationPointChange")
@@ -2283,7 +2355,7 @@ class ModifierEngine:
                 modifier_owner_id=mod.owner_id,
                 modifier_instance=mod,
                 change_value=delta,
-                custom_strings=dict(mod.custom_strings),
+                custom_strings=dict(mod.custom_strings) if mod.custom_strings else {},
             )
             for idx_rng, rng in enumerate(epcs):
                 if not isinstance(rng, dict):
@@ -2526,7 +2598,7 @@ class ModifierEngine:
                     current_attack_type=current_attack_type,
                     param_flags=param_flags,
                     param_strings=param_strings,
-                    custom_strings=dict(mod.custom_strings),
+                    custom_strings=dict(mod.custom_strings) if mod.custom_strings else {},
                     change_reason=change_reason,
                     custom_event_type=custom_event_type,
                     attack_attacker_id=eff_attack_attacker_id,

@@ -6,7 +6,7 @@
 3. 支持事件总线 (EventBus) 订阅与广播，驱动角色 Kit、光锥、遗器与关卡插件解耦响应。
 """
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Type, Any
+from typing import Callable, Dict, List, Tuple, Type, Any
 from .actions import DamageType
 
 
@@ -48,6 +48,8 @@ class ActionExecuteEvent(BattleEvent):
     action_kind: Any = None     # 可选 ActionKind 枚举，便于强类型判断
     skill_config_id: int = 0    # 官方 skill_config_id (与实机日志 OnUseSkill 对齐); 0 表示未知/不适用
     action_id: int = 0
+    target_ids: Tuple[str, ...] = ()
+    target_mode: str = ""
 
 
 @dataclass(frozen=True)

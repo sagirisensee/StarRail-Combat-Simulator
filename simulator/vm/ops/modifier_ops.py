@@ -816,6 +816,10 @@ class ModifierOpsMixin:
     def _op_modify_action_delay(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
         targets = self._filter_action_delay_unlocked(self._resolve_targets(task.get("TargetType"), ctx), ctx)
+        targets = [
+            tid for tid in targets
+            if not getattr(sim.get_entity(tid), "_action_state_false_keys", None)
+        ]
         if not targets:
             return
         cur_turn = getattr(sim, "_current_turn_entity", None)
@@ -946,6 +950,18 @@ class ModifierOpsMixin:
                 if tid in links:
                     self._sync_action_delay_links(tid)
 
+    def _set_action_state_false_saved_distance(self, ent: Any, dist: float) -> None:
+        """ActionState=false 冻结期间仅更新恢复用距离，保持跑道距离锁定为 1e12 并移出就绪队列。"""
+        sim = self.rt.sim
+        setattr(ent, "_saved_distance_before_action_state_false", max(0.0, float(dist)))
+        ent.distance_remaining = 1e12
+        rq = getattr(sim, "_ready_queue", None)
+        if isinstance(rq, list) and ent.name in rq:
+            rq.remove(ent.name)
+        nd = getattr(sim, "_natural_due_names", None)
+        if isinstance(nd, set):
+            nd.discard(ent.name)
+
     def _op_reset_action_delay(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         sim = self.rt.sim
         me = self.rt.modifier_engine
@@ -957,7 +973,11 @@ class ModifierOpsMixin:
             if me.has_behavior_flag(tid, "MuteResetActionDelay"):
                 continue
             old_dist, old_av = self._snapshot_delay_state(tid)
-            sim.port.set_distance(tid, 10000.0)
+            ent = sim.get_entity(tid)
+            if ent is not None and getattr(ent, "_action_state_false_keys", None):
+                self._set_action_state_false_saved_distance(ent, 10000.0)
+            else:
+                sim.port.set_distance(tid, 10000.0)
             self._emit_delay_diag(tid, old_dist, old_av, "reset", ctx)
             if skip_turn and cur_turn is not None and cur_turn.name == tid:
                 sim._pending_turn_reset_distance = None
@@ -983,6 +1003,21 @@ class ModifierOpsMixin:
         multi_prev_av: dict[str, float] = {}
         for tid in targets:
             old_dist, old_av = self._snapshot_delay_state(tid)
+            ent = sim.get_entity(tid)
+            if ent is not None and getattr(ent, "_action_state_false_keys", None):
+                if val <= 1e-6:
+                    target_dist = 0.0
+                elif has_norm:
+                    target_dist = max(0.0, val * 10000.0)
+                else:
+                    spd = float(getattr(ent, "speed", 0.0) or 0.0)
+                    dist = val * 10.0 * spd if spd > 0.0 else val * 10000.0
+                    target_dist = max(0.0, dist)
+                self._set_action_state_false_saved_distance(ent, target_dist)
+                if cur_turn is not None and tid == cur_turn.name:
+                    setattr(cur_turn, "_vm_turn_set_delay_dist", None if val <= 1e-6 else float(target_dist))
+                self._emit_delay_diag(tid, old_dist, old_av, f"set({val:.4g})", ctx)
+                continue
             if val <= 1e-6:
                 ent = sim.get_entity(tid)
                 rq = getattr(sim, "_ready_queue", None)
@@ -1791,6 +1826,8 @@ class ModifierOpsMixin:
         ent = sim.get_entity(tid)
         near_ent = sim.get_entity(near_id)
         if ent is None or near_ent is None:
+            return
+        if getattr(ent, "_action_state_false_keys", None):
             return
         near_spd = float(getattr(near_ent, "speed", 0.0) or 0.0)
         near_dist = float(getattr(near_ent, "distance_remaining", 0.0) or 0.0)

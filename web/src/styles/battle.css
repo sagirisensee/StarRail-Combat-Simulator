@@ -1,0 +1,423 @@
+/* Page 3: 手动排轴暗色战术舞台（高对比夜穹质感 + 右栏实时行动轴 + 底部指令台） */
+.ax-stage-arena {
+  --st-bg: #110d1f;
+  --st-panel: #1b1630;
+  --st-panel-2: #241d3f;
+  --st-border: #3a315d;
+  --st-ink: #f6f2fc;
+  --st-muted: #b1a6cc;
+  --st-ally: #5be3c6;
+  --st-enemy: #ff7a8f;
+  --st-ult: #f5ca69;
+  --st-energy: #a78eff;
+  --st-rose: #f16797;
+
+  background: radial-gradient(circle at 38% 18%, #281b48 0%, var(--st-bg) 70%);
+  color: var(--st-ink);
+  border: 1px solid var(--st-border);
+  border-radius: var(--ax-radius-lg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--ax-shadow-2);
+}
+
+.ax-stage-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 18px;
+  background: var(--st-panel);
+  border-bottom: 1px solid var(--st-border);
+}
+
+.ax-stage-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.ax-stage-chip {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--st-panel-2);
+  border: 1px solid var(--st-border);
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.ax-stage-chip.is-gold {
+  border-color: color-mix(in srgb, var(--st-ult) 55%, transparent);
+  color: var(--st-ult);
+}
+
+.ax-stage-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 268px;
+  min-height: 430px;
+}
+
+.ax-stage-field {
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+/* 敌方阵地 */
+.ax-enemy-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+}
+
+.ax-enemy-unit {
+  min-width: 190px;
+  max-width: 245px;
+  flex: 1 1 190px;
+  padding: 11px 13px;
+  border-radius: var(--ax-radius-md);
+  background: color-mix(in srgb, var(--st-panel) 88%, transparent);
+  border: 1.5px solid var(--st-border);
+  color: var(--st-ink);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: all 0.16s var(--ax-ease);
+}
+
+.ax-enemy-unit:hover {
+  border-color: var(--st-rose);
+}
+
+.ax-enemy-unit.is-targeted {
+  border-color: var(--st-ult);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--st-ult) 35%, transparent), 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+
+.ax-meter-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.ax-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.24s var(--ax-ease);
+}
+
+.ax-meter-fill.is-enemy-hp {
+  background: linear-gradient(90deg, #ff5f7a, var(--st-enemy));
+}
+
+.ax-meter-fill.is-tough {
+  background: linear-gradient(90deg, #e5b84f, var(--st-ult));
+}
+
+.ax-meter-fill.is-ally-hp {
+  background: linear-gradient(90deg, #3fd4b4, var(--st-ally));
+}
+
+.ax-meter-fill.is-energy {
+  background: linear-gradient(90deg, #876ef8, var(--st-energy));
+}
+
+.ax-meter-fill.is-energy.is-full {
+  background: linear-gradient(90deg, #f2b749, #ffe28c);
+}
+
+/* 中央回合播报 */
+.ax-turn-callout {
+  align-self: center;
+  padding: 10px 22px;
+  border-radius: var(--ax-radius-md);
+  background: rgba(20, 15, 36, 0.78);
+  border: 1px solid var(--st-border);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ax-turn-callout strong {
+  font-size: 16px;
+  color: var(--st-ink);
+}
+
+.ax-turn-callout span {
+  font-size: 12px;
+  color: var(--st-muted);
+}
+
+/* 我方阵型 */
+.ax-ally-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.ax-ally-unit {
+  position: relative;
+  padding: 12px;
+  border-radius: var(--ax-radius-md);
+  background: color-mix(in srgb, var(--st-panel) 92%, transparent);
+  border: 1.5px solid var(--st-border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  transition: all 0.16s var(--ax-ease);
+}
+
+.ax-ally-unit.is-active {
+  border-color: var(--st-rose);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--st-rose) 28%, transparent);
+}
+
+.ax-ally-unit.is-targeted {
+  border-color: var(--st-ult);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--st-ult) 35%, transparent);
+}
+
+.ax-ally-unit.is-down {
+  opacity: 0.45;
+  filter: grayscale(0.7);
+}
+
+.ax-ally-bars {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--st-muted);
+}
+
+/* 右侧实时行动条 */
+.ax-action-bar {
+  background: var(--st-panel);
+  border-left: 1px solid var(--st-border);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ax-action-bar h4 {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+  color: var(--st-muted);
+  text-align: center;
+  letter-spacing: 0.08em;
+}
+
+.ax-bar-token {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--ax-radius-sm);
+  background: var(--st-panel-2);
+  border: 1px solid var(--st-border);
+  font-size: 12.5px;
+}
+
+.ax-bar-token.is-active {
+  border-color: var(--st-rose);
+  background: color-mix(in srgb, var(--st-rose) 18%, var(--st-panel-2));
+}
+
+.ax-bar-token.is-enemy {
+  border-color: color-mix(in srgb, var(--st-enemy) 38%, var(--st-border));
+}
+
+.ax-bar-av {
+  font-family: var(--ax-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--st-muted);
+  min-width: 38px;
+}
+
+/* 底部指令台 */
+.ax-command-deck {
+  padding: 14px 18px;
+  background: var(--st-panel);
+  border-top: 1px solid var(--st-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ax-sp-orbs {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ax-sp-orb {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid var(--st-ult);
+  background: transparent;
+}
+
+.ax-sp-orb.is-on {
+  background: var(--st-ult);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--st-ult) 55%, transparent);
+}
+
+.ax-cmd-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ax-stage-btn {
+  height: 36px;
+  padding: 0 15px;
+  border-radius: var(--ax-radius-full);
+  border: 1px solid var(--st-border);
+  background: var(--st-panel-2);
+  color: var(--st-ink);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ax-stage-btn:hover:not(:disabled) {
+  border-color: var(--st-rose);
+}
+
+.ax-stage-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.ax-stage-btn.is-skill {
+  background: var(--st-rose);
+  border-color: var(--st-rose);
+  color: #160c1f;
+}
+
+.ax-stage-btn.is-ult {
+  background: var(--st-ult);
+  border-color: var(--st-ult);
+  color: #201500;
+}
+
+.ax-stage-log {
+  background: var(--st-panel);
+  border-top: 1px solid var(--st-border);
+  padding: 10px 18px;
+  font-size: 12px;
+  color: var(--st-muted);
+}
+
+.ax-stage-log-list {
+  max-height: 190px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.ax-stage-log-entry {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ax-stage-skill-type {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  white-space: nowrap;
+  border: 1px solid var(--st-border);
+  background: var(--st-panel-2);
+  color: var(--st-muted);
+}
+
+.ax-stage-skill-type.is-basic {
+  border-color: color-mix(in srgb, var(--st-ally) 38%, transparent);
+  background: color-mix(in srgb, var(--st-ally) 14%, var(--st-panel-2));
+  color: var(--st-ally);
+}
+
+.ax-stage-skill-type.is-skill {
+  border-color: color-mix(in srgb, var(--st-rose) 44%, transparent);
+  background: color-mix(in srgb, var(--st-rose) 16%, var(--st-panel-2));
+  color: var(--st-rose);
+}
+
+.ax-stage-skill-type.is-ult,
+.ax-stage-skill-type.is-elation {
+  border-color: color-mix(in srgb, var(--st-ult) 46%, transparent);
+  background: color-mix(in srgb, var(--st-ult) 16%, var(--st-panel-2));
+  color: var(--st-ult);
+}
+
+.ax-stage-skill-type.is-assist,
+.ax-stage-skill-type.is-followup {
+  border-color: color-mix(in srgb, var(--st-ally) 42%, transparent);
+  background: color-mix(in srgb, var(--st-ally) 15%, var(--st-panel-2));
+  color: var(--st-ally);
+}
+
+.ax-stage-skill-type.is-servant {
+  border-color: color-mix(in srgb, var(--st-energy) 44%, transparent);
+  background: color-mix(in srgb, var(--st-energy) 16%, var(--st-panel-2));
+  color: var(--st-energy);
+}
+
+.ax-stage-skill-type.is-talent,
+.ax-stage-skill-type.is-system {
+  border-color: var(--st-border);
+  background: var(--st-panel-2);
+  color: var(--st-muted);
+}
+
+.ax-stage-skill-type.is-enemy {
+  border-color: color-mix(in srgb, var(--st-enemy) 42%, transparent);
+  background: color-mix(in srgb, var(--st-enemy) 15%, var(--st-panel-2));
+  color: var(--st-enemy);
+}
+
+@media (max-width: 960px) {
+  .ax-stage-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ax-action-bar {
+    border-left: 0;
+    border-top: 1px solid var(--st-border);
+    flex-direction: row;
+    overflow-x: auto;
+  }
+
+  .ax-action-bar h4 {
+    display: none;
+  }
+}
