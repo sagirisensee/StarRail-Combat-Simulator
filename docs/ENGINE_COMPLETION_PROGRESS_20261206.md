@@ -1,8 +1,8 @@
 # 引擎补全里程碑与全量归零进度台账（2026-12-06）
 
-- **Updated**: 2026-12-07 14:56 (Asia/Tokyo)
-- **Branch**: `dev` (Milestone 1D-2 landed on top of `f608aef`)
-- **Status**: **Milestone 1A**、**Milestone 1A+**、**Milestone 1B（Batch 1）**、**Milestone 1C（Batch 1 + Batch 2 显式机械缺口清零）**、**Milestone 1D（Layer 2 阿哈旁路隔离解耦、`StateBridge` 实况读取与纯插队帧边界）**、**Milestone 1D-2（阿哈 `Skill41` 原生 VM 化与 `AhaReplayOracle` 退役）** 与 **Milestone 2（存护/强控/离场领域短探测实机对齐）** 已全部落地；全仓 **26/26** 份实机黄金日志保持 **`< 0.0001%` (`1e-6`) 全量归零**（`0 regressions`）且 `ult_energy_granted == 0.0`。
+- **Updated**: 2026-12-07 19:05 (Asia/Tokyo)
+- **Branch**: `dev` (Milestone 3 + Milestone 4 搜轴核心 landed on top of `6a7c968`)
+- **Status**: **Milestone 1A ~ Milestone 2**、**Milestone 3（面板校准溯源、无日志自由策略仿真、10 大终结技窗口、交互式手操与受击敏感度）** 与 **Milestone 4 阶段一（声明式 `RotationPlan` 与多路搜轴引擎核心）** 已落地；**Milestone 5（Web 排轴工作台 + B站 Toy 静态适配 + 本地/LLM 双模优化）** 架构与落地方案已定稿待开工；全仓 **26/26** 份实机黄金日志保持 **`< 0.0001%` (`1e-6`) 全量归零**（`0 regressions, 0 changed rows`）且 `ult_energy_granted == 0.0`。
 
 ---
 
@@ -19,8 +19,9 @@
 | **Milestone 1D-2** | **已完成** | 8 份非欢愉队阿哈日志（`Skill41`）全面迁移至 `AhaTurnDriver` + 官方 VM 原生执行（`8/8` 与全仓 `26/26` 均 `< 1e-6`），彻底删除退役 `aha_replay.py`（`AhaReplayOracle`） |
 | **Milestone 1C 延伸** | **按需推进** | 26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES` 实机取证及 VersusBar / EvolveBuild 战场模式算子（待对应实机日志） |
 | **Milestone 2** | **已完成** | 存护护盾/反击、强控状态（冻结/纠缠/禁锢/控制抗性递推）、离场/领域等空白机制 1–3 回合 Veritas V2 短探测实机对齐 |
-| **Milestone 3** | **待推进** | 基于 26 份实机日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），搭建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 仿真接口 |
-| **Milestone 4** | **待推进** | 将 [simulator/vm/ir_compiler.py](../simulator/vm/ir_compiler.py) 接入 `TaskExecutor` 执行热路径以支撑高频采样与自动搜轴 |
+| **Milestone 3** | **已完成** | 两阶段面板计算/来源溯源与官方 `MaxLevel` 突破推导、`V2LogRoster` 自由建队、`CritMode`/隔离 `FreeRunRNG`、`StateBridge` 条件策略 DSL、10 大终结技插队窗口、逐步交互手操（`-i`）、受击敏感度分析与 CRN A/B / Monte-Carlo 仿真 |
+| **Milestone 4** | **阶段一完成（搜轴引擎落地，IR 热路径待接）** | 已落地声明式 `RotationPlan` / `PlanLock` / `PlanController`、`score_only` + `early_stop_av` 早停热路径、轮次优先字典序评分与多路探索/交错精炼/锚点极简裁剪 `RotationSearcher`；`ir_compiler.py` 接入 `TaskExecutor` 热路径待续 |
+| **Milestone 5** | **规划已定档，待开工** | Web 排轴工作台与 B站 Toy 适配（`Vite + React + TS` 纯静态前端 + `Python FastAPI` 引擎后端，支持纯前端离线日志解析/角色卡/导轴 + 后端官方 VM 对账/纯本地搜轴/可选 OpenAI 兼容 & Ollama LLM 混合优化 + JSON/MD/CSV 轴文件导出） |
 
 ---
 
@@ -160,33 +161,69 @@
    - 删除 `simulator/vm/reconcile/aha_replay.py`（`AhaReplayOracle` 正式退役），详细复盘见 [MILESTONE_1D2_FINDINGS_20261207.md](./MILESTONE_1D2_FINDINGS_20261207.md)。
 - **验证与测试**：[simulator/vm/test_reconcile_generator.py](../simulator/vm/test_reconcile_generator.py) 新增 3 项单测；8 份阿哈日志与全量 26 份实机日志回归矩阵 **`26/26 PASS`**（`0 regressions, 0 changed rows`），快速回归 `164 passed`（全量慢速 `pytest -m "slow or not slow"` 本轮按要求跳过）。
 
+### 2.9 Milestone 3：无日志自由仿真、两阶段面板溯源、10 大终结技窗口与交互手操
+
+1. **面板构建器校准、两阶段公式与来源溯源**（[simulator/db/](../simulator/db/calculator.py)）：
+   - [simulator/db/tables.py](../simulator/db/tables.py)：新增 `infer_min_promotion()` 与 `_resolve_promo_row()`，按官方 `MaxLevel >= level` 精确推导非 80 级角色与光锥的突破档位，透传官方 `BaseAggro` 至 `get_avatar_base_stats()` 与 `DEFAULT_5STAR_STATS`/`DEFAULT_4STAR_STATS`。
+   - [simulator/db/models.py](../simulator/db/models.py) & [simulator/db/calculator.py](../simulator/db/calculator.py)：`compute_panel_core()` 改为两阶段聚合（Pass 1 先汇总基础白值增量 `base_hp` / `base_atk` / `base_def` / `base_spd`，Pass 2 再以更新后白值为基数叠加百分比与固定值）；`StatSource` 与 `CharacterPanel.sources` / `view`（`"card"` / `"battle"`）/ `format_sources()` 记录角色白值、基础暴击/暴伤/充能、光锥、行迹、遗器主副词条、套装及仅局内条件增益；将 `conditional_lc_passive` 严格限制在 `lc_path_matched` 命途门禁内且不污染 `EquippedLightCone.passive_stats`（并在 docstring 明确注明带条件的 `view="battle"` 仅用于离线静态预览，严禁传入 VM 战斗实体）。
+   - [simulator/db/character_db.py](../simulator/db/character_db.py)、[simulator/protocols.py](../simulator/protocols.py) & [simulator/test_db_calculator.py](../simulator/test_db_calculator.py)：移除硬编码 `promotion=6`，对齐 `elation` 与 `outgoing_healing` 表驱动口径，补全 `14` 项计算器单测（`23 subtests`）。
+2. **微内核 / VM 自由运行底座扩展**（零角色硬编码）：
+   - [simulator/entity.py](../simulator/entity.py) & [simulator/vm/factory.py](../simulator/vm/factory.py)：透传 `base_aggro` 属性。
+   - [simulator/damage.py](../simulator/damage.py)、[simulator/combat_port.py](../simulator/combat_port.py)、[simulator/vm/ops/combat_ops.py](../simulator/vm/ops/combat_ops.py)、[dynamic_ops.py](../simulator/vm/ops/dynamic_ops.py) & [modifier_ops.py](../simulator/vm/ops/modifier_ops.py)：支持 `CritMode`（`expected` / `sample` / `always` / `never`）及 `Attacker_CriticalChance` / `AttackData_ForceCritical` 单次命中覆盖，全面接入隔离 `sim.rng`。
+   - [simulator/lifecycle.py](../simulator/lifecycle.py)、[simulator/core.py](../simulator/core.py) & [simulator/scheduler.py](../simulator/scheduler.py)：扩展 `InterventionHook` / `CallbackInterventionHook`（`decide_turn_action`、`decide_ultimates`、`on_turn_begin` / `has_turn_begin`）；`enqueue_ready_ultimates` / `check_and_cast_ultimates` 与 `scheduler.drain_with_status` 传递并 `try/finally` 保护 `_ult_window` / `_ult_window_actor`，区分 `after_ultimate` / `after_followup` / `after_insert` 插大窗口。
+3. **纯无日志自由仿真套件与 CLI**（[simulator/freerun/](../simulator/freerun/__init__.py) + [scripts/simulate_battle.py](../scripts/simulate_battle.py)）：
+   - **严格物理隔离**：严禁导入 `simulator.golden`、`simulator.plugins` 或 `simulator.vm.reconcile`（由 `TestFreeRunIsolation.test_zero_log_or_reconcile_imports` 持续守护）。
+   - [rng.py](../simulator/freerun/rng.py)：`FreeRunRNG` 挂载独立 `random.Random(seed)`、官方 Aggro 加权选靶、`EnemyTargetEvent` 记录及不破坏 CRN 随机流对齐的 `enemy_retarget_overrides`。
+   - [roster.py](../simulator/freerun/roster.py)：`V2LogRoster` 直接消费 V2 `team_pre_battle` 面板，支持不改面板误差下的光锥替换/叠影调整（`apply_light_cone_swap_to_panel`）与词条增量（`stat_deltas`）。
+   - [policy.py](../simulator/freerun/policy.py)：基于只读 `StateBridge` 的条件策略与排轴 DSL，完整支持 **`10` 个终结技窗口**（`battle_start` / `wave_start` / `turn_begin` / `after_action` / `after_ultimate` / `after_followup` / `after_insert` / `sub_action_end` / `pre_turn_end` / `turn_end`）及 `in_window` / `turn_actor_is*` / `trigger_actor_is` 谓词。
+   - [interactive.py](../simulator/freerun/interactive.py) & [scripts/simulate_battle.py](../scripts/simulate_battle.py)：实现逐步交互式手操控制器 `InteractiveController` 与 `run_interactive_battle`（`-i` / `--interactive`），支持实况 HUD、任意单位 Buff 查看（`m`）、战技/普攻及目标手选（含 SP 检查）、同窗口连大与指纹去重跳过憋大、`auto` 策略接管与 `q` 安全退出。
+   - [sensitivity.py](../simulator/freerun/sensitivity.py) & [runner.py](../simulator/freerun/runner.py)：实现 CRN A/B 配装对比（`compare_variants`）、1 词条边际收益（`marginal_substat_analysis`）、Monte-Carlo 分布统计（`run_monte_carlo`）、敌方单次受击改判敏感度与可控种子 MC 出分率（`analyze_hit_sensitivity`，含 `mc_crit_mode` 标注）、`score_only` 跳过时间轴与 `early_stop_av` 早停、`(action_id, target)` 受击去重、耗点战技统计及无限波剩余血量占比计算。
+
+### 2.10 Milestone 4（阶段一）：声明式排轴 Schema 与多路自动搜轴引擎
+
+1. **声明式 Plan Schema 与无相位漂移执行器**（[simulator/freerun/plan.py](../simulator/freerun/plan.py)）：
+   - 定义 `ROTATION_PRESETS`、`UltAnchor`（窗口、锚定角色、次序、波次、`hold_never`）、`MemberPlan`（基础循环 + 稀疏 `actions` / `targets` / `ult_targets` / `ult_delays`）、`PlanLock`（前缀锁死前 N 动与前 M 大）与 `RotationPlan`（确定性 `canonical_key()` JSON 哈希键）。
+   - `PlanController(PolicyController)`：通过监听 `ActionExecuteEvent` 统计真实终结技施放次数，跳过 `has_pending_ultimate` 避免排队重复累加；回合决策按 1-based 动次取模 `cycle[(t_cnt - 1) % len(cycle)]`（含受控忆灵安全检查），彻底消除稀疏覆写导致的循环相位漂移。
+2. **多目标字典序搜轴、交错精炼与极简裁剪**（[simulator/freerun/search.py](../simulator/freerun/search.py)）：
+   - `SearchOutcome` / `compare_outcomes()`：按 `通关 > 减员少 > 轮次少（final_cycle）> AV 低（未通看 remaining_hp_share 低）> 总伤高 > 受击少 > 耗点战技少 > 覆写简洁` 严格字典序比较。
+   - `RotationSearcher`：支持 `(outcome, early_stop_bound)` 精确边界记忆化缓存、动态 `early_stop_av` 剪枝、`seed + lane * 7919` 多路探索（含 `ult_order` 与带 `actor` 锚点 `UltAnchor` 变异）、跨成员与类别（`actions` / `rotation` / `ult_delays`）双重交错 `refine_plan` 防紧预算饥饿，以及锁定初始锚点 `anchor_out` 的极简裁剪 `simplify_plan` + 因果解释 `BasicReason`。
+- **测试**：[simulator/freerun/test_freerun.py](../simulator/freerun/test_freerun.py) 新增 25 项单测（覆盖零日志隔离、V2 配装替换、期望/采样双暴、条件 DSL、10 大终结技窗口、交互手操、两阶段面板溯源、受击敏感度、早停缓存/防漂移裁剪以及 `test_rotation_searcher_real_battle_smoke` 真实关卡端到端搜轴冒烟）。
+
 ---
 
 ## 3. 全仓实测验证快照（2026-12-07）
 
-- **VM 静态覆盖率审计**（`python -m simulator.vm.audit_vm_coverage`）：
-  - 已注册 Task 节点数：**`218`** | 已注册 Predicate 节点数：**`178`** | 可裁剪表现节点数：**`347`** | 已登记机械缺口：**`0`** | 未支持 OpCode：**`0`** | 缺失 Predicate：**`0`**
-  - 各领域 Task 真覆盖率（仅计已实现 + 已裁剪）与已登记缺口/未定性（现全部仅余未定性混淆）：
-    - `BattleEvent`：`94.5%` (`280/355` 类，已登记未定性混淆 `7/3` 次/类)
-    - `Monster`：`99.7%` (`378/452` 类，已登记未定性混淆 `52/7` 次/类)
-    - `5StarAvatar`：`99.3%` (`132/151` 类，已登记未定性混淆 `20/5` 次/类)
-    - `5StarLightCone`：`100.0%` (`39/39` 类，`0/0`)
-    - `RelicSet`：`100.0%` (`20/20` 类，`0/0`)
 - **全量 26 份实机日志回归矩阵**（`python scripts/regression_matrix.py --serial`）：
-  - **`26/26 logs PASS`**（11 个测试套件，**`0 regressions`**, `wall=70.63s`）
+  - **`26/26 logs PASS`**（11 个测试套件，**`0 regressions, 0 changed rows`**, `wall=45.23s`）
   - 全部 26 份日志统一满足：`total_err <= 0.000008%`、`max_turn_err <= 0.000072%`、`hit_mismatches == 0`、`sp_granted == 0`、`ult_energy_granted == 0.0`，全量用例容差 `<= 1e-6`（`0.0001%`）。
-- **核心调度与 VM 语义回归集**（`simulator/test_scheduler_mechanics.py` + `simulator/vm/test_vm_opcode_semantics.py` + `simulator/vm/test_reconcile_generator.py` + `simulator/test_framework_extensibility.py`）：
-  - **`88 passed, 44 subtests passed in 8.44s`**（退出码 `0`）。
-- **全量快速 + 慢速 Pytest 回归**（`python -m pytest -m "slow or not slow" -v`）：
-  - **`192 passed, 46 subtests passed in 97.60s (0:01:37)`**（退出码 `0`）。
+- **Milestone 3 / 4 定向回归集**（`python -m pytest simulator/freerun/test_freerun.py simulator/test_db_calculator.py simulator/test_scheduler_mechanics.py -v`）：
+  - **`60 passed, 25 subtests passed in 12.13s`**（退出码 `0`）。
+- **全量快速 Pytest 回归**（`python -m pytest -v`）：
+  - **`202 passed, 31 deselected, 71 subtests passed in 19.76s`**（含 `TestFreeRunIsolation.test_zero_log_or_reconcile_imports`，退出码 `0`；`31 deselected` 为 `pytest.ini` 默认排除的慢速用例）。
+- **VM 静态覆盖率审计基准**（M1D-2 收口基线，`python -m simulator.vm.audit_vm_coverage`）：
+  - 已注册 Task 节点数：**`218`** | 已注册 Predicate 节点数：**`178`** | 可裁剪表现节点数：**`347`** | 已登记机械缺口：**`0`** | 未支持 OpCode：**`0`** | 缺失 Predicate：**`0`**。
+  - 全量快速 + 慢速 Pytest 回归基线（M1D-2 收口时实测 `python -m pytest -m "slow or not slow" -v`）：`192 passed, 46 subtests passed in 97.60s`。
 
 ---
 
 ## 4. 下一步待推进清单
 
-1. **Milestone 1C 延伸项（待实机证据按需推进）**：
-   - 26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES`：优先从实机日志取证（如 `MBFDBNPKBBM` 疑似 `AddModifier` 变体、`NIDNKHHNCDD`/`OLCFDLCNOHH` 疑似 `KKGGBIEDPKJ` 谓词的写入端），**严禁以字段猜测定性**；
-   - VersusBar / EvolveBuild 战场模式算子（`SetDynamicValueByVersusBar` 818、`ModifyVersusBarProperty` 532、`SetDynamicValueByEvolveBuild` 127、`ModifyEvolveBuildProperty` 96）需先取得对应模式的实机日志再实现。
-2. **Milestone 3 & 4（无日志自由仿真与 IR 热路径加速）**：
-   - **Milestone 3**：利用 26 份日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），构建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 接口；
-   - **Milestone 4**：将 [simulator/vm/ir_compiler.py](../simulator/vm/ir_compiler.py) 接入 `TaskExecutor` 热路径以支持高通量采样与自动搜轴。
+1. **Milestone 5：Web 排轴工作台 + B站 Toy 静态适配 + 本地/LLM 双模优化（已定型待开工）**：
+   - **技术选型与 B站 Toy 平台约束**：
+     - 仓库 `simulator/`（`11 MB`）+ 官方 `data/TurnBasedGameData/`（`2.3 GB`，含 `ExcelOutput` `275 MB` + `Config` `1.1 GB`）无法打包进 B站 Toy 纯静态容器（无后端容器、`index.html <= 1 MB`、总包 `<= 50 MB`、`/toy/<slug>/` 子路径相对引用 + Hash 路由）。
+     - 确定采用 **`Vite + React + TypeScript`（`base: './'` + 相对路径 + Hash 路由）纯静态前端** + **`Python FastAPI`（本地已具备 `fastapi` / `uvicorn` / `httpx` / `sse-starlette`）计算后端**。
+   - **两级可用架构（兼顾 B站 Toy 零服务器过审与完整 VM 优化体验）**：
+     1. **纯前端离线层（上传 B站 Toy 后无服务器直接可用）**：打包从官方表提取的约 `1~2 MB` 轻量中文名索引字典；浏览器端直接解析玩家上传的 V2 `.jsonl` 日志（并可选叠加 `character_db_export.json` 融合补全副词条/行迹），即时渲染 **4 张角色卡**（三分解面板、星魂、光锥、遗器套装与词条、行迹）、**完整还原实机行动轴**，并支持**直接导出原日志轴文件（JSON / Markdown / CSV）**。
+     2. **Python FastAPI 引擎层（支持连接自建 HTTPS 后端或玩家本机 `127.0.0.1:8765` 一键引擎）**：解锁官方 VM `< 0.0001%` 精确对账复核、实时交互手操/前缀锁重算预览、以及 **双模式“AI/本地优化”**——
+        - **模式 A（纯本地搜轴优化）**：`RotationSearcher` + 多进程并行 `ProcessPoolExecutor` + 瓶颈诊断定向变异（能量溢出/SP 断档/跨波残血），免费离线、100% 官方 VM 实跑零幻觉；
+        - **模式 B（本地 VM + LLM 顾问混合优化）**：支持任意 OpenAI 兼容接口（本地 Ollama / DeepSeek / OpenAI），由大模型根据时间线与诊断提出 `RotationPlan` 战略假设，再交由本地 VM 与 `RotationSearcher` 精确验算、局部精炼与极简裁剪；
+        - 通过 SSE 实时推送搜轴进度，并排对比 **原轴 vs 优化轴**（高亮改动与 `BasicReason` 因果说明 + [sensitivity.py](../simulator/freerun/sensitivity.py) 受击风险评级），最终**一键导出优化后轴文件（JSON / Markdown / CSV）**。
+   - **分步实施计划**：
+     - **Step 5A（后端胶水 + 导出器 + 双模接口）**：新增 `simulator/freerun/exporter.py`（JSON/MD/CSV 轴导出）、`server/textmap.py`（官方中文名与前端轻量字典生成）、`server/log_analyzer.py`（V2 日志还原轴 + 角色卡 + 反推基线 `RotationPlan`）、`server/llm_advisor.py` 与 `server/app.py`（`/api/logs/analyze`、`/api/simulate`、`/api/optimize` SSE、`/api/export`），并增强 `RotationSearcher` 支持多进程与进度回调。
+     - **Step 5B（前端工作台）**：搭建 `web/`（Vite + React + TS + `base: './'`），实现日志/档案上传、4 张角色卡面板、带 `PlanLock` 前缀锁的可视化行动轴、本地/LLM 双模优化面板、双轴对比视图及轴文件导出。
+     - **Step 5C（端到端验证与 B站 Toy 实测）**：完成 `FastAPI TestClient` 全接口测试与 `vite build` 静态子路径运行验证；上传最小 Demo 到 B站 Toy 验证容器下自建 HTTPS 后端的 CSP/CORS 连通性。
+2. **Milestone 4（阶段二）：IR 编译执行热路径加速**（性能优化向）：
+   - 将 [simulator/vm/ir_compiler.py](../simulator/vm/ir_compiler.py) 接入 `TaskExecutor` 热路径以进一步压低高频采样与大规模搜轴耗时，同时保持 26 份黄金日志零行为漂移。
+3. **Milestone 1C 延伸项（待实机证据按需推进）**：
+   - 26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES`：优先从实机日志取证（如 `MBFDBNPKBBM`、`NIDNKHHNCDD`/`OLCFDLCNOHH`），**严禁以字段猜测定性**；
+   - VersusBar / EvolveBuild 战场模式算子需先取得对应模式的实机日志再实现。
