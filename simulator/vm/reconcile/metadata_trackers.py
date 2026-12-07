@@ -760,7 +760,6 @@ class AhaTurnTracker:
         self.cur_none_ally_chips: List[str] = []
         self.cur_none_ally_sp_counts: Dict[str, int] = {}
         self.cur_none_pending_hp_chip_uid: Optional[int] = None
-        self.cur_none_bounce_seq: List[Tuple[int, Any]] = []
         self.aha_turns: List[AhaTurnRecord] = []
 
     def reset_turn_state(self) -> None:
@@ -771,7 +770,6 @@ class AhaTurnTracker:
         self.cur_none_ally_chips = []
         self.cur_none_ally_sp_counts = {}
         self.cur_none_pending_hp_chip_uid = None
-        self.cur_none_bounce_seq = []
 
     def is_active(self, cur_turn_owner_team: Optional[str]) -> bool:
         return cur_turn_owner_team is None and not self.cur_none_had_skill
@@ -795,7 +793,6 @@ class AhaTurnTracker:
                     ally_chip_hits=list(self.cur_none_ally_chips),
                     ally_sp_gain_counts=dict(self.cur_none_ally_sp_counts),
                     lethal_enemy_uids=set(self.cur_none_lethal_euids),
-                    bounce_seq=list(self.cur_none_bounce_seq),
                 )
             )
         self.reset_turn_state()
@@ -803,7 +800,6 @@ class AhaTurnTracker:
     def on_enemy_hp_change(self, uid: int, val: float, prev: float) -> None:
         if val < prev - 1.0:
             self.cur_none_enemy_dmgs.append((uid, prev - val))
-            self.cur_none_bounce_seq.append((1, uid))
             self.cur_none_last_drop_euid = uid
             if val <= 1e-3:
                 self.cur_none_lethal_euids.add(uid)
@@ -821,11 +817,9 @@ class AhaTurnTracker:
         sp_delta = (val - prev_sp) if prev_sp is not None else val
         if self.cur_none_pending_hp_chip_uid == uid:
             self.cur_none_ally_sp_counts[cname] = self.cur_none_ally_sp_counts.get(cname, 0) + 1
-            self.cur_none_bounce_seq.append((0, cname))
             self.cur_none_pending_hp_chip_uid = None
         elif (1.8 <= sp_delta <= 2.9) or (prev_sp is not None and val >= 100.0 and abs(val - prev_sp) < 1e-4 and val > 0.0):
             self.cur_none_ally_sp_counts[cname] = self.cur_none_ally_sp_counts.get(cname, 0) + 1
-            self.cur_none_bounce_seq.append((0, cname))
 
     def on_player_hp_change(
         self,

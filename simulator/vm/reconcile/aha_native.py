@@ -33,7 +33,7 @@ class AhaTurnDriver:
         self._be_name: Optional[str] = None
         self._installed: bool = False
         self._active: bool = False
-        self._queue: List[Tuple[str, str]] = []
+        self._queue: List[Tuple[str, str, bool]] = []
         self._cursor: int = 0
         self._prev_rc: Optional[Callable[..., Any]] = None
         self._prev_ally: Optional[Callable[..., Any]] = None
@@ -213,19 +213,24 @@ class AhaTurnDriver:
         def _ally_provider(caster: Any, candidates: List[Any]) -> Any:
             if self._active and _next_kind() == "light":
                 want = self._queue[self._cursor][1]
-                for cand in candidates:
-                    if getattr(cand, "name", "") == want:
-                        self._cursor += 1
-                        return cand
-                for cand in candidates:
-                    aliases = {
-                        str(getattr(cand, "master_name", "") or ""),
-                        str(getattr(cand, "owner_name", "") or ""),
-                        str(getattr(cand, "summoner_name", "") or ""),
-                    }
-                    if want in aliases:
-                        self._cursor += 1
-                        return cand
+                is_servant = bool(self._queue[self._cursor][2])
+                if is_servant:
+                    for cand in candidates:
+                        if not getattr(cand, "is_memosprite", False):
+                            continue
+                        aliases = {
+                            str(getattr(cand, "master_name", "") or ""),
+                            str(getattr(cand, "owner_name", "") or ""),
+                            str(getattr(cand, "summoner_name", "") or ""),
+                        }
+                        if want in aliases:
+                            self._cursor += 1
+                            return cand
+                else:
+                    for cand in candidates:
+                        if getattr(cand, "name", "") == want and not getattr(cand, "is_memosprite", False):
+                            self._cursor += 1
+                            return cand
             if callable(self._prev_ally):
                 return self._prev_ally(caster, candidates)
             return None

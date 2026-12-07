@@ -181,6 +181,8 @@ def extract_log_metadata(
     v2_mod_events_raw: List[Tuple[float, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_mod_timeline_raw: List[Tuple[int, float, str, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_aha_dmgs_raw: List[Tuple[float, Any, float]] = []
+    # 光队伴生微伤命中真值：(av, uid, is_servant, summoner_uid)
+    v2_aha_light_raw: List[Tuple[float, int, bool, int]] = []
     v2_enter_battle_owner_uid: int = 0
 
     def _flush_turn() -> None:
@@ -354,9 +356,19 @@ def extract_log_metadata(
                 atk_team = atk_ent.get("team")
                 if atk_detail.get("entity_type") == "BattleEvent":
                     tgt_ent = data.get("target") or {}
-                    if tgt_ent.get("team") == "Enemy":
+                    tgt_team = tgt_ent.get("team")
+                    if tgt_team == "Enemy":
                         v2_aha_dmgs_raw.append(
                             (round(sctx.cur_av, 2), tgt_ent, float(data.get("damage") or 0.0))
+                        )
+                    elif tgt_team == "Player":
+                        v2_aha_light_raw.append(
+                            (
+                                round(sctx.cur_av, 2),
+                                int(tgt_ent.get("uid") or 0),
+                                bool(tgt_ent.get("is_servant")),
+                                int(tgt_ent.get("summoner_uid") or 0),
+                            )
                         )
                     continue
                 if atk_team == "Enemy":
@@ -841,18 +853,26 @@ def extract_log_metadata(
         tname = _resolve_resist_name(a_tgt)
         if tname:
             v2_aha_damages.setdefault(a_av, []).append((tname, a_dmg))
-    v2_aha_bounces: Dict[float, List[Tuple[str, str]]] = {}
+    light_hits_by_av: Dict[float, List[Tuple[str, bool]]] = {}
+    for l_av, l_uid, l_servant, l_summoner in v2_aha_light_raw:
+        master_uid = l_summoner if (l_servant and l_summoner) else l_uid
+        lname = _resolve_uid_name(
+            master_uid, char_db, avatar_names=roster_tracker.v2_avatar_names
+        ) if master_uid else None
+        if lname:
+            light_hits_by_av.setdefault(l_av, []).append((lname, bool(l_servant)))
+    v2_aha_bounces: Dict[float, List[Tuple[str, str, bool]]] = {}
     for rec in aha_tracker.aha_turns:
-        seq: List[Tuple[str, str]] = []
-        for branch, payload in rec.bounce_seq:
-            if branch == 1:
-                nm = enemy_uid_map.get(int(payload))
-                if nm:
-                    seq.append(("dark", nm))
-            else:
-                seq.append(("light", str(payload)))
+        av_key = round(float(rec.av), 2)
+        seq: List[Tuple[str, str, bool]] = []
+        for e_uid, _dmg in rec.enemy_damages:
+            nm = enemy_uid_map.get(e_uid)
+            if nm:
+                seq.append(("dark", nm, False))
+        for lname, l_servant in light_hits_by_av.get(av_key, ()):
+            seq.append(("light", lname, l_servant))
         if seq:
-            v2_aha_bounces[round(float(rec.av), 2)] = seq
+            v2_aha_bounces[av_key] = seq
     team_leader_name = (
         _resolve_uid_name(entry_actor_uid, char_db, avatar_names=roster_tracker.v2_avatar_names)
         if (entry_actor_uid and entry_actor_uid in team_uids)
