@@ -809,7 +809,22 @@ class ActionScheduler:
                 # 以便下一轮循环从最高优先级队列重新检查（实现跨级抢占与队列内 FIFO）
                 self.commit_staging_wave()
                 if getattr(self.sim, "auto_ult", False) and hasattr(self.sim, "enqueue_ready_ultimates"):
-                    self.sim.enqueue_ready_ultimates()
+                    if (
+                        intent.category == ActionScheduleCategory.ULTIMATE
+                        or intent.action_kind == ActionKind.ULTIMATE
+                    ):
+                        drain_window = "after_ultimate"
+                    elif (
+                        intent.category == ActionScheduleCategory.FOLLOW_UP
+                        or intent.action_kind == ActionKind.FOLLOW_UP
+                    ):
+                        drain_window = "after_followup"
+                    else:
+                        drain_window = "after_insert"
+                    self.sim.enqueue_ready_ultimates(
+                        window=drain_window,
+                        window_actor=intent.actor_id,
+                    )
                     self.commit_staging_wave()
         finally:
             self._draining = False

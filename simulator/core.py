@@ -674,6 +674,23 @@ class TurnSimulator:
                     action_id=self._action_seq,
                 ))
 
+    def _has_turn_begin_hook(self) -> bool:
+        hook = getattr(self, "intervention_hook", None)
+        if hook is not None:
+            if hasattr(hook, "has_turn_begin"):
+                return bool(hook.has_turn_begin)
+            return True
+        return callable(getattr(self, "turn_begin_hook", None))
+
+    def _invoke_turn_begin(self, actor: Entity) -> None:
+        hook = getattr(self, "intervention_hook", None)
+        if hook is not None:
+            hook.on_turn_begin(actor)
+            return
+        tb_hook = getattr(self, "turn_begin_hook", None)
+        if callable(tb_hook):
+            tb_hook(actor)
+
     def _has_pre_turn_end_hook(self) -> bool:
         hook = getattr(self, "intervention_hook", None)
         if hook is not None:
@@ -954,6 +971,20 @@ class TurnSimulator:
             from simulator.vm.enemy_port import EnemyKit, EnemyActionContext
             is_char_kit = getattr(active_entity, "kit", None) is not None and not isinstance(active_entity.kit, EnemyKit)
             if is_char_kit:
+                if (
+                    action_override is None
+                    and not getattr(active_entity, "is_enemy", False)
+                    and not getattr(active_entity, "is_countdown", False)
+                ):
+                    hook = getattr(self, "intervention_hook", None)
+                    decide_turn = getattr(hook, "decide_turn_action", None) if hook is not None else None
+                    if callable(decide_turn):
+                        turn_dec = decide_turn(active_entity, is_natural_turn=is_natural_turn_action)
+                        if turn_dec is not None:
+                            if turn_dec[0] is not None:
+                                action_override = turn_dec[0]
+                            if target_ids is None and len(turn_dec) > 1 and turn_dec[1] is not None:
+                                target_ids = turn_dec[1]
                 if action_override is not None:
                     req_kind = action_override
                 elif getattr(active_entity, "is_memosprite", False):
@@ -1028,8 +1059,16 @@ class TurnSimulator:
                     else:
                         allies = [e for e in self.entities if not e.is_enemy and not getattr(e, "is_countdown", False)]
                         if allies:
-                            import random
-                            target = max(allies, key=lambda a: self.status_mgr.calculate_stat(a.name, 100.0, StatType.AGGRO) + random.uniform(0, 30))
+                            rng = getattr(self, "rng", None)
+                            if rng is None:
+                                import random as _random
+                                rng = _random
+                            target = max(
+                                allies,
+                                key=lambda a: self.status_mgr.calculate_stat(
+                                    a.name, float(getattr(a, "base_aggro", 100.0) or 100.0), StatType.AGGRO
+                                ) + rng.uniform(0, 30),
+                            )
                             req = DamageRequest(attacker=active_entity, target=target, skill_multiplier=1.2)
                             self.resolver.enqueue(ApplyDamageEffect(request=req, toughness_reduction=0.0, element="Physical"))
 
@@ -1159,11 +1198,12 @@ class TurnSimulator:
     def finish_continuous_turn(self) -> Optional[Entity]:
         """解除连续行动锁定 (如 Archer 结束连续战技状态)，排空被锁定的预约动作队列并正式结束当前自然回合。"""
         self.scheduler.continuous_action_hold = False
+        turn_actor = self._current_turn_entity.name if self._current_turn_entity is not None else None
         if self.auto_ult:
-            self.enqueue_ready_ultimates()
+            self.enqueue_ready_ultimates(window="after_action", window_actor=turn_actor)
         self.scheduler.drain()
         if self.auto_ult:
-            self.check_and_cast_ultimates()
+            self.check_and_cast_ultimates(window="after_action", window_actor=turn_actor)
         active_entity = self._current_turn_entity
         if active_entity is not None and not self.scheduler.continuous_action_hold:
             self._end_current_turn(active_entity)
@@ -1191,9 +1231,29 @@ class TurnSimulator:
                 if active_entity is None:
                     raise RuntimeError("场上无可用实体执行行动")
 
+        if self._has_turn_begin_hook():
+            self._invoke_turn_begin(active_entity)
+            if self.scheduler.has_pending():
+                self.scheduler.drain()
+
         _vm_rt_ctrl = getattr(self, "vm_runtime", None)
+        _actor_dead = (
+            float(getattr(active_entity, "current_hp", 0.0)) <= 0.0
+            and not getattr(active_entity, "is_infinite_hp", False)
+        )
+        _no_living_enemies_for_ally = (
+            not getattr(active_entity, "is_enemy", False)
+        ) and not any(
+            getattr(e, "is_enemy", False)
+            and not getattr(e, "is_countdown", False)
+            and not getattr(e, "_is_stage_controller", False)
+            and (float(getattr(e, "current_hp", 0.0)) > 0.0 or getattr(e, "is_infinite_hp", False))
+            for e in self.entities
+        )
         if getattr(active_entity, "_vm_skip_current_turn", False):
             active_entity._vm_skip_current_turn = False
+        elif _actor_dead or _no_living_enemies_for_ally:
+            pass
         elif _vm_rt_ctrl is not None and _vm_rt_ctrl.modifier_engine.has_behavior_flag(active_entity.name, "DisableAction"):
             pass
         else:
@@ -1206,13 +1266,13 @@ class TurnSimulator:
         self._turn_primary_action_done = True
 
         if self.auto_ult:
-            self.enqueue_ready_ultimates()
+            self.enqueue_ready_ultimates(window="after_action", window_actor=active_entity.name)
 
         # 当前动作结算完毕后，按实机调度规则排空所有已入队的追加攻击 / 即时追加回合 / 预约动作队列 / 旅姬追加回合
         self.scheduler.drain()
 
         if self.auto_ult and not self.scheduler.continuous_action_hold:
-            self.check_and_cast_ultimates()
+            self.check_and_cast_ultimates(window="after_action", window_actor=active_entity.name)
 
         # 若当前处于连续行动锁定 (如 Archer 灵子回路连接尚未结束)，挂起自然回合结束直至锁定解除
         if not self.scheduler.continuous_action_hold:
@@ -1220,13 +1280,13 @@ class TurnSimulator:
                 self._invoke_pre_turn_end(active_entity)
                 self.scheduler.drain()
                 if self.auto_ult and not self.scheduler.continuous_action_hold:
-                    self.check_and_cast_ultimates()
+                    self.check_and_cast_ultimates(window="pre_turn_end", window_actor=active_entity.name)
             self._end_current_turn(active_entity)
             if self._has_turn_action_completed_hook():
                 self._invoke_turn_action_completed(active_entity)
                 self.scheduler.drain()
                 if self.auto_ult and not self.scheduler.continuous_action_hold:
-                    self.check_and_cast_ultimates()
+                    self.check_and_cast_ultimates(window="turn_end", window_actor=active_entity.name)
             _vm_rt_auto = getattr(self, "vm_runtime", None)
             if _vm_rt_auto is not None and not self.scheduler.continuous_action_hold:
                 _vm_rt_auto.trigger_auto_use_ultra_skills()
@@ -1372,16 +1432,51 @@ class TurnSimulator:
             self.scheduler.drain()
         return True
 
-    def enqueue_ready_ultimates(self) -> List[str]:
+    def enqueue_ready_ultimates(
+        self,
+        *,
+        window: str = "after_action",
+        window_actor: Optional[str] = None,
+    ) -> List[str]:
         """扫描全场能量已满的我方角色并将其终结技按序挂入预约队列。"""
+        ready = self.get_ready_ultimates()
+        if not ready:
+            return []
+        hook = getattr(self, "intervention_hook", None)
+        decide_fn = getattr(hook, "decide_ultimates", None) if hook is not None else None
+        plan = None
+        if callable(decide_fn):
+            prev_win = getattr(self, "_ult_window", "after_action")
+            prev_actor = getattr(self, "_ult_window_actor", None)
+            self._ult_window = window
+            self._ult_window_actor = window_actor
+            try:
+                plan = decide_fn(ready)
+            finally:
+                self._ult_window = prev_win
+                self._ult_window_actor = prev_actor
         queued = []
-        for e in self.get_ready_ultimates():
+        if plan is not None:
+            for item in plan:
+                if isinstance(item, tuple):
+                    actor_id, tgt_ids = str(item[0]), (item[1] if len(item) > 1 else None)
+                else:
+                    actor_id, tgt_ids = str(item), None
+                if self.request_ultimate(actor_id, target_ids=tgt_ids):
+                    queued.append(actor_id)
+            return queued
+        for e in ready:
             if self.request_ultimate(e.name):
                 queued.append(e.name)
         return queued
 
-    def check_and_cast_ultimates(self) -> List[str]:
-        casted = self.enqueue_ready_ultimates()
+    def check_and_cast_ultimates(
+        self,
+        *,
+        window: str = "after_action",
+        window_actor: Optional[str] = None,
+    ) -> List[str]:
+        casted = self.enqueue_ready_ultimates(window=window, window_actor=window_actor)
         if casted and self.scheduler.can_auto_drain():
             self.scheduler.drain()
         return casted

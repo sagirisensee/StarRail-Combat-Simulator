@@ -134,6 +134,7 @@ DEFAULT_5STAR_STATS: Dict[str, Any] = {
     "base_atk": 640.0,
     "base_def": 460.0,
     "base_spd": 100.0,
+    "base_aggro": 100.0,
     "traces": {},
 }
 DEFAULT_4STAR_STATS: Dict[str, Any] = {
@@ -144,6 +145,7 @@ DEFAULT_4STAR_STATS: Dict[str, Any] = {
     "base_atk": 540.0,
     "base_def": 400.0,
     "base_spd": 100.0,
+    "base_aggro": 100.0,
     "traces": {},
 }
 DEFAULT_5STAR_LC: Dict[str, Any] = {
@@ -280,24 +282,60 @@ def _init_official_tables() -> None:
     RELIC_SETS.update(_RELIC_SET_RAW)
 
 
+def infer_min_promotion(level: int) -> int:
+    """按官方等级上限台阶推导未明确给定突破档位时的最低突破等级。"""
+    lv = max(1, int(level))
+    return 0 if lv <= 20 else min(6, (lv - 11) // 10)
+
+
+def _resolve_promo_row(
+    promo_table: Dict[Tuple[int, int], Dict[str, Any]],
+    entity_id: int,
+    level: int,
+    promotion: Optional[int],
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """解析角色/光锥突破行：显式突破优先；未指定时按官方 MaxLevel >= level 选最低突破档。"""
+    if promotion is not None:
+        p = int(promotion)
+        row = promo_table.get((entity_id, p))
+        if row is not None:
+            return p, row
+        avail = [k_p for (e_id, k_p) in promo_table if e_id == entity_id]
+        if not avail:
+            return None
+        best_p = max(avail)
+        return best_p, promo_table[(entity_id, best_p)]
+
+    lv = max(1, int(level))
+    candidates = [(k_p, r) for (e_id, k_p), r in promo_table.items() if e_id == entity_id]
+    if not candidates:
+        return None
+    covering = [(k_p, r) for k_p, r in candidates if int(r.get("MaxLevel") or 0) >= lv]
+    if covering:
+        return min(covering, key=lambda item: item[0])
+    inferred_p = infer_min_promotion(lv)
+    inferred_row = promo_table.get((entity_id, inferred_p))
+    if inferred_row is not None:
+        return inferred_p, inferred_row
+    return max(candidates, key=lambda item: item[0])
+
+
 def get_avatar_base_stats(
-    avatar_id: int, *, level: int = 80, promotion: int = 6
+    avatar_id: int, *, level: int = 80, promotion: Optional[int] = None
 ) -> Optional[Dict[str, Any]]:
     """按官方 AvatarPromotionConfig 公式计算角色任意等级与突破的精确白值与小行迹。"""
     cfg = _AVATAR_CONFIG.get(avatar_id)
-    promo = _AVATAR_PROMO.get((avatar_id, promotion))
-    if promo is None:
-        # 若请求突破档不存在，回退到该角色最高突破档
-        avail = [p for (a, p) in _AVATAR_PROMO if a == avatar_id]
-        if not avail:
-            return None
-        promo = _AVATAR_PROMO[(avatar_id, max(avail))]
+    resolved = _resolve_promo_row(_AVATAR_PROMO, avatar_id, level, promotion)
+    if resolved is None:
+        return None
+    resolved_promo, promo = resolved
 
     lv = max(1, int(level))
     base_hp = _num_val(promo.get("HPBase")) + _num_val(promo.get("HPAdd")) * (lv - 1)
     base_atk = _num_val(promo.get("AttackBase")) + _num_val(promo.get("AttackAdd")) * (lv - 1)
     base_def = _num_val(promo.get("DefenceBase")) + _num_val(promo.get("DefenceAdd")) * (lv - 1)
     base_spd = _num_val(promo.get("SpeedBase"))
+    base_aggro = _num_val(promo.get("BaseAggro")) or 100.0
 
     elem = _OFFICIAL_ELEMENT_MAP.get(str((cfg or {}).get("DamageType") or ""), "Physical")
     path = _OFFICIAL_PATH_MAP.get(str((cfg or {}).get("AvatarBaseType") or ""), "Destruction")
@@ -305,28 +343,28 @@ def get_avatar_base_stats(
 
     return {
         "name": f"角色{avatar_id}",
+        "promotion": resolved_promo,
         "element": elem,
         "path": path,
         "base_hp": base_hp,
         "base_atk": base_atk,
         "base_def": base_def,
         "base_spd": base_spd,
+        "base_aggro": base_aggro,
         "max_energy": max_energy,
         "traces": dict(_AVATAR_TRACES.get(avatar_id, {})),
     }
 
 
 def get_lightcone_stats(
-    item_id: int, *, level: int = 80, promotion: int = 6, rank: int = 1
+    item_id: int, *, level: int = 80, promotion: Optional[int] = None, rank: int = 1
 ) -> Optional[Dict[str, Any]]:
     """按官方 EquipmentPromotionConfig + EquipmentSkillConfig 计算光锥任意等级/叠影精确白值与常驻属性。"""
     cfg = _EQUIP_CONFIG.get(item_id)
-    promo = _EQUIP_PROMO.get((item_id, promotion))
-    if promo is None:
-        avail = [p for (e, p) in _EQUIP_PROMO if e == item_id]
-        if not avail:
-            return None
-        promo = _EQUIP_PROMO[(item_id, max(avail))]
+    resolved = _resolve_promo_row(_EQUIP_PROMO, item_id, level, promotion)
+    if resolved is None:
+        return None
+    resolved_promo, promo = resolved
 
     lv = max(1, int(level))
     base_hp = _num_val(promo.get("BaseHP")) + _num_val(promo.get("BaseHPAdd")) * (lv - 1)
@@ -340,6 +378,7 @@ def get_lightcone_stats(
 
     return {
         "name": f"光锥{item_id}",
+        "promotion": resolved_promo,
         "path": path,
         "base_hp": base_hp,
         "base_atk": base_atk,

@@ -205,11 +205,20 @@ class RelicSetHandler(ABC):
 
 
 def apply_equipped_relics_affixes(relics: Any, entity: Any) -> None:
-    """从装备的具体遗器部件中解析主词条属性并注入实体基础属性 (如治疗衣)。"""
+    """从装备的具体遗器部件中解析主词条属性并注入实体基础属性 (如治疗衣)。
+
+    治疗衣主词条数值改查官方 RelicMainAffixConfig 表
+    (5★ slot3 AffixID=6 -> outgoing_healing 0.345606)，不再硬编码魔数。
+
+    注意双算防线：面板已是唯一事实源时（CharacterDB.to_combat_entity 的
+    panel.healing 路径）调用方不得再调用本函数，否则治疗量会被注入两次。
+    """
     if not relics:
         return
+    from .db.tables import get_relic_main_value
+
+    heal_val = float(get_relic_main_value(3, 6, level=15, rarity=5).get("val") or 0.0)
     for r in relics:
         main_affix = getattr(r, "main_affix_name", "")
         if "治疗量" in main_affix:
-            # 5 星治疗衣 +15 主词条精确值 (RelicMainAffixConfig GroupID=53 AffixID=6: 0.345606)
-            entity.base_outgoing_healing += 0.345606
+            entity.base_outgoing_healing += heal_val

@@ -121,6 +121,8 @@ def apply_pre_battle_panel(ent: Entity, panel: Mapping[str, Any]) -> None:
             ent.base_white_def = float(ps["BaseDefence"])
         if ps.get("BaseSpeed") is not None and float(ps["BaseSpeed"]) > 0.0:
             ent.base_white_speed = float(ps["BaseSpeed"])
+        if ps.get("AggroBase") is not None and float(ps["AggroBase"]) > 0.0:
+            ent.base_aggro = float(ps["AggroBase"])
 
     max_hp = _pick("MaxHP", "max_hp")
     if max_hp is not None and max_hp > 0.0:
@@ -281,6 +283,7 @@ def build_vm_entity(
             distance_remaining=10000.0,
             policy="EAA",
             is_enemy=False,
+            base_aggro=float(base_info.get("base_aggro") or 100.0),
         )
         apply_pre_battle_panel(ent, pre_battle_panel)
         if loadout is not None:
@@ -335,6 +338,7 @@ def build_vm_entity(
             distance_remaining=10000.0,
             policy="EAA",
             is_enemy=False,
+            base_aggro=float(base_info.get("base_aggro") or 100.0),
         )
         apply_pre_battle_panel(ent, pre_battle_panel)
         if loadout is not None:
@@ -357,6 +361,10 @@ def build_vm_entity(
             name = rp.name.split("_", 1)[0]
         ent = char_db.to_combat_entity(rp)
         ent.name = name
+        ent.base_aggro = float(
+            (get_avatar_base_stats(uid, level=int(getattr(ent, "level", 80) or 80)) or {}).get("base_aggro")
+            or 100.0
+        )
         if pre_battle_panel is not None:
             apply_pre_battle_panel(ent, pre_battle_panel)
 

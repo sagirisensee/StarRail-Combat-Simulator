@@ -23,8 +23,9 @@ from .tables import (
     RELIC_SUB_RULES,
     get_avatar_base_stats,
     get_lightcone_stats,
+    infer_min_promotion,
 )
-from .calculator import StatCalculator
+from .calculator import StatCalculator, compute_panel_core
 
 # 延迟导入模拟器核心 Entity，避免循环引用
 try:
@@ -92,7 +93,7 @@ class CharacterDB:
             eidolon = int(raw_data_block.get("rank", 0))
             skills = {int(k): int(v) for k, v in raw_data_block.get("skills", {}).items()}
             level = int(a_data.get("level", 80))
-            promotion = int(a_data.get("promotion", 6))
+            promotion = int(a_data["promotion"]) if a_data.get("promotion") is not None else infer_min_promotion(level)
             max_sp = int(a_data.get("sp_max", 120))
             init_sp = int(a_data.get("sp_value", 0))
 
@@ -135,6 +136,45 @@ class CharacterDB:
             self._profiles_by_name[name] = profile
 
     @staticmethod
+    def _resolve_export_substat_rolls(
+        sub: Dict[str, Any], rule: Dict[str, Any]
+    ) -> Tuple[int, int, float]:
+        """从导出遗器副词条反推精确 (count, step, exact_val)，兼容旧导出中 key='unknown' 导致的档位字段失真。"""
+        raw_val = float(sub.get("value", 0.0) or 0.0)
+        if not all(k in sub for k in ("low_rolls", "mid_rolls", "high_rolls")):
+            return 0, 0, raw_val
+        low = int(sub["low_rolls"])
+        mid = int(sub["mid_rolls"])
+        high = int(sub["high_rolls"])
+        cnt = low + mid + high
+        stp = mid + 2 * high
+        if cnt <= 0:
+            return 0, 0, raw_val
+        base_val = float(rule["base"])
+        step_val = float(rule["step_val"])
+        target_pct = bool(rule["is_pct"])
+        exact_val = cnt * base_val + stp * step_val
+        tol = 0.001 if target_pct else 0.5
+        if abs(exact_val - raw_val) < tol:
+            return cnt, stp, exact_val
+
+        matches: List[Tuple[int, float]] = []
+        for cand_stp in range(0, 2 * cnt + 1):
+            cand = cnt * base_val + cand_stp * step_val
+            if target_pct:
+                trunc_cand = math.floor(cand * 1000.0 + 1e-9) / 1000.0
+                if abs(trunc_cand - raw_val) < 1e-9:
+                    matches.append((cand_stp, cand))
+            else:
+                trunc_cand = float(math.floor(cand + 1e-9))
+                if abs(trunc_cand - raw_val) < 1e-9:
+                    matches.append((cand_stp, cand))
+        if matches:
+            best_stp, best_val = min(matches, key=lambda item: abs(item[1] - raw_val))
+            return cnt, best_stp, best_val
+        return cnt, stp, raw_val
+
+    @staticmethod
     def _reconstruct_exact_stats(
         avatar_id: int,
         level: int,
@@ -142,9 +182,10 @@ class CharacterDB:
         path: Path,
         equipped_lc: Optional[Any],
         relics_list: Sequence[Any],
+        promotion: Optional[int] = None,
     ) -> Tuple[Dict[str, float], Dict[str, StatBreakdown]]:
         """由官方 ExcelOutput 与导出遗器档位词条精算精确小数面板（消除 0.1% 展示舍入与整数截断误差）。"""
-        c_stats = get_avatar_base_stats(avatar_id, level=level, promotion=6) or {}
+        c_stats = get_avatar_base_stats(avatar_id, level=level, promotion=promotion) or {}
         trace_bonuses: Dict[str, float] = dict(c_stats.get("traces", {}))
         char_hp = float(c_stats.get("base_hp", 0.0))
         char_atk = float(c_stats.get("base_atk", 0.0))
@@ -156,7 +197,7 @@ class CharacterDB:
             lc_cfg = get_lightcone_stats(
                 int(equipped_lc.item_id),
                 level=int(getattr(equipped_lc, "level", 80)),
-                promotion=6,
+                promotion=getattr(equipped_lc, "promotion", None),
                 rank=int(getattr(equipped_lc, "superimposition", 1)),
             )
             if lc_cfg:
@@ -189,7 +230,13 @@ class CharacterDB:
                 cn_prefix = main_name.split("+")[0].strip().replace("属性", "")
                 for m_rule in RELIC_MAIN_VALUES.get(int(getattr(r, "slot", 1)), {}).values():
                     rule_prefix = str(m_rule["name"]).replace("属性", "").replace("%", "").strip()
-                    if bool(m_rule["is_pct"]) == is_pct_main and rule_prefix == cn_prefix:
+                    # 双向前缀匹配：官方表名可能带后缀（如 "治疗量加成" vs 导出名 "治疗量"）
+                    name_match = bool(cn_prefix) and (
+                        rule_prefix == cn_prefix
+                        or rule_prefix.startswith(cn_prefix)
+                        or cn_prefix.startswith(rule_prefix)
+                    )
+                    if bool(m_rule["is_pct"]) == is_pct_main and name_match:
                         m_key = str(m_rule["key"])
                         if is_pct_main:
                             relic_pct_bonuses[m_key] = relic_pct_bonuses.get(m_key, 0.0) + float(m_rule["val"])
@@ -205,33 +252,10 @@ class CharacterDB:
                 target_key = str(rule["key"]) if rule is not None else s_key
                 target_pct = bool(rule["is_pct"]) if rule is not None else s_is_pct
                 raw_val = float(sub.get("value", 0.0) or 0.0)
-                eff_val = raw_val
-                if rule is not None and all(k in sub for k in ("low_rolls", "mid_rolls", "high_rolls")):
-                    low = int(sub["low_rolls"])
-                    mid = int(sub["mid_rolls"])
-                    high = int(sub["high_rolls"])
-                    cnt = low + mid + high
-                    stp = mid + 2 * high
-                    base_val = float(rule["base"])
-                    step_val = float(rule["step_val"])
-                    exact_val = cnt * base_val + stp * step_val
-                    tol = 0.001 if target_pct else 0.5
-                    if cnt > 0 and abs(exact_val - raw_val) < tol:
-                        eff_val = exact_val
-                    elif cnt > 0:
-                        matches = []
-                        for cand_stp in range(0, 2 * cnt + 1):
-                            cand = cnt * base_val + cand_stp * step_val
-                            if target_pct:
-                                trunc_cand = math.floor(cand * 1000.0 + 1e-9) / 1000.0
-                                if abs(trunc_cand - raw_val) < 1e-9:
-                                    matches.append(cand)
-                            else:
-                                trunc_cand = float(math.floor(cand + 1e-9))
-                                if abs(trunc_cand - raw_val) < 1e-9:
-                                    matches.append(cand)
-                        if matches:
-                            eff_val = min(matches, key=lambda c: abs(c - raw_val))
+                if rule is not None:
+                    _, _, eff_val = CharacterDB._resolve_export_substat_rolls(sub, rule)
+                else:
+                    eff_val = raw_val
                 if target_key and target_key != "unknown":
                     if target_pct:
                         relic_pct_bonuses[target_key] = relic_pct_bonuses.get(target_key, 0.0) + eff_val
@@ -248,43 +272,19 @@ class CharacterDB:
                 for k, v in set_rule.get("4pc", {}).items():
                     set_bonuses[k] = set_bonuses.get(k, 0.0) + float(v)
 
-        def _sum_sec(stat_key: str, base_val: float = 0.0) -> float:
-            return (
-                base_val
-                + float(trace_bonuses.get(stat_key, 0.0))
-                + float(lc_passive_stats.get(stat_key, 0.0))
-                + float(relic_pct_bonuses.get(stat_key, 0.0))
-                + float(set_bonuses.get(stat_key, 0.0))
-            )
-
-        def _build_primary(white: float, pct_key: str, flat_key: str) -> StatBreakdown:
-            pct = _sum_sec(pct_key, 0.0)
-            flat = float(relic_flat_bonuses.get(flat_key, 0.0))
-            return StatBreakdown(
-                base_white=white,
-                flat_bonus=flat,
-                percent_bonus=pct,
-                final_value=white * (1.0 + pct) + flat,
-            )
-
-        elem_norm = {"thunder": "lightning"}.get(element.value.lower(), element.value.lower())
-        elem_key = f"{elem_norm}_dmg"
-        sec_stats = {
-            "crit_rate": _sum_sec("crit_rate", 0.05),
-            "crit_dmg": _sum_sec("crit_dmg", 0.50),
-            "break_effect": _sum_sec("break_effect", 0.0),
-            "err": _sum_sec("err", 1.0),
-            "ehr": _sum_sec("ehr", 0.0),
-            "res": _sum_sec("res", 0.0),
-            "dmg_boost": _sum_sec("dmg_boost", 0.0) + _sum_sec(elem_key, 0.0),
-            "elem_dmg_boost": _sum_sec(elem_key, 0.0),
-            "elation": _sum_sec("elation_dmg", 0.0),
-        }
-        primary_bds = {
-            "hp": _build_primary(char_hp + lc_hp, "hp_pct", "flat_hp"),
-            "atk": _build_primary(char_atk + lc_atk, "atk_pct", "flat_atk"),
-            "def": _build_primary(char_def + lc_def, "def_pct", "flat_def"),
-        }
+        # 统一公式核心：与 StatCalculator.calculate 共享 compute_panel_core 同一事实源
+        primary_bds, sec_stats = compute_panel_core(
+            base_hp=char_hp + lc_hp,
+            base_atk=char_atk + lc_atk,
+            base_def=char_def + lc_def,
+            base_spd=float(c_stats.get("base_spd", 0.0) or 0.0),
+            traces=trace_bonuses,
+            lc_passive=lc_passive_stats,
+            relic_pct=relic_pct_bonuses,
+            relic_flat=relic_flat_bonuses,
+            set_bonuses=set_bonuses,
+            element=str(getattr(element, "value", element)),
+        )
         return sec_stats, primary_bds
 
     @classmethod
@@ -296,10 +296,11 @@ class CharacterDB:
         path: Path,
         equipped_lc: Optional[Any],
         relics_list: Sequence[Any],
+        promotion: Optional[int] = None,
     ) -> Dict[str, float]:
         """兼容入口：返回精算二级面板字典。"""
         sec_stats, _ = cls._reconstruct_exact_stats(
-            avatar_id, level, element, path, equipped_lc, relics_list
+            avatar_id, level, element, path, equipped_lc, relics_list, promotion=promotion
         )
         return sec_stats
 
@@ -315,6 +316,7 @@ class CharacterDB:
             path = Path.from_str(raw_path)
 
             level = int(c.get("level", 80))
+            avatar_promo = int(c["promotion"]) if c.get("promotion") is not None else infer_min_promotion(level)
             eidolon_str = str(c.get("eidolon", "E0"))
             eidolon = int(eidolon_str.replace("E", "")) if eidolon_str.startswith("E") else 0
 
@@ -324,12 +326,14 @@ class CharacterDB:
             if lc_raw:
                 lc_s_str = str(lc_raw.get("superimposition", "S1"))
                 lc_s = int(lc_s_str.replace("S", "")) if lc_s_str.startswith("S") else 1
+                lc_lv = int(lc_raw.get("level", 80))
+                lc_promo = int(lc_raw["promotion"]) if lc_raw.get("promotion") is not None else infer_min_promotion(lc_lv)
                 equipped_lc = EquippedLightCone(
                     internal_uid=0,
                     item_id=int(lc_raw.get("item_id", 0)),
                     name=lc_raw.get("name", ""),
-                    level=int(lc_raw.get("level", 80)),
-                    promotion=6,
+                    level=lc_lv,
+                    promotion=lc_promo,
                     superimposition=lc_s,
                     base_hp=0.0,
                     base_atk=0.0,
@@ -395,7 +399,7 @@ class CharacterDB:
                 nonlocal reconstructed_sec, reconstructed_pri
                 if reconstructed_sec is None or reconstructed_pri is None:
                     reconstructed_sec, reconstructed_pri = self._reconstruct_exact_stats(
-                        aid, level, element, path, equipped_lc, relics_list
+                        aid, level, element, path, equipped_lc, relics_list, promotion=avatar_promo
                     )
 
             for pri_k in ("hp", "atk", "def"):
@@ -442,6 +446,8 @@ class CharacterDB:
                 dmg_boost_total,
                 float((reconstructed_sec or {}).get("elem_dmg_boost", 0.0)),
             )
+            # 治疗量加成为纯重构项：旧版导出报表无该字段，恒以官方表重算为准
+            healing_exact = float((reconstructed_sec or {}).get("outgoing_healing", 0.0))
 
             panel = CharacterPanel(
                 hp=hp_exact,
@@ -457,6 +463,7 @@ class CharacterDB:
                 dmg_boost=dmg_boost_total,
                 elem_dmg_boost=elem_dmg_exact,
                 elation=exact_stat("elation", "欢愉度 (Elation)", "0.0%"),
+                healing=healing_exact,
                 breakdowns=breakdowns
             )
 
@@ -466,7 +473,7 @@ class CharacterDB:
                 element=element,
                 path=path,
                 level=level,
-                promotion=6,
+                promotion=avatar_promo,
                 eidolon=eidolon,
                 skills={},
                 max_sp=120,
@@ -525,7 +532,6 @@ class CharacterDB:
             profile = self.get_by_name(str(avatar_id_or_name_or_profile))
 
         from ..core import Entity
-        from ..protocols import apply_equipped_relics_affixes
 
         if not profile:
             char_name = str(avatar_id_or_name_or_profile)
@@ -586,7 +592,9 @@ class CharacterDB:
             max_hp=panel.hp,
             current_hp=panel.hp,
             base_white_hp=base_white_hp,
-            base_outgoing_healing=0.0,
+            # 治疗量加成以面板为唯一事实源（治疗衣主词条已在面板构建期计入，
+            # 此处不得再经 apply_equipped_relics_affixes 重复注入）
+            base_outgoing_healing=float(getattr(panel, "healing", 0.0) or 0.0),
             energy=0.0,
             max_energy=max_energy,
             avatar_id=profile.avatar_id,
@@ -598,9 +606,6 @@ class CharacterDB:
             policy=policy,
             is_enemy=False
         )
-
-        # 遗器主词条静态属性（如治疗衣/充能绳等非面板汇总项）提取
-        apply_equipped_relics_affixes(getattr(profile, "relics", None), entity)
 
         return entity
 

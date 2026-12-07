@@ -115,6 +115,30 @@ def _extract_damage_modifiers(
     )
 
 
+def _extract_crit_rate_overrides(
+    hit_data: Mapping[str, Any],
+    tgt_data: Optional[Mapping[str, Any]] = None,
+) -> Tuple[float, Optional[float]]:
+    """从 BeforeAttack/Hit/BeingHit damage_data 提取临时暴击率增量与固定暴击率覆写。"""
+    extra_cr = float(hit_data.get("Attacker_CriticalChanceBase", 0.0) or 0.0) + float(
+        hit_data.get("Attacker_CriticalChance", 0.0) or 0.0
+    )
+    if tgt_data:
+        extra_cr += float(tgt_data.get("Attacker_CriticalChanceBase", 0.0) or 0.0) + float(
+            tgt_data.get("Attacker_CriticalChance", 0.0) or 0.0
+        )
+
+    fixed_cr: Optional[float] = None
+    for src_d in (hit_data, tgt_data):
+        if not src_d:
+            continue
+        if "Attacker_FixedCriticalChance" in src_d:
+            fixed_cr = float(src_d["Attacker_FixedCriticalChance"])
+        if float(src_d.get("AttackData_ForceCritical", 0.0) or 0.0) > 0.0:
+            fixed_cr = 1.0
+    return extra_cr, fixed_cr
+
+
 class CombatOpsMixin:
     """ModifySPNew / HealHP / DamageByAttackProperty / LoseHPByRatio 算子实现。"""
 
@@ -1708,6 +1732,10 @@ class CombatOpsMixin:
                             prim_hit_flat *= tgt_base_mult_ratio
                     primary_pct = prim_hit_pct * split_self_ratio if split_entries else prim_hit_pct
                     primary_flat = prim_hit_flat * split_self_ratio if split_entries else prim_hit_flat
+                    hit_extra_cr, hit_fixed_cr = _extract_crit_rate_overrides(
+                        hit_dmg_data,
+                        tgt_hit_data if (tgt_ent is not None and not spec.is_true_dmg) else None,
+                    )
                     try:
                         sim.port.attack(
                             spec.eff_attacker_id,
@@ -1724,6 +1752,8 @@ class CombatOpsMixin:
                             extra_res_pen=hit_extra_res_pen + tgt_extra_res_pen + elem_res_pen,
                             extra_vuln=hit_extra_vuln + tgt_extra_vuln,
                             extra_crit_dmg=hit_extra_crit_dmg + tgt_extra_crit_dmg,
+                            extra_crit_rate=hit_extra_cr,
+                            fixed_crit_rate=hit_fixed_cr,
                             vm_hit_hooks_applied=not spec.is_true_dmg,
                             source_entity=(
                                 getattr(ctx.modifier_instance, "caster_snapshot_entity", None)
@@ -1749,6 +1779,8 @@ class CombatOpsMixin:
                                     hit_extra_res_pen,
                                     hit_extra_vuln,
                                     hit_extra_crit_dmg,
+                                    hit_extra_cr,
+                                    hit_fixed_cr,
                                     elem_res_pen,
                                     elation_level_base,
                                     elation_point_num,
@@ -1929,6 +1961,8 @@ class CombatOpsMixin:
                         sp_extra_res_pen,
                         sp_extra_vuln,
                         sp_extra_crit_dmg,
+                        sp_extra_cr,
+                        sp_fixed_cr,
                         sp_elem_res_pen,
                         sp_elation_level_base,
                         sp_elation_point_num,
@@ -2000,6 +2034,13 @@ class CombatOpsMixin:
                                 setattr(st_ent, "_vm_damage_reduction_active", True)
                                 setattr(st_ent, "_vm_base_damage_reduction", st_prev_red)
                             try:
+                                st_extra_cr, st_fixed_cr = (
+                                    (0.0, None)
+                                    if spec.is_true_dmg
+                                    else _extract_crit_rate_overrides(st_hit_data)
+                                )
+                                comb_extra_cr = sp_extra_cr + st_extra_cr
+                                comb_fixed_cr = st_fixed_cr if st_fixed_cr is not None else sp_fixed_cr
                                 sim.port.attack(
                                     spec.eff_attacker_id,
                                     st_id,
@@ -2019,6 +2060,8 @@ class CombatOpsMixin:
                                     extra_res_pen=sp_extra_res_pen + st_extra_res_pen + sp_elem_res_pen,
                                     extra_vuln=sp_extra_vuln + st_extra_vuln,
                                     extra_crit_dmg=sp_extra_crit_dmg + st_extra_crit_dmg,
+                                    extra_crit_rate=comb_extra_cr,
+                                    fixed_crit_rate=comb_fixed_cr,
                                     vm_hit_hooks_applied=True,
                                     source_entity=(
                                         getattr(ctx.modifier_instance, "caster_snapshot_entity", None)

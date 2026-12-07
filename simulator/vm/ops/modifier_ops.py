@@ -694,6 +694,8 @@ class ModifierOpsMixin:
                         "AttackData_ConstFinalDamage",
                         "AttackData_ElationPointNum",
                         "AttackData_EnableElationPointMultiplier",
+                        "Attacker_FixedCriticalChance",
+                        "AttackData_ForceCritical",
                     ):
                         ctx.damage_data[k] = self._eval_num(v, ctx, 0.0)
                     else:

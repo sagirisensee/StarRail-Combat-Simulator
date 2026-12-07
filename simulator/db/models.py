@@ -75,9 +75,30 @@ class Path(str, Enum):
 
 
 @dataclass(frozen=True)
+class StatSource:
+    """单条面板属性来源溯源记录（用于面板对账与局外/局内口径区分）。"""
+    source: str                  # 来源标签，如 "角色白值"、"光锥:xxx"、"行迹"、"遗器主词条(脚部)"、"套装2pc"
+    category: str                # 分类: "base" | "trace" | "light_cone" | "relic_main" | "relic_sub" | "set" | "conditional"
+    stat_key: str                # 原始属性键，如 "base_spd", "spd_pct", "spd", "crit_rate"
+    value: float                 # 数值（百分比属性为小数，如 0.06 表示 6%）
+    is_pct: bool = False
+    in_battle_only: bool = False # True 表示仅局内生效（不计入局外卡片面板）
+
+    def to_dict(self) -> dict:
+        return {
+            "source": self.source,
+            "category": self.category,
+            "stat_key": self.stat_key,
+            "value": round(self.value, 6),
+            "is_pct": self.is_pct,
+            "in_battle_only": self.in_battle_only,
+        }
+
+
+@dataclass(frozen=True)
 class StatBreakdown:
     """单个属性的完整分层计算账单。"""
-    base_white: float            # 基础白值 (角色白值 + 光锥白值)
+    base_white: float            # 基础白值 (角色白值 + 光锥白值 + 基础白值增量)
     flat_bonus: float            # 固定值加成 (遗器固定词条等)
     percent_bonus: float         # 百分比加成总和 (遗器百分比 + 行迹 + 套装)
     final_value: float           # 最终计算值: base_white * (1 + percent_bonus) + flat_bonus
@@ -107,8 +128,26 @@ class CharacterPanel:
     dmg_boost: float
     elem_dmg_boost: float = 0.0
     elation: float = 0.0                 # 欢愉度 (星神阿哈欢愉体系特有属性)
+    healing: float = 0.0                 # 治疗量加成 (Outgoing Healing, HealRatio)
     # 乘区与来源追溯
     breakdowns: Dict[str, StatBreakdown] = field(default_factory=dict)
+    sources: Dict[str, List[StatSource]] = field(default_factory=dict)
+    view: str = "battle"                 # "card" (局外面板) | "battle" (局内进战面板)
+
+    def format_sources(self, stat_name: Optional[str] = None) -> str:
+        """输出可读的面板属性来源溯源明细，便于 26 份日志逐项对账。"""
+        keys = [stat_name] if stat_name is not None else sorted(self.sources.keys())
+        lines: List[str] = []
+        for key in keys:
+            entries = self.sources.get(key)
+            if not entries:
+                continue
+            lines.append(f"[{key}] (view={self.view})")
+            for item in entries:
+                val_str = f"{item.value * 100:+.2f}%" if item.is_pct else f"{item.value:+.4g}"
+                tag = " [仅局内]" if item.in_battle_only else ""
+                lines.append(f"  - {item.source} ({item.category}/{item.stat_key}): {val_str}{tag}")
+        return "\n".join(lines)
 
     def summary_dict(self) -> dict:
         import math
@@ -139,6 +178,7 @@ class CharacterPanel:
             "能量恢复效率 (ERR)": floor_pct(self.err),
             "效果命中 (EHR)": floor_pct(self.ehr),
             "效果抵抗 (RES)": floor_pct(self.res),
+            "治疗量加成 (Heal)": floor_pct(self.healing),
             "属性伤害加成 (DMG%)": floor_pct(self.dmg_boost),
         }
         if self.elation > 0.0:

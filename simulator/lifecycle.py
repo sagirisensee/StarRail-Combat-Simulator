@@ -109,6 +109,9 @@ class InterventionHook:
     ) -> None:
         pass
 
+    def on_turn_begin(self, actor: Any) -> None:
+        pass
+
     def on_pre_turn_end(self, actor: Any) -> None:
         pass
 
@@ -124,6 +127,20 @@ class InterventionHook:
     ) -> Optional[Tuple[Optional[Any], Optional[Tuple[str, ...]]]]:
         return None
 
+    def decide_turn_action(
+        self,
+        actor: Any,
+        *,
+        is_natural_turn: bool = True,
+    ) -> Optional[Tuple[Optional[Any], Optional[Tuple[str, ...]]]]:
+        return None
+
+    def decide_ultimates(
+        self,
+        ready_entities: Sequence[Any],
+    ) -> Optional[Sequence[Any]]:
+        return None
+
     def on_drain_boundary(self) -> None:
         pass
 
@@ -135,20 +152,32 @@ class CallbackInterventionHook(InterventionHook):
         self,
         *,
         on_sub_action_end: Optional[Callable[..., None]] = None,
+        on_turn_begin: Optional[Callable[[Any], None]] = None,
         on_pre_turn_end: Optional[Callable[[Any], None]] = None,
         on_turn_action_completed: Optional[Callable[[Any], None]] = None,
         on_auto_chained_skill: Optional[Callable[[str, int], None]] = None,
         decide_insert_action: Optional[
             Callable[[str], Optional[Tuple[Optional[Any], Optional[Tuple[str, ...]]]]]
         ] = None,
+        decide_turn_action: Optional[
+            Callable[..., Optional[Tuple[Optional[Any], Optional[Tuple[str, ...]]]]]
+        ] = None,
+        decide_ultimates: Optional[Callable[[Sequence[Any]], Optional[Sequence[Any]]]] = None,
         on_drain_boundary: Optional[Callable[[], None]] = None,
     ) -> None:
         self._on_sub_action_end = on_sub_action_end
+        self._on_turn_begin = on_turn_begin
         self._on_pre_turn_end = on_pre_turn_end
         self._on_turn_action_completed = on_turn_action_completed
         self._on_auto_chained_skill = on_auto_chained_skill
         self._decide_insert_action = decide_insert_action
+        self._decide_turn_action = decide_turn_action
+        self._decide_ultimates = decide_ultimates
         self._on_drain_boundary = on_drain_boundary
+
+    @property
+    def has_turn_begin(self) -> bool:
+        return self._on_turn_begin is not None
 
     @property
     def has_pre_turn_end(self) -> bool:
@@ -172,6 +201,10 @@ class CallbackInterventionHook(InterventionHook):
                 has_next_sub_action=has_next_sub_action,
             )
 
+    def on_turn_begin(self, actor: Any) -> None:
+        if self._on_turn_begin is not None:
+            self._on_turn_begin(actor)
+
     def on_pre_turn_end(self, actor: Any) -> None:
         if self._on_pre_turn_end is not None:
             self._on_pre_turn_end(actor)
@@ -190,6 +223,24 @@ class CallbackInterventionHook(InterventionHook):
     ) -> Optional[Tuple[Optional[Any], Optional[Tuple[str, ...]]]]:
         if self._decide_insert_action is not None:
             return self._decide_insert_action(actor_name)
+        return None
+
+    def decide_turn_action(
+        self,
+        actor: Any,
+        *,
+        is_natural_turn: bool = True,
+    ) -> Optional[Tuple[Optional[Any], Optional[Tuple[str, ...]]]]:
+        if self._decide_turn_action is not None:
+            return self._decide_turn_action(actor, is_natural_turn=is_natural_turn)
+        return None
+
+    def decide_ultimates(
+        self,
+        ready_entities: Sequence[Any],
+    ) -> Optional[Sequence[Any]]:
+        if self._decide_ultimates is not None:
+            return self._decide_ultimates(ready_entities)
         return None
 
     def on_drain_boundary(self) -> None:

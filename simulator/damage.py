@@ -99,6 +99,8 @@ class DamageRequest:
     ignore_dmg_boost: bool = False      # 击破持续伤害/纠缠跳过攻击者增伤区 (ByBreakDamage / ByPureDamage)
     property_source: Optional[Any] = None  # OverrideDamagePropertySource: 决定攻击端面板/双暴/穿透/欢愉度等属性来源
     element: str = ""                   # 本次攻击伤害元素属性（用于隔离非本属性异色持续伤害的球/行迹属伤加成）
+    extra_crit_rate: float = 0.0        # 单次命中临时暴击率修正 (Attacker_CriticalChance)
+    fixed_crit_rate: Optional[float] = None  # 单次命中固定暴击率覆写 (Attacker_FixedCriticalChance / AttackData_ForceCritical)
 
 
 class DamageCalculator:
@@ -192,24 +194,42 @@ class DamageCalculator:
             )
 
         # 2. 双暴区
-        crit_rate = getattr(stat_src, "crit_rate", 0.05)
+        base_cr = req.fixed_crit_rate if req.fixed_crit_rate is not None else getattr(stat_src, "crit_rate", 0.05)
+        crit_rate = float(base_cr) + float(getattr(req, "extra_crit_rate", 0.0))
         crit_dmg = (req.fixed_crit_dmg if req.fixed_crit_dmg is not None else getattr(stat_src, "crit_dmg", 0.50)) + getattr(req, "extra_crit_dmg", 0.0)
+        crit_mode = str(getattr(sim_ctx, "crit_mode", "sample") or "sample") if sim_ctx is not None else "sample"
 
         if req.force_crit is not None:
             is_crit = req.force_crit
+            crit_mult = (1.0 + crit_dmg) if is_crit else 1.0
         elif getattr(stat_src, "is_enemy", False):
             # 敌方怪物攻击默认不可暴击 (星铁全系列普通怪物/首领均无暴击能力)
             is_crit = False
+            crit_mult = 1.0
+        elif callable(getattr(sim_ctx, "crit_oracle", None)) and not req.is_true_damage:
+            oracle = getattr(sim_ctx, "crit_oracle")
+            is_crit = bool(oracle(req))
+            crit_mult = (1.0 + crit_dmg) if is_crit else 1.0
+        elif crit_mode == "expected":
+            eff_cr = max(0.0, min(1.0, crit_rate))
+            crit_mult = 1.0 + eff_cr * float(crit_dmg)
+            is_crit = eff_cr >= 0.5
+        elif crit_mode == "always":
+            is_crit = True
+            crit_mult = 1.0 + crit_dmg
+        elif crit_mode == "never":
+            is_crit = False
+            crit_mult = 1.0
         else:
-            oracle = getattr(sim_ctx, "crit_oracle", None)
-            if callable(oracle) and not req.is_true_damage:
-                is_crit = bool(oracle(req))
+            # 默认按暴击率判定 (优先使用独立挂载的 sim.rng；大于等于 100% 必暴)
+            rng = getattr(sim_ctx, "rng", None) if sim_ctx is not None else None
+            if rng is not None:
+                rand_val = rng.random()
             else:
-                # 默认按暴击率判定 (大于等于 100% 必暴，或概率模拟)
                 import random
-                is_crit = (random.random() < crit_rate) or (crit_rate >= 1.0)
-
-        crit_mult = (1.0 + crit_dmg) if is_crit else 1.0
+                rand_val = random.random()
+            is_crit = (rand_val < crit_rate) or (crit_rate >= 1.0)
+            crit_mult = (1.0 + crit_dmg) if is_crit else 1.0
 
         # 3. 增伤区 (ByBreakDamage 不吃增伤; 欢愉伤害不吃常规属性/全伤增伤, 改吃 (1+欢愉度)*(1+5P/(P+240))*(1+增笑))
         elation_val_bd = 0.0

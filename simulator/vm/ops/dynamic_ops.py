@@ -346,7 +346,17 @@ class DynamicOpsMixin:
         key_h = dotnet_hash(_str_val(task.get("DynamicKey")))
         lo = self._eval_num(task.get("Min"), ctx, 0.0)
         hi = self._eval_num(task.get("Max"), ctx, lo)
-        val = float(int(lo)) if task.get("IsInt") else (lo + hi) * 0.5
+        rng = getattr(self.rt.sim, "rng", None)
+        if rng is not None:
+            if task.get("IsInt"):
+                i_lo = int(lo)
+                i_hi = max(i_lo, int(hi))
+                val = float(rng.randint(i_lo, i_hi))
+            else:
+                f_hi = max(lo, hi)
+                val = float(rng.uniform(lo, f_hi))
+        else:
+            val = float(int(lo)) if task.get("IsInt") else (lo + hi) * 0.5
         self._write_dyn(task, ctx, key_h, val)
 
     def _op_set_dynamic_value_by_maze_buff_config(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
