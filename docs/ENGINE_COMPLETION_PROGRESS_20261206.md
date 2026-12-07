@@ -1,8 +1,8 @@
 # 引擎补全里程碑与全量归零进度台账（2026-12-06）
 
-- **Updated**: 2026-12-07 08:50 (Asia/Tokyo)
-- **Branch**: `dev` (on top of `8f9954b`)
-- **Status**: **Milestone 1A**、**Milestone 1A+**、**Milestone 1B（Batch 1）**、**Milestone 1C（Batch 1 + Batch 2 显式机械缺口清零）**、**Milestone 1D（Layer 2 阿哈旁路隔离解耦、`StateBridge` 实况读取与纯插队帧边界）** 与 **Milestone 2（存护/强控/离场领域短探测实机对齐）** 已全部落地；全仓 **26/26** 份实机黄金日志保持 **`< 0.0001%` (`1e-6`) 全量归零**（`0 regressions`）且 `ult_energy_granted == 0.0`。
+- **Updated**: 2026-12-07 14:56 (Asia/Tokyo)
+- **Branch**: `dev` (Milestone 1D-2 landed on top of `f608aef`)
+- **Status**: **Milestone 1A**、**Milestone 1A+**、**Milestone 1B（Batch 1）**、**Milestone 1C（Batch 1 + Batch 2 显式机械缺口清零）**、**Milestone 1D（Layer 2 阿哈旁路隔离解耦、`StateBridge` 实况读取与纯插队帧边界）**、**Milestone 1D-2（阿哈 `Skill41` 原生 VM 化与 `AhaReplayOracle` 退役）** 与 **Milestone 2（存护/强控/离场领域短探测实机对齐）** 已全部落地；全仓 **26/26** 份实机黄金日志保持 **`< 0.0001%` (`1e-6`) 全量归零**（`0 regressions`）且 `ult_energy_granted == 0.0`。
 
 ---
 
@@ -15,8 +15,9 @@
 | **Milestone 1B (Batch 1)** | **已完成** | 转正 14 个机械 VM 算子 + 5 个高频目标选择器 + `ParamEntity` 作用域栈 + 微内核冻结/卸载回退基建 + `--node-type` 诊断工具，`IGNORED_MECHANICAL_TASK_STUBS` 由 `16` 缩减至 `5` |
 | **Milestone 1C (Batch 1)** | **已完成** | 五项 `IGNORED_MECHANICAL_TASK_STUBS` 全部清空并定性归位，`StackCrazyAIBehavior` 转正为真实执行器，混淆 `$type` 收敛为 `26` 项显式未定性，审计真覆盖率纠偏、`inspect_ability --include-pruned` |
 | **Milestone 1C (Batch 2)** | **已完成** | 转正最后 2 项显式机械缺口（`ChangeCharacterRowData` per-entity 技能行覆盖表 + `ConstructBodyPart` 身体部件实体与 `PartEntity{n}`/`AllPartEntity`/`TargetMapPartEntity`）；`MECHANICAL_GAP_TASK_TYPES` 归零为 `{}` |
-| **Milestone 1D** | **已完成** | 摘除 `DataDrivenStageDirector` / `StageOpsMixin` / `replay.py` 历史阿哈旁路方法并将 V2 回放期 `Elation_00_Skill41` 先知隔离进 Layer 4 [aha_replay.py](../simulator/vm/reconcile/aha_replay.py)；`StateBridge` 统一切换读取 `VMRuntime` 实况；`AbilityFrameSpec` 新增 `emit_before_action` |
-| **Milestone 1C/1D 延伸** | **按需推进** | 8 份非欢愉队阿哈日志（`Skill41`）原生 VM 化以退休 `AhaReplayOracle`（**Milestone 1D-2**）；26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES` 实机取证及 VersusBar / EvolveBuild 战场模式算子（待对应实机日志） |
+| **Milestone 1D** | **已完成** | 摘除 `DataDrivenStageDirector` / `StageOpsMixin` / `replay.py` 历史阿哈旁路方法并将 V2 回放期 `Elation_00_Skill41` 先知隔离进 Layer 4；`StateBridge` 统一切换读取 `VMRuntime` 实况；`AbilityFrameSpec` 新增 `emit_before_action` |
+| **Milestone 1D-2** | **已完成** | 8 份非欢愉队阿哈日志（`Skill41`）全面迁移至 `AhaTurnDriver` + 官方 VM 原生执行（`8/8` 与全仓 `26/26` 均 `< 1e-6`），彻底删除退役 `aha_replay.py`（`AhaReplayOracle`） |
+| **Milestone 1C 延伸** | **按需推进** | 26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES` 实机取证及 VersusBar / EvolveBuild 战场模式算子（待对应实机日志） |
 | **Milestone 2** | **已完成** | 存护护盾/反击、强控状态（冻结/纠缠/禁锢/控制抗性递推）、离场/领域等空白机制 1–3 回合 Veritas V2 短探测实机对齐 |
 | **Milestone 3** | **待推进** | 基于 26 份实机日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），搭建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 仿真接口 |
 | **Milestone 4** | **待推进** | 将 [simulator/vm/ir_compiler.py](../simulator/vm/ir_compiler.py) 接入 `TaskExecutor` 执行热路径以支撑高频采样与自动搜轴 |
@@ -150,6 +151,15 @@
   - [simulator/vm/ops/modifier_ops.py](../simulator/vm/ops/modifier_ops.py)：`ModifyActionDelay` 群体部分拉条 `_sort_newly_ready_batch()` 按 `pre_rq_rank` 保留既有队首就绪顺位，同时维持 `100%` 满拉条 LIFO 规则。
 - **测试**：[simulator/vm/test_vm_30511012_alignment.py](../simulator/vm/test_vm_30511012_alignment.py) 覆盖全部 3 组探测日志；[simulator/vm/test_vm_opcode_semantics.py](../simulator/vm/test_vm_opcode_semantics.py) 补充上述算子、预热隔离与拉条排序单测。
 
+### 2.8 Milestone 1D-2：阿哈 Skill41 原生 VM 化与 AhaReplayOracle 退役
+
+1. **原生 `BattleEventAbility_Elation_00_Skill41` 驱动替代手写结算**：
+   - [simulator/vm/reconcile/aha_native.py](../simulator/vm/reconcile/aha_native.py)（新增）：`AhaTurnDriver` 接管回放期阿哈行动时点与 10 跳弹射真值（仅通过 `RandomConfig` / `ally_retarget_provider` / `enemy_retarget_provider` 提供分支与目标），所有伤害、护盾吸收、受击回能、`ElationTime_IsNoConsume` 与回合收口均在官方 VM 内原生结算；单敌不进 Retarget 回调时由 `_rc_provider` 直接推进游标，仅对 `cycle >= 1` 周期额外回合覆盖 `20` 笑点并注入 `ElationTime_IsNoConsume=1.0`，驱动补建的 `BattleEvent_70001` 移出自然行动条。
+   - [simulator/lifecycle.py](../simulator/lifecycle.py)：`AbilityFrameSpec` 新增 `frame_end_callback`，将 `OnListenBeforeTurnPhase1End` 放入动作帧结束钩子前结算。
+   - [simulator/vm/reconcile/models.py](../simulator/vm/reconcile/models.py)、[metadata_trackers.py](../simulator/vm/reconcile/metadata_trackers.py) & [metadata.py](../simulator/vm/reconcile/metadata.py)：`AhaTurnRecord` 新增 `bounce_seq` / `resolved_bounces`，按事件时间顺序区分我方本体掉血、忆灵/护盾目标、`Skill41` 零微伤回合、满能量封顶增量与 10 跳上限，消除 `round(av, 2)` 冲突。
+   - 删除 `simulator/vm/reconcile/aha_replay.py`（`AhaReplayOracle` 正式退役），详细复盘见 [MILESTONE_1D2_FINDINGS_20261207.md](./MILESTONE_1D2_FINDINGS_20261207.md)。
+- **验证与测试**：[simulator/vm/test_reconcile_generator.py](../simulator/vm/test_reconcile_generator.py) 新增 3 项单测；8 份阿哈日志与全量 26 份实机日志回归矩阵 **`26/26 PASS`**（`0 regressions, 0 changed rows`），快速回归 `164 passed`（全量慢速 `pytest -m "slow or not slow"` 本轮按要求跳过）。
+
 ---
 
 ## 3. 全仓实测验证快照（2026-12-07）
@@ -174,11 +184,9 @@
 
 ## 4. 下一步待推进清单
 
-1. **Milestone 1D-2（8 份非欢愉队阿哈日志 `Elation_00_Skill41` 原生 VM 化，可独立收口）**：
-   - 上述 8 份含 `BattleEventAbility_Elation_00_Skill41_Phase2` 的非欢愉队日志的历史旁路已整体隔离进 Layer 4 [simulator/vm/reconcile/aha_replay.py](../simulator/vm/reconcile/aha_replay.py)；后续可由 `RandomConfig` + 弹射先知接管原生 `Skill41` 执行并完全退休 `AhaReplayOracle`。
-2. **Milestone 1C 延伸项（待实机证据按需推进）**：
+1. **Milestone 1C 延伸项（待实机证据按需推进）**：
    - 26 项 `UNRESOLVED_OBFUSCATED_TASK_TYPES`：优先从实机日志取证（如 `MBFDBNPKBBM` 疑似 `AddModifier` 变体、`NIDNKHHNCDD`/`OLCFDLCNOHH` 疑似 `KKGGBIEDPKJ` 谓词的写入端），**严禁以字段猜测定性**；
    - VersusBar / EvolveBuild 战场模式算子（`SetDynamicValueByVersusBar` 818、`ModifyVersusBarProperty` 532、`SetDynamicValueByEvolveBuild` 127、`ModifyEvolveBuildProperty` 96）需先取得对应模式的实机日志再实现。
-3. **Milestone 3 & 4（无日志自由仿真与 IR 热路径加速）**：
+2. **Milestone 3 & 4（无日志自由仿真与 IR 热路径加速）**：
    - **Milestone 3**：利用 26 份日志 `pre_battle_team` 反向校准无日志面板构建器（[simulator/db/calculator.py](../simulator/db/calculator.py)），构建条件策略/排轴 DSL 与期望值/可控种子 Monte-Carlo 接口；
    - **Milestone 4**：将 [simulator/vm/ir_compiler.py](../simulator/vm/ir_compiler.py) 接入 `TaskExecutor` 热路径以支持高通量采样与自动搜轴。
