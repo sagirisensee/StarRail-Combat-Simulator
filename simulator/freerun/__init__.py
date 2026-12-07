@@ -6,6 +6,12 @@
 - 直接基于官方 `TurnBasedGameData`、V2 战前面板（`V2LogRoster`）/ `CharacterDB`
   以及 `StateBridge` 驱动完整自由战斗。
 """
+from simulator.freerun.exporter import (
+    build_export_payload_from_battle,
+    export_timeline_csv,
+    export_timeline_json,
+    export_timeline_markdown,
+)
 from simulator.freerun.interactive import (
     InteractiveController,
     format_battle_hud,
@@ -68,6 +74,17 @@ from simulator.freerun.plan import (
     UltAnchor,
 )
 from simulator.freerun.rng import CritMode, EnemyTargetEvent, FreeRunRNG
+from simulator.freerun.scoring import (
+    CHALLENGE_MODE_LABELS,
+    SCORING_MODE_DESCRIPTIONS,
+    SCORING_MODE_LABELS,
+    VALID_SCORING_MODES,
+    challenge_mode_label,
+    default_scoring_mode_for_challenge,
+    resolve_scoring_mode,
+    scoring_mode_label,
+    wave_cycle_from_elapsed,
+)
 from simulator.freerun.roster import (
     MemberSpec,
     RosterEntry,
@@ -95,6 +112,7 @@ from simulator.freerun.search import (
     SearchCandidate,
     SearchOutcome,
     compare_outcomes,
+    diagnose_bottlenecks,
 )
 from simulator.freerun.sensitivity import (
     AlternativeTargetOutcome,
@@ -110,6 +128,7 @@ __all__ = [
     "AlternativeTargetOutcome",
     "BasicReason",
     "BattleResult",
+    "CHALLENGE_MODE_LABELS",
     "CharacterStrategy",
     "ComparisonReport",
     "Condition",
@@ -132,6 +151,8 @@ __all__ = [
     "RotationPlan",
     "RotationSearchResult",
     "RotationSearcher",
+    "SCORING_MODE_DESCRIPTIONS",
+    "SCORING_MODE_LABELS",
     "SearchCandidate",
     "SearchOutcome",
     "TeamPolicy",
@@ -139,6 +160,7 @@ __all__ = [
     "UltRule",
     "UltWindow",
     "V2LogRoster",
+    "VALID_SCORING_MODES",
     "VariantDelta",
     "all_of",
     "always",
@@ -149,16 +171,23 @@ __all__ = [
     "apply_stat_deltas",
     "av_gte",
     "av_lte",
+    "build_export_payload_from_battle",
     "build_freerun_team",
+    "challenge_mode_label",
     "compare_outcomes",
     "compare_variants",
     "condition_from_spec",
     "cycle_eq",
     "cycle_gte",
+    "default_scoring_mode_for_challenge",
+    "diagnose_bottlenecks",
     "enemy_count_gte",
     "enemy_count_lte",
     "energy_gte",
     "energy_ratio_gte",
+    "export_timeline_csv",
+    "export_timeline_json",
+    "export_timeline_markdown",
     "format_battle_hud",
     "format_entity_modifiers",
     "has_memosprite",
@@ -172,12 +201,14 @@ __all__ = [
     "mod_missing",
     "mod_present",
     "not_",
+    "resolve_scoring_mode",
     "resolve_target",
     "resource_gte",
     "resource_lte",
     "run_battle",
     "run_interactive_battle",
     "run_monte_carlo",
+    "scoring_mode_label",
     "sp_gte",
     "sp_lte",
     "trigger_actor_is",
@@ -186,6 +217,7 @@ __all__ = [
     "turn_actor_is_enemy",
     "turn_eq",
     "turn_gte",
+    "wave_cycle_from_elapsed",
     "wave_eq",
     "wave_gte",
 ]

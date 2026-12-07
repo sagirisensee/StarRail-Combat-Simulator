@@ -25,7 +25,78 @@ from .sp import SkillPointManager
 from .status import StatusManager, StatType
 from .actions import ActionKind, ActionContext, ActionScheduleCategory, TargetMode
 from .lifecycle import InterventionHook, dispatch_combat_fact
+from .protocols import KitHandler, LightConeHandler, RelicSetHandler
 from .scheduler import ActionScheduler
+
+
+_NOOP_ON_EVENT_FUNCS = {
+    KitHandler.on_event,
+    LightConeHandler.on_event,
+    RelicSetHandler.on_event,
+}
+_NOOP_ON_EVENT_CODE = KitHandler.on_event.__code__.co_code
+_NOOP_ON_EVENT_CONSTS = KitHandler.on_event.__code__.co_consts
+
+
+def _has_custom_on_event(handler: Any) -> bool:
+    """判断处理器是否定义了实质逻辑的非空 `on_event` 回调。"""
+    if "on_event" in getattr(handler, "__dict__", ()):
+        return True
+    fn = getattr(type(handler), "on_event", None)
+    if fn is None or fn in _NOOP_ON_EVENT_FUNCS:
+        return False
+    code = getattr(fn, "__code__", None)
+    if (
+        code is not None
+        and code.co_code == _NOOP_ON_EVENT_CODE
+        and code.co_consts == _NOOP_ON_EVENT_CONSTS
+        and not code.co_freevars
+    ):
+        return False
+    return True
+
+
+class _EntityList(list):
+    """记录原地变更版本号的实体列表，支撑 `get_entity` 与事件转发的 O(1) 缓存。"""
+
+    __slots__ = ("_version",)
+
+    def __init__(self, iterable: Any = ()) -> None:
+        super().__init__(iterable)
+        self._version: int = 0
+
+    def append(self, item: Any) -> None:
+        super().append(item)
+        self._version += 1
+
+    def extend(self, iterable: Any) -> None:
+        super().extend(iterable)
+        self._version += 1
+
+    def insert(self, index: int, item: Any) -> None:
+        super().insert(index, item)
+        self._version += 1
+
+    def remove(self, item: Any) -> None:
+        super().remove(item)
+        self._version += 1
+
+    def pop(self, index: int = -1) -> Any:
+        val = super().pop(index)
+        self._version += 1
+        return val
+
+    def clear(self) -> None:
+        super().clear()
+        self._version += 1
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        super().__setitem__(index, value)
+        self._version += 1
+
+    def __delitem__(self, index: Any) -> None:
+        super().__delitem__(index)
+        self._version += 1
 
 
 # 官方 skill_config_id 的槽位规则: avatar_id * 100 + 槽位 (普攻 01 / 战技 02 / 终结技 03 / 天赋 04 / 秘技 07)
@@ -69,7 +140,11 @@ class TurnSimulator:
         pre_technique_hook: Optional[Any] = None,
         defer_opening_drain: bool = False,
     ):
-        self.entities: List[Entity] = []
+        self.entities: List[Entity] = _EntityList()
+        self._entity_idx_version: int = -1
+        self._entity_by_name: Dict[str, Entity] = {}
+        self._entity_by_avatar_id: Dict[str, Entity] = {}
+        self._custom_event_ents: List[Tuple[Any, Any, Tuple[Any, ...]]] = []
         self.current_av: float = 0.0
         self.event_bus: EventBus = EventBus()
         self.sp: SkillPointManager = SkillPointManager(initial_sp=initial_sp, max_sp=max_sp)
@@ -105,22 +180,27 @@ class TurnSimulator:
 
         # 注册事件总线转发至各实体挂载的技能套件、光锥与遗器
         def _forward_event_to_handlers(evt: BattleEvent):
-            if isinstance(evt, (SpiritSummonedEvent, SpiritDespawnEvent)):
-                for ent in list(self.entities):
-                    if getattr(ent, "light_cone", None) is not None:
-                        ent.light_cone.on_event(evt)
-                    for rh in getattr(ent, "relic_handlers", []):
-                        rh.on_event(evt)
-                for ent in list(self.entities):
-                    if getattr(ent, "kit", None) is not None and hasattr(ent.kit, "on_event"):
-                        ent.kit.on_event(evt)
+            self._ensure_entity_index()
+            entries = self._custom_event_ents
+            if not entries:
                 return
-            for ent in list(self.entities):
-                if getattr(ent, "kit", None) is not None and hasattr(ent.kit, "on_event"):
-                    ent.kit.on_event(evt)
-                if getattr(ent, "light_cone", None) is not None:
-                    ent.light_cone.on_event(evt)
-                for rh in getattr(ent, "relic_handlers", []):
+            if isinstance(evt, (SpiritSummonedEvent, SpiritDespawnEvent)):
+                snap = tuple(entries)
+                for _, lc, rhs in snap:
+                    if lc is not None:
+                        lc.on_event(evt)
+                    for rh in rhs:
+                        rh.on_event(evt)
+                for kit, _, _ in snap:
+                    if kit is not None:
+                        kit.on_event(evt)
+                return
+            for kit, lc, rhs in tuple(entries):
+                if kit is not None:
+                    kit.on_event(evt)
+                if lc is not None:
+                    lc.on_event(evt)
+                for rh in rhs:
                     rh.on_event(evt)
         self.event_bus.subscribe(BattleEvent, _forward_event_to_handlers)
 
@@ -197,24 +277,49 @@ class TurnSimulator:
         dispatch_combat_fact(self, event)
         self.event_bus.publish(event)
 
+    def _ensure_entity_index(self) -> None:
+        ents = self.entities
+        if isinstance(ents, _EntityList):
+            if self._entity_idx_version == ents._version:
+                return
+            self._entity_idx_version = ents._version
+        by_name: Dict[str, Entity] = {}
+        by_avatar: Dict[str, Entity] = {}
+        custom_events: List[Tuple[Any, Any, Tuple[Any, ...]]] = []
+        for e in ents:
+            by_name.setdefault(e.name, e)
+            aid = getattr(e, "avatar_id", None)
+            if aid is not None and aid != "":
+                by_avatar.setdefault(str(aid), e)
+            kit = getattr(e, "kit", None)
+            kit_active = kit if (kit is not None and _has_custom_on_event(kit)) else None
+            lc = getattr(e, "light_cone", None)
+            lc_active = lc if (lc is not None and _has_custom_on_event(lc)) else None
+            rhs = tuple(
+                rh for rh in (getattr(e, "relic_handlers", None) or ()) if _has_custom_on_event(rh)
+            )
+            if kit_active is not None or lc_active is not None or rhs:
+                custom_events.append((kit_active, lc_active, rhs))
+        self._entity_by_name = by_name
+        self._entity_by_avatar_id = by_avatar
+        self._custom_event_ents = custom_events
+
     def get_entity(self, name_or_id: str) -> Optional[Entity]:
-        for e in self.entities:
-            if e.name == name_or_id:
-                return e
-        id_str = str(name_or_id)
-        for e in self.entities:
-            if str(getattr(e, "avatar_id", "")) == id_str:
-                return e
-        if "_g1_" in name_or_id:
-            alt = name_or_id.replace("_g1_", "_")
-            for e in self.entities:
-                if e.name == alt:
-                    return e
-        elif "_g2_" in name_or_id:
-            alt = name_or_id.replace("_g2_", "_")
-            for e in self.entities:
-                if e.name == alt:
-                    return e
+        ents = self.entities
+        if type(ents) is not _EntityList or self._entity_idx_version != ents._version:
+            self._ensure_entity_index()
+        ent = self._entity_by_name.get(name_or_id)
+        if ent is not None:
+            return ent
+        id_str = name_or_id if isinstance(name_or_id, str) else str(name_or_id)
+        if id_str:
+            ent = self._entity_by_avatar_id.get(id_str)
+            if ent is not None:
+                return ent
+            if "_g1_" in id_str:
+                return self._entity_by_name.get(id_str.replace("_g1_", "_"))
+            if "_g2_" in id_str:
+                return self._entity_by_name.get(id_str.replace("_g2_", "_"))
         return None
 
     def _get_entity(self, name_or_id: str) -> Optional[Entity]:
@@ -366,6 +471,7 @@ class TurnSimulator:
         return bool(
             getattr(entity, "_target_action_delay_locked", False)
             or getattr(entity, "is_departed", False)
+            or getattr(entity, "_action_state_false_keys", None)
         )
 
     def _scan_due_turns(self, alive: List[Entity]) -> None:
@@ -597,8 +703,14 @@ class TurnSimulator:
         """统一角色/终结技/连动动作执行帧：递增序号 -> ActionExecute -> Kit/装备钩子 -> resolve_all -> 收尾事件。"""
         with self.scheduler.action_frame():
             self._action_seq += 1
+            frame_action_id = self._action_seq
             self._av_batch_seq += 1
             skill_id = resolve_skill_config_id(actor, defn, kind)
+            t_mode_str = (
+                str(defn.target_mode.name.lower())
+                if defn is not None and getattr(defn, "target_mode", None) is not None
+                else ""
+            )
             if should_publish:
                 self.emit_event(ActionExecuteEvent(
                     av=round(self.current_av, 2),
@@ -609,7 +721,9 @@ class TurnSimulator:
                     description=description,
                     action_kind=kind,
                     skill_config_id=skill_id,
-                    action_id=self._action_seq,
+                    action_id=frame_action_id,
+                    target_ids=tuple(target_ids or ()),
+                    target_mode=t_mode_str,
                 ))
             else:
                 diag_cb = getattr(self, "timeline_diag_cb", None)
@@ -622,7 +736,7 @@ class TurnSimulator:
             if after_execute_event_hook is not None:
                 after_execute_event_hook(skill_id)
             ctx = ActionContext(
-                action_id=self._action_seq,
+                action_id=frame_action_id,
                 actor_id=actor.name,
                 kind=kind,
                 target_ids=target_ids,
@@ -661,7 +775,7 @@ class TurnSimulator:
                     action_type=action_type,
                     action_kind=kind,
                     skill_config_id=skill_id,
-                    action_id=self._action_seq,
+                    action_id=frame_action_id,
                 ))
                 self.emit_event(ActionEndEvent(
                     av=round(self.current_av, 2),
@@ -671,7 +785,7 @@ class TurnSimulator:
                     action_type=action_type,
                     action_kind=kind,
                     skill_config_id=skill_id,
-                    action_id=self._action_seq,
+                    action_id=frame_action_id,
                 ))
 
     def _has_turn_begin_hook(self) -> bool:
@@ -1022,6 +1136,7 @@ class TurnSimulator:
                 )
             else:
                 self._action_seq += 1
+                fallback_action_id = self._action_seq
                 self._av_batch_seq += 1
                 if not active_entity.is_enemy and not getattr(active_entity, "is_countdown", False):
                     is_skill = (action_override == ActionKind.SKILL) if action_override is not None else (intent == "E")
@@ -1048,7 +1163,9 @@ class TurnSimulator:
                         actor_id=active_entity.name,
                         actor_name=active_entity.name,
                         action_type=actual_action,
-                        description=f"执行 {actual_action}"
+                        description=f"执行 {actual_action}",
+                        action_id=fallback_action_id,
+                        target_ids=tuple(target_ids or ()),
                     ))
 
                 if active_entity.action_callback:
@@ -1082,7 +1199,7 @@ class TurnSimulator:
                         action_type=actual_action,
                         action_kind=None,
                         skill_config_id=0,
-                        action_id=self._action_seq
+                        action_id=fallback_action_id
                     ))
                     self.emit_event(ActionEndEvent(
                         av=round(self.current_av, 2),
@@ -1092,7 +1209,7 @@ class TurnSimulator:
                         action_type=actual_action,
                         action_kind=None,
                         skill_config_id=0,
-                        action_id=self._action_seq
+                        action_id=fallback_action_id
                     ))
 
             self._run_char_one_more_chain(
@@ -1174,7 +1291,11 @@ class TurnSimulator:
             active_entity._vm_skip_reset_dist_on_turn_end = False
             active_entity._vm_turn_set_delay_dist = None
             self._pending_turn_reset_distance = None
-            if active_entity.distance_remaining <= 0.0:
+            if getattr(active_entity, "_action_state_false_keys", None):
+                active_entity.distance_remaining = 1e12
+                if getattr(active_entity, "_saved_distance_before_action_state_false", None) is None:
+                    setattr(active_entity, "_saved_distance_before_action_state_false", 10000.0)
+            elif active_entity.distance_remaining <= 0.0:
                 self.notify_entity_ready(active_entity.name, allow_jump_natural=_jump_natural)
         else:
             _pending_dist = getattr(self, "_pending_turn_reset_distance", None)
@@ -1186,10 +1307,12 @@ class TurnSimulator:
             self._pending_turn_reset_distance = None
             if getattr(active_entity, "_action_state_false_keys", None):
                 setattr(active_entity, "_saved_distance_before_action_state_false", float(reset_dist))
+                active_entity.distance_remaining = 1e12
             else:
                 active_entity.reset_distance(reset_dist)
                 if active_entity.distance_remaining <= 0.0:
                     self.notify_entity_ready(active_entity.name, allow_jump_natural=_jump_natural)
+        active_entity._vm_skip_current_turn = False
         self._current_turn_entity = None
         self._turn_primary_action_done = False
         self._turn_owner_sp_consumed = 0
@@ -1357,6 +1480,9 @@ class TurnSimulator:
             return False
 
         old_e = ent.energy
+        pre_ult_cb = getattr(self, "_on_before_ult_cost", None)
+        if callable(pre_ult_cb):
+            pre_ult_cb(ent.name, float(old_e))
         if hasattr(ent.kit, "consume_ultimate_cost"):
             if not ent.kit.consume_ultimate_cost(ent):
                 return False

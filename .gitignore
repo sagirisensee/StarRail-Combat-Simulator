@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.pyd
+build/
 .Python
 env/
 venv/
@@ -31,5 +33,9 @@ video_keyframes/
 scratch/
 .cache/
 .agent-tmp/
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
 
 

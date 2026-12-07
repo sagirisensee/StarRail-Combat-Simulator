@@ -4,11 +4,22 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from ..expr import dotnet_hash
 from ..stage_factory import normalize_element
 from ..target_alias import ExecutionContext
+
+
+_SKILL_TYPE_ALIASES = {"BPSkill": "Skill", "Skill": "Skill"}
+_RANK_TO_NUM = {
+    "Minion": 1,
+    "MinionLv2": 2,
+    "Elite": 3,
+    "LittleBoss": 4,
+    "BigBoss": 5,
+    "Boss": 5,
+}
 
 
 def _compare_values(lhs: float, rhs: float, cmp_type: str) -> bool:
@@ -33,7 +44,7 @@ def _str_val(v: Any) -> str:
         return v
     if v is None:
         return ""
-    if isinstance(v, dict) or isinstance(v, Mapping):
+    if type(v) is dict or isinstance(v, Mapping):
         return str(v.get("Value", ""))
     return str(v)
 
@@ -46,7 +57,7 @@ def _get_stage_runner(sim: Any) -> Any:
 
 
 def _format_dynamic_raw_string(rt: Any, raw_spec: Any, ctx: ExecutionContext) -> str:
-    if isinstance(raw_spec, Mapping):
+    if type(raw_spec) is dict or isinstance(raw_spec, Mapping):
         raw = str(raw_spec.get("RawString") or raw_spec.get("Value") or "")
     else:
         raw = str(raw_spec or "")
@@ -92,6 +103,353 @@ def _is_alive(sim: Any, eid: str) -> bool:
 class PredicateOpsMixin:
     """官方 ConfigAbility Predicate 求值器 Mixin。"""
 
+    def _pred_by_and(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        for p in pred.get("PredicateList", ()):
+            if not self.eval_predicate(p, ctx):
+                return False
+        return True
+
+    def _pred_by_any(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        for p in pred.get("PredicateList", ()):
+            if self.eval_predicate(p, ctx):
+                return True
+        return False
+
+    def _pred_by_not(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        return not self.eval_predicate(pred.get("Predicate"), ctx)
+
+    def _pred_by_compare_dynamic_value(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        rt = self.rt
+        if "DynamicValue" in pred:
+            lhs = self._eval_num(pred.get("DynamicValue"), ctx, 0.0)
+        else:
+            key_h = dotnet_hash(_str_val(pred.get("DynamicKey")))
+            if (
+                pred.get("ContextScope") == "ContextTaskTemplate"
+                and ctx.template_dynamics is not None
+                and key_h in ctx.template_dynamics
+            ):
+                lhs = float(ctx.template_dynamics[key_h])
+            else:
+                scope_targets = (
+                    self._resolve_targets(pred.get("TargetType"), ctx)
+                    if "TargetType" in pred
+                    else [ctx.caster_id]
+                )
+                tid = scope_targets[0] if scope_targets else ctx.caster_id
+                lhs = rt.get_dynamic_value(tid, key_h, ability_name=ctx.ability_name, local_ctx=ctx)
+        rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+        return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
+
+    def _pred_by_compare_modifier_value(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        me = self.rt.modifier_engine
+        mname = _str_val(pred.get("ModifierName"))
+        mod = None
+        if ctx.modifier_instance is not None and (not mname or ctx.modifier_instance.name == mname):
+            mod = ctx.modifier_instance
+        elif mname:
+            search_ids = (
+                self._resolve_targets(pred.get("TargetType"), ctx)
+                if "TargetType" in pred
+                else [ctx.caster_id, ctx.modifier_owner_id or ctx.caster_id]
+            )
+            for sid in search_ids:
+                found = me.get_modifiers(sid, mname)
+                if found:
+                    mod = found[0]
+                    break
+        if mod is None:
+            return False
+        lhs = mod.read_value(str(pred.get("ValueType", "Layer")))
+        rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+        return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
+
+    def _pred_by_compare_param_value(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        lhs = float(ctx.change_value)
+        rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+        return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
+
+    def _pred_by_compare_hp_ratio(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        targets = self._resolve_targets(pred.get("TargetType"), ctx)
+        lhs = self.rt.modifier_engine.get_entity_property(targets[0], "HPRatio") if targets else 0.0
+        rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+        return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
+
+    def _pred_by_is_contain_modifier(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        me = self.rt.modifier_engine
+        targets = self._resolve_targets(pred.get("TargetType"), ctx)
+        mname = _str_val(pred.get("ModifierName"))
+        c_filter = ctx.caster_id if pred.get("OnlyCheckCasterAdded", False) else None
+        for tid in targets:
+            if me.has_modifier(tid, mname, c_filter):
+                return True
+        return False
+
+    def _pred_by_contain_behavior_flag(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        me = self.rt.modifier_engine
+        targets = self._resolve_targets(pred.get("TargetType"), ctx)
+        flag = str(pred.get("BehaviorFlag") or pred.get("Flag") or "")
+        for tid in targets:
+            if me.has_behavior_flag(tid, flag):
+                return True
+        return False
+
+    def _pred_by_rank_activated(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        rt = self.rt
+        targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx)
+        tk = pred.get("TriggerKey", {})
+        th = int(tk.get("Hash", 0)) if (type(tk) is dict or isinstance(tk, Mapping)) else 0
+        for tid in targets:
+            spec = rt.entity_specs.get(tid)
+            if spec is None:
+                continue
+            for r in spec.unlocked_ranks:
+                if (
+                    th in rt.loader.get_rank_trigger_hashes(r)
+                    or dotnet_hash(f"Rank0{r}") == th
+                    or dotnet_hash(f"Rank{r}") == th
+                ):
+                    return True
+        return False
+
+    def _pred_by_skill_point_activated(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        spec = self.rt.entity_specs.get(ctx.caster_id)
+        if spec is not None and spec.disabled_traces:
+            return str(pred.get("PointTriggerKey") or "") not in spec.disabled_traces
+        return True
+
+    def _pred_by_compare_target(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        t1 = self._resolve_targets(pred.get("TargetType"), ctx)
+        if not t1:
+            return False
+        t2 = self._resolve_targets(pred.get("CompareType"), ctx)
+        return bool(t2 and set(t1) == set(t2))
+
+    def _pred_by_target_list_intersects(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        t1 = self._resolve_targets(pred.get("FirstTargetType"), ctx)
+        if not t1:
+            return False
+        t2 = self._resolve_targets(pred.get("SecondTargetType"), ctx)
+        return bool(t2 and (set(t1) & set(t2)))
+
+    def _pred_by_target_team(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        rt = self.rt
+        sim = rt.sim
+        targets = self._resolve_targets(pred.get("TargetType"), ctx)
+        want_team = str(pred.get("Team", ""))
+        for tid in targets:
+            if not tid or tid == "__LEVEL__":
+                continue
+            ent = sim.get_entity(tid)
+            if ent is not None:
+                if getattr(ent, "is_battle_event", False) or getattr(ent, "is_countdown", False):
+                    if want_team in ("TeamNeutral", "Neutral"):
+                        return True
+                    continue
+                is_dark = bool(getattr(ent, "is_enemy", False))
+            elif tid in getattr(rt, "_entity_is_enemy", {}):
+                is_dark = bool(rt.is_enemy_entity_id(tid))
+            else:
+                continue
+            if want_team in ("TeamDark", "Dark") and is_dark:
+                return True
+            if want_team in ("TeamLight", "Light") and not is_dark:
+                return True
+        return False
+
+    def _pred_by_current_skill_type(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        want = str(pred.get("SkillType") or "Normal")
+        got = _SKILL_TYPE_ALIASES.get(ctx.current_skill_type, ctx.current_skill_type)
+        want_norm = _SKILL_TYPE_ALIASES.get(want, want)
+        return got == want_norm
+
+    def _pred_by_check_modifier_callback_name(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        mname_spec = pred.get("ModifierName")
+        if (type(mname_spec) is dict or isinstance(mname_spec, Mapping)) and mname_spec.get("Custom"):
+            want_name = (
+                ctx.custom_strings.get(str(mname_spec.get("Key", "")))
+                or _str_val(pred.get("ReferenceModifierName"))
+                or "MBattleEvent_Elation_ElationEchoPointBuff"
+            )
+        else:
+            want_name = _str_val(mname_spec)
+        return ctx.callback_modifier_name == want_name
+
+    def _pred_by_check_modifier_callback_behavior_flag(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        want = str(pred.get("BehaviorFlag") or pred.get("Flag") or "")
+        return want in ctx.callback_behavior_flags
+
+    def _pred_by_compare_monster_rank(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        sim = self.rt.sim
+        targets = self._resolve_targets(pred.get("TargetType"), ctx)
+        runner = _get_stage_runner(sim)
+        cmp_val = pred.get("CompareValue")
+        cmp_type = str(pred.get("CompareType", "Equal"))
+        for tid in targets:
+            ent = sim.get_entity(tid)
+            ent_rank_str = ""
+            if runner is not None:
+                try:
+                    ent_rank_str = str(runner.get_enemy_state(tid).blueprint.rank)
+                except KeyError:
+                    pass
+            if ent is None and not ent_rank_str:
+                continue
+            if cmp_val is not None:
+                if not ent_rank_str:
+                    ent_rank_str = "LittleBoss" if getattr(ent, "is_boss", False) else "MinionLv2"
+                lhs = float(_RANK_TO_NUM.get(ent_rank_str, 0))
+                rhs = float(cmp_val) if isinstance(cmp_val, (int, float)) else self._eval_num(cmp_val, ctx, 0.0)
+                if _compare_values(lhs, rhs, cmp_type):
+                    return True
+            else:
+                is_boss_rank = (
+                    ent_rank_str in ("Boss", "LittleBoss", "BigBoss")
+                    if ent_rank_str
+                    else bool(ent is not None and getattr(ent, "is_boss", False))
+                )
+                if is_boss_rank and pred.get("Rank") in ("Boss", "LittleBoss"):
+                    return True
+        return False
+
+    def _pred_by_compare_monster_id(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        sim = self.rt.sim
+        targets = self._resolve_targets(pred.get("TargetType"), ctx)
+        if "TargetMonsterID" in pred:
+            want_mid = int(round(self._eval_num(pred.get("TargetMonsterID"), ctx, 0.0)))
+            for tid in targets:
+                if int(getattr(sim.get_entity(tid), "monster_id", 0) or 0) == want_mid:
+                    return True
+            return False
+        mid = str(pred.get("MonsterID", ""))
+        for tid in targets:
+            if str(getattr(sim.get_entity(tid), "monster_id", "")) == mid:
+                return True
+        return False
+
+    def _pred_by_compare_battle_event_id(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        sim = self.rt.sim
+        want_be_id = int(round(self._eval_num(pred.get("TargetBattleEventID"), ctx, 0.0)))
+        if "TargetType" in pred:
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            for tid in targets:
+                if int(getattr(sim.get_entity(tid), "avatar_id", 0) or 0) == want_be_id:
+                    return True
+            return False
+        runner = _get_stage_runner(sim)
+        return bool(runner is not None and want_be_id in runner.state.battle_events)
+
+    def _pred_by_compare_character_id(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        sim = self.rt.sim
+        targets = self._resolve_targets(pred.get("TargetType"), ctx)
+        want_id = int(round(self._eval_num(pred.get("TargetCharacterID"), ctx, 0.0)))
+        for tid in targets:
+            if int(getattr(sim.get_entity(tid), "avatar_id", 0) or 0) == want_id:
+                return True
+        return False
+
+    def _pred_by_check_custom_value_bool(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        rt = self.rt
+        sim = rt.sim
+        targets = self._resolve_targets(pred.get("TargetType"), ctx)
+        if not targets:
+            return False
+        key_raw = pred.get("Key", "")
+        if (type(key_raw) is dict or isinstance(key_raw, Mapping)) and "Hash" in key_raw:
+            h = int(key_raw["Hash"])
+        else:
+            key_str = str(key_raw.get("Value", "") if (type(key_raw) is dict or isinstance(key_raw, Mapping)) else key_raw)
+            h = dotnet_hash(key_str)
+        expected = bool(pred.get("ExpectedValue", True))
+        val = False
+        for tid in targets:
+            if (h in getattr(sim.get_entity(tid), "custom_value_tag_hashes", ())) or bool(
+                rt.get_dynamic_value(tid, h, ability_name=ctx.ability_name, local_ctx=ctx)
+            ):
+                val = True
+                break
+        return val == expected
+
+    def _pred_by_compare_hp(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        sim = self.rt.sim
+        targets = (
+            self._resolve_targets(pred.get("TargetType"), ctx)
+            if "TargetType" in pred
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
+        cmp_type = str(pred.get("CompareType", "Equal"))
+        for tid in targets:
+            ent = sim.get_entity(tid)
+            if ent is not None and _compare_values(float(getattr(ent, "current_hp", 0.0)), rhs, cmp_type):
+                return True
+        return False
+
+    def _pred_by_is_damage_type(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        sim = self.rt.sim
+        allowed = {normalize_element(str(d)) for d in (pred.get("DamageTypeList") or ())}
+        if not allowed and "DamageType" in pred:
+            dt_val = pred["DamageType"]
+            if type(dt_val) is dict or isinstance(dt_val, Mapping):
+                allowed.add(normalize_element(str(dt_val.get("DamageType", ""))))
+            else:
+                allowed.add(normalize_element(str(dt_val)))
+        if not allowed:
+            return False
+        if ctx.damage_data is not None and "Element" in ctx.damage_data:
+            cur_elem = normalize_element(str(ctx.damage_data.get("Element", "")))
+            return bool(cur_elem and cur_elem in allowed)
+        if "TargetType" in pred:
+            targets = self._resolve_targets(pred.get("TargetType"), ctx)
+            for tid in targets:
+                ent = sim.get_entity(tid)
+                if ent is not None and normalize_element(str(getattr(ent, "element", ""))) in allowed:
+                    return True
+        return False
+
+    def _pred_by_is_turn_action_entity(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        cur = getattr(self.rt.sim, "_current_turn_entity", None)
+        if cur is None:
+            return False
+        targets = (
+            self._resolve_targets(pred.get("TargetType"), ctx)
+            if "TargetType" in pred
+            else [ctx.modifier_owner_id or ctx.caster_id]
+        )
+        return cur.name in targets
+
+    def _pred_by_is_hit_all_callback_stack(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
+        return bool(getattr(self.rt, "_current_hit_all_callback_stack", False))
+
+    _PRED_DISPATCH: Dict[str, Callable[..., bool]] = {
+        "RPG.GameCore.ByAnd": _pred_by_and,
+        "RPG.GameCore.ByAny": _pred_by_any,
+        "RPG.GameCore.ByNot": _pred_by_not,
+        "RPG.GameCore.ByCompareDynamicValue": _pred_by_compare_dynamic_value,
+        "RPG.GameCore.ByCompareModifierValue": _pred_by_compare_modifier_value,
+        "RPG.GameCore.ByCompareParamValue": _pred_by_compare_param_value,
+        "RPG.GameCore.ByCompareHPRatio": _pred_by_compare_hp_ratio,
+        "RPG.GameCore.ByIsContainModifier": _pred_by_is_contain_modifier,
+        "RPG.GameCore.ByContainBehaviorFlag": _pred_by_contain_behavior_flag,
+        "RPG.GameCore.ByRankActivated": _pred_by_rank_activated,
+        "RPG.GameCore.BySkillPointActivated": _pred_by_skill_point_activated,
+        "RPG.GameCore.ByCompareTarget": _pred_by_compare_target,
+        "RPG.GameCore.ByTargetListIntersects": _pred_by_target_list_intersects,
+        "RPG.GameCore.ByTargetTeam": _pred_by_target_team,
+        "RPG.GameCore.ByCurrentSkillType": _pred_by_current_skill_type,
+        "RPG.GameCore.ByCheckModifierCallBackName": _pred_by_check_modifier_callback_name,
+        "RPG.GameCore.ByCheckModifierCallBackBehaviorFlag": _pred_by_check_modifier_callback_behavior_flag,
+        "RPG.GameCore.ByCompareMonsterRank": _pred_by_compare_monster_rank,
+        "RPG.GameCore.ByCompareMonsterID": _pred_by_compare_monster_id,
+        "RPG.GameCore.ByCompareBattleEventID": _pred_by_compare_battle_event_id,
+        "RPG.GameCore.ByCompareCharacterID": _pred_by_compare_character_id,
+        "RPG.GameCore.ByCheckCustomValueBool": _pred_by_check_custom_value_bool,
+        "RPG.GameCore.ByCompareHP": _pred_by_compare_hp,
+        "RPG.GameCore.ByIsDamageType": _pred_by_is_damage_type,
+        "RPG.GameCore.ByIsTurnActionEntity": _pred_by_is_turn_action_entity,
+        "RPG.GameCore.ByIsHitAllCallBackStack": _pred_by_is_hit_all_callback_stack,
+    }
+
     def eval_predicate(self, pred: Optional[Mapping[str, Any]], ctx: ExecutionContext) -> bool:
         if not pred:
             return True
@@ -102,39 +460,13 @@ class PredicateOpsMixin:
 
     def _eval_predicate_raw(self, pred: Mapping[str, Any], ctx: ExecutionContext) -> bool:
         t = pred.get("$type", "")
+        handler = self._PRED_DISPATCH.get(t)
+        if handler is not None:
+            return handler(self, pred, ctx)
+
         rt = self.rt
         sim = rt.sim
         me = rt.modifier_engine
-
-        if t == "RPG.GameCore.ByAnd":
-            return all(self.eval_predicate(p, ctx) for p in pred.get("PredicateList", []))
-        if t == "RPG.GameCore.ByAny":
-            return any(self.eval_predicate(p, ctx) for p in pred.get("PredicateList", []))
-        if t == "RPG.GameCore.ByNot":
-            return not self.eval_predicate(pred.get("Predicate"), ctx)
-
-        if t == "RPG.GameCore.ByCompareDynamicValue":
-            if "DynamicValue" in pred:
-                lhs = self._eval_num(pred.get("DynamicValue"), ctx, 0.0)
-            else:
-                key_str = _str_val(pred.get("DynamicKey"))
-                key_h = dotnet_hash(key_str)
-                if (
-                    pred.get("ContextScope") == "ContextTaskTemplate"
-                    and ctx.template_dynamics is not None
-                    and key_h in ctx.template_dynamics
-                ):
-                    lhs = float(ctx.template_dynamics[key_h])
-                else:
-                    scope_targets = (
-                        self._resolve_targets(pred.get("TargetType"), ctx)
-                        if "TargetType" in pred
-                        else [ctx.caster_id]
-                    )
-                    tid = scope_targets[0] if scope_targets else ctx.caster_id
-                    lhs = rt.get_dynamic_value(tid, key_h, ability_name=ctx.ability_name, local_ctx=ctx)
-            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
-            return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
 
         if t == "RPG.GameCore.ByCompareAbilityProperty":
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
@@ -150,38 +482,8 @@ class PredicateOpsMixin:
                 )
             return res
 
-        if t == "RPG.GameCore.ByCompareModifierValue":
-            mname = _str_val(pred.get("ModifierName"))
-            mod = None
-            if ctx.modifier_instance is not None and (not mname or ctx.modifier_instance.name == mname):
-                mod = ctx.modifier_instance
-            elif mname:
-                search_ids = self._resolve_targets(pred.get("TargetType"), ctx) if "TargetType" in pred else [ctx.caster_id, ctx.modifier_owner_id or ctx.caster_id]
-                for sid in search_ids:
-                    found = me.get_modifiers(sid, mname)
-                    if found:
-                        mod = found[0]
-                        break
-            if mod is None:
-                return False
-            vtype = str(pred.get("ValueType", "Layer"))
-            lhs = mod.read_value(vtype)
-            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
-            return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
-
         if t == "RPG.GameCore.ByCompareChangeValue":
             lhs = float(ctx.change_value)
-            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
-            return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
-
-        if t == "RPG.GameCore.ByCompareParamValue":
-            lhs = float(ctx.change_value)
-            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
-            return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
-
-        if t == "RPG.GameCore.ByCompareHPRatio":
-            targets = self._resolve_targets(pred.get("TargetType"), ctx)
-            lhs = me.get_entity_property(targets[0], "HPRatio") if targets else 0.0
             rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
             return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
 
@@ -197,51 +499,6 @@ class PredicateOpsMixin:
             lhs = float(getattr(ent, "current_stance_count", 1)) if ent else 0.0
             rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
             return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
-
-        if t == "RPG.GameCore.ByIsContainModifier":
-            targets = self._resolve_targets(pred.get("TargetType"), ctx)
-            mname = _str_val(pred.get("ModifierName"))
-            caster_only = bool(pred.get("OnlyCheckCasterAdded", False))
-            c_filter = ctx.caster_id if caster_only else None
-            return any(me.has_modifier(tid, mname, c_filter) for tid in targets)
-
-        if t == "RPG.GameCore.ByContainBehaviorFlag":
-            targets = self._resolve_targets(pred.get("TargetType"), ctx)
-            flag = str(pred.get("BehaviorFlag") or pred.get("Flag") or "")
-            return any(me.has_behavior_flag(tid, flag) for tid in targets)
-
-        if t == "RPG.GameCore.ByRankActivated":
-            targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx)
-            tk = pred.get("TriggerKey", {})
-            th = int(tk.get("Hash", 0)) if (isinstance(tk, dict) or isinstance(tk, Mapping)) else 0
-            for tid in targets:
-                spec = rt.entity_specs.get(tid)
-                if spec is None:
-                    continue
-                for r in spec.unlocked_ranks:
-                    if (
-                        th in rt.loader.get_rank_trigger_hashes(r)
-                        or dotnet_hash(f"Rank0{r}") == th
-                        or dotnet_hash(f"Rank{r}") == th
-                    ):
-                        return True
-            return False
-
-        if t == "RPG.GameCore.BySkillPointActivated":
-            spec = self.rt.entity_specs.get(ctx.caster_id)
-            if spec is not None and spec.disabled_traces:
-                return str(pred.get("PointTriggerKey") or "") not in spec.disabled_traces
-            return True
-
-        if t == "RPG.GameCore.ByCompareTarget":
-            t1 = self._resolve_targets(pred.get("TargetType"), ctx)
-            t2 = self._resolve_targets(pred.get("CompareType"), ctx)
-            return bool(t1 and t2 and set(t1) == set(t2))
-
-        if t == "RPG.GameCore.ByTargetListIntersects":
-            s1 = set(self._resolve_targets(pred.get("FirstTargetType"), ctx))
-            s2 = set(self._resolve_targets(pred.get("SecondTargetType"), ctx))
-            return bool(s1 & s2)
 
         if t == "RPG.GameCore.ByTargetListAny":
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
@@ -290,29 +547,6 @@ class PredicateOpsMixin:
             return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
 
         if t == "RPG.GameCore.ByHaveUniqueNameEffect":
-            return False
-
-        if t == "RPG.GameCore.ByTargetTeam":
-            targets = self._resolve_targets(pred.get("TargetType"), ctx)
-            want_team = str(pred.get("Team", ""))
-            for tid in targets:
-                if not tid or tid == "__LEVEL__":
-                    continue
-                ent = sim.get_entity(tid)
-                if ent is not None:
-                    if getattr(ent, "is_battle_event", False) or getattr(ent, "is_countdown", False):
-                        if want_team in ("TeamNeutral", "Neutral"):
-                            return True
-                        continue
-                    is_dark = bool(getattr(ent, "is_enemy", False))
-                elif tid in getattr(rt, "_entity_is_enemy", {}):
-                    is_dark = bool(rt.is_enemy_entity_id(tid))
-                else:
-                    continue
-                if want_team in ("TeamDark", "Dark") and is_dark:
-                    return True
-                if want_team in ("TeamLight", "Light") and not is_dark:
-                    return True
             return False
 
         if t == "RPG.GameCore.ByTargetEntityType":
@@ -386,13 +620,6 @@ class PredicateOpsMixin:
                 ]
             return len(targets) > 0
 
-        if t == "RPG.GameCore.ByCurrentSkillType":
-            want = str(pred.get("SkillType") or "Normal")
-            aliases = {"BPSkill": "Skill", "Skill": "Skill"}
-            got = aliases.get(ctx.current_skill_type, ctx.current_skill_type)
-            want_norm = aliases.get(want, want)
-            return got == want_norm
-
         if t == "RPG.GameCore.ByAttackType":
             cur_types = {ctx.current_attack_type} if ctx.current_attack_type else set()
             reg = getattr(rt, "_regard_as_attack_types", None)
@@ -410,7 +637,7 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByCharacterDamageType":
             targets = self._resolve_targets(pred.get("TargetType") or {"Alias": "Caster"}, ctx)
             dt = pred.get("DamageType", {})
-            raw_want = dt.get("DamageType", "") if (isinstance(dt, dict) or isinstance(dt, Mapping)) else str(dt)
+            raw_want = dt.get("DamageType", "") if (type(dt) is dict or isinstance(dt, Mapping)) else str(dt)
             want = normalize_element(raw_want)
             for tid in targets:
                 ent = sim.get_entity(tid)
@@ -486,18 +713,6 @@ class PredicateOpsMixin:
                         return True
             return False
 
-        if t == "RPG.GameCore.ByCheckModifierCallBackName":
-            mname_spec = pred.get("ModifierName")
-            if (isinstance(mname_spec, dict) or isinstance(mname_spec, Mapping)) and mname_spec.get("Custom"):
-                want_name = (
-                    ctx.custom_strings.get(str(mname_spec.get("Key", "")))
-                    or _str_val(pred.get("ReferenceModifierName"))
-                    or "MBattleEvent_Elation_ElationEchoPointBuff"
-                )
-            else:
-                want_name = _str_val(mname_spec)
-            return ctx.callback_modifier_name == want_name
-
         if t == "RPG.GameCore.ByCheckModifierCallBackModifierValue":
             mod = ctx.callback_modifier_instance or ctx.modifier_instance
             if mod is None:
@@ -515,10 +730,6 @@ class PredicateOpsMixin:
             lhs = float(m_cb.dynamic_values.get(key_h, 0.0))
             rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
             return _compare_values(lhs, rhs, str(pred.get("CompareType", "Equal")))
-
-        if t == "RPG.GameCore.ByCheckModifierCallBackBehaviorFlag":
-            want = str(pred.get("BehaviorFlag") or pred.get("Flag") or "")
-            return want in ctx.callback_behavior_flags
 
         if t == "RPG.GameCore.ByCompareDamageCustomName":
             want = _str_val(pred.get("CustomName"))
@@ -557,13 +768,13 @@ class PredicateOpsMixin:
                 spec = rt.entity_specs.get(tid)
                 if spec is not None:
                     for sk in spec.config.get("SkillList", ()):
-                        if not (isinstance(sk, dict) or isinstance(sk, Mapping)):
+                        if type(sk) is not dict and not isinstance(sk, Mapping):
                             continue
                         sk_name = str(sk.get("Name") or sk.get("Skill") or sk.get("SkillTriggerKey") or "")
                         if target_tag in rem_map.get(sk_name, ()):
                             continue
                         for tg in sk.get("Tags", ()):
-                            if (isinstance(tg, dict) or isinstance(tg, Mapping)) and (
+                            if (type(tg) is dict or isinstance(tg, Mapping)) and (
                                 int(tg.get("EnumIndex", 0) or 0),
                                 int(tg.get("Value", 0) or 0),
                             ) == target_tag:
@@ -614,47 +825,6 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.BySimulateSpeedUp":
             return False
 
-        if t == "RPG.GameCore.ByCompareMonsterRank":
-            targets = self._resolve_targets(pred.get("TargetType"), ctx)
-            rank_to_num = {
-                "Minion": 1,
-                "MinionLv2": 2,
-                "Elite": 3,
-                "LittleBoss": 4,
-                "BigBoss": 5,
-                "Boss": 5,
-            }
-            director = getattr(sim, "_stage_director", None)
-            runner = getattr(director, "runner", None) if director is not None else getattr(sim, "_stage_runner", None)
-            cmp_val = pred.get("CompareValue")
-            cmp_type = str(pred.get("CompareType", "Equal"))
-            for tid in targets:
-                ent = sim.get_entity(tid)
-                ent_rank_str = ""
-                if runner is not None:
-                    try:
-                        ent_rank_str = str(runner.get_enemy_state(tid).blueprint.rank)
-                    except KeyError:
-                        pass
-                if ent is None and not ent_rank_str:
-                    continue
-                if cmp_val is not None:
-                    if not ent_rank_str:
-                        ent_rank_str = "LittleBoss" if getattr(ent, "is_boss", False) else "MinionLv2"
-                    lhs = float(rank_to_num.get(ent_rank_str, 0))
-                    rhs = float(cmp_val) if isinstance(cmp_val, (int, float)) else self._eval_num(cmp_val, ctx, 0.0)
-                    if _compare_values(lhs, rhs, cmp_type):
-                        return True
-                else:
-                    is_boss_rank = (
-                        ent_rank_str in ("Boss", "LittleBoss", "BigBoss")
-                        if ent_rank_str
-                        else bool(ent is not None and getattr(ent, "is_boss", False))
-                    )
-                    if is_boss_rank and pred.get("Rank") in ("Boss", "LittleBoss"):
-                        return True
-            return False
-
         if t == "RPG.GameCore.ByCompareMonsterPhase":
             targets = self._resolve_targets(pred.get("TargetType"), ctx) or ([ctx.caster_id] if ctx.caster_id else [])
             director = getattr(sim, "_stage_director", None)
@@ -692,22 +862,6 @@ class PredicateOpsMixin:
             target_sid = self._eval_num(pred.get("StageID"), ctx, 0.0)
             cmp_type = str(pred.get("CompareType") or "Equal")
             return _compare_values(float(cur_sid), float(target_sid), cmp_type)
-
-        if t == "RPG.GameCore.ByCompareMonsterID":
-            targets = self._resolve_targets(pred.get("TargetType"), ctx)
-            if "TargetMonsterID" in pred:
-                want_mid = int(round(self._eval_num(pred.get("TargetMonsterID"), ctx, 0.0)))
-                return any(int(getattr(sim.get_entity(tid), "monster_id", 0) or 0) == want_mid for tid in targets)
-            mid = str(pred.get("MonsterID", ""))
-            return any(str(getattr(sim.get_entity(tid), "monster_id", "")) == mid for tid in targets)
-
-        if t == "RPG.GameCore.ByCompareBattleEventID":
-            want_be_id = int(round(self._eval_num(pred.get("TargetBattleEventID"), ctx, 0.0)))
-            if "TargetType" in pred:
-                targets = self._resolve_targets(pred.get("TargetType"), ctx)
-                return any(int(getattr(sim.get_entity(tid), "avatar_id", 0) or 0) == want_be_id for tid in targets)
-            runner = _get_stage_runner(sim)
-            return bool(runner is not None and want_be_id in runner.state.battle_events)
 
         if t == "RPG.GameCore.ByInfiniteMonsterWaveLeft":
             runner = _get_stage_runner(sim)
@@ -772,7 +926,7 @@ class PredicateOpsMixin:
                 return False
 
             def _norm_tag(tag: Any) -> Any:
-                if isinstance(tag, dict) or isinstance(tag, Mapping):
+                if type(tag) is dict or isinstance(tag, Mapping):
                     return (int(tag.get("EnumIndex", 0) or 0), int(tag.get("Value", 0) or 0))
                 return str(tag)
 
@@ -797,11 +951,6 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByCheckModifierCallBackStatusType":
             want = str(pred.get("TargetStatusType") or "")
             return bool(want and ctx.callback_status_type == want)
-
-        if t == "RPG.GameCore.ByCompareCharacterID":
-            targets = self._resolve_targets(pred.get("TargetType"), ctx)
-            want_id = int(round(self._eval_num(pred.get("TargetCharacterID"), ctx, 0.0)))
-            return any(int(getattr(sim.get_entity(tid), "avatar_id", 0) or 0) == want_id for tid in targets)
 
         if t == "RPG.GameCore.ByIsMatchTeammateCount":
             team_type = str(pred.get("TeamType", "TeamLight"))
@@ -852,7 +1001,7 @@ class PredicateOpsMixin:
             targets = self._resolve_targets(pred.get("TargetType"), ctx)
             wt = pred.get("WeakType", {})
             raw_elem = ""
-            if isinstance(wt, dict) or isinstance(wt, Mapping):
+            if type(wt) is dict or isinstance(wt, Mapping):
                 if wt.get("SourceType") == "ReadTargetType" and wt.get("ReadTargetType"):
                     src_ids = self._resolve_targets(wt.get("ReadTargetType"), ctx)
                     if src_ids:
@@ -903,24 +1052,6 @@ class PredicateOpsMixin:
                 for tid in targets
             )
 
-        if t == "RPG.GameCore.ByCheckCustomValueBool":
-            targets = self._resolve_targets(pred.get("TargetType"), ctx)
-            key_raw = pred.get("Key", "")
-            if (isinstance(key_raw, dict) or isinstance(key_raw, Mapping)) and "Hash" in key_raw:
-                h = int(key_raw["Hash"])
-            else:
-                key_str = str(key_raw.get("Value", "") if (isinstance(key_raw, dict) or isinstance(key_raw, Mapping)) else key_raw)
-                h = dotnet_hash(key_str)
-            expected = bool(pred.get("ExpectedValue", True))
-            if not targets:
-                return False
-            val = any(
-                (h in getattr(sim.get_entity(tid), "custom_value_tag_hashes", ()))
-                or bool(self.rt.get_dynamic_value(tid, h, ability_name=ctx.ability_name, local_ctx=ctx))
-                for tid in targets
-            )
-            return val == expected
-
         if t == "AGAGMFCPBED":
             targets = self._resolve_targets(pred.get("HILNFHCPEAD") or pred.get("TargetType"), ctx)
             key_str = _format_dynamic_raw_string(rt, pred.get("FHLJGDGMMHK") or pred.get("Key"), ctx)
@@ -966,20 +1097,6 @@ class PredicateOpsMixin:
             runner = _get_stage_runner(sim)
             return bool(runner is not None and runner.state.special_outcome is not None)
 
-        if t == "RPG.GameCore.ByCompareHP":
-            targets = (
-                self._resolve_targets(pred.get("TargetType"), ctx)
-                if "TargetType" in pred
-                else [ctx.modifier_owner_id or ctx.caster_id]
-            )
-            rhs = self._eval_num(pred.get("CompareValue"), ctx, 0.0)
-            cmp_type = str(pred.get("CompareType", "Equal"))
-            return any(
-                _compare_values(float(getattr(sim.get_entity(tid), "current_hp", 0.0)), rhs, cmp_type)
-                for tid in targets
-                if sim.get_entity(tid) is not None
-            )
-
         if t == "RPG.GameCore.ByCompareMonsterUniqueID":
             targets = (
                 self._resolve_targets(pred.get("TargetType"), ctx)
@@ -1019,39 +1136,8 @@ class PredicateOpsMixin:
         if t == "RPG.GameCore.ByInTimelinePerform":
             return False
 
-        if t == "RPG.GameCore.ByIsDamageType":
-            allowed = {normalize_element(str(d)) for d in (pred.get("DamageTypeList") or ())}
-            if not allowed and "DamageType" in pred:
-                dt_val = pred["DamageType"]
-                if isinstance(dt_val, dict) or isinstance(dt_val, Mapping):
-                    allowed.add(normalize_element(str(dt_val.get("DamageType", ""))))
-                else:
-                    allowed.add(normalize_element(str(dt_val)))
-            if not allowed:
-                return False
-            if ctx.damage_data is not None and "Element" in ctx.damage_data:
-                cur_elem = normalize_element(str(ctx.damage_data.get("Element", "")))
-                return bool(cur_elem and cur_elem in allowed)
-            if "TargetType" in pred:
-                targets = self._resolve_targets(pred.get("TargetType"), ctx)
-                return any(
-                    normalize_element(str(getattr(sim.get_entity(tid), "element", ""))) in allowed
-                    for tid in targets
-                    if sim.get_entity(tid) is not None
-                )
-            return False
-
         if t == "RPG.GameCore.ByIsInsertAction":
             return bool(ctx.current_attack_type in ("Insert", "Pursued") or getattr(rt, "_in_insert_action", False))
-
-        if t == "RPG.GameCore.ByIsTurnActionEntity":
-            targets = (
-                self._resolve_targets(pred.get("TargetType"), ctx)
-                if "TargetType" in pred
-                else [ctx.modifier_owner_id or ctx.caster_id]
-            )
-            cur = getattr(sim, "_current_turn_entity", None)
-            return bool(cur is not None and cur.name in targets)
 
         if t == "RPG.GameCore.ByTargetIsStanceWeak":
             attackers = (
@@ -1082,7 +1168,7 @@ class PredicateOpsMixin:
             inv_info = (
                 getattr(director, "_stage_invasion_info", None) if director is not None else None
             ) or getattr(sim, "_stage_invasion_info", None)
-            if (isinstance(inv_info, dict) or isinstance(inv_info, Mapping)) and inv_info.get("monster_rules"):
+            if (type(inv_info) is dict or isinstance(inv_info, Mapping)) and inv_info.get("monster_rules"):
                 rules = inv_info["monster_rules"]
                 seen_counts: dict[int, int] = getattr(sim, "_invasion_spawn_counts", None)
                 if seen_counts is None:
@@ -1283,12 +1369,12 @@ class PredicateOpsMixin:
             sk_id = int(getattr(sk_spec, "skill_id", 0) or 0) if sk_spec is not None else 0
             tpl_id = int(getattr(ai_spec, "monster_template_id", 0) or 0) if ai_spec is not None else 0
             usage_key: Any = sk_id if sk_id > 0 else (tpl_id, sk_key)
-            if (isinstance(global_usage, dict) or isinstance(global_usage, Mapping)) and usage_key in global_usage:
+            if (type(global_usage) is dict or isinstance(global_usage, Mapping)) and usage_key in global_usage:
                 cur_global_turn = int(getattr(sim, "_turn_id", 0) or 0)
                 return (cur_global_turn - int(global_usage[usage_key])) >= max(1, delay_req)
             usage_map = getattr(kit, "_skill_usage_turn", None)
             cur_turn = int(getattr(kit, "_turn_count", 0) or 0)
-            if not (isinstance(usage_map, dict) or isinstance(usage_map, Mapping)) or sk_key not in usage_map:
+            if (type(usage_map) is not dict and not isinstance(usage_map, Mapping)) or sk_key not in usage_map:
                 return True
             return (cur_turn - int(usage_map[sk_key])) >= max(1, delay_req)
 
@@ -1830,9 +1916,6 @@ class PredicateOpsMixin:
             "RPG.GameCore.ByCheckCharacterFly",
         ):
             return False
-
-        if t == "RPG.GameCore.ByIsHitAllCallBackStack":
-            return bool(getattr(rt, "_current_hit_all_callback_stack", False))
 
         if t == "RPG.GameCore.ByIsEnableNegativeHP":
             targets = (

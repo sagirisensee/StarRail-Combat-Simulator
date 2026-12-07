@@ -117,7 +117,7 @@ class CompiledPostfixExpr:
         raw_b64 = data.get("OpCodes", "")
         ops = tuple(base64.b64decode(raw_b64)) if raw_b64 else ()
         fixed = tuple(
-            float(item.get("Value", 0.0)) if (isinstance(item, dict) or isinstance(item, Mapping)) else float(item)
+            float(item.get("Value", 0.0)) if (type(item) is dict or isinstance(item, Mapping)) else float(item)
             for item in data.get("FixedValues", ())
         )
         hashes = tuple(int(h) for h in data.get("DynamicHashes", ()))
@@ -144,48 +144,67 @@ def eval_compiled_expr(expr: CompiledPostfixExpr, resolver: HashResolver) -> flo
 
     fixed = expr.fixed_values
     hashes = expr.dynamic_hashes
+    len_fixed = len(fixed)
+    len_hashes = len(hashes)
+    is_callable = callable(resolver)
     legacy = expr.is_legacy
     stack: list[Union[float, _HashRef]] = []
     n = len(ops)
     i = 0
 
+    def _val(item: Union[float, _HashRef]) -> float:
+        if type(item) is float:
+            return item
+        if isinstance(item, _HashRef):
+            return float(resolver(item.hash_val) if is_callable else resolver.get(item.hash_val, 0.0))
+        return float(item)
+
     while i < n:
         op = ops[i]
         if op == 0:
             idx = ops[i + 1]
-            stack.append(fixed[idx] if idx < len(fixed) else 0.0)
+            stack.append(fixed[idx] if idx < len_fixed else 0.0)
             i += 2
         elif op == 1:
             idx = ops[i + 1]
-            stack.append(_HashRef(hashes[idx]) if idx < len(hashes) else 0.0)
+            stack.append(_HashRef(hashes[idx]) if idx < len_hashes else 0.0)
             i += 2
         elif op == 2:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append(a + b)
             i += 1
         elif op == 3:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append(a - b)
             i += 1
         elif op == 4:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append(a * b)
             i += 1
         elif op == 5:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append(a / b if b != 0.0 else 0.0)
             i += 1
         elif legacy and op == 7:
-            a = _resolve_num(stack.pop(), resolver)
+            va = stack.pop()
+            a = va if type(va) is float else _val(va)
             stack.append(-a)
             i += 1
         elif legacy and op == 9:
             argc = ops[i + 1]
-            args = [_resolve_num(stack.pop(), resolver) for _ in range(argc)][::-1]
+            args = [_val(stack.pop()) for _ in range(argc)][::-1]
             fn_ref = stack.pop()
             if not isinstance(fn_ref, _HashRef) or fn_ref.hash_val not in BUILTIN_FUNC_HASHES:
                 raise KeyError(f"未知 PostfixExpr 内置函数哈希: {fn_ref}")
@@ -197,48 +216,61 @@ def eval_compiled_expr(expr: CompiledPostfixExpr, resolver: HashResolver) -> flo
         elif legacy and op == 10:
             break
         elif not legacy and op == 6:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append((a % b) if b != 0.0 else 0.0)
             i += 1
         elif not legacy and op == 7:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append(1.0 if abs(a - b) < 1e-9 else 0.0)
             i += 1
         elif not legacy and op == 9:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append(1.0 if a > b else 0.0)
             i += 1
         elif not legacy and op == 10:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append(1.0 if a >= b else 0.0)
             i += 1
         elif not legacy and op == 11:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append(1.0 if a < b else 0.0)
             i += 1
         elif not legacy and op == 12:
-            b = _resolve_num(stack.pop(), resolver)
-            a = _resolve_num(stack.pop(), resolver)
+            vb = stack.pop()
+            va = stack.pop()
+            b = vb if type(vb) is float else _val(vb)
+            a = va if type(va) is float else _val(va)
             stack.append(1.0 if a <= b else 0.0)
             i += 1
         elif not legacy and op == 13:
-            false_val = _resolve_num(stack.pop(), resolver)
-            true_val = _resolve_num(stack.pop(), resolver)
-            cond_val = _resolve_num(stack.pop(), resolver)
+            false_val = _val(stack.pop())
+            true_val = _val(stack.pop())
+            cond_val = _val(stack.pop())
             stack.append(true_val if abs(cond_val) > 1e-9 else false_val)
             i += 1
         elif not legacy and op == 14:
-            a = _resolve_num(stack.pop(), resolver)
+            va = stack.pop()
+            a = va if type(va) is float else _val(va)
             stack.append(-a)
             i += 1
         elif not legacy and op == 16:
             argc = ops[i + 1]
-            args = [_resolve_num(stack.pop(), resolver) for _ in range(argc)][::-1]
+            args = [_val(stack.pop()) for _ in range(argc)][::-1]
             fn_ref = stack.pop()
             if not isinstance(fn_ref, _HashRef) or fn_ref.hash_val not in BUILTIN_FUNC_HASHES:
                 raise KeyError(f"未知 PostfixExpr 内置函数哈希: {fn_ref}")
@@ -254,7 +286,8 @@ def eval_compiled_expr(expr: CompiledPostfixExpr, resolver: HashResolver) -> flo
 
     if not stack:
         return 0.0
-    return _resolve_num(stack[-1], resolver)
+    v_last = stack[-1]
+    return v_last if type(v_last) is float else _val(v_last)
 
 
 _POSTFIX_EXPR_CACHE: Dict[int, Tuple[Mapping[str, Any], CompiledPostfixExpr]] = {}
@@ -280,13 +313,13 @@ def eval_dynamic_float(spec: Any, resolver: HashResolver, default: float = 0.0) 
         return default
     if isinstance(spec, (int, float)):
         return float(spec)
-    if not isinstance(spec, dict) and not isinstance(spec, Mapping):
+    if type(spec) is not dict and not isinstance(spec, Mapping):
         return default
     if "PostfixExpr" in spec and (spec.get("IsDynamic", True) or "FixedValue" not in spec):
         return eval_postfix_expr(spec["PostfixExpr"], resolver)
     if "FixedValue" in spec:
         fv = spec["FixedValue"]
-        if isinstance(fv, dict) or isinstance(fv, Mapping):
+        if type(fv) is dict or isinstance(fv, Mapping):
             return float(fv.get("Value", default))
         return float(fv)
     if "Value" in spec:

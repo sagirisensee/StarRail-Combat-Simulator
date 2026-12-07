@@ -47,6 +47,17 @@ ALL_DAMAGE_TYPES: tuple[str, ...] = (
     "Imaginary",
 )
 
+CHALLENGE_STAGE_TABLE_SPECS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("ChallengeMazeConfig.json", ("EventIDList1", "EventIDList2"), "MoC"),
+    ("ChallengeMazeTierce.json", ("HFIAAGAKFMD",), "MoC"),
+    ("ChallengeStoryMazeConfig.json", ("EventIDList1", "EventIDList2"), "PF"),
+    ("ChallengeStoryMazeTierce.json", ("HFIAAGAKFMD",), "PF"),
+    ("ChallengeBossMazeConfig.json", ("EventIDList1", "EventIDList2"), "AS"),
+    ("ChallengeBossMazeTierce.json", ("HFIAAGAKFMD",), "AS"),
+    ("ChallengePeakConfig.json", ("EventIDList",), "Peak"),
+    ("ChallengePeakBossConfig.json", ("EventIDList", "HardEventIDList"), "Peak"),
+)
+
 
 def _unwrap_value(raw: Any, default: float = 0.0) -> float:
     """Extract numeric ``Value`` from a TurnBasedGameData wrapper dict or scalar."""
@@ -353,6 +364,7 @@ class StageDataLoader:
         self._textmap: Optional[dict[str, str]] = None
         self._char_config_cache: dict[str, dict[str, Any]] = {}
         self._compiled_monster_cache: dict[tuple[Any, ...], CompiledMonsterSpec] = {}
+        self._challenge_mode_by_stage_id: Optional[dict[int, str]] = None
 
     def _read_excel_json(self, filename: str) -> list[dict[str, Any]]:
         path = self.excel_root / filename
@@ -1313,26 +1325,49 @@ class StageDataLoader:
             has_cycle_aha_extra_turn=has_cycle_aha_extra_turn,
         )
 
+    def detect_challenge_mode(self, stage_id: int) -> str:
+        """根据官方四大深渊配置表（含 Tierce 三分节点与 StageConfig 回退）识别玩法模式：MoC / PF / AS / Peak / Other。"""
+        sid = int(stage_id or 0)
+        if sid <= 0:
+            return "Other"
+        if self._challenge_mode_by_stage_id is None:
+            mode_map: dict[int, str] = {}
+            for fn, ev_keys, mode in CHALLENGE_STAGE_TABLE_SPECS:
+                rows = self._try_read_excel_json(fn)
+                if not rows:
+                    continue
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    for ek in ev_keys:
+                        for raw_id in (row.get(ek) or ()):
+                            try:
+                                val = int(raw_id)
+                            except (TypeError, ValueError):
+                                continue
+                            if val > 0 and val not in mode_map:
+                                mode_map[val] = mode
+            self._challenge_mode_by_stage_id = mode_map
+
+        mode = self._challenge_mode_by_stage_id.get(sid)
+        if mode is not None:
+            return mode
+
+        srow = self.stages.get(sid)
+        if isinstance(srow, Mapping) and str(srow.get("StageType", "")) == "Challenge":
+            has_infinite_group = any(
+                isinstance(entry, Mapping)
+                and entry.get("BFLIFKBEOPJ") == "_StageInfiniteGroup"
+                and str(entry.get("MNDFOPKBHKP", "")).strip() != ""
+                for entry in (srow.get("StageConfigData") or ())
+            )
+            if not has_infinite_group:
+                return "MoC"
+        return "Other"
+
     def _detect_challenge_mode(self, stage_id: int) -> str:
         """根据官方四大深渊配置表精确识别玩法模式：MoC / PF / AS / Peak / Other。"""
-        table_specs = (
-            ("ChallengeMazeConfig.json", ("EventIDList1", "EventIDList2"), "MoC"),
-            ("ChallengeStoryMazeConfig.json", ("EventIDList1", "EventIDList2"), "PF"),
-            ("ChallengeStoryMazeTierce.json", ("HFIAAGAKFMD",), "PF"),
-            ("ChallengeBossMazeConfig.json", ("EventIDList1", "EventIDList2"), "AS"),
-            ("ChallengeBossMazeTierce.json", ("HFIAAGAKFMD",), "AS"),
-            ("ChallengePeakConfig.json", ("EventIDList",), "Peak"),
-            ("ChallengePeakBossConfig.json", ("EventIDList", "HardEventIDList"), "Peak"),
-        )
-        for fn, ev_keys, mode in table_specs:
-            rows = self._try_read_excel_json(fn)
-            if not rows:
-                continue
-            for row in rows:
-                for ek in ev_keys:
-                    if stage_id in (row.get(ek) or ()):
-                        return mode
-        return "Other"
+        return self.detect_challenge_mode(stage_id)
 
     def _detect_cycle_aha_extra_turn(
         self, battle_events: Sequence[CompiledBattleEventSpec]

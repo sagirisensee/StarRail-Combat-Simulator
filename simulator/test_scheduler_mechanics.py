@@ -1365,6 +1365,155 @@ class TestSchedulerMechanics(unittest.TestCase):
         self.assertIn(refill_0.name, remaining_names)  # type: ignore[union-attr]
         self.assertTrue(any(getattr(mrs.entity, "_is_stage_controller", False) for mrs in runner.state.enemies))
 
+    def test_action_state_false_with_reset_action_delay_in_own_turn_does_not_loop(self) -> None:
+        """自然回合主动作内执行 ActionState=false + ResetActionDelay(SkipTargetTurn=true) 时不得触发 0-AV 死循环或泄漏跳过标记。"""
+        from typing import Any
+        from simulator.actions import AbilityDefinition, ResourceCost, TargetMode
+        from simulator.protocols import KitHandler
+        from simulator.vm.runtime import VMRuntime
+        from simulator.vm.target_alias import ExecutionContext
+
+        locker = _make_dummy_entity("锁定角色", speed=200.0)
+        ally = _make_dummy_entity("队友", speed=100.0)
+        enemy = _make_dummy_entity("木桩", speed=100.0, is_enemy=True)
+        enemy.max_hp = 1e9
+        enemy.current_hp = 1e9
+        sim = TurnSimulator(entities=[locker, ally, enemy], use_techniques=False, auto_ult=False)
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+
+        locker_execs: List[ActionKind] = []
+        other_execs: List[str] = []
+
+        class _LockerKit(KitHandler):
+            def definition(self, kind: ActionKind) -> AbilityDefinition:
+                return AbilityDefinition(
+                    kind=kind,
+                    name="测试自锁技能",
+                    target_mode=TargetMode.SINGLE_ENEMY,
+                    cost=ResourceCost(sp=0),
+                )
+
+            def execute(self, ctx: Any) -> None:
+                locker_execs.append(ctx.kind)
+                if len(locker_execs) == 1:
+                    vm_ctx = ExecutionContext(
+                        runtime=rt,
+                        caster_id=locker.name,
+                        modifier_owner_id=locker.name,
+                        ability_name="TestFieldSelfLock",
+                    )
+                    rt.execute_tasks(
+                        [
+                            {
+                                "$type": "RPG.GameCore.SetEntityActionState",
+                                "UniqueName": "FieldLock",
+                                "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                "ActionState": False,
+                            },
+                            {
+                                "$type": "RPG.GameCore.ResetActionDelay",
+                                "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                "SkipTargetTurn": True,
+                            },
+                        ],
+                        vm_ctx,
+                    )
+                    self.assert_locked_mid_turn(vm_ctx)
+
+            def assert_locked_mid_turn(self_kit, _ctx: Any) -> None:
+                assert locker.distance_remaining >= 1e11
+                assert getattr(locker, "_saved_distance_before_action_state_false", None) == 10000.0
+                assert sim._is_action_bar_frozen(locker) is True
+
+        class _SimpleKit(KitHandler):
+            def definition(self, kind: ActionKind) -> AbilityDefinition:
+                return AbilityDefinition(
+                    kind=kind,
+                    name="测试普攻",
+                    target_mode=TargetMode.SINGLE_ENEMY,
+                    cost=ResourceCost(sp=0),
+                )
+
+            def execute(self, ctx: Any) -> None:
+                other_execs.append(self.owner_id)
+
+        locker.kit = _LockerKit(locker.name, sim.port)
+        ally.kit = _SimpleKit(ally.name, sim.port)
+        enemy.kit = _SimpleKit(enemy.name, sim.port)
+
+        # 1. 第一回合由 200 速的锁定角色先手并在主动作中挂载 ActionState=false + ResetActionDelay(SkipTargetTurn=true)
+        first_actor = sim.step()
+        self.assertIsNotNone(first_actor)
+        self.assertEqual(first_actor.name, "锁定角色")  # type: ignore[union-attr]
+        self.assertEqual(len(locker_execs), 1)
+        self.assertGreaterEqual(locker.distance_remaining, 1e11)
+        self.assertEqual(getattr(locker, "_saved_distance_before_action_state_false", None), 10000.0)
+        self.assertTrue(sim._is_action_bar_frozen(locker))
+        self.assertFalse(getattr(locker, "_vm_skip_current_turn", False))
+        self.assertNotIn(locker.name, sim._ready_queue)
+
+        # 2. 对 ActionState=false 实体执行 100% 拉条（ModifyActionDelay AddNormalizedValue=-1）不得将其拽回跑道
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.ModifyActionDelay",
+                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                    "AddNormalizedValue": {"IsDynamic": False, "FixedValue": {"Value": -1.0}},
+                }
+            ],
+            ExecutionContext(
+                runtime=rt,
+                caster_id=ally.name,
+                modifier_owner_id=locker.name,
+                ability_name="TestAdvanceWhileLocked",
+            ),
+        )
+        self.assertGreaterEqual(locker.distance_remaining, 1e11)
+        self.assertNotIn(locker.name, sim._ready_queue)
+
+        # 3. 连续推进 4 步：AV 必须正常推进，且只有队友与木桩行动，锁定角色不得触发 0-AV 死循环
+        prev_av = sim.current_av
+        for _ in range(4):
+            actor = sim.step()
+            self.assertIsNotNone(actor)
+            self.assertNotEqual(actor.name, "锁定角色")  # type: ignore[union-attr]
+            self.assertGreaterEqual(locker.distance_remaining, 1e11)
+            self.assertNotIn(locker.name, sim._ready_queue)
+        self.assertGreater(sim.current_av, prev_av)
+        self.assertEqual(len(locker_execs), 1)
+        self.assertEqual(len(other_execs), 4)
+
+        # 4. 解除 ActionState=false：应准确恢复到 10000.0，并在下一自然回合真正执行主动作（_vm_skip_current_turn 未泄漏）
+        rt.execute_tasks(
+            [
+                {
+                    "$type": "RPG.GameCore.SetEntityActionState",
+                    "UniqueName": "FieldLock",
+                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                    "ActionState": True,
+                }
+            ],
+            ExecutionContext(
+                runtime=rt,
+                caster_id=locker.name,
+                modifier_owner_id=locker.name,
+                ability_name="TestFieldUnlock",
+            ),
+        )
+        self.assertAlmostEqual(locker.distance_remaining, 10000.0)
+        self.assertFalse(sim._is_action_bar_frozen(locker))
+
+        stepped_names: List[str] = []
+        for _ in range(6):
+            actor = sim.step()
+            self.assertIsNotNone(actor)
+            stepped_names.append(actor.name)  # type: ignore[union-attr]
+            if actor.name == "锁定角色":  # type: ignore[union-attr]
+                break
+        self.assertIn("锁定角色", stepped_names)
+        self.assertEqual(len(locker_execs), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

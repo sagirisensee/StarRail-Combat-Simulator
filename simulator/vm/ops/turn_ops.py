@@ -877,6 +877,7 @@ class TurnOpsMixin:
                     action_kind=ActionKind.TALENT,
                     skill_config_id=sk_id,
                     action_id=sim._action_seq,
+                    target_ids=eff_tgts,
                 ),
             )
             rt.lifecycle.run_ability_frame(
@@ -1152,6 +1153,7 @@ class TurnOpsMixin:
                         action_kind=ActionKind.TALENT,
                         skill_config_id=_u["skill_id"],
                         action_id=sim._action_seq,
+                        target_ids=eff_tgts,
                     ))
                     rt.lifecycle.run_ability_frame(
                         AbilityFrameSpec(

@@ -413,12 +413,16 @@ class PlanController(PolicyController):
             if anchor.action is not None:
                 if ctx.window == UltWindow.AFTER_ULTIMATE.value:
                     seen = self._ult_cast_counts.get(resolved, 0)
+                elif ctx.window == UltWindow.TURN_BEGIN.value:
+                    # on_turn_begin 早于 decide_turn_action，此时即将开始的回合尚未计入 _turn_counts
+                    seen = self._turn_counts.get(resolved, 0) + 1
                 else:
                     seen = self._turn_counts.get(resolved, 0)
                 if seen < int(anchor.action):
                     return False
         elif anchor.action is not None:
-            if ctx.turn_count < int(anchor.action):
+            turn_seen = ctx.turn_count + 1 if ctx.window == UltWindow.TURN_BEGIN.value else ctx.turn_count
+            if turn_seen < int(anchor.action):
                 return False
         return True
 

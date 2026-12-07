@@ -1234,6 +1234,405 @@ class TestM3M4ToolboxOptimizations(unittest.TestCase):
         self.assertGreaterEqual(res.evaluations, 1)
         self.assertIn("M4 自动搜轴与极简裁剪报告", res.summary_text())
 
+    def test_structured_pairs_pacing_and_parallel_workers(self) -> None:
+        from simulator.freerun import (
+            MemberPlan,
+            PlanLock,
+            RotationPlan,
+            RotationSearcher,
+            RotationSearchResult,
+            SearchOutcome,
+            UltAnchor,
+        )
+
+        lock = PlanLock(actions={"长夜月": 2}, ults={"长夜月": 1})
+        base_plan = RotationPlan(
+            members=(
+                MemberPlan("长夜月", rotation="skill", actions={1: "skill", 2: "basic"}),
+                MemberPlan("风堇", rotation="skill-every-2"),
+                MemberPlan("缇宝", rotation="skill-every-3"),
+                MemberPlan("知更鸟•晴歌", rotation="basic-every-2"),
+            ),
+            lock=lock,
+        )
+        cfg = FreeRunConfig(
+            stage_id=30126122,
+            members=("长夜月", "风堇", "缇宝", "知更鸟•晴歌"),
+            crit_mode=CritMode.EXPECTED,
+            seed=42,
+            av_budget=100.0,
+            max_steps=12,
+        )
+
+        # 1) 验证结构化 Pacing 候选（boss 锚点必为 action=None）与成对换点候选严守 PlanLock
+        dummy_searcher = RotationSearcher(cfg, base_plan=base_plan, evaluator=lambda p, _: SearchOutcome(True, 0, 120.0, 0, 0.0, 1_000_000.0, 1, 2, p.override_count()))
+        pacing_cands = dummy_searcher._extract_pacing_candidates(base_plan, None, max_ult_idx=2)
+        self.assertGreater(len(pacing_cands), 0)
+        for p_cand in pacing_cands:
+            locked_m = p_cand.get_member("长夜月")
+            assert locked_m is not None
+            self.assertNotIn(1, locked_m.ult_delays)
+            for m in p_cand.members:
+                for anch in m.ult_delays.values():
+                    if anch.actor == "boss":
+                        self.assertIsNone(anch.action)
+
+        paired_flips = dummy_searcher._extract_paired_action_flips(base_plan, None, max_action_idx=3, max_pairs=8)
+        self.assertGreater(len(paired_flips), 0)
+        for fp in paired_flips:
+            lm = fp.get_member("长夜月")
+            assert lm is not None
+            self.assertEqual(lm.actions.get(1), "skill")
+            self.assertEqual(lm.actions.get(2), "basic")
+
+        # 2) 验证真多进程 Worker 池 (workers=2) 与串行在真实战斗下同预算结构化搜索可复现且无错误
+        searcher_ser = RotationSearcher(
+            cfg,
+            base_plan=base_plan,
+            roster=self.roster,
+            loader=self.loader,
+            stage_factory=self.stage_factory,
+        )
+        res_ser = searcher_ser.search(
+            workers=1,
+            lanes=2,
+            explore_budget_per_lane=2,
+            single_budget=3,
+            pair_budget=2,
+            pacing_budget=2,
+            refine_budget=4,
+            refine_top_k=1,
+            max_action_idx=3,
+            max_ult_idx=1,
+            seed=42,
+            simplify=True,
+        )
+        searcher_par = RotationSearcher(
+            cfg,
+            base_plan=base_plan,
+            roster=self.roster,
+            loader=self.loader,
+            stage_factory=self.stage_factory,
+        )
+        res_par = searcher_par.search(
+            workers=2,
+            lanes=2,
+            explore_budget_per_lane=2,
+            single_budget=3,
+            pair_budget=2,
+            pacing_budget=2,
+            refine_budget=4,
+            refine_top_k=1,
+            max_action_idx=3,
+            max_ult_idx=1,
+            seed=42,
+            simplify=True,
+        )
+        self.assertIsInstance(res_par, RotationSearchResult)
+        self.assertEqual(res_ser.workers_used, 1)
+        self.assertGreaterEqual(res_par.workers_used, 2)
+        self.assertGreaterEqual(res_par.elapsed_s, 0.0)
+        self.assertGreaterEqual(res_par.evaluations, 4)
+        self.assertLessEqual(res_par.simplified_outcome.sort_key(), res_par.baseline_outcome.sort_key())
+        self.assertIn("并发进程=", res_par.summary_text())
+        for m in res_par.simplified_plan.members:
+            if m.member == "长夜月":
+                self.assertEqual(m.actions.get(1), "skill")
+                self.assertEqual(m.actions.get(2), "basic")
+                self.assertNotIn(1, m.ult_delays)
+
+    def test_challenge_mode_detection_and_scoring_modes(self) -> None:
+        from simulator.freerun import (
+            SearchOutcome,
+            compare_outcomes,
+            default_scoring_mode_for_challenge,
+            resolve_scoring_mode,
+            wave_cycle_from_elapsed,
+        )
+
+        sl = self.stage_factory.stage_loader
+        self.assertEqual(sl.detect_challenge_mode(30126122), "MoC")
+        self.assertEqual(sl.detect_challenge_mode(30126123), "MoC")
+        self.assertEqual(sl.detect_challenge_mode(30511012), "Peak")
+        self.assertEqual(sl.detect_challenge_mode(420564), "AS")
+        self.assertEqual(sl.detect_challenge_mode(30326041), "PF")
+        self.assertEqual(sl.detect_challenge_mode(1052096), "Other")
+
+        self.assertEqual(default_scoring_mode_for_challenge("MoC"), "moc_cycle")
+        self.assertEqual(default_scoring_mode_for_challenge("Peak"), "anomaly_av")
+        self.assertEqual(default_scoring_mode_for_challenge("AS"), "as_av")
+        self.assertEqual(default_scoring_mode_for_challenge("PF"), "pf_score")
+        self.assertEqual(default_scoring_mode_for_challenge("Other"), "anomaly_av")
+        self.assertEqual(resolve_scoring_mode("auto", "MoC"), "moc_cycle")
+        self.assertEqual(resolve_scoring_mode("as_av", "MoC"), "as_av")
+
+        # 右闭边界: 0..150 -> 0T, (150, 250] -> 1T
+        self.assertEqual(wave_cycle_from_elapsed(0.0), 0)
+        self.assertEqual(wave_cycle_from_elapsed(150.0), 0)
+        self.assertEqual(wave_cycle_from_elapsed(150.01), 1)
+        self.assertEqual(wave_cycle_from_elapsed(250.0), 1)
+        self.assertEqual(wave_cycle_from_elapsed(250.01), 2)
+
+        # MoC 模式: 第1波多花 AV 攒资源达成 0T(末波 85 AV)，优于全局 AV 更低但混沌 1T(末波 170 AV)
+        moc_farm_0t = SearchOutcome(
+            True, 0, 225.0, 0, 0.0, 2_000_000.0, 2, 4, 1,
+            final_wave_av=85.0, wave_avs=(140.0, 85.0), moc_cycles=0, scoring_mode="moc_cycle",
+        )
+        moc_rush_1t = SearchOutcome(
+            True, 0, 210.0, 1, 0.0, 2_100_000.0, 1, 3, 0,
+            final_wave_av=170.0, wave_avs=(40.0, 170.0), moc_cycles=1, scoring_mode="moc_cycle",
+        )
+        moc_fast_0t = SearchOutcome(
+            True, 0, 235.0, 0, 0.0, 2_000_000.0, 2, 4, 1,
+            final_wave_av=70.0, wave_avs=(165.0, 70.0), moc_cycles=0, scoring_mode="moc_cycle",
+        )
+        self.assertLess(compare_outcomes(moc_farm_0t, moc_rush_1t, scoring_mode="moc_cycle"), 0)
+        self.assertLess(compare_outcomes(moc_fast_0t, moc_farm_0t, scoring_mode="moc_cycle"), 0)
+        # 反之若按异相仲裁连续 AV，global_av=210 < 225 (且同轮次比 AV) 时行为不同
+        anom_a = SearchOutcome(True, 0, 149.0, 1, 0.0, 1_000_000.0, 1, 2, 0, scoring_mode="anomaly_av")
+        anom_b = SearchOutcome(True, 0, 152.0, 0, 0.0, 1_000_000.0, 1, 2, 0, scoring_mode="anomaly_av")
+        self.assertGreater(compare_outcomes(anom_a, anom_b, scoring_mode="anomaly_av"), 0)
+        # 末日幻影 as_av 忽略轮次阶梯，直接比连续 AV
+        self.assertLess(compare_outcomes(anom_a, anom_b, scoring_mode="as_av"), 0)
+        # 虚构叙事 pf_score 未清完时同剩余血量按总伤决胜
+        pf_low = SearchOutcome(False, 0, 450.0, 3, 0.25, 4_000_000.0, 2, 4, 0, scoring_mode="pf_score")
+        pf_high = SearchOutcome(False, 0, 450.0, 3, 0.25, 5_200_000.0, 2, 4, 0, scoring_mode="pf_score")
+        self.assertLess(compare_outcomes(pf_high, pf_low, scoring_mode="pf_score"), 0)
+
+    def test_moc_lossless_early_stop_and_wave_hold_search(self) -> None:
+        from simulator.freerun import (
+            ActionRecord,
+            BattleResult,
+            MemberPlan,
+            PlanLock,
+            RotationPlan,
+            RotationSearcher,
+            SearchOutcome,
+        )
+
+        # 1) 真实 MoC 关卡检测与 BattleResult 波次字段验证
+        cfg_moc = FreeRunConfig(
+            stage_id=30126122,
+            members=("风堇", "长夜月"),
+            crit_mode=CritMode.EXPECTED,
+            seed=42,
+            av_budget=260.0,
+            max_steps=10,
+            early_stop_moc_cycles=0,
+            early_stop_final_wave_av=10.0,
+        )
+        res_moc = run_battle(cfg_moc, roster=self.roster, loader=self.loader, stage_factory=self.stage_factory)
+        self.assertEqual(res_moc.challenge_mode, "MoC")
+        self.assertGreaterEqual(len(res_moc.wave_avs), 1)
+        self.assertAlmostEqual(sum(res_moc.wave_avs), res_moc.final_av, places=2)
+
+        # 2) RotationSearcher 自动识别 MoC 模式 + 覆写 + 无损早停边界与缓存声音性
+        searcher_moc = RotationSearcher(
+            cfg_moc,
+            base_plan=RotationPlan(members=(MemberPlan("风堇", rotation="skill"), MemberPlan("长夜月", rotation="skill"))),
+            roster=self.roster,
+            loader=self.loader,
+            stage_factory=self.stage_factory,
+        )
+        self.assertEqual(searcher_moc.challenge_mode, "MoC")
+        self.assertEqual(searcher_moc.scoring_mode, "moc_cycle")
+
+        searcher_override = RotationSearcher(
+            cfg_moc,
+            roster=self.roster,
+            loader=self.loader,
+            stage_factory=self.stage_factory,
+            scoring_mode="as_av",
+        )
+        self.assertEqual(searcher_override.scoring_mode, "as_av")
+
+        moc_best = SearchOutcome(
+            True, 0, 225.0, 0, 0.0, 2_000_000.0, 1, 2, 0,
+            final_wave_av=85.0, wave_avs=(140.0, 85.0), moc_cycles=0, scoring_mode="moc_cycle",
+        )
+        self.assertEqual(searcher_moc._dynamic_stop_bounds(moc_best), (None, 0, 85.05))
+        self.assertEqual(searcher_override._dynamic_stop_bounds(moc_best), (225.05, None, None))
+
+        # 缓存严格早停复用与放宽重测
+        p_test = RotationPlan(members=(MemberPlan("风堇", rotation="skill"), MemberPlan("长夜月", rotation="skill")))
+        p_key = p_test.canonical_key()
+        stopped_out = SearchOutcome(False, 0, 230.0, 0, 0.3, 1_000_000.0, 1, 2, 0, early_stopped=True, moc_cycles=0, final_wave_av=90.0)
+        searcher_moc._cache_store(p_key, stopped_out, None, early_stop_moc_cycles=0, early_stop_final_wave_av=90.05)
+        self.assertIsNotNone(searcher_moc._cache_lookup(p_key, None, early_stop_moc_cycles=0, early_stop_final_wave_av=80.05))
+        self.assertIsNone(searcher_moc._cache_lookup(p_key, None, early_stop_moc_cycles=0, early_stop_final_wave_av=95.05))
+        self.assertIsNone(searcher_moc._cache_lookup(p_key, None))
+
+        # 3) 混沌双波次：验证波尾联合留大与跨波 SP 换点候选严格遵守 PlanLock
+        synth_replay = BattleResult(
+            stage_id=30126122,
+            seed=42,
+            crit_mode="expected",
+            cleared=True,
+            team_wiped=False,
+            final_av=230.0,
+            final_cycle=0,
+            final_wave=2,
+            steps=10,
+            total_damage=2_500_000.0,
+            dpav=10869.0,
+            damage_by_actor={"长夜月": 2_000_000.0, "知更鸟•晴歌": 500_000.0},
+            damage_by_owner={"长夜月": 2_000_000.0, "知更鸟•晴歌": 500_000.0},
+            damage_by_type={},
+            ult_counts={"长夜月": 2, "知更鸟•晴歌": 2},
+            action_counts={"长夜月": 4, "知更鸟•晴歌": 4},
+            timeline=(
+                ActionRecord(1, 30.0, 0, 1, "知更鸟•晴歌", False, "BPSkill", 151202),
+                ActionRecord(2, 50.0, 0, 1, "知更鸟•晴歌", False, "Ultimate", 151203),
+                ActionRecord(3, 80.0, 0, 1, "长夜月", False, "BPSkill", 141302),
+                ActionRecord(4, 125.0, 0, 1, "知更鸟•晴歌", False, "BPSkill", 151202),
+                ActionRecord(5, 130.0, 0, 1, "知更鸟•晴歌", False, "Ultimate", 151203),
+                ActionRecord(6, 135.0, 0, 1, "长夜月", False, "Ultimate", 141303),
+                ActionRecord(7, 155.0, 0, 2, "长夜月", False, "BasicAttack", 141301),
+                ActionRecord(8, 170.0, 0, 2, "知更鸟•晴歌", False, "BasicAttack", 151201),
+            ),
+            challenge_mode="MoC",
+            moc_cycles=0,
+            global_cycle=1,
+            wave_avs=(140.0, 90.0),
+            final_wave_av=90.0,
+        )
+        moc_plan = RotationPlan(
+            members=(
+                MemberPlan("知更鸟•晴歌", rotation="skill"),
+                MemberPlan("长夜月", rotation="skill"),
+            ),
+            lock=PlanLock(actions={"知更鸟•晴歌": 1}, ults={"知更鸟•晴歌": 1}),
+        )
+        pacing_cands = searcher_moc._extract_pacing_candidates(moc_plan, synth_replay, max_ult_idx=3)
+        self.assertTrue(
+            any(
+                (p.get_member("长夜月").ult_delays.get(1) is not None and p.get_member("长夜月").ult_delays[1].wave == 2)
+                and (p.get_member("知更鸟•晴歌").ult_delays.get(2) is not None and p.get_member("知更鸟•晴歌").ult_delays[2].wave == 2)
+                for p in pacing_cands
+            )
+        )
+        # 锁定的第 1 大不可被任何联合留大改动
+        for p in pacing_cands:
+            robin_mp = p.get_member("知更鸟•晴歌")
+            assert robin_mp is not None
+            self.assertNotIn(1, robin_mp.ult_delays)
+
+        pair_cands = searcher_moc._extract_paired_action_flips(moc_plan, synth_replay, max_action_idx=4, max_pairs=12)
+        self.assertTrue(
+            any(
+                p.get_member("知更鸟•晴歌").actions.get(2) == "basic"
+                and p.get_member("长夜月").actions.get(2) == "skill"
+                for p in pair_cands
+            )
+        )
+        for p in pair_cands:
+            robin_mp = p.get_member("知更鸟•晴歌")
+            assert robin_mp is not None
+            self.assertNotEqual(robin_mp.actions.get(1), "basic")
+
+    def test_action_record_targets_scope_and_state_after(self) -> None:
+        from simulator.freerun import MemberPlan, RotationPlan
+
+        plan = RotationPlan(
+            members=(
+                MemberPlan("符玄", rotation="skill"),
+                MemberPlan("云璃", rotation="skill"),
+                MemberPlan("杰帕德", rotation="basic"),
+            )
+        )
+        cfg = FreeRunConfig(
+            stage_id=30511012,
+            members=("符玄", "云璃", "杰帕德"),
+            policy=plan,
+            av_budget=120.0,
+            score_only=False,
+        )
+        res = run_battle(cfg, roster=self.roster, loader=self.loader, stage_factory=self.stage_factory)
+        self.assertGreater(len(res.timeline), 0)
+
+        fx_skills = [a for a in res.timeline if a.actor_name == "符玄" and a.action_type in ("战技", "Skill", "BPSkill")]
+        self.assertGreater(len(fx_skills), 0)
+        self.assertIn(fx_skills[0].target_scope, ("all_allies", "self"))
+
+        yl_skills = [a for a in res.timeline if a.actor_name == "云璃" and a.action_type in ("战技", "Skill", "BPSkill")]
+        self.assertGreater(len(yl_skills), 0)
+        self.assertEqual(yl_skills[0].target_scope, "blast")
+        self.assertGreaterEqual(len(yl_skills[0].targets), 1)
+        self.assertGreater(len(yl_skills[0].damage_by_target), 0)
+
+        jp_basics = [a for a in res.timeline if a.actor_name == "杰帕德" and not a.is_enemy and a.action_type != ""]
+        self.assertGreater(len(jp_basics), 0)
+        self.assertEqual(jp_basics[0].target_scope, "single_enemy")
+        self.assertEqual(len(jp_basics[0].targets), 1)
+
+        ults = [a for a in res.timeline if str(a.action_type).startswith("Ultimate")]
+        if ults:
+            u0 = ults[0]
+            self.assertTrue(any(ec["actor"] == u0.actor_name and ec["before"] > ec["after"] for ec in u0.energy_changes))
+
+        for rec in res.timeline:
+            self.assertIsNotNone(rec.sp_after)
+            self.assertIsNotNone(rec.state_after)
+            assert rec.state_after is not None
+            self.assertIn("sp", rec.state_after)
+            self.assertGreaterEqual(len(rec.state_after["allies"]), 3)
+
+        fast_res = run_battle(
+            cfg.with_overrides(score_only=True),
+            roster=self.roster,
+            loader=self.loader,
+            stage_factory=self.stage_factory,
+        )
+        self.assertEqual(fast_res.timeline, ())
+        self.assertAlmostEqual(fast_res.total_damage, res.total_damage, places=2)
+
+    def test_turn_begin_anchor_exact_first_turn_and_ult_order(self) -> None:
+        from simulator.freerun import MemberPlan, PlanController, RotationPlan, UltAnchor
+
+        # 1) UltAnchor(window="turn_begin", actor="符玄", action=1) 必须在符玄第 1 动（而非第 2 动）触发
+        c_tb = build_vm_entity("缇宝", loader=self.loader)
+        c_fx = build_vm_entity("符玄", loader=self.loader)
+        c_tb.energy = c_tb.max_energy
+        c_fx.energy = c_fx.max_energy
+        boss = Entity("Boss", 40.0, max_hp=200000.0, current_hp=200000.0, is_enemy=True, is_boss=True)
+        sim = TurnSimulator([c_tb, c_fx, boss], auto_ult=True)
+
+        p_anchor = RotationPlan(
+            members=(
+                MemberPlan("符玄", rotation="basic", ult_delays={1: UltAnchor(window=UltWindow.TURN_BEGIN.value, actor="符玄", action=1)}),
+                MemberPlan("缇宝", rotation="basic", auto_ult=False),
+            )
+        )
+        ctrl = PlanController(p_anchor).bind(sim)
+        # 在缇宝或 battle_start 窗口不应提前开符玄大招
+        sim._ult_window = UltWindow.BATTLE_START.value
+        self.assertEqual(ctrl.decide_ultimates([c_fx]), [])
+        sim._ult_window = UltWindow.TURN_BEGIN.value
+        sim._ult_window_actor = "缇宝"
+        self.assertEqual(ctrl.decide_ultimates([c_fx]), [])
+        # 当符玄自己的第 1 动 turn_begin 来到时（此时 _turn_counts["符玄"] 仍为 0），应立刻命中 action=1
+        sim._ult_window_actor = "符玄"
+        sim._current_turn_entity = c_fx
+        picked = ctrl.decide_ultimates([c_fx])
+        self.assertEqual(len(picked), 1)
+        self.assertEqual(picked[0][0], "符玄")
+
+        # 2) plan.ult_order 控制同时满能大招的施放顺序
+        p1 = RotationPlan(
+            members=(MemberPlan("缇宝"), MemberPlan("符玄")),
+            ult_order=("符玄", "缇宝"),
+        )
+        p2 = RotationPlan(
+            members=(MemberPlan("缇宝"), MemberPlan("符玄")),
+            ult_order=("缇宝", "符玄"),
+        )
+        sim._ult_window = UltWindow.AFTER_ACTION.value
+        sim._ult_window_actor = "缇宝"
+        ord1 = [name for name, _ in PlanController(p1).bind(sim).decide_ultimates([c_tb, c_fx])]
+        ord2 = [name for name, _ in PlanController(p2).bind(sim).decide_ultimates([c_tb, c_fx])]
+        self.assertEqual(ord1, ["符玄", "缇宝"])
+        self.assertEqual(ord2, ["缇宝", "符玄"])
+
 
 if __name__ == "__main__":
     unittest.main()
