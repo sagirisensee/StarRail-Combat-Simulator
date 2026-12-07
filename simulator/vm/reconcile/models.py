@@ -1004,6 +1004,8 @@ class AhaTurnRecord:
     ally_sp_gain_counts: Dict[str, int] = field(default_factory=dict)
     lethal_enemy_uids: Set[int] = field(default_factory=set)
     shielded_enemy_uids: Set[int] = field(default_factory=set)
+    # 阿哈弹射真值序列（按日志时间顺序）：(1, 敌方UID) 暗队命中 / (0, 我方名) 光队伴生微伤
+    bounce_seq: List[Tuple[int, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -1040,6 +1042,7 @@ class LogMetadata:
     player_enemy_targets: Dict[Tuple[float, str], List[str]] = field(default_factory=dict)
     servant_targets: Dict[Tuple[float, str], List[Optional[str]]] = field(default_factory=dict)
     aha_turns: List[AhaTurnRecord] = field(default_factory=list)
+    v2_aha_bounces: Dict[float, List[Tuple[str, str]]] = field(default_factory=dict)
     windwalk_enemy_uids: Set[int] = field(default_factory=set)
     windwalk_events: List[Tuple[float, int]] = field(default_factory=list)
     enemy_hp_at_turn_end: Dict[Tuple[float, str], float] = field(default_factory=dict)

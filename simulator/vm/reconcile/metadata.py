@@ -841,6 +841,18 @@ def extract_log_metadata(
         tname = _resolve_resist_name(a_tgt)
         if tname:
             v2_aha_damages.setdefault(a_av, []).append((tname, a_dmg))
+    v2_aha_bounces: Dict[float, List[Tuple[str, str]]] = {}
+    for rec in aha_tracker.aha_turns:
+        seq: List[Tuple[str, str]] = []
+        for branch, payload in rec.bounce_seq:
+            if branch == 1:
+                nm = enemy_uid_map.get(int(payload))
+                if nm:
+                    seq.append(("dark", nm))
+            else:
+                seq.append(("light", str(payload)))
+        if seq:
+            v2_aha_bounces[round(float(rec.av), 2)] = seq
     team_leader_name = (
         _resolve_uid_name(entry_actor_uid, char_db, avatar_names=roster_tracker.v2_avatar_names)
         if (entry_actor_uid and entry_actor_uid in team_uids)
@@ -912,6 +924,7 @@ def extract_log_metadata(
         v2_modifier_timeline=v2_modifier_timeline,
         v2_pre_tech_initial_energies=v2_pre_tech_initial_energies,
         v2_aha_damages=v2_aha_damages,
+        v2_aha_bounces=v2_aha_bounces,
         v2_has_explicit_technique_users=v2_has_explicit_technique_users,
         v2_entry_element=roster_tracker.v2_explicit_entry_element,
         v2_entry_toughness=roster_tracker.v2_explicit_entry_toughness,
