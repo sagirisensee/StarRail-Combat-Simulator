@@ -181,8 +181,8 @@ def extract_log_metadata(
     v2_mod_events_raw: List[Tuple[float, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_mod_timeline_raw: List[Tuple[int, float, str, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_aha_dmgs_raw: List[Tuple[float, Any, float]] = []
-    # 光队伴生微伤命中真值：(av, uid, is_servant, summoner_uid)
-    v2_aha_light_raw: List[Tuple[float, int, bool, int]] = []
+
+
     v2_enter_battle_owner_uid: int = 0
 
     def _flush_turn() -> None:
@@ -361,15 +361,7 @@ def extract_log_metadata(
                         v2_aha_dmgs_raw.append(
                             (round(sctx.cur_av, 2), tgt_ent, float(data.get("damage") or 0.0))
                         )
-                    elif tgt_team == "Player":
-                        v2_aha_light_raw.append(
-                            (
-                                round(sctx.cur_av, 2),
-                                int(tgt_ent.get("uid") or 0),
-                                bool(tgt_ent.get("is_servant")),
-                                int(tgt_ent.get("summoner_uid") or 0),
-                            )
-                        )
+
                     continue
                 if atk_team == "Enemy":
                     enemy_tracker.on_v2_enemy_damage(
@@ -853,24 +845,26 @@ def extract_log_metadata(
         tname = _resolve_resist_name(a_tgt)
         if tname:
             v2_aha_damages.setdefault(a_av, []).append((tname, a_dmg))
-    light_hits_by_av: Dict[float, List[Tuple[str, bool]]] = {}
-    for l_av, l_uid, l_servant, l_summoner in v2_aha_light_raw:
-        master_uid = l_summoner if (l_servant and l_summoner) else l_uid
-        lname = _resolve_uid_name(
-            master_uid, char_db, avatar_names=roster_tracker.v2_avatar_names
-        ) if master_uid else None
-        if lname:
-            light_hits_by_av.setdefault(l_av, []).append((lname, bool(l_servant)))
     v2_aha_bounces: Dict[float, List[Tuple[str, str, bool]]] = {}
     for rec in aha_tracker.aha_turns:
         av_key = round(float(rec.av), 2)
+        # 日志中「确有 HP 掉落」的我方目标计数；同一目标剩余次数用尽后的命中即落在其忆灵上
+        chip_counts: Dict[str, int] = {}
+        for chip_name in rec.ally_chip_hits:
+            chip_counts[chip_name] = chip_counts.get(chip_name, 0) + 1
         seq: List[Tuple[str, str, bool]] = []
-        for e_uid, _dmg in rec.enemy_damages:
-            nm = enemy_uid_map.get(e_uid)
-            if nm:
-                seq.append(("dark", nm, False))
-        for lname, l_servant in light_hits_by_av.get(av_key, ()):
-            seq.append(("light", lname, l_servant))
+        for kind, payload in rec.bounce_seq:
+            if kind == "dark":
+                nm = enemy_uid_map.get(int(payload))
+                if nm:
+                    seq.append(("dark", nm, False))
+            else:
+                cname = str(payload[0])
+                if chip_counts.get(cname, 0) > 0:
+                    chip_counts[cname] -= 1
+                    seq.append(("light", cname, False))
+                else:
+                    seq.append(("light", cname, True))
         if seq:
             v2_aha_bounces[av_key] = seq
     team_leader_name = (

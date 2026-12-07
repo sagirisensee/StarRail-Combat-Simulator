@@ -109,6 +109,7 @@ class AhaTurnDriver:
                     emit_after_skill=True,
                     emit_action_end_hooks=True,
                     emit_settle_callback=True,
+                    frame_end_callback=self._dispatch_turn_phase_end,
                 )
             )
         finally:
@@ -146,12 +147,18 @@ class AhaTurnDriver:
             ),
         )
 
+    def _dispatch_turn_phase_end(self) -> None:
+        """帧内（技能后置钩子之前）结算回合阶段一结束被动，保证掉血计入技能窗口。"""
+        rt = getattr(self.sim, "vm_runtime", None)
+        if rt is None:
+            return
+        rt.modifier_engine.dispatch_event("OnListenBeforeTurnPhase1End", param_entity_id="__LEVEL__")
+
     def _end_turn(self) -> None:
         rt = getattr(self.sim, "vm_runtime", None)
         if rt is None:
             return
         me = rt.modifier_engine
-        me.dispatch_event("OnListenBeforeTurnPhase1End", param_entity_id="__LEVEL__")
         rt.end_being_attacked(self.ACTOR_NAME)
         me.dispatch_event("OnListenTurnEnd", param_entity_id=self.ACTOR_NAME)
         cur_ent = getattr(self.sim, "_current_turn_entity", None)
@@ -224,6 +231,10 @@ class AhaTurnDriver:
                             str(getattr(cand, "summoner_name", "") or ""),
                         }
                         if want in aliases:
+                            self._cursor += 1
+                            return cand
+                    for cand in candidates:
+                        if getattr(cand, "name", "") == want:
                             self._cursor += 1
                             return cand
                 else:
