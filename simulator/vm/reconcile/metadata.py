@@ -181,6 +181,8 @@ def extract_log_metadata(
     v2_mod_events_raw: List[Tuple[float, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_mod_timeline_raw: List[Tuple[int, float, str, Any, Any, str, int, bool, Tuple[str, ...]]] = []
     v2_aha_dmgs_raw: List[Tuple[float, Any, float]] = []
+
+
     v2_enter_battle_owner_uid: int = 0
 
     def _flush_turn() -> None:
@@ -309,7 +311,7 @@ def extract_log_metadata(
                     continue
                 player_tracker.flush_pending_player_atk()
                 if sctx.cur_turn_owner_team is None:
-                    if aha_tracker.cur_none_ally_chips:
+                    if aha_tracker.cur_none_ally_chips or aha_tracker.cur_none_has_skill41_dmg:
                         _flush_turn()
                     aha_tracker.cur_none_had_skill = True
                 if av_ent.get("team") == "Enemy":
@@ -353,11 +355,18 @@ def extract_log_metadata(
                 atk_detail = data.get("attacker_detail") or {}
                 atk_team = atk_ent.get("team")
                 if atk_detail.get("entity_type") == "BattleEvent":
+                    if (
+                        str(data.get("ability_name") or "").startswith("BattleEventAbility_Elation_00_Skill41")
+                        and aha_tracker.is_active(sctx.cur_turn_owner_team)
+                    ):
+                        aha_tracker.on_skill41_damage()
                     tgt_ent = data.get("target") or {}
-                    if tgt_ent.get("team") == "Enemy":
+                    tgt_team = tgt_ent.get("team")
+                    if tgt_team == "Enemy":
                         v2_aha_dmgs_raw.append(
                             (round(sctx.cur_av, 2), tgt_ent, float(data.get("damage") or 0.0))
                         )
+
                     continue
                 if atk_team == "Enemy":
                     enemy_tracker.on_v2_enemy_damage(
@@ -510,7 +519,7 @@ def extract_log_metadata(
                         prev_sp = sctx.last_player_sp.get(uid)
                         player_tracker.on_player_sp_retarget_and_neutral(uid, val, prev_sp, sctx.cur_av)
                         if aha_tracker.is_active(sctx.cur_turn_owner_team):
-                            aha_tracker.on_player_sp_change(uid, val, prev_sp, cname)
+                            aha_tracker.on_player_sp_change(uid, val, prev_sp, cname, max_sp=max_sp)
                         if val <= 0.0:
                             sctx.last_player_sp[uid] = 0.0
                         elif prev_sp is not None and (val <= 35.0 and val <= prev_sp + 1e-4):
@@ -841,6 +850,32 @@ def extract_log_metadata(
         tname = _resolve_resist_name(a_tgt)
         if tname:
             v2_aha_damages.setdefault(a_av, []).append((tname, a_dmg))
+    v2_aha_bounces: Dict[float, List[Tuple[str, str, bool]]] = {}
+    for rec in aha_tracker.aha_turns:
+        av_key = round(float(rec.av), 2)
+        # 若 bounce_seq 已记录显式 (cname, uid, is_servant)，直接按真实事件顺序还原；
+        # 仅在兼容旧 2 元组时退回基于 ally_chip_hits 次数的抵扣判定。
+        chip_counts: Dict[str, int] = {}
+        for chip_name in rec.ally_chip_hits:
+            chip_counts[chip_name] = chip_counts.get(chip_name, 0) + 1
+        seq: List[Tuple[str, str, bool]] = []
+        for kind, payload in rec.bounce_seq:
+            if kind == "dark":
+                nm = enemy_uid_map.get(int(payload))
+                if nm:
+                    seq.append(("dark", nm, False))
+            else:
+                cname = str(payload[0])
+                if len(payload) >= 3:
+                    seq.append(("light", cname, bool(payload[2])))
+                elif chip_counts.get(cname, 0) > 0:
+                    chip_counts[cname] -= 1
+                    seq.append(("light", cname, False))
+                else:
+                    seq.append(("light", cname, True))
+        rec.resolved_bounces = list(seq)
+        if seq:
+            v2_aha_bounces[av_key] = seq
     team_leader_name = (
         _resolve_uid_name(entry_actor_uid, char_db, avatar_names=roster_tracker.v2_avatar_names)
         if (entry_actor_uid and entry_actor_uid in team_uids)
@@ -912,6 +947,7 @@ def extract_log_metadata(
         v2_modifier_timeline=v2_modifier_timeline,
         v2_pre_tech_initial_energies=v2_pre_tech_initial_energies,
         v2_aha_damages=v2_aha_damages,
+        v2_aha_bounces=v2_aha_bounces,
         v2_has_explicit_technique_users=v2_has_explicit_technique_users,
         v2_entry_element=roster_tracker.v2_explicit_entry_element,
         v2_entry_toughness=roster_tracker.v2_explicit_entry_toughness,

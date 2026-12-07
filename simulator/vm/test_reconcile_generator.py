@@ -1800,6 +1800,192 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
         self.assertIs(sim.enemy_retarget_provider(caster, [cand_a, cand_b]), cand_b)
         self.assertEqual(sim._v2_rng_truth_state["used_timeline"], set())
 
+    def test_aha_native_driver_single_enemy_cursor_and_providers(self) -> None:
+        from types import SimpleNamespace
+        from simulator.vm.reconcile.aha_native import AhaTurnDriver
+        from simulator.vm.reconcile.models import LogMetadata
+
+        meta = LogMetadata(
+            log_path="mem.jsonl",
+            tag="test",
+            stage_id=30126123,
+            team_uids=[1409],
+            team_names=["风堇"],
+            enemy_hits=[],
+            final_av=200.0,
+        )
+        prev_rc_calls = []
+        sim = SimpleNamespace(
+            current_av=106.38,
+            random_config_provider=lambda cid, ab, tl, w: (prev_rc_calls.append((cid, ab)), 0)[1],
+            ally_retarget_provider=None,
+            enemy_retarget_provider=None,
+        )
+        driver = AhaTurnDriver(sim, meta)
+        driver._be_name = "BattleEvent_70001"
+        driver._install_providers()
+        driver._active = True
+        driver._queue = [
+            ("dark", "Boss", False),
+            ("light", "风堇", True),
+            ("light", "风堇", False),
+        ]
+        driver._cursor = 0
+
+        be_caster = SimpleNamespace(name="BattleEvent_70001")
+        avatar_ent = SimpleNamespace(name="风堇", is_memosprite=False)
+        memo_ent = SimpleNamespace(name="小伊卡", is_memosprite=True, master_name="风堇")
+
+        # 单怪场景不调用 enemy_retarget_provider，游标仍必须由 _rc_provider 推进
+        self.assertEqual(
+            sim.random_config_provider("BattleEvent_70001", "BattleEventAbility_Elation_00_Skill41_Phase2", [0, 1], [0.5, 0.5]),
+            1,
+        )
+        self.assertEqual(driver._cursor, 1)
+
+        # 嵌套被动（非 BattleEvent_70001）不干扰游标
+        self.assertEqual(sim.random_config_provider("风堇", "SomePassive", [0, 1], [0.5, 0.5]), 0)
+        self.assertEqual(len(prev_rc_calls), 1)
+        self.assertEqual(driver._cursor, 1)
+
+        # 第 2 跳命中忆灵，第 3 跳命中本体
+        self.assertEqual(
+            sim.random_config_provider("BattleEvent_70001", "BattleEventAbility_Elation_00_Skill41_Phase2", [0, 1], [0.5, 0.5]),
+            0,
+        )
+        self.assertIs(sim.ally_retarget_provider(be_caster, [avatar_ent, memo_ent]), memo_ent)
+        self.assertEqual(
+            sim.random_config_provider("BattleEvent_70001", "BattleEventAbility_Elation_00_Skill41_Phase2", [0, 1], [0.5, 0.5]),
+            0,
+        )
+        self.assertIs(sim.ally_retarget_provider(be_caster, [avatar_ent, memo_ent]), avatar_ent)
+        self.assertEqual(driver._cursor, 3)
+
+    def test_aha_native_driver_cycle_points_and_no_consume(self) -> None:
+        from types import SimpleNamespace
+        from simulator.events import EventBus
+        from simulator.vm.expr import dotnet_hash
+        from simulator.vm.reconcile.aha_native import AhaTurnDriver
+        from simulator.vm.reconcile.models import AhaTurnRecord, LogMetadata
+
+        meta = LogMetadata(
+            log_path="mem.jsonl",
+            tag="test",
+            stage_id=30126123,
+            team_uids=[1409],
+            team_names=["风堇"],
+            enemy_hits=[],
+            final_av=300.0,
+        )
+        director = SimpleNamespace(
+            aha_extra_turns=[
+                {"cycle": 0, "av": 106.38, "fixed_laugh_points": 20},
+                {"cycle": 1, "av": 248.38, "fixed_laugh_points": 20},
+            ]
+        )
+        be_ent = SimpleNamespace(name="BattleEvent_70001", is_battle_event=True, avatar_id=70001)
+        h_no_consume = dotnet_hash("ElationTime_IsNoConsume")
+        seen_in_frame = []
+
+        class _FakeLifecycle:
+            def run_ability_frame(self, spec):
+                seen_in_frame.append(
+                    (
+                        rt.in_elation_time,
+                        rt.elation_time_override_points,
+                        rt.entity_dynamics["BattleEvent_70001"].get(h_no_consume, 0.0),
+                    )
+                )
+
+        class _FakeME:
+            def dispatch_event(self, *args, **kwargs):
+                pass
+
+        class _FakeRuntime:
+            def __init__(self):
+                self.in_elation_time = False
+                self.elation_time_override_points = 0.0
+                self.entity_dynamics = {"BattleEvent_70001": {}}
+                self.lifecycle = _FakeLifecycle()
+                self.modifier_engine = _FakeME()
+
+            def set_dynamic_value(self, entity_id, key_hash, value, **_kwargs):
+                self.entity_dynamics.setdefault(entity_id, {})[key_hash] = float(value)
+
+            def end_being_attacked(self, _actor):
+                pass
+
+        rt = _FakeRuntime()
+        sim = SimpleNamespace(
+            current_av=106.38,
+            current_cycle=0,
+            _turn_seq=0,
+            _action_seq=0,
+            _current_turn_entity=None,
+            event_bus=EventBus(),
+            entities=[be_ent],
+            vm_runtime=rt,
+            get_entity=lambda name: be_ent if name == "BattleEvent_70001" else None,
+        )
+        driver = AhaTurnDriver(sim, meta)
+
+        # cycle=0 不得命中周期固定 20 笑点覆盖，也不置 ElationTime_IsNoConsume
+        driver._run_turn(AhaTurnRecord(av=106.38), director)
+        self.assertEqual(seen_in_frame[-1], (False, 0.0, 0.0))
+
+        # cycle=1 命中周期额外回合：覆盖 20 笑点并置 ElationTime_IsNoConsume=1，同一条目仅消费一次
+        sim.current_av = 248.38
+        sim.current_cycle = 1
+        driver._run_turn(AhaTurnRecord(av=248.38), director)
+        self.assertEqual(seen_in_frame[-1], (True, 20.0, 1.0))
+        self.assertEqual(rt.entity_dynamics["BattleEvent_70001"].get(h_no_consume, 0.0), 0.0)
+
+        sim.current_av = 248.40
+        driver._run_turn(AhaTurnRecord(av=248.40), director)
+        self.assertEqual(seen_in_frame[-1], (False, 0.0, 0.0))
+
+    def test_aha_turn_tracker_order_capped_sp_shield_and_zero_chip_turn(self) -> None:
+        from simulator.vm.reconcile.metadata_trackers import AhaTurnTracker
+
+        db = CharacterDB()
+        avatar_names = {1409: "风堇"}
+        tracker = AhaTurnTracker()
+
+        # 1) 敌方护盾吸收（val == prev，无前置掉血回声） -> dark
+        tracker.on_enemy_hp_change(1001, 5000.0, 5000.0)
+        # 2) 角色本体掉微血 + 紧随 SP 增长 -> 仅记 1 次 light(..., False)
+        tracker.on_player_hp_change(1409, 5000.0, 5000.45, db, avatar_names=avatar_names)
+        tracker.on_player_sp_change(1409, 82.4, 80.0, "风堇", max_sp=140.0)
+        # 3) 忆灵命中（无 HP 掉落，SP 在满能量封顶时仅涨 1.0） -> light(..., True)
+        tracker.on_player_sp_change(1409, 140.0, 139.0, "风堇", max_sp=140.0)
+        # 4-10) 补足剩余 7 跳敌方掉血
+        hp = 5000.0
+        for _ in range(7):
+            tracker.on_enemy_hp_change(1001, hp - 12000.0, hp)
+            hp -= 12000.0
+        # 第 11 次为回合后置被动 +3.0 回能 -> 截断上限 10 跳，不混入
+        tracker.on_player_sp_change(1409, 83.0, 80.0, "风堇", max_sp=140.0)
+        tracker.flush_turn(106.38, None)
+
+        self.assertEqual(len(tracker.aha_turns), 1)
+        self.assertEqual(len(tracker.aha_turns[0].bounce_seq), 10)
+        self.assertEqual(
+            tracker.aha_turns[0].bounce_seq[:4],
+            [
+                ("dark", 1001),
+                ("light", ("风堇", 1409, False)),
+                ("light", ("风堇", 1409, True)),
+                ("dark", 1001),
+            ],
+        )
+
+        # 0 我方微伤但有 Skill41 OnDamage 时，仍应记录 AhaTurnRecord
+        tracker.on_skill41_damage()
+        tracker.on_enemy_hp_change(1001, 4000.0, 5000.0)
+        tracker.flush_turn(150.0, None)
+        self.assertEqual(len(tracker.aha_turns), 2)
+        self.assertEqual(tracker.aha_turns[1].bounce_seq, [("dark", 1001)])
+
 
 if __name__ == "__main__":
     unittest.main()

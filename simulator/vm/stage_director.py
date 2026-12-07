@@ -619,7 +619,7 @@ class DataDrivenStageDirector:
                         best = cyc_av
                     break
                 c += 1
-        oracle = getattr(self.sim, "_replay_interrupt_oracle", None)
+        oracle = getattr(self.sim, "_replay_interrupt_driver", None)
         if oracle is not None:
             o_av = oracle.peek_next_av(now0, landing_av)
             if o_av is not None and (best is None or o_av < best):
@@ -767,7 +767,7 @@ class DataDrivenStageDirector:
             self._entry_weakness_break = None
 
     def on_turn_begin(self, event: TurnBeginEvent) -> None:
-        oracle = getattr(self.sim, "_replay_interrupt_oracle", None)
+        oracle = getattr(self.sim, "_replay_interrupt_driver", None)
         if oracle is not None:
             oracle.on_av_reached(float(self.sim.current_av), self)
         actor_ent = self.sim.get_entity(event.actor_name)
@@ -1181,7 +1181,7 @@ class DataDrivenStageDirector:
     def after_step(self) -> None:
         # 0. Aha cycle check & generic replay interrupt hook
         self._check_cycle_aha_extra_turn()
-        oracle = getattr(self.sim, "_replay_interrupt_oracle", None)
+        oracle = getattr(self.sim, "_replay_interrupt_driver", None)
         if oracle is not None:
             oracle.on_av_reached(float(self.sim.current_av), self)
 

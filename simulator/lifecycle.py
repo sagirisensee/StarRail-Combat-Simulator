@@ -82,6 +82,8 @@ class AbilityFrameSpec:
     emit_action_end_hooks: bool = False
     emit_insert_finish: bool = False
     emit_settle_callback: bool = False
+    # 帧内收口回调：在技能后置钩子（OnAfterSkillUse 等）之前执行，供回合边界被动结算
+    frame_end_callback: Optional[Callable[[], None]] = None
 
 
 @dataclass(frozen=True)
@@ -1167,6 +1169,9 @@ class ExecutionLifecycle:
                             float(spec.sp_base) * err,
                             cause=spec.energy_cause or f"技能回能 {spec.skill_name or spec.ability_name}",
                         )
+
+            if spec.frame_end_callback is not None:
+                spec.frame_end_callback()
 
             if spec.emit_after_skill and spec.before_skill_targets_as_attack:
                 me.dispatch_event(

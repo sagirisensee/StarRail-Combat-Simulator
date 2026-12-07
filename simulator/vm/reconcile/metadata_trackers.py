@@ -760,6 +760,8 @@ class AhaTurnTracker:
         self.cur_none_ally_chips: List[str] = []
         self.cur_none_ally_sp_counts: Dict[str, int] = {}
         self.cur_none_pending_hp_chip_uid: Optional[int] = None
+        self.cur_none_has_skill41_dmg: bool = False
+        self.cur_none_bounce_seq: List[Tuple[str, Any]] = []
         self.aha_turns: List[AhaTurnRecord] = []
 
     def reset_turn_state(self) -> None:
@@ -770,9 +772,14 @@ class AhaTurnTracker:
         self.cur_none_ally_chips = []
         self.cur_none_ally_sp_counts = {}
         self.cur_none_pending_hp_chip_uid = None
+        self.cur_none_has_skill41_dmg = False
+        self.cur_none_bounce_seq = []
 
     def is_active(self, cur_turn_owner_team: Optional[str]) -> bool:
         return cur_turn_owner_team is None and not self.cur_none_had_skill
+
+    def on_skill41_damage(self) -> None:
+        self.cur_none_has_skill41_dmg = True
 
     def on_event_header(self, ev: Any, data: Mapping[str, Any]) -> None:
         if not (
@@ -783,8 +790,12 @@ class AhaTurnTracker:
             self.cur_none_last_drop_euid = None
 
     def flush_turn(self, cur_av: float, cur_turn_owner_team: Optional[str]) -> None:
-        if cur_turn_owner_team is None and not self.cur_none_had_skill and self.cur_none_ally_chips:
-            # 真实阿哈回合必含我方伴生微伤（过滤无我方微伤的 Boss 紫色球体/破盾扣血等系统回合）
+        if (
+            cur_turn_owner_team is None
+            and not self.cur_none_had_skill
+            and (self.cur_none_ally_chips or self.cur_none_has_skill41_dmg)
+        ):
+            # 真实阿哈回合：含我方伴生微伤或 BattleEventAbility_Elation_00_Skill41 对敌伤害（过滤 Boss 系统扣血回合）
             filtered_dmgs = [(u, d) for u, d in self.cur_none_enemy_dmgs if d < 500_000.0]
             self.aha_turns.append(
                 AhaTurnRecord(
@@ -793,13 +804,18 @@ class AhaTurnTracker:
                     ally_chip_hits=list(self.cur_none_ally_chips),
                     ally_sp_gain_counts=dict(self.cur_none_ally_sp_counts),
                     lethal_enemy_uids=set(self.cur_none_lethal_euids),
+                    bounce_seq=list(self.cur_none_bounce_seq),
                 )
             )
         self.reset_turn_state()
 
     def on_enemy_hp_change(self, uid: int, val: float, prev: float) -> None:
         if val < prev - 1.0:
-            self.cur_none_enemy_dmgs.append((uid, prev - val))
+            dmg = prev - val
+            self.cur_none_enemy_dmgs.append((uid, dmg))
+            if dmg < 500_000.0 and len(self.cur_none_bounce_seq) < 10:
+                self.cur_none_bounce_seq.append(("dark", uid))
+                self.cur_none_pending_hp_chip_uid = None
             self.cur_none_last_drop_euid = uid
             if val <= 1e-3:
                 self.cur_none_lethal_euids.add(uid)
@@ -809,17 +825,33 @@ class AhaTurnTracker:
                 self.cur_none_last_drop_euid = None
             else:
                 self.cur_none_enemy_dmgs.append((uid, 0.0))
+                if len(self.cur_none_bounce_seq) < 10:
+                    self.cur_none_bounce_seq.append(("dark", uid))
+                    self.cur_none_pending_hp_chip_uid = None
                 self.cur_none_last_drop_euid = None
         else:
             self.cur_none_last_drop_euid = None
 
-    def on_player_sp_change(self, uid: int, val: float, prev_sp: Optional[float], cname: str) -> None:
+    def on_player_sp_change(
+        self,
+        uid: int,
+        val: float,
+        prev_sp: Optional[float],
+        cname: str,
+        *,
+        max_sp: float = 0.0,
+    ) -> None:
         sp_delta = (val - prev_sp) if prev_sp is not None else val
         if self.cur_none_pending_hp_chip_uid == uid:
             self.cur_none_ally_sp_counts[cname] = self.cur_none_ally_sp_counts.get(cname, 0) + 1
             self.cur_none_pending_hp_chip_uid = None
-        elif (1.8 <= sp_delta <= 2.9) or (prev_sp is not None and val >= 100.0 and abs(val - prev_sp) < 1e-4 and val > 0.0):
+        elif len(self.cur_none_bounce_seq) < 10 and (
+            (1.8 <= sp_delta <= 2.95)
+            or (prev_sp is not None and max_sp > 0.0 and val >= max_sp - 1e-3 and 0.0 <= sp_delta <= 2.95)
+            or (prev_sp is not None and val >= 100.0 and abs(val - prev_sp) < 1e-4 and val > 0.0)
+        ):
             self.cur_none_ally_sp_counts[cname] = self.cur_none_ally_sp_counts.get(cname, 0) + 1
+            self.cur_none_bounce_seq.append(("light", (cname, uid, True)))
 
     def on_player_hp_change(
         self,
@@ -832,8 +864,11 @@ class AhaTurnTracker:
         # 阿哈回合我方伴生微伤（通常 0.1~5.0 点 HP）
         delta = prev - val
         if 0.05 <= delta <= 10.0:
-            self.cur_none_ally_chips.append(_resolve_uid_name(uid, char_db, avatar_names=avatar_names))
+            cname = _resolve_uid_name(uid, char_db, avatar_names=avatar_names)
+            self.cur_none_ally_chips.append(cname)
             self.cur_none_pending_hp_chip_uid = uid
+            if len(self.cur_none_bounce_seq) < 10:
+                self.cur_none_bounce_seq.append(("light", (cname, uid, False)))
 
 
 class PlayerTargetTracker:

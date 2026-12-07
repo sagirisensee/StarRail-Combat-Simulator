@@ -200,11 +200,11 @@ def attach_auto_rng_plugin(
 
     sim.card_buff_selection_provider = _card_buff_selection_provider
 
-    # 4. V2 回放期非欢愉队阿哈（Elation_00_Skill41）隔离适配器（仅挂接通用外部中断钩子）
+    # 4. V2 回放期阿哈回合原生 Skill41 驱动（仅行动时点 + 弹射顺序来自日志真值）
     if meta.aha_turns:
-        from .aha_replay import AhaReplayOracle
+        from .aha_native import AhaTurnDriver
 
-        sim._replay_interrupt_oracle = AhaReplayOracle(sim, meta)
+        sim._replay_interrupt_driver = AhaTurnDriver(sim, meta)
 
     # 5. 受击目标 & 扩散目标（直接消费 V2 敌方 OnUseSkill/OnDamage 真值 + 辅助单点目标）
     recs_by_av: Dict[float, List[EnemyHitRecord]] = {}
