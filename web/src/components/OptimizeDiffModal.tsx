@@ -1,11 +1,13 @@
 import React from 'react';
 import { ArrowRight, CheckCircle2, Sparkles, X } from 'lucide-react';
-import type { OptimizeResult, PlanDiffItem } from '../types';
+import type { LogMeta, OptimizeResult, PlanDiffItem } from '../types';
 import { AvatarMedallion } from './AvatarMedallion';
 
 interface OptimizeDiffModalProps {
   open: boolean;
   result: OptimizeResult | null;
+  originalMeta?: LogMeta | null;
+  originalSourceLabel?: string;
   charElementByName: Record<string, string>;
   adopted: boolean;
   onClose: () => void;
@@ -16,6 +18,7 @@ interface OptimizeDiffModalProps {
 
 const ROTATION_LABELS: Record<string, string> = {
   skill: '全战技 (E)',
+  EEA: '两战一普 (EEA)',
   basic: '全普攻 (A)',
   'skill-every-2': '战普交替 (EA)',
   'skill-every-3': '一战两普 (EAA)',
@@ -24,11 +27,27 @@ const ROTATION_LABELS: Record<string, string> = {
 };
 
 const AIM_LABELS: Record<string, string> = {
-  boss: '优先首领',
-  adds: '优先清杂',
+  boss: '优先首领（无首领居中）',
+  center: '居中扩散',
+  adds: '优先清杂（最低血）',
+  unbroken: '优先未破韧',
+  broken: '优先已破韧',
   highest_hp: '最高血量',
   lowest_hp: '最低血量',
+  left: '敌方最左',
+  right: '敌方最右',
 };
+
+function formatTargetSpecText(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  if (AIM_LABELS[trimmed]) return AIM_LABELS[trimmed];
+  const slotMatch = trimmed.match(/^slot:(\d+)$/i);
+  if (slotMatch) return `敌方 ${Number(slotMatch[1]) + 1} 号位`;
+  const allyMatch = trimmed.match(/^ally:(.+)$/i);
+  if (allyMatch) return allyMatch[1].trim();
+  return trimmed;
+}
 
 function formatUltAnchorText(raw: string): string {
   const s = raw.trim();
@@ -116,8 +135,13 @@ function formatDiffValue(item: PlanDiffItem, value: string | null, side: 'before
     if (value === 'basic') return '普攻';
     return value;
   }
-  if (f === 'aim') {
-    return AIM_LABELS[value] ?? value;
+  if (
+    f === 'aim' ||
+    f === 'default_target' ||
+    f.startsWith('targets.') ||
+    f.startsWith('ult_targets.')
+  ) {
+    return formatTargetSpecText(value);
   }
   if (f.startsWith('ult_delays.')) {
     return formatUltAnchorText(value);
@@ -128,6 +152,8 @@ function formatDiffValue(item: PlanDiffItem, value: string | null, side: 'before
 export const OptimizeDiffModal: React.FC<OptimizeDiffModalProps> = ({
   open,
   result,
+  originalMeta,
+  originalSourceLabel,
   charElementByName,
   adopted,
   onClose,
@@ -140,8 +166,15 @@ export const OptimizeDiffModal: React.FC<OptimizeDiffModalProps> = ({
   const base = result.baseline_outcome;
   const opt = result.optimized_outcome;
   const diffs = result.plan_diffs ?? [];
+  const leftCleared = originalMeta ? (originalMeta.cleared ?? true) : base.cleared;
+  const leftCycle = originalMeta ? originalMeta.final_cycle : base.final_cycle;
+  const leftAv = originalMeta ? originalMeta.final_av : base.final_av;
+  const leftFinalWaveAv = originalMeta ? originalMeta.final_wave_av : base.final_wave_av;
+  const leftDamage = originalMeta ? originalMeta.total_damage : base.total_damage;
+  const leftRemainingHpShare = originalMeta ? originalMeta.remaining_hp_share : base.remaining_hp_share;
+  const leftDownedCount = originalMeta ? (originalMeta.downed_count ?? 0) : base.downed_count;
   const dmgDeltaPct =
-    base.total_damage > 0 ? ((opt.total_damage - base.total_damage) / base.total_damage) * 100 : null;
+    leftDamage > 0 ? ((opt.total_damage - leftDamage) / leftDamage) * 100 : null;
   const isMoc = result.scoring_mode === 'moc_cycle';
 
   return (
@@ -165,19 +198,21 @@ export const OptimizeDiffModal: React.FC<OptimizeDiffModalProps> = ({
         <div className="ax-diff-grid">
           <div className="ax-diff-cell" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-              <strong style={{ fontSize: 13 }}>老轴（原方案基线）</strong>
-              <span className={`ax-badge ${base.cleared ? 'is-good' : 'is-warn'}`}>
-                {base.cleared ? '成功通关' : '未通关'}
+              <strong style={{ fontSize: 13 }}>老轴（{originalSourceLabel || '原轴'}）</strong>
+              <span className={`ax-badge ${leftCleared ? 'is-good' : 'is-warn'}`}>
+                {leftCleared ? '成功通关' : '未通关'}
               </span>
             </div>
             <div style={{ fontSize: 13, fontWeight: 700 }}>
-              {base.final_cycle}T / {base.final_av.toFixed(1)} AV
-              {isMoc && base.final_wave_av !== undefined ? ` · 末波 ${base.final_wave_av.toFixed(1)} AV` : ''}
+              {leftCycle}T / {leftAv.toFixed(1)} AV
+              {isMoc && leftFinalWaveAv !== undefined ? ` · 末波 ${leftFinalWaveAv.toFixed(1)} AV` : ''}
             </div>
             <div style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
-              总伤 {Math.round(base.total_damage).toLocaleString()}
-              {!base.cleared ? ` · 敌方残血 ${(base.remaining_hp_share * 100).toFixed(1)}%` : ''}
-              {base.downed_count > 0 ? ` · 减员 ${base.downed_count} 人` : ''}
+              总伤 {Math.round(leftDamage).toLocaleString()}
+              {!leftCleared && leftRemainingHpShare !== undefined
+                ? ` · 敌方残血 ${(leftRemainingHpShare * 100).toFixed(1)}%`
+                : ''}
+              {leftDownedCount > 0 ? ` · 减员 ${leftDownedCount} 人` : ''}
             </div>
           </div>
 
@@ -216,7 +251,18 @@ export const OptimizeDiffModal: React.FC<OptimizeDiffModalProps> = ({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 13 }}>
           <strong>具体排轴改动（{diffs.length} 项）</strong>
           {result.summary?.headline && (
-            <span style={{ fontSize: 12, color: 'var(--ax-teal)', fontWeight: 600 }}>
+            <span
+              style={{
+                fontSize: 12,
+                color:
+                  result.summary.status === 'not_better'
+                    ? 'var(--ax-rose)'
+                    : result.summary.status === 'improved'
+                      ? 'var(--ax-teal)'
+                      : 'var(--ax-ink-muted)',
+                fontWeight: 600,
+              }}
+            >
               {result.summary.headline}
             </span>
           )}
