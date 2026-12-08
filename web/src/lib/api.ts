@@ -128,6 +128,10 @@ export async function simulateOnServer(
     pre_battle_team: Record<string, unknown>[];
     extra_maze_buff_ids?: number[];
     technique_users?: string[];
+    entry_element?: string | null;
+    entry_toughness?: number;
+    team_leader?: string | null;
+    enemy_retarget_overrides?: Record<string, string>;
     plan: RotationPlan;
     crit_mode?: string;
     seed?: number;
@@ -145,6 +149,9 @@ export async function sensitivityOnServer(
     pre_battle_team: Record<string, unknown>[];
     extra_maze_buff_ids?: number[];
     technique_users?: string[];
+    entry_element?: string | null;
+    entry_toughness?: number;
+    team_leader?: string | null;
     plan: RotationPlan;
     max_hits?: number;
     mc_runs?: number;
@@ -161,6 +168,10 @@ export async function stepManualOnServer(
     pre_battle_team: Record<string, unknown>[];
     extra_maze_buff_ids?: number[];
     technique_users?: string[];
+    entry_element?: string | null;
+    entry_toughness?: number;
+    team_leader?: string | null;
+    enemy_retarget_overrides?: Record<string, string>;
     prefix_plan?: RotationPlan | null;
     prefix_until_seq?: number;
     decisions: ManualDecision[];

@@ -4313,6 +4313,91 @@ class TestVMOpcodeSemantics(unittest.TestCase):
             ):
                 rt_d.loader._global_mod_by_name.pop(k, None)
 
+    def test_by_contain_behavior_flag_caster_filter_alive_and_deathrattle(self) -> None:
+        """验证 ByContainBehaviorFlag 正确过滤 CasterFilter（包含存活态及亡语剥离后的 OnListenCharacterDie 阶段）。"""
+        ally_a = Entity(name="我方A", base_speed=100.0, base_atk=1000.0, max_hp=5000.0, current_hp=5000.0)
+        ally_b = Entity(name="我方B", base_speed=100.0, base_atk=1000.0, max_hp=5000.0, current_hp=5000.0)
+        enemy = Entity(name="敌方怪", base_speed=100.0, base_atk=500.0, max_hp=5000.0, current_hp=5000.0, is_enemy=True)
+        sim = TurnSimulator(entities=[ally_a, ally_b, enemy], use_techniques=False, auto_ult=False)
+        rt = VMRuntime(sim)
+        sim.vm_runtime = rt
+        rt.loader._global_mod_by_name["MSynth_BurnDot"] = {"BehaviorFlagList": ["STAT_DOT"]}
+        rt.loader._global_mod_by_name["MSynth_ListenDotKill"] = {
+            "_CallbackList": [
+                {
+                    "Event": "OnListenCharacterDie",
+                    "CallbackConfig": [
+                        {
+                            "$type": "RPG.GameCore.PredicateTaskList",
+                            "Predicate": {
+                                "$type": "RPG.GameCore.ByContainBehaviorFlag",
+                                "TargetType": {"Alias": "ParamEntity"},
+                                "Flag": "STAT_DOT",
+                                "CasterFilter": {"Alias": "ModifierOwnerEntity"},
+                            },
+                            "SuccessTaskList": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": {"Alias": "ModifierOwnerEntity"},
+                                    "DynamicKey": {"Value": "_synth_dot_kill_cnt"},
+                                    "AddValue": {"IsDynamic": False, "FixedValue": {"Value": 1}},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        try:
+            rt.modifier_engine.add_modifier(
+                owner_id=enemy.name,
+                caster_id=ally_a.name,
+                mod_name="MSynth_BurnDot",
+                ability_name="SynthDot",
+            )
+            mod_a = rt.modifier_engine.add_modifier(
+                owner_id=ally_a.name,
+                caster_id=ally_a.name,
+                mod_name="MSynth_ListenDotKill",
+                ability_name="SynthEquipA",
+            )
+            mod_b = rt.modifier_engine.add_modifier(
+                owner_id=ally_b.name,
+                caster_id=ally_b.name,
+                mod_name="MSynth_ListenDotKill",
+                ability_name="SynthEquipB",
+            )
+            pred_filtered = {
+                "$type": "RPG.GameCore.ByContainBehaviorFlag",
+                "TargetType": {"Alias": "ParamEntity"},
+                "Flag": "STAT_DOT",
+                "CasterFilter": {"Alias": "ModifierOwnerEntity"},
+            }
+            pred_unfiltered = {
+                "$type": "RPG.GameCore.ByContainBehaviorFlag",
+                "TargetType": {"Alias": "ParamEntity"},
+                "Flag": "STAT_DOT",
+            }
+            ctx_a = ExecutionContext(runtime=rt, caster_id=ally_a.name, param_entity_id=enemy.name, modifier_instance=mod_a)
+            ctx_b = ExecutionContext(runtime=rt, caster_id=ally_b.name, param_entity_id=enemy.name, modifier_instance=mod_b)
+            self.assertTrue(rt.executor.eval_predicate(pred_filtered, ctx_a))
+            self.assertFalse(rt.executor.eval_predicate(pred_filtered, ctx_b))
+            self.assertTrue(rt.executor.eval_predicate(pred_unfiltered, ctx_b))
+
+            # 模拟敌方进入亡语悬停态并剥离 Modifier 后派发 OnListenCharacterDie
+            enemy.current_hp = 0.0
+            setattr(enemy, "_in_deathrattle_limbo", True)
+            setattr(enemy, "_deferred_die", True)
+            setattr(enemy, "_deferred_defeat_killer", ally_a.name)
+            rt.lifecycle.process_single_dying_entity(enemy.name, killer_id=ally_a.name)
+
+            key_hash = dotnet_hash("_synth_dot_kill_cnt")
+            self.assertAlmostEqual(rt.get_dynamic_value(ally_a.name, key_hash), 1.0)
+            self.assertAlmostEqual(rt.get_dynamic_value(ally_b.name, key_hash), 0.0)
+        finally:
+            rt.loader._global_mod_by_name.pop("MSynth_BurnDot", None)
+            rt.loader._global_mod_by_name.pop("MSynth_ListenDotKill", None)
+
 
 if __name__ == "__main__":
     unittest.main()

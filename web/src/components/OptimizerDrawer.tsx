@@ -43,6 +43,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
     plan,
     activeTimeline,
     setOptimizeResult,
+    capturePreOptimizeAxis,
   } = useWorkspace();
 
   const { maxObservedTurn, maxObservedUlt } = useMemo(() => {
@@ -71,14 +72,14 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
   const [pairBudget, setPairBudget] = useState(DEPTH_PRESETS.standard.pairBudget);
   const [pacingBudget, setPacingBudget] = useState(DEPTH_PRESETS.standard.pacingBudget);
   const [refineBudget, setRefineBudget] = useState(DEPTH_PRESETS.standard.refineBudget);
-  const [maxActionIdx, setMaxActionIdx] = useState(10);
-  const [maxUltIdx, setMaxUltIdx] = useState(6);
+  const [maxActionIdx, setMaxActionIdx] = useState(14);
+  const [maxUltIdx, setMaxUltIdx] = useState(8);
   const [runSensitivity, setRunSensitivity] = useState(true);
 
   useEffect(() => {
     if (!open) return;
-    setMaxActionIdx(Math.min(16, Math.max(6, maxObservedTurn)));
-    setMaxUltIdx(Math.min(10, Math.max(3, maxObservedUlt)));
+    setMaxActionIdx(Math.min(24, Math.max(6, maxObservedTurn)));
+    setMaxUltIdx(Math.min(14, Math.max(3, maxObservedUlt)));
     if (!workersTouched) {
       setWorkers(Math.max(1, Math.min(maxAllowedWorkers, defaultWorkers || 4)));
     }
@@ -135,6 +136,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    capturePreOptimizeAxis();
     setRunning(true);
     setProgress(0.02);
     setLogs([`已启动官方 VM 多进程搜轴任务（并发 ${workers} 进程）...`]);
@@ -148,9 +150,29 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
         {
           stage_id: session.meta.stage_id,
           pre_battle_team: session.pre_battle_team,
-          extra_maze_buff_ids: session.meta.maze_buff_ids ?? [],
+          extra_maze_buff_ids: session.meta.extra_maze_buff_ids ?? session.meta.maze_buff_ids ?? [],
           technique_users: session.meta.technique_users,
+          entry_element: session.meta.entry_element ?? undefined,
+          entry_toughness: session.meta.entry_toughness,
+          team_leader: session.meta.team_leader ?? undefined,
+          enemy_retarget_overrides: session.meta.enemy_retarget_overrides,
           plan,
+          original_outcome:
+            session.source_kind !== 'vm'
+              ? {
+                  cleared: session.meta.cleared ?? true,
+                  final_cycle: session.meta.final_cycle,
+                  moc_cycles: session.meta.moc_cycles ?? session.meta.final_cycle,
+                  final_av: session.meta.final_av,
+                  final_wave_av: session.meta.final_wave_av,
+                  wave_avs: session.meta.wave_avs,
+                  total_damage: session.meta.total_damage,
+                  downed_count: session.meta.downed_count ?? 0,
+                  remaining_hp_share: session.meta.remaining_hp_share,
+                  hits_taken: session.meta.hits_taken,
+                  support_skills: session.meta.support_skills,
+                }
+              : undefined,
           av_budget: Math.max(450, (session.meta.final_av || 300) + 120),
           mode,
           scoring_mode: scoringMode,
@@ -437,9 +459,9 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
               type="number"
               className="ax-input"
               min={2}
-              max={16}
+              max={24}
               value={maxActionIdx}
-              onChange={(e) => setMaxActionIdx(Math.max(2, Math.min(16, Number(e.target.value) || 6)))}
+              onChange={(e) => setMaxActionIdx(Math.max(2, Math.min(24, Number(e.target.value) || 6)))}
             />
           </label>
           <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
@@ -448,9 +470,9 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
               type="number"
               className="ax-input"
               min={1}
-              max={10}
+              max={14}
               value={maxUltIdx}
-              onChange={(e) => setMaxUltIdx(Math.max(1, Math.min(10, Number(e.target.value) || 4)))}
+              onChange={(e) => setMaxUltIdx(Math.max(1, Math.min(14, Number(e.target.value) || 4)))}
             />
           </label>
         </div>

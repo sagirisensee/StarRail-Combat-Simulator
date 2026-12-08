@@ -242,7 +242,12 @@ export interface LogMeta {
   scoring_mode?: ScoringMode | string;
   scoring_mode_label?: string;
   maze_buff_ids?: number[];
+  extra_maze_buff_ids?: number[];
   maze_buff_names?: string[];
+  entry_element?: string | null;
+  entry_toughness?: number;
+  team_leader?: string | null;
+  enemy_retarget_overrides?: Record<string, string>;
   wave_count?: number;
   max_cycles?: number;
   final_av: number;
@@ -277,6 +282,15 @@ export interface WorkspaceSession {
   inferred_plan: RotationPlan;
   diagnostics?: string[];
   source_kind?: 'log' | 'demo' | 'vm';
+}
+
+export interface AxisSnapshot {
+  meta: LogMeta;
+  timeline: TimelineAction[];
+  damage_by_owner: Record<string, number>;
+  damage_by_type: Record<string, number>;
+  plan: RotationPlan | null;
+  source: 'log' | 'sim';
 }
 
 export interface SimulateResponse {
@@ -420,7 +434,7 @@ export interface PlanDiffItem {
 }
 
 export interface OptimizeSummary {
-  status: 'improved' | 'simplified' | 'unchanged';
+  status: 'improved' | 'simplified' | 'unchanged' | 'not_better';
   headline: string;
   detail: string;
   av_delta: number;
@@ -441,6 +455,7 @@ export interface OptimizeTopCandidate {
 
 export interface OptimizeResult {
   mode: 'local' | 'hybrid_llm';
+  compare_source?: 'real_log' | 'vm_baseline';
   challenge_mode?: ChallengeMode | string;
   challenge_mode_label?: string;
   scoring_mode?: ScoringMode | string;
@@ -448,6 +463,7 @@ export interface OptimizeResult {
   baseline: SimulateResponse;
   optimized: SimulateResponse;
   baseline_outcome: SearchOutcomeSummary;
+  vm_baseline_outcome?: SearchOutcomeSummary | null;
   optimized_outcome: SearchOutcomeSummary;
   baseline_plan?: RotationPlan;
   simplified_plan: RotationPlan;

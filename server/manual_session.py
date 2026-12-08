@@ -19,7 +19,7 @@ from simulator.freerun.policy import (
 )
 from simulator.freerun.rng import CritMode, FreeRunRNG
 from simulator.freerun.roster import MemberSpec
-from simulator.freerun.runner import FreeRunConfig, run_battle
+from simulator.freerun.runner import FreeRunConfig, parse_enemy_retarget_overrides, run_battle
 
 from server.engine_cache import (
     build_roster_from_pre_battle,
@@ -482,7 +482,13 @@ class ManualStepController(PlanController):
         )
         in_hold = bool(getattr(getattr(self.sim, "scheduler", None), "continuous_action_hold", False))
         if not is_ctrl_sv and not in_hold:
-            return None
+            if (
+                getattr(ent, "is_enemy", False)
+                or getattr(ent, "is_countdown", False)
+                or getattr(ent, "is_memosprite", False)
+            ):
+                return None
+            return self.decide_turn_action(ent, is_natural_turn=False)
 
         if self._in_prefix_mode() or self.auto_finish:
             return PolicyController.decide_insert_action(self, actor_name)
@@ -737,7 +743,9 @@ def run_manual_until_pause(request_data: Mapping[str, Any]) -> Dict[str, Any]:
     max_cycles_raw = request_data.get("max_cycles")
     max_cycles = int(max_cycles_raw) if max_cycles_raw is not None else None
     entry_element = request_data.get("entry_element")
-    entry_toughness = float(request_data.get("entry_toughness") or 10.0)
+    entry_toughness = float(request_data["entry_toughness"]) if request_data.get("entry_toughness") is not None else 10.0
+    team_leader = str(request_data.get("team_leader") or "").strip() or None
+    enemy_retarget_overrides = parse_enemy_retarget_overrides(request_data.get("enemy_retarget_overrides"))
 
     raw_prefix_plan = request_data.get("prefix_plan")
     prefix_plan = RotationPlan.from_dict(raw_prefix_plan) if isinstance(raw_prefix_plan, Mapping) else None
@@ -772,6 +780,8 @@ def run_manual_until_pause(request_data: Mapping[str, Any]) -> Dict[str, Any]:
         use_v2_roster=False,
         entry_element=entry_element,
         entry_toughness=entry_toughness,
+        team_leader=team_leader,
+        enemy_retarget_overrides=enemy_retarget_overrides,
     )
 
     with get_simulation_lock():

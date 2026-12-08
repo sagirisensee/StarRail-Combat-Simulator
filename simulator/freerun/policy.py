@@ -629,15 +629,21 @@ def resolve_target(spec: Any, ctx: DecisionContext, *, for_ally: Optional[bool] 
     if not enemies:
         return None
     if low == "boss":
-        ent = max(
-            enemies,
-            key=lambda e: (
-                bool(getattr(e, "is_boss", False)),
-                float(getattr(e, "max_hp", 0.0)),
-                float(getattr(e, "current_hp", 0.0)),
-            ),
-        )
-        return str(ent.name)
+        bosses = [e for e in enemies if bool(getattr(e, "is_boss", False))]
+        if bosses:
+            ent = max(
+                bosses,
+                key=lambda e: (
+                    float(getattr(e, "max_hp", 0.0)),
+                    float(getattr(e, "current_hp", 0.0)),
+                ),
+            )
+            return str(ent.name)
+        return str(enemies[(len(enemies) - 1) // 2].name)
+    if low == "adds":
+        adds = [e for e in enemies if not bool(getattr(e, "is_boss", False))]
+        pool = adds or enemies
+        return str(min(pool, key=lambda e: float(getattr(e, "current_hp", 0.0))).name)
     if low == "highest_hp":
         return str(max(enemies, key=lambda e: float(getattr(e, "current_hp", 0.0))).name)
     if low == "lowest_hp":
@@ -655,7 +661,11 @@ def resolve_target(spec: Any, ctx: DecisionContext, *, for_ally: Optional[bool] 
             return str(max(ub, key=lambda e: (bool(getattr(e, "is_boss", False)), float(getattr(e, "max_hp", 0.0)))).name)
         return resolve_target("boss", ctx, for_ally=False)
     if low == "center":
-        return str(enemies[len(enemies) // 2].name)
+        return str(enemies[(len(enemies) - 1) // 2].name)
+    if low == "left":
+        return str(enemies[0].name)
+    if low == "right":
+        return str(enemies[-1].name)
     if low.startswith("slot:"):
         idx = int(low.split(":", 1)[1])
         return str(enemies[idx].name) if 0 <= idx < len(enemies) else resolve_target("boss", ctx, for_ally=False)
@@ -1129,6 +1139,15 @@ class PolicyController(InterventionHook):
             if dec is not None and dec[0] == ActionKind.SKILL:
                 return dec
             return None
+
+        # 常规角色追加回合（如流萤 2 命再动、希儿再现等 TurnInsertAction）：
+        # 交由当前策略/排轴计划决定操作与目标，避免回退为硬编码普攻
+        if (
+            not getattr(ent, "is_enemy", False)
+            and not getattr(ent, "is_countdown", False)
+            and not getattr(ent, "is_memosprite", False)
+        ):
+            return self.decide_turn_action(ent, is_natural_turn=False)
 
         return None
 

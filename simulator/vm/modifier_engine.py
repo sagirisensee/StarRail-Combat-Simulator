@@ -392,26 +392,45 @@ class ModifierEngine:
             )
             self.dispatch_modifier_callbacks(m_entg, "OnBeforeBeingAttacked", entg_ctx)
 
-    def has_behavior_flag(self, owner_id: str, flag: str) -> bool:
-        if flag in ("STAT_CTRL", "DisableAction"):
-            sim = getattr(self.rt, "sim", None)
-            port = getattr(sim, "port", None)
-            if port is not None and port.is_action_suppressed(owner_id):
-                return True
-        if flag == "Break":
-            sim = getattr(self.rt, "sim", None)
-            ent = sim.get_entity(owner_id) if sim is not None else None
-            if ent is not None and getattr(ent, "is_broken", False):
-                return True
+    def has_behavior_flag(
+        self,
+        owner_id: str,
+        flag: str,
+        caster_filter: Optional[Sequence[str]] = None,
+    ) -> bool:
+        caster_set: Optional[Set[str]] = None
+        if caster_filter is not None:
+            caster_set = {str(cid) for cid in caster_filter}
+        if caster_set is None:
+            if flag in ("STAT_CTRL", "DisableAction"):
+                sim = getattr(self.rt, "sim", None)
+                port = getattr(sim, "port", None)
+                if port is not None and port.is_action_suppressed(owner_id):
+                    return True
+            if flag == "Break":
+                sim = getattr(self.rt, "sim", None)
+                ent = sim.get_entity(owner_id) if sim is not None else None
+                if ent is not None and getattr(ent, "is_broken", False):
+                    return True
         for m in self.get_modifiers(owner_id):
+            if getattr(m, "_destroyed", False):
+                continue
+            if caster_set is not None and str(getattr(m, "caster_id", "") or "") not in caster_set:
+                continue
             if flag in m.behavior_flags:
                 return True
         lc = getattr(self.rt, "lifecycle", None)
         if lc is not None and getattr(lc, "active_listen_die_entity", None) == owner_id:
             sim = getattr(self.rt, "sim", None)
             ent = sim.get_entity(owner_id) if sim is not None else None
-            if ent is not None and flag in getattr(ent, "_pre_deathrattle_behavior_flags", ()):
-                return True
+            if ent is not None:
+                if caster_set is not None:
+                    by_caster = getattr(ent, "_pre_deathrattle_behavior_flags_by_caster", None)
+                    if isinstance(by_caster, Mapping):
+                        return any(flag in by_caster.get(cid, ()) for cid in caster_set)
+                    return False
+                if flag in getattr(ent, "_pre_deathrattle_behavior_flags", ()):
+                    return True
         return False
 
     def is_skill_type_disabled(self, owner_id: str, skill_type: str) -> bool:

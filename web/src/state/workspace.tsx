@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type {
+  AxisSnapshot,
   HitSensitivityReport,
   ManualDecision,
   ManualStepResponse,
@@ -83,7 +84,9 @@ interface WorkspaceContextValue {
   baselinePlan: RotationPlan | null;
   simResult: SimulateResponse | null;
   optimizeResult: OptimizeResult | null;
+  preOptimizeAxis: AxisSnapshot | null;
   setOptimizeResult: (res: OptimizeResult | null) => void;
+  capturePreOptimizeAxis: () => void;
   reconcileReport: ReconcileSummary | null;
   sensitivityReport: HitSensitivityReport | null;
   activeTimeline: TimelineAction[];
@@ -150,6 +153,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [baselinePlan, setBaselinePlan] = useState<RotationPlan | null>(null);
   const [simResult, setSimResult] = useState<SimulateResponse | null>(null);
   const [optimizeResult, setOptimizeResult] = useState<OptimizeResult | null>(null);
+  const [preOptimizeAxis, setPreOptimizeAxis] = useState<AxisSnapshot | null>(null);
   const [reconcileReport, setReconcileReport] = useState<ReconcileSummary | null>(null);
   const [sensitivityReport, setSensitivityReport] = useState<HitSensitivityReport | null>(null);
 
@@ -225,6 +229,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setBaselinePlan(clonePlan(baseP));
       setSimResult(null);
       setOptimizeResult(null);
+      setPreOptimizeAxis(null);
       setReconcileReport(null);
       setSensitivityReport(null);
       setManualStepData(null);
@@ -344,8 +349,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const res = await simulateOnServer(apiBaseUrl, {
           stage_id: session.meta.stage_id,
           pre_battle_team: session.pre_battle_team,
-          extra_maze_buff_ids: session.meta.maze_buff_ids ?? [],
+          extra_maze_buff_ids: session.meta.extra_maze_buff_ids ?? session.meta.maze_buff_ids ?? [],
           technique_users: session.meta.technique_users,
+          entry_element: session.meta.entry_element ?? undefined,
+          entry_toughness: session.meta.entry_toughness,
+          team_leader: session.meta.team_leader ?? undefined,
+          enemy_retarget_overrides: session.meta.enemy_retarget_overrides,
           plan: nextPlan,
           av_budget: Math.max(450, (session.meta.final_av || 300) + 120),
         });
@@ -359,9 +368,35 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [apiBaseUrl, backendOk, session],
   );
 
+  const capturePreOptimizeAxis = useCallback(() => {
+    if (simResult) {
+      setPreOptimizeAxis({
+        meta: simResult.meta,
+        timeline: simResult.timeline,
+        damage_by_owner: simResult.damage_by_owner,
+        damage_by_type: simResult.damage_by_type,
+        plan: plan ? clonePlan(plan) : null,
+        source: 'sim',
+      });
+      return;
+    }
+    if (session) {
+      setPreOptimizeAxis({
+        meta: session.meta,
+        timeline: session.timeline,
+        damage_by_owner: session.damage_by_owner,
+        damage_by_type: session.damage_by_type,
+        plan: plan ? clonePlan(plan) : null,
+        source: 'log',
+      });
+    }
+  }, [plan, session, simResult]);
+
   const resetPlanToBaseline = useCallback(async () => {
     if (!baselinePlan) return;
     setSimResult(null);
+    setOptimizeResult(null);
+    setPreOptimizeAxis(null);
     setPlan(clonePlan(baselinePlan));
   }, [baselinePlan]);
 
@@ -396,8 +431,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const rep = await sensitivityOnServer(apiBaseUrl, {
         stage_id: session.meta.stage_id,
         pre_battle_team: session.pre_battle_team,
-        extra_maze_buff_ids: session.meta.maze_buff_ids ?? [],
+        extra_maze_buff_ids: session.meta.extra_maze_buff_ids ?? session.meta.maze_buff_ids ?? [],
         technique_users: session.meta.technique_users,
+        entry_element: session.meta.entry_element ?? undefined,
+        entry_toughness: session.meta.entry_toughness,
+        team_leader: session.meta.team_leader ?? undefined,
         plan,
         max_hits: 8,
         mc_runs: 0,
@@ -489,8 +527,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const resp = await stepManualOnServer(apiBaseUrl, {
           stage_id: session.meta.stage_id,
           pre_battle_team: session.pre_battle_team,
-          extra_maze_buff_ids: session.meta.maze_buff_ids ?? [],
+          extra_maze_buff_ids: session.meta.extra_maze_buff_ids ?? session.meta.maze_buff_ids ?? [],
           technique_users: session.meta.technique_users,
+          entry_element: session.meta.entry_element ?? undefined,
+          entry_toughness: session.meta.entry_toughness,
+          team_leader: session.meta.team_leader ?? undefined,
+          enemy_retarget_overrides: session.meta.enemy_retarget_overrides,
           prefix_plan: prefPlan,
           prefix_until_seq: prefixSeq,
           decisions,
@@ -606,7 +648,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         baselinePlan,
         simResult,
         optimizeResult,
+        preOptimizeAxis,
         setOptimizeResult,
+        capturePreOptimizeAxis,
         reconcileReport,
         sensitivityReport,
         activeTimeline,
