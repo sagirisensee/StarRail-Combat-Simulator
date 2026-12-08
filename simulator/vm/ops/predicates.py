@@ -189,8 +189,13 @@ class PredicateOpsMixin:
         me = self.rt.modifier_engine
         targets = self._resolve_targets(pred.get("TargetType"), ctx)
         flag = str(pred.get("BehaviorFlag") or pred.get("Flag") or "")
+        caster_ids = (
+            self._resolve_targets(pred.get("CasterFilter"), ctx)
+            if pred.get("CasterFilter") is not None
+            else None
+        )
         for tid in targets:
-            if me.has_behavior_flag(tid, flag):
+            if me.has_behavior_flag(tid, flag, caster_filter=caster_ids):
                 return True
         return False
 

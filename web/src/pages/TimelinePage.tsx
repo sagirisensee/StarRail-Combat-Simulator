@@ -30,6 +30,7 @@ import {
 } from '../lib/dict';
 import { useWorkspace } from '../state/workspace';
 import type {
+  LogMeta,
   MemberPlan,
   OptimizeResult,
   RotationPlan,
@@ -520,14 +521,19 @@ function groupByCycleAndAv(items: TimelineAction[]) {
   });
 }
 
-function deriveCompactGainLabel(res: OptimizeResult): { improved: boolean; label: string } {
+function deriveCompactGainLabel(res: OptimizeResult, oldMeta: LogMeta | null): { improved: boolean; label: string } {
   const b = res.baseline_outcome;
   const o = res.optimized_outcome;
-  const cycDiff = o.final_cycle - b.final_cycle;
-  const avDiff = o.final_av - b.final_av;
-  const dmgPct = b.total_damage > 0 ? ((o.total_damage - b.total_damage) / b.total_damage) * 100 : 0;
+  const oldCleared = oldMeta ? (oldMeta.cleared ?? true) : b.cleared;
+  const oldCycle = oldMeta ? oldMeta.final_cycle : b.final_cycle;
+  const oldAv = oldMeta ? oldMeta.final_av : b.final_av;
+  const oldDamage = oldMeta ? oldMeta.total_damage : b.total_damage;
+  const cycDiff = o.final_cycle - oldCycle;
+  const avDiff = o.final_av - oldAv;
+  const dmgPct = oldDamage > 0 ? ((o.total_damage - oldDamage) / oldDamage) * 100 : 0;
   const parts: string[] = [];
-  if (!b.cleared && o.cleared) parts.push('未通→通关');
+  if (!oldCleared && o.cleared) parts.push('未通→通关');
+  else if (oldCleared && !o.cleared) parts.push('通关→未通');
   if (cycDiff !== 0) parts.push(`${cycDiff < 0 ? cycDiff : `+${cycDiff}`} 轮`);
   if (Math.abs(avDiff) >= 0.05) parts.push(`${avDiff < 0 ? avDiff.toFixed(1) : `+${avDiff.toFixed(1)}`} AV`);
   if (Math.abs(dmgPct) >= 0.1) parts.push(`伤害 ${dmgPct > 0 ? `+${dmgPct.toFixed(1)}` : dmgPct.toFixed(1)}%`);
@@ -535,10 +541,11 @@ function deriveCompactGainLabel(res: OptimizeResult): { improved: boolean; label
     return { improved: false, label: '对比老轴：指标持平' };
   }
   const improved =
-    (!b.cleared && o.cleared) ||
-    cycDiff < 0 ||
-    (cycDiff === 0 && avDiff < -0.05) ||
-    (cycDiff === 0 && Math.abs(avDiff) <= 0.05 && dmgPct > 0.1);
+    !(oldCleared && !o.cleared) &&
+    ((!oldCleared && o.cleared) ||
+      cycDiff < 0 ||
+      (cycDiff === 0 && avDiff < -0.05) ||
+      (cycDiff === 0 && Math.abs(avDiff) <= 0.05 && dmgPct > 0.1));
   return { improved, label: `对比老轴：${parts.join(' · ')}` };
 }
 
@@ -550,6 +557,7 @@ export const TimelinePage: React.FC = () => {
     simResult,
     simulating,
     optimizeResult,
+    preOptimizeAxis,
     sensitivityReport,
     activeTimeline,
     activeDamageByOwner,
@@ -609,17 +617,87 @@ export const TimelinePage: React.FC = () => {
         ? 'active'
         : 'new';
 
+  const isLogSession = Boolean(session && session.source_kind !== 'vm');
+
+  const oldAxisMeta = useMemo(
+    () =>
+      isLogSession
+        ? session?.meta ?? null
+        : preOptimizeAxis?.meta ?? session?.meta ?? optimizeResult?.baseline.meta ?? null,
+    [isLogSession, optimizeResult?.baseline.meta, preOptimizeAxis?.meta, session?.meta],
+  );
+  const oldAxisTimeline = useMemo(
+    () =>
+      isLogSession
+        ? session?.timeline ?? []
+        : preOptimizeAxis?.timeline ?? session?.timeline ?? optimizeResult?.baseline.timeline ?? [],
+    [isLogSession, optimizeResult?.baseline.timeline, preOptimizeAxis?.timeline, session?.timeline],
+  );
+  const oldAxisDamageByOwner = useMemo(
+    () =>
+      isLogSession
+        ? session?.damage_by_owner ?? {}
+        : preOptimizeAxis?.damage_by_owner ?? session?.damage_by_owner ?? activeDamageByOwner,
+    [activeDamageByOwner, isLogSession, preOptimizeAxis?.damage_by_owner, session?.damage_by_owner],
+  );
+  const oldAxisDamageByType = useMemo(
+    () =>
+      isLogSession
+        ? session?.damage_by_type ?? {}
+        : preOptimizeAxis?.damage_by_type ?? session?.damage_by_type ?? activeDamageByType,
+    [activeDamageByType, isLogSession, preOptimizeAxis?.damage_by_type, session?.damage_by_type],
+  );
+  const oldAxisSourceLabel = isLogSession || preOptimizeAxis?.source !== 'sim' ? '原日志实录' : '优化前仿真轴';
+
+  const newAxisMeta = useMemo(
+    () =>
+      (newAxisAdopted && simResult ? simResult.meta : optimizeResult?.optimized.meta) ?? activeMeta,
+    [activeMeta, newAxisAdopted, optimizeResult?.optimized.meta, simResult],
+  );
+  const newAxisTimeline = useMemo(
+    () =>
+      (newAxisAdopted && simResult ? simResult.timeline : optimizeResult?.optimized.timeline) ??
+      activeTimeline,
+    [activeTimeline, newAxisAdopted, optimizeResult?.optimized.timeline, simResult],
+  );
+  const newAxisDamageByOwner = useMemo(
+    () =>
+      (newAxisAdopted && simResult
+        ? simResult.damage_by_owner
+        : optimizeResult?.optimized.damage_by_owner) ?? activeDamageByOwner,
+    [activeDamageByOwner, newAxisAdopted, optimizeResult?.optimized.damage_by_owner, simResult],
+  );
+  const newAxisDamageByType = useMemo(
+    () =>
+      (newAxisAdopted && simResult
+        ? simResult.damage_by_type
+        : optimizeResult?.optimized.damage_by_type) ?? activeDamageByType,
+    [activeDamageByType, newAxisAdopted, optimizeResult?.optimized.damage_by_type, simResult],
+  );
+
   const displayedTimeline = useMemo(() => {
-    if (currentSide === 'old' && optimizeResult) return optimizeResult.baseline.timeline;
-    if (currentSide === 'new' && optimizeResult) return optimizeResult.optimized.timeline;
+    if (currentSide === 'old' && optimizeResult) return oldAxisTimeline;
+    if (currentSide === 'new' && optimizeResult) return newAxisTimeline;
     return activeTimeline;
-  }, [activeTimeline, currentSide, optimizeResult]);
+  }, [activeTimeline, currentSide, newAxisTimeline, oldAxisTimeline, optimizeResult]);
 
   const displayedMeta = useMemo(() => {
-    if (currentSide === 'old' && optimizeResult) return optimizeResult.baseline.meta;
-    if (currentSide === 'new' && optimizeResult) return optimizeResult.optimized.meta;
+    if (currentSide === 'old' && optimizeResult) return oldAxisMeta;
+    if (currentSide === 'new' && optimizeResult) return newAxisMeta;
     return activeMeta;
-  }, [activeMeta, currentSide, optimizeResult]);
+  }, [activeMeta, currentSide, newAxisMeta, oldAxisMeta, optimizeResult]);
+
+  const displayedDamageByOwner = useMemo(() => {
+    if (currentSide === 'old' && optimizeResult) return oldAxisDamageByOwner;
+    if (currentSide === 'new' && optimizeResult) return newAxisDamageByOwner;
+    return activeDamageByOwner;
+  }, [activeDamageByOwner, currentSide, newAxisDamageByOwner, oldAxisDamageByOwner, optimizeResult]);
+
+  const displayedDamageByType = useMemo(() => {
+    if (currentSide === 'old' && optimizeResult) return oldAxisDamageByType;
+    if (currentSide === 'new' && optimizeResult) return newAxisDamageByType;
+    return activeDamageByType;
+  }, [activeDamageByType, currentSide, newAxisDamageByType, oldAxisDamageByType, optimizeResult]);
 
   const currentEditPlan = useMemo(() => {
     if (currentSide === 'new' && optimizeResult) return optimizeResult.simplified_plan;
@@ -655,10 +733,10 @@ export const TimelinePage: React.FC = () => {
   const ultTimingBySide = useMemo(() => {
     return {
       active: computeUltTimingMap(activeTimeline),
-      old: optimizeResult ? computeUltTimingMap(optimizeResult.baseline.timeline) : new Map<number, string>(),
+      old: optimizeResult ? computeUltTimingMap(oldAxisTimeline) : new Map<number, string>(),
       new: optimizeResult ? computeUltTimingMap(optimizeResult.optimized.timeline) : new Map<number, string>(),
     };
-  }, [activeTimeline, optimizeResult]);
+  }, [activeTimeline, oldAxisTimeline, optimizeResult]);
 
   const displayedUltTimingMap =
     currentSide === 'old'
@@ -683,15 +761,15 @@ export const TimelinePage: React.FC = () => {
   const cycleGroups = useMemo(() => groupByCycleAndAv(filteredTimeline), [filteredTimeline]);
 
   const compactGain = useMemo(
-    () => (optimizeResult ? deriveCompactGainLabel(optimizeResult) : null),
-    [optimizeResult],
+    () => (optimizeResult ? deriveCompactGainLabel(optimizeResult, oldAxisMeta) : null),
+    [oldAxisMeta, optimizeResult],
   );
 
   const selectedAction = useMemo(() => {
     if (selectedRef) {
       const pool =
         selectedRef.side === 'old' && optimizeResult
-          ? optimizeResult.baseline.timeline
+          ? oldAxisTimeline
           : selectedRef.side === 'new' && optimizeResult
             ? optimizeResult.optimized.timeline
             : activeTimeline;
@@ -699,7 +777,7 @@ export const TimelinePage: React.FC = () => {
       if (found) return found;
     }
     return displayedTimeline[0] ?? activeTimeline[0] ?? null;
-  }, [activeTimeline, displayedTimeline, optimizeResult, selectedRef]);
+  }, [activeTimeline, displayedTimeline, oldAxisTimeline, optimizeResult, selectedRef]);
 
   const lockCount =
     Object.keys(currentEditPlan?.lock?.actions ?? {}).length + Object.keys(currentEditPlan?.lock?.ults ?? {}).length;
@@ -1035,7 +1113,7 @@ export const TimelinePage: React.FC = () => {
                 <button
                   type="button"
                   className={`ax-view-pill ${axisTab === 'old' ? 'is-active' : ''}`}
-                  title="老轴为按当前导入/手调排轴方案（含终结技延大锚点）在统一 VM 下跑出的基线轴，用于与新轴同口径对比"
+                  title="老轴严格保留为您原来的原始日志/重算轴（不做 Free-Run 改写）"
                   onClick={() => {
                     setEditingSeq(null);
                     setAxisTab('old');
@@ -1043,15 +1121,15 @@ export const TimelinePage: React.FC = () => {
                   }}
                 >
                   老轴 (
-                  {!optimizeResult.baseline_outcome.cleared ? '未通 · ' : ''}
-                  {optimizeResult.baseline_outcome.final_cycle}T /{' '}
-                  {optimizeResult.baseline_outcome.final_av.toFixed(1)} AV
+                  {!(oldAxisMeta?.cleared ?? true) ? '未通 · ' : ''}
+                  {oldAxisMeta?.final_cycle ?? optimizeResult.baseline_outcome.final_cycle}T /{' '}
+                  {(oldAxisMeta?.final_av ?? optimizeResult.baseline_outcome.final_av).toFixed(1)} AV
                   {optimizeResult.scoring_mode === 'moc_cycle' &&
-                  optimizeResult.baseline_outcome.final_wave_av !== undefined &&
-                  (optimizeResult.baseline_outcome.wave_avs?.length ?? 0) > 1
-                    ? ` · 末波 ${optimizeResult.baseline_outcome.final_wave_av.toFixed(1)}`
+                  oldAxisMeta?.final_wave_av !== undefined &&
+                  (oldAxisMeta.wave_avs?.length ?? 0) > 1
+                    ? ` · 末波 ${oldAxisMeta.final_wave_av.toFixed(1)}`
                     : ''}
-                  {' '}· {Math.round(optimizeResult.baseline_outcome.total_damage).toLocaleString()})
+                  {' '}· {Math.round(oldAxisMeta?.total_damage ?? optimizeResult.baseline_outcome.total_damage).toLocaleString()})
                 </button>
                 <button
                   type="button"
@@ -1063,18 +1141,15 @@ export const TimelinePage: React.FC = () => {
                   }}
                 >
                   新轴 (
-                  {!(newAxisAdopted ? activeMeta.cleared ?? true : optimizeResult.optimized_outcome.cleared)
-                    ? '未通 · '
-                    : ''}
-                  {(newAxisAdopted ? activeMeta.final_cycle : optimizeResult.optimized_outcome.final_cycle)}T /{' '}
-                  {(newAxisAdopted ? activeMeta.final_av : optimizeResult.optimized_outcome.final_av).toFixed(1)} AV
+                  {!(newAxisMeta?.cleared ?? true) ? '未通 · ' : ''}
+                  {newAxisMeta?.final_cycle ?? optimizeResult.optimized_outcome.final_cycle}T /{' '}
+                  {(newAxisMeta?.final_av ?? optimizeResult.optimized_outcome.final_av).toFixed(1)} AV
                   {optimizeResult.scoring_mode === 'moc_cycle' &&
-                  (newAxisAdopted ? activeMeta.final_wave_av : optimizeResult.optimized_outcome.final_wave_av) !== undefined &&
-                  ((newAxisAdopted ? activeMeta.wave_avs?.length : optimizeResult.optimized_outcome.wave_avs?.length) ?? 0) > 1
-                    ? ` · 末波 ${(newAxisAdopted ? activeMeta.final_wave_av! : optimizeResult.optimized_outcome.final_wave_av!).toFixed(1)}`
+                  newAxisMeta?.final_wave_av !== undefined &&
+                  (newAxisMeta.wave_avs?.length ?? 0) > 1
+                    ? ` · 末波 ${newAxisMeta.final_wave_av.toFixed(1)}`
                     : ''}
-                  {' '}· {Math.round(newAxisAdopted ? activeMeta.total_damage : optimizeResult.optimized_outcome.total_damage).toLocaleString()}
-                  )
+                  {' '}· {Math.round(newAxisMeta?.total_damage ?? optimizeResult.optimized_outcome.total_damage).toLocaleString()})
                 </button>
                 {compactGain && (
                   <button
@@ -1881,8 +1956,8 @@ export const TimelinePage: React.FC = () => {
           plan={resolvedEditPlan}
           characters={session.characters}
           enemyNames={enemyNames}
-          damageByOwner={activeDamageByOwner}
-          damageByType={activeDamageByType}
+          damageByOwner={displayedDamageByOwner}
+          damageByType={displayedDamageByType}
           ultTimingLabel={
             selectedAction && isUltEvent(selectedAction)
               ? ultTimingBySide[selectedRef?.side ?? currentSide].get(selectedAction.seq)
@@ -1936,6 +2011,8 @@ export const TimelinePage: React.FC = () => {
       <OptimizeDiffModal
         open={diffModalOpen}
         result={optimizeResult}
+        originalMeta={oldAxisMeta}
+        originalSourceLabel={oldAxisSourceLabel}
         charElementByName={charElementByName}
         adopted={newAxisAdopted}
         onClose={() => setDiffModalOpen(false)}

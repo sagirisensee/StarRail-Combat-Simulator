@@ -72,6 +72,8 @@ from simulator.freerun.plan import (
     PlanLock,
     RotationPlan,
     UltAnchor,
+    normalize_plan_for_search,
+    strip_overrides,
 )
 from simulator.freerun.rng import CritMode, EnemyTargetEvent, FreeRunRNG
 from simulator.freerun.scoring import (

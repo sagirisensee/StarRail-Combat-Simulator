@@ -550,8 +550,24 @@ class ExecutionLifecycle:
         me.dispatch_event("OnBeingLimbo", owner_id=dead_tid, param_entity_id=killer_id)
         dead_ent = sim.get_entity(dead_tid)
         if dead_ent is not None:
-            pre_flags = frozenset(f for m in me.get_modifiers(dead_tid) for f in m.behavior_flags)
+            pre_flags_by_caster: Dict[str, Set[str]] = {}
+            for m in me.get_modifiers(dead_tid):
+                if getattr(m, "_destroyed", False):
+                    continue
+                if m.behavior_flags:
+                    cid = str(getattr(m, "caster_id", "") or "")
+                    pre_flags_by_caster.setdefault(cid, set()).update(m.behavior_flags)
+            pre_flags = (
+                frozenset().union(*pre_flags_by_caster.values())
+                if pre_flags_by_caster
+                else frozenset()
+            )
             setattr(dead_ent, "_pre_deathrattle_behavior_flags", pre_flags)
+            setattr(
+                dead_ent,
+                "_pre_deathrattle_behavior_flags_by_caster",
+                {cid: frozenset(fs) for cid, fs in pre_flags_by_caster.items()},
+            )
         is_limbo = bool(dead_ent is not None and getattr(dead_ent, "_in_deathrattle_limbo", False))
         if is_limbo:
             me.strip_for_deathrattle(dead_tid)
@@ -954,6 +970,7 @@ class ExecutionLifecycle:
                 self.defer_or_dispatch_listen_die(entity_id, killer_id=killer_id)
         self.rt.modifier_engine.destroy_all_for_entity(entity_id)
         setattr(ent, "_pre_deathrattle_behavior_flags", frozenset())
+        setattr(ent, "_pre_deathrattle_behavior_flags_by_caster", {})
         self.discard_pending_dead(entity_id)
 
     def finalize_inline_deathrattle(self, entity_id: str) -> None:
@@ -1022,6 +1039,7 @@ class ExecutionLifecycle:
         me.destroy_all_for_entity(dead_tid)
         if dead_ent is not None:
             setattr(dead_ent, "_pre_deathrattle_behavior_flags", frozenset())
+            setattr(dead_ent, "_pre_deathrattle_behavior_flags_by_caster", {})
         shared_map = getattr(self.rt, "hp_shared_groups", None)
         if not shared_map:
             return

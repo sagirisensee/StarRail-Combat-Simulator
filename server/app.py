@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -25,13 +26,18 @@ from simulator.freerun.exporter import (
 from simulator.freerun.plan import MemberPlan, PlanController, RotationPlan, UltAnchor
 from simulator.freerun.rng import CritMode
 from simulator.freerun.roster import MemberSpec, V2LogRoster
-from simulator.freerun.runner import BattleResult, FreeRunConfig, run_battle
+from simulator.freerun.runner import (
+    BattleResult,
+    FreeRunConfig,
+    parse_enemy_retarget_overrides,
+    run_battle,
+)
 from simulator.freerun.scoring import (
     challenge_mode_label,
     resolve_scoring_mode,
     scoring_mode_label,
 )
-from simulator.freerun.search import RotationSearcher, SearchOutcome, diagnose_bottlenecks
+from simulator.freerun.search import RotationSearcher, SearchOutcome, compare_outcomes, diagnose_bottlenecks
 from simulator.freerun.sensitivity import HitSensitivityReport, analyze_hit_sensitivity
 
 from server.engine_cache import (
@@ -57,6 +63,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+LAST_OPTIMIZED_AXIS_CACHE_PATH: Optional[Path] = None
+
+
+def _save_last_optimized_axis(root_dir: Path, payload: Mapping[str, Any]) -> Optional[Path]:
+    """将最近一次搜轴最终保留的轴原子覆写保存至 `.cache/last_optimized_axis.json`。"""
+    target = LAST_OPTIMIZED_AXIS_CACHE_PATH or (root_dir / ".cache" / "last_optimized_axis.json")
+    tmp_path = target.with_suffix(".json.tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, target)
+        return target
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        return None
 
 
 def _action_label(action_type: str) -> str:
@@ -137,7 +166,9 @@ def _build_freerun_inputs(body: Mapping[str, Any]) -> Tuple[FreeRunConfig, V2Log
     max_cycles = int(max_cycles_raw) if max_cycles_raw is not None and str(max_cycles_raw).strip() != "" else None
     max_steps = int(body.get("max_steps") or 220)
     entry_element = body.get("entry_element") or None
-    entry_toughness = float(body.get("entry_toughness") or 10.0)
+    entry_toughness = float(body["entry_toughness"]) if body.get("entry_toughness") is not None else 10.0
+    team_leader = str(body.get("team_leader") or "").strip() or None
+    enemy_retarget_overrides = parse_enemy_retarget_overrides(body.get("enemy_retarget_overrides"))
 
     raw_plan = body.get("plan")
     plan = (
@@ -158,6 +189,8 @@ def _build_freerun_inputs(body: Mapping[str, Any]) -> Tuple[FreeRunConfig, V2Log
         use_v2_roster=False,
         entry_element=entry_element,
         entry_toughness=entry_toughness,
+        team_leader=team_leader,
+        enemy_retarget_overrides=enemy_retarget_overrides,
     )
     return cfg, roster, plan, member_names
 
@@ -594,12 +627,68 @@ def _compute_plan_diffs(base_plan: RotationPlan, opt_plan: RotationPlan) -> List
     return diffs
 
 
+def _parse_original_outcome(
+    raw: Optional[Mapping[str, Any]],
+    *,
+    override_count: int,
+    scoring_mode: str,
+) -> Optional[SearchOutcome]:
+    """将前端传入的原日志战绩（`session.meta`）解析为与 `SearchOutcome` 同口径的对比基准。"""
+    if not isinstance(raw, Mapping):
+        return None
+    if raw.get("final_av") is None and raw.get("total_damage") is None:
+        return None
+    try:
+        final_av = float(raw.get("final_av") or 0.0)
+        total_damage = max(0.0, float(raw.get("total_damage") or 0.0))
+    except (TypeError, ValueError):
+        return None
+    cleared = bool(raw.get("cleared", True))
+    downed_count = max(0, int(raw.get("downed_count") or 0))
+    final_cycle = int(raw.get("final_cycle") or 0)
+    moc_raw = raw.get("moc_cycles")
+    moc_cycles = int(moc_raw) if moc_raw is not None else int(final_cycle)
+    wave_avs_raw = raw.get("wave_avs")
+    wave_avs = tuple(float(x) for x in wave_avs_raw) if isinstance(wave_avs_raw, (list, tuple)) else ()
+    fw_raw = raw.get("final_wave_av")
+    final_wave_av = (
+        float(fw_raw)
+        if fw_raw is not None
+        else (float(wave_avs[-1]) if wave_avs else float(final_av))
+    )
+    rem_raw = raw.get("remaining_hp_share")
+    remaining_hp_share = (
+        max(0.0, float(rem_raw))
+        if rem_raw is not None
+        else (0.0 if cleared else 1.0)
+    )
+    hits_taken = max(0, int(raw.get("hits_taken") or 0))
+    support_skills = max(0, int(raw.get("support_skills") or 0))
+    return SearchOutcome(
+        cleared=cleared,
+        downed_count=downed_count,
+        final_av=final_av,
+        final_cycle=final_cycle,
+        remaining_hp_share=remaining_hp_share,
+        total_damage=total_damage,
+        hits_taken=hits_taken,
+        support_skills=support_skills,
+        override_count=int(override_count),
+        early_stopped=False,
+        final_wave_av=final_wave_av,
+        wave_avs=wave_avs,
+        moc_cycles=moc_cycles,
+        scoring_mode=scoring_mode,
+    )
+
+
 def _build_optimize_summary(
     base_out: SearchOutcome,
     opt_out: SearchOutcome,
     plan_diffs: List[Dict[str, Any]],
     *,
     scoring_mode: Optional[str] = None,
+    against_real_log: bool = False,
 ) -> Dict[str, Any]:
     eff_mode = scoring_mode or opt_out.scoring_mode or base_out.scoring_mode or "anomaly_av"
     av_delta = round(float(opt_out.final_av - base_out.final_av), 2)
@@ -609,64 +698,97 @@ def _build_optimize_summary(
     sp_delta = int(opt_out.support_skills - base_out.support_skills)
     override_delta = int(opt_out.override_count - base_out.override_count)
 
-    cleared_improved = (not base_out.cleared) and opt_out.cleared
-    downed_improved = opt_out.downed_count < base_out.downed_count
-    cycle_improved = False
-    av_improved = False
-    wave_av_improved = False
-    if base_out.cleared and opt_out.cleared:
-        if eff_mode == "moc_cycle":
-            cycle_improved = opt_out.effective_moc_cycles < base_out.effective_moc_cycles
-            wave_av_improved = (base_out.effective_final_wave_av - opt_out.effective_final_wave_av) > 0.05
-        elif eff_mode in ("as_av", "pf_score"):
-            av_improved = (base_out.final_av - opt_out.final_av) > 0.05
-        else:
-            cycle_improved = opt_out.final_cycle < base_out.final_cycle
-            av_improved = (base_out.final_av - opt_out.final_av) > 0.05
+    cmp = compare_outcomes(opt_out, base_out, av_epsilon=0.05, scoring_mode=eff_mode)
+    ref_label = "原日志实录" if against_real_log else "原轴"
 
-    hp_improved = (not base_out.cleared) and (not opt_out.cleared) and (base_out.remaining_hp_share - opt_out.remaining_hp_share) > 1e-4
-    damage_improved = (opt_out.total_damage - base_out.total_damage) > 1.0
-    hits_improved = opt_out.hits_taken < base_out.hits_taken
-    sp_improved = opt_out.support_skills < base_out.support_skills
+    if cmp > 0:
+        losses: List[str] = []
+        if base_out.cleared and not opt_out.cleared:
+            losses.append("原日志已通关但新轴未通关")
+        if opt_out.downed_count > base_out.downed_count:
+            losses.append(f"减员多 +{opt_out.downed_count - base_out.downed_count} 人")
+        if base_out.cleared and opt_out.cleared:
+            if eff_mode == "moc_cycle":
+                if opt_out.effective_moc_cycles > base_out.effective_moc_cycles:
+                    losses.append(f"混沌轮次多 {base_out.effective_moc_cycles}T → {opt_out.effective_moc_cycles}T")
+                elif opt_out.effective_final_wave_av - base_out.effective_final_wave_av > 0.05:
+                    losses.append(f"末波慢 +{opt_out.effective_final_wave_av - base_out.effective_final_wave_av:.2f} AV")
+                elif opt_out.final_av - base_out.final_av > 0.05:
+                    losses.append(f"总耗慢 +{opt_out.final_av - base_out.final_av:.2f} AV")
+            elif eff_mode in ("as_av", "pf_score"):
+                if opt_out.final_av - base_out.final_av > 0.05:
+                    losses.append(f"通关慢 +{opt_out.final_av - base_out.final_av:.2f} AV")
+            else:
+                if opt_out.final_cycle > base_out.final_cycle:
+                    losses.append(f"轮次多 {base_out.final_cycle}T → {opt_out.final_cycle}T")
+                elif opt_out.final_av - base_out.final_av > 0.05:
+                    losses.append(f"通关慢 +{opt_out.final_av - base_out.final_av:.2f} AV")
+        elif (not base_out.cleared) and (not opt_out.cleared) and (opt_out.remaining_hp_share - base_out.remaining_hp_share) > 1e-4:
+            losses.append(f"敌方残血高 +{(opt_out.remaining_hp_share - base_out.remaining_hp_share) * 100:.2f}%")
+        if not losses and (base_out.total_damage - opt_out.total_damage) > 1.0:
+            losses.append(f"总伤害低 -{base_out.total_damage - opt_out.total_damage:,.0f}")
+        if not losses:
+            losses.append("综合评分未超越")
 
-    gains: List[str] = []
-    if cleared_improved:
-        gains.append("由未通关转为成功通关")
-    if downed_improved:
-        gains.append(f"减员 -{base_out.downed_count - opt_out.downed_count} 人")
-    if cycle_improved:
-        if eff_mode == "moc_cycle":
-            gains.append(f"混沌轮次缩短 {base_out.effective_moc_cycles}T → {opt_out.effective_moc_cycles}T")
-        else:
-            gains.append(f"轮次缩短 {base_out.final_cycle}T → {opt_out.final_cycle}T")
-    if wave_av_improved:
-        gains.append(f"末波提速 {base_out.effective_final_wave_av - opt_out.effective_final_wave_av:.2f} AV")
-    if av_improved:
-        if eff_mode == "as_av":
-            gains.append(f"末日通关提速 {base_out.final_av - opt_out.final_av:.2f} AV")
-        else:
-            gains.append(f"通关提速 {base_out.final_av - opt_out.final_av:.2f} AV")
-    if hp_improved:
-        prefix = "清怪进度提升" if eff_mode == "pf_score" else "敌方残余血量"
-        gains.append(f"{prefix} -{(base_out.remaining_hp_share - opt_out.remaining_hp_share) * 100:.2f}%")
-    if damage_improved:
-        gains.append(f"总伤害 +{opt_out.total_damage - base_out.total_damage:,.0f}")
-    if hits_improved:
-        gains.append(f"受击 -{base_out.hits_taken - opt_out.hits_taken} 次")
-    if sp_improved:
-        gains.append(f"战技消耗 -{base_out.support_skills - opt_out.support_skills} 次")
+        status = "not_better"
+        headline = f"新轴暂未超越{ref_label}（{scoring_mode_label(eff_mode)}）：{'，'.join(losses)}"
+        detail = (
+            f"直接对比{ref_label}（{base_out.final_cycle}T / {base_out.final_av:.2f} AV），"
+            f"新轴为 {opt_out.final_cycle}T / {opt_out.final_av:.2f} AV（变更 {len(plan_diffs)} 项）。"
+            "注：自由仿真使用期望暴击，部分样本可能与实机随机暴击存在差异，可增大「最大变异动次 / 探索路数」再试。"
+        )
+    elif cmp < 0:
+        gains: List[str] = []
+        if (not base_out.cleared) and opt_out.cleared:
+            gains.append("由未通关转为成功通关")
+        if opt_out.downed_count < base_out.downed_count:
+            gains.append(f"减员 -{base_out.downed_count - opt_out.downed_count} 人")
+        if base_out.cleared and opt_out.cleared:
+            if eff_mode == "moc_cycle":
+                if opt_out.effective_moc_cycles < base_out.effective_moc_cycles:
+                    gains.append(f"混沌轮次缩短 {base_out.effective_moc_cycles}T → {opt_out.effective_moc_cycles}T")
+                if (base_out.effective_final_wave_av - opt_out.effective_final_wave_av) > 0.05:
+                    gains.append(f"末波提速 {base_out.effective_final_wave_av - opt_out.effective_final_wave_av:.2f} AV")
+                elif (base_out.final_av - opt_out.final_av) > 0.05:
+                    gains.append(f"通关提速 {base_out.final_av - opt_out.final_av:.2f} AV")
+            elif eff_mode in ("as_av", "pf_score"):
+                if opt_out.final_cycle < base_out.final_cycle:
+                    gains.append(f"轮次缩短 {base_out.final_cycle}T → {opt_out.final_cycle}T")
+                if (base_out.final_av - opt_out.final_av) > 0.05:
+                    prefix_av = "末日通关提速" if eff_mode == "as_av" else "通关提速"
+                    gains.append(f"{prefix_av} {base_out.final_av - opt_out.final_av:.2f} AV")
+            else:
+                if opt_out.final_cycle < base_out.final_cycle:
+                    gains.append(f"轮次缩短 {base_out.final_cycle}T → {opt_out.final_cycle}T")
+                if (base_out.final_av - opt_out.final_av) > 0.05:
+                    gains.append(f"通关提速 {base_out.final_av - opt_out.final_av:.2f} AV")
+        elif (not base_out.cleared) and (not opt_out.cleared) and (base_out.remaining_hp_share - opt_out.remaining_hp_share) > 1e-4:
+            prefix = "清怪进度提升" if eff_mode == "pf_score" else "敌方残余血量"
+            gains.append(f"{prefix} -{(base_out.remaining_hp_share - opt_out.remaining_hp_share) * 100:.2f}%")
+        if (opt_out.total_damage - base_out.total_damage) > 1.0:
+            gains.append(f"总伤害 +{opt_out.total_damage - base_out.total_damage:,.0f}")
+        if not against_real_log:
+            if opt_out.hits_taken < base_out.hits_taken:
+                gains.append(f"受击 -{base_out.hits_taken - opt_out.hits_taken} 次")
+            if opt_out.support_skills < base_out.support_skills:
+                gains.append(f"战技消耗 -{base_out.support_skills - opt_out.support_skills} 次")
+        if not gains:
+            gains.append("综合表现优于基准")
 
-    if gains:
         status = "improved"
-        headline = f"搜轴已找到更优解（{scoring_mode_label(eff_mode)}）：{'，'.join(gains)}"
-        detail = f"排轴参数变更 {len(plan_diffs)} 项（覆写数 {base_out.override_count} → {opt_out.override_count}）。可点击上方「老轴 / 新轴」标签切换查看并采纳。"
+        lead = f"对比{ref_label}已找到更优解" if against_real_log else "搜轴已找到更优解"
+        headline = f"{lead}（{scoring_mode_label(eff_mode)}）：{'，'.join(gains)}"
+        detail = (
+            f"直接对比{ref_label}（{base_out.final_cycle}T / {base_out.final_av:.2f} AV），"
+            f"排轴参数变更 {len(plan_diffs)} 项（覆写数 {base_out.override_count} → {opt_out.override_count}）。可点击上方「老轴 / 新轴」标签切换查看并采纳。"
+        )
     elif opt_out.override_count < base_out.override_count or len(plan_diffs) > 0:
         status = "simplified"
-        headline = f"战果指标持平（{scoring_mode_label(eff_mode)}），已完成极简裁剪（覆写 {base_out.override_count} → {opt_out.override_count} 项）"
+        headline = f"与{ref_label}战果持平（{scoring_mode_label(eff_mode)}），已完成极简裁剪（覆写 {base_out.override_count} → {opt_out.override_count} 项）"
         detail = "在不影响通关评价与总伤害的前提下剥离了冗余覆写。如需挖掘更高上限，可增大「最大变异动次 / 最大终结技次」、增加探索路数或开启 LLM 混合顾问。"
     else:
         status = "unchanged"
-        headline = f"在当前搜索预算内未找到优于原轴的方案（{scoring_mode_label(eff_mode)}）"
+        headline = f"在当前搜索预算内未找到优于{ref_label}的方案（{scoring_mode_label(eff_mode)}）"
         detail = "优化前后的方案配置与行动轴完全一致；建议提高探索路数、增大「最大变异动次 / 最大终结技次」或启用「本地 VM + LLM 混合优化」。"
 
     return {
@@ -823,8 +945,8 @@ async def api_optimize(request: Request) -> StreamingResponse:
     pair_budget = max(0, min(120, int(raw_pair) if raw_pair is not None else 40))
     raw_pacing = sp_cfg.get("pacing_budget")
     pacing_budget = max(0, min(80, int(raw_pacing) if raw_pacing is not None else 20))
-    max_action_idx = max(2, min(16, int(sp_cfg.get("max_action_idx") or 10)))
-    max_ult_idx = max(1, min(10, int(sp_cfg.get("max_ult_idx") or 6)))
+    max_action_idx = max(2, min(24, int(sp_cfg.get("max_action_idx") or 14)))
+    max_ult_idx = max(1, min(14, int(sp_cfg.get("max_ult_idx") or 8)))
     run_sensitivity_flag = bool(body.get("run_sensitivity", True))
     llm_cfg = body.get("llm_config") if isinstance(body.get("llm_config"), Mapping) else {}
     team_summary = body.get("team_summary") if isinstance(body.get("team_summary"), list) else []
@@ -936,6 +1058,7 @@ async def api_optimize(request: Request) -> StreamingResponse:
                     workers=workers,
                     pair_budget=pair_budget,
                     pacing_budget=pacing_budget,
+                    initial_replay=baseline_res,
                 )
 
                 opt_res = run_battle(
@@ -977,12 +1100,22 @@ async def api_optimize(request: Request) -> StreamingResponse:
                     )
                     sens_serialized = _serialize_sensitivity(rep)
 
+                original_outcome = _parse_original_outcome(
+                    body.get("original_outcome"),
+                    override_count=base_plan.override_count(),
+                    scoring_mode=eff_scoring_mode,
+                )
+                compare_base_out = original_outcome if original_outcome is not None else search_res.baseline_outcome
+                against_real_log = original_outcome is not None
+                compare_source = "real_log" if against_real_log else "vm_baseline"
+
                 plan_diffs = _compute_plan_diffs(base_plan, search_res.simplified_plan)
                 summary = _build_optimize_summary(
-                    search_res.baseline_outcome,
+                    compare_base_out,
                     search_res.simplified_outcome,
                     plan_diffs,
                     scoring_mode=eff_scoring_mode,
+                    against_real_log=against_real_log,
                 )
                 top_candidates = [
                     {
@@ -995,35 +1128,80 @@ async def api_optimize(request: Request) -> StreamingResponse:
                     for cand in list(search_res.top_candidates)[:5]
                 ]
 
+                ch_label = challenge_mode_label(eff_challenge_mode)
+                sc_label = scoring_mode_label(eff_scoring_mode)
+                baseline_outcome_payload = _outcome_dict(compare_base_out)
+                vm_baseline_outcome_payload = (
+                    _outcome_dict(search_res.baseline_outcome) if against_real_log else None
+                )
+                optimized_outcome_payload = _outcome_dict(search_res.simplified_outcome)
+                baseline_plan_payload = base_plan.to_canonical_dict()
+                simplified_plan_payload = search_res.simplified_plan.to_canonical_dict()
+                reasons_payload = [asdict(r) for r in search_res.reasons]
+                stats_payload = {
+                    "evaluations": int(search_res.evaluations),
+                    "cache_hits": int(search_res.cache_hits),
+                    "early_stops": int(search_res.early_stops),
+                    "lanes_completed": int(search_res.lanes_completed),
+                    "cancelled": bool(cancel_event.is_set()),
+                    "workers_used": int(search_res.workers_used),
+                    "elapsed_s": round(float(search_res.elapsed_s), 2),
+                }
+
+                _save_last_optimized_axis(
+                    assets.root_dir,
+                    {
+                        "saved_at": datetime.now().isoformat(timespec="seconds"),
+                        "stage_id": int(cfg.stage_id),
+                        "stage_name": opt_serialized["meta"].get("stage_name"),
+                        "mode": mode,
+                        "compare_source": compare_source,
+                        "challenge_mode": eff_challenge_mode,
+                        "challenge_mode_label": ch_label,
+                        "scoring_mode": eff_scoring_mode,
+                        "scoring_mode_label": sc_label,
+                        "summary": summary,
+                        "baseline_outcome": baseline_outcome_payload,
+                        "vm_baseline_outcome": vm_baseline_outcome_payload,
+                        "optimized_outcome": optimized_outcome_payload,
+                        "baseline_plan": baseline_plan_payload,
+                        "plan": simplified_plan_payload,
+                        "plan_diffs": plan_diffs,
+                        "reasons": reasons_payload,
+                        "stats": stats_payload,
+                        "meta": opt_serialized["meta"],
+                        "damage_by_owner": opt_serialized["damage_by_owner"],
+                        "damage_by_type": opt_serialized["damage_by_type"],
+                        "action_counts": opt_serialized["action_counts"],
+                        "ult_counts": opt_serialized["ult_counts"],
+                        "diagnostics": opt_serialized["diagnostics"],
+                        "timeline": opt_serialized["timeline"],
+                    },
+                )
+
                 msg_queue.put(
                     (
                         "result",
                         {
                             "mode": mode,
+                            "compare_source": compare_source,
                             "challenge_mode": eff_challenge_mode,
-                            "challenge_mode_label": challenge_mode_label(eff_challenge_mode),
+                            "challenge_mode_label": ch_label,
                             "scoring_mode": eff_scoring_mode,
-                            "scoring_mode_label": scoring_mode_label(eff_scoring_mode),
+                            "scoring_mode_label": sc_label,
                             "baseline": baseline_serialized,
                             "optimized": opt_serialized,
-                            "baseline_outcome": _outcome_dict(search_res.baseline_outcome),
-                            "optimized_outcome": _outcome_dict(search_res.simplified_outcome),
-                            "baseline_plan": base_plan.to_canonical_dict(),
-                            "simplified_plan": search_res.simplified_plan.to_canonical_dict(),
+                            "baseline_outcome": baseline_outcome_payload,
+                            "vm_baseline_outcome": vm_baseline_outcome_payload,
+                            "optimized_outcome": optimized_outcome_payload,
+                            "baseline_plan": baseline_plan_payload,
+                            "simplified_plan": simplified_plan_payload,
                             "best_plan": search_res.best_plan.to_canonical_dict(),
                             "plan_diffs": plan_diffs,
                             "summary": summary,
                             "top_candidates": top_candidates,
-                            "reasons": [asdict(r) for r in search_res.reasons],
-                            "stats": {
-                                "evaluations": int(search_res.evaluations),
-                                "cache_hits": int(search_res.cache_hits),
-                                "early_stops": int(search_res.early_stops),
-                                "lanes_completed": int(search_res.lanes_completed),
-                                "cancelled": bool(cancel_event.is_set()),
-                                "workers_used": int(search_res.workers_used),
-                                "elapsed_s": round(float(search_res.elapsed_s), 2),
-                            },
+                            "reasons": reasons_payload,
+                            "stats": stats_payload,
                             "llm_notes": llm_notes,
                             "llm_error": llm_error,
                             "sensitivity": sens_serialized,

@@ -706,7 +706,17 @@ class TurnOpsMixin:
                         decide_fn = getattr(sim, "decide_insert_action", None)
                         if not callable(decide_fn):
                             decide_fn = getattr(sim, "insert_action_decision_provider", None)
-                        dec = decide_fn(a_id) if callable(decide_fn) else None
+
+                        def _resolve_insert_dec() -> Optional[Tuple[Optional[ActionKind], Optional[Tuple[str, ...]]]]:
+                            if callable(decide_fn):
+                                return decide_fn(a_id)
+                            hook = getattr(sim, "intervention_hook", None)
+                            decide_turn = getattr(hook, "decide_turn_action", None) if hook is not None else None
+                            if callable(decide_turn):
+                                return decide_turn(a_ent, is_natural_turn=False)
+                            return None
+
+                        dec = _resolve_insert_dec()
                         first_kind = dec[0] if (dec is not None and dec[0] is not None) else ActionKind.BASIC
                         first_tgts = dec[1] if (dec is not None and dec[1] is not None) else _tgts
                         sim._execute_action(
@@ -725,7 +735,7 @@ class TurnOpsMixin:
                             if a_ent.current_hp <= 0.0 and not getattr(a_ent, "is_infinite_hp", False):
                                 sim.scheduler.continuous_action_hold = False
                                 break
-                            nxt_dec = decide_fn(a_id) if callable(decide_fn) else None
+                            nxt_dec = _resolve_insert_dec()
                             if nxt_dec is None or nxt_dec[0] is None:
                                 sim.scheduler.continuous_action_hold = False
                                 break
@@ -760,6 +770,7 @@ class TurnOpsMixin:
                     skill_id=ins_skill_id,
                     priority_key=(raw_action_prio or None),
                     abort_on_wave_clear=(not bool(task.get("CanRunAfterFightFinish"))),
+                    publish_execute_event=False,
                 )
 
     def _execute_use_skill_one_more(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 import unittest
 from unittest.mock import patch
 
 from simulator.freerun.plan import MemberPlan, PlanLock, RotationPlan
+import server.app as server_app
 from server.app import app
 from server.llm_advisor import propose_plans_via_llm
 from server.log_analyzer import analyze_v2_log_text
@@ -132,6 +134,7 @@ class TestServerAPI(unittest.TestCase):
             ch0["stats"]["hp"]["base"] + ch0["stats"]["hp"]["bonus"],
             places=1,
         )
+        self.assertIsInstance(analyzed["meta"].get("enemy_retarget_overrides"), dict)
 
         # 基于提取面板运行自由仿真重算
         sim_code, _, sim_raw = _asgi_request(
@@ -142,6 +145,8 @@ class TestServerAPI(unittest.TestCase):
                 "pre_battle_team": analyzed["pre_battle_team"],
                 "extra_maze_buff_ids": analyzed["meta"]["maze_buff_ids"],
                 "technique_users": analyzed["meta"]["technique_users"],
+                "team_leader": analyzed["meta"].get("team_leader"),
+                "enemy_retarget_overrides": analyzed["meta"].get("enemy_retarget_overrides"),
                 "plan": analyzed["inferred_plan"],
                 "av_budget": 150.0,
             },
@@ -246,49 +251,61 @@ class TestServerAPI(unittest.TestCase):
     def test_optimize_sse_local(self) -> None:
         _, _, raw = _asgi_request("POST", "/api/logs/analyze", {"sample_file": self.sample_name})
         analyzed = json.loads(raw.decode("utf-8"))
-        code, headers, sse_raw = _asgi_request(
-            "POST",
-            "/api/optimize",
-            {
-                "stage_id": analyzed["meta"]["stage_id"],
-                "pre_battle_team": analyzed["pre_battle_team"],
-                "extra_maze_buff_ids": analyzed["meta"]["maze_buff_ids"],
-                "technique_users": analyzed["meta"]["technique_users"],
-                "plan": analyzed["inferred_plan"],
-                "av_budget": 110.0,
-                "mode": "local",
-                "run_sensitivity": False,
-                "search_params": {
-                    "workers": 1,
-                    "lanes": 1,
-                    "explore_budget_per_lane": 1,
-                    "pair_budget": 1,
-                    "pacing_budget": 1,
-                    "refine_budget": 2,
-                    "max_action_idx": 3,
-                },
-            },
-        )
-        self.assertEqual(code, 200)
-        self.assertIn("text/event-stream", headers.get("content-type", ""))
-        events = _parse_sse(sse_raw)
-        ev_names = [e[0] for e in events]
-        self.assertIn("progress", ev_names)
-        self.assertIn("result", ev_names)
-        result_payload = [e[1] for e in events if e[0] == "result"][-1]
-        self.assertIn("simplified_plan", result_payload)
-        self.assertIn("baseline_plan", result_payload)
-        self.assertIn("plan_diffs", result_payload)
-        self.assertIsInstance(result_payload["plan_diffs"], list)
-        self.assertIn("summary", result_payload)
-        self.assertIn(result_payload["summary"]["status"], ("improved", "simplified", "unchanged"))
-        self.assertTrue(result_payload["summary"]["headline"])
-        self.assertTrue(result_payload["summary"]["detail"])
-        self.assertIn("top_candidates", result_payload)
-        self.assertGreater(len(result_payload["top_candidates"]), 0)
-        self.assertGreater(result_payload["stats"]["evaluations"], 0)
-        self.assertGreaterEqual(result_payload["stats"]["workers_used"], 1)
-        self.assertGreaterEqual(result_payload["stats"]["elapsed_s"], 0.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = Path(tmpdir) / "last_optimized_axis.json"
+            with patch.object(server_app, "LAST_OPTIMIZED_AXIS_CACHE_PATH", cache_path):
+                code, headers, sse_raw = _asgi_request(
+                    "POST",
+                    "/api/optimize",
+                    {
+                        "stage_id": analyzed["meta"]["stage_id"],
+                        "pre_battle_team": analyzed["pre_battle_team"],
+                        "extra_maze_buff_ids": analyzed["meta"]["maze_buff_ids"],
+                        "technique_users": analyzed["meta"]["technique_users"],
+                        "plan": analyzed["inferred_plan"],
+                        "av_budget": 110.0,
+                        "mode": "local",
+                        "run_sensitivity": False,
+                        "search_params": {
+                            "workers": 1,
+                            "lanes": 1,
+                            "explore_budget_per_lane": 1,
+                            "pair_budget": 1,
+                            "pacing_budget": 1,
+                            "refine_budget": 2,
+                            "max_action_idx": 3,
+                        },
+                    },
+                )
+            self.assertEqual(code, 200)
+            self.assertIn("text/event-stream", headers.get("content-type", ""))
+            events = _parse_sse(sse_raw)
+            ev_names = [e[0] for e in events]
+            self.assertIn("progress", ev_names)
+            self.assertIn("result", ev_names)
+            result_payload = [e[1] for e in events if e[0] == "result"][-1]
+            self.assertIn("simplified_plan", result_payload)
+            self.assertIn("baseline_plan", result_payload)
+            self.assertIn("plan_diffs", result_payload)
+            self.assertIsInstance(result_payload["plan_diffs"], list)
+            self.assertIn("summary", result_payload)
+            self.assertIn(result_payload["summary"]["status"], ("improved", "simplified", "unchanged"))
+            self.assertTrue(result_payload["summary"]["headline"])
+            self.assertTrue(result_payload["summary"]["detail"])
+            self.assertIn("top_candidates", result_payload)
+            self.assertGreater(len(result_payload["top_candidates"]), 0)
+            self.assertGreater(result_payload["stats"]["evaluations"], 0)
+            self.assertGreaterEqual(result_payload["stats"]["workers_used"], 1)
+            self.assertGreaterEqual(result_payload["stats"]["elapsed_s"], 0.0)
+
+            self.assertTrue(cache_path.is_file())
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertTrue(cached.get("saved_at"))
+            self.assertEqual(cached["plan"], result_payload["simplified_plan"])
+            self.assertEqual(cached["baseline_plan"], result_payload["baseline_plan"])
+            self.assertEqual(cached["plan_diffs"], result_payload["plan_diffs"])
+            self.assertEqual(cached["summary"], result_payload["summary"])
+            self.assertEqual(cached["timeline"], result_payload["optimized"]["timeline"])
 
     def test_llm_advisor_respects_plan_lock(self) -> None:
         base_plan = RotationPlan(
@@ -1047,6 +1064,123 @@ class TestServerAPI(unittest.TestCase):
             sim_tl2 = json.loads(sim_raw2.decode("utf-8"))["timeline"]
             robin_ults2 = [r for r in sim_tl2 if r["actor"] == "知更鸟•晴歌" and r.get("ult_index_for_actor") == 1]
             self.assertEqual(len(robin_ults2), 1)
+
+    def test_optimize_summary_and_endpoint_compare_directly_against_original_log(self) -> None:
+        from simulator.freerun.search import SearchOutcome
+
+        real_log_out = SearchOutcome(
+            cleared=True,
+            downed_count=0,
+            final_av=373.85,
+            final_cycle=3,
+            remaining_hp_share=0.0,
+            total_damage=89_034_155.0,
+            hits_taken=0,
+            support_skills=0,
+            override_count=10,
+            final_wave_av=242.86,
+            moc_cycles=2,
+            scoring_mode="pf_score",
+        )
+        faster_opt = SearchOutcome(
+            cleared=True,
+            downed_count=0,
+            final_av=315.75,
+            final_cycle=2,
+            remaining_hp_share=0.0,
+            total_damage=80_868_303.0,
+            hits_taken=4,
+            support_skills=12,
+            override_count=5,
+            final_wave_av=226.14,
+            moc_cycles=1,
+            scoring_mode="pf_score",
+        )
+        s_better = server_app._build_optimize_summary(
+            real_log_out,
+            faster_opt,
+            [{"member": "大丽花", "field": "rotation"}],
+            scoring_mode="pf_score",
+            against_real_log=True,
+        )
+        self.assertEqual(s_better["status"], "improved")
+        self.assertIn("原日志实录", s_better["headline"])
+        self.assertAlmostEqual(s_better["av_delta"], 315.75 - 373.85, places=2)
+
+        # 即便新轴伤害更高但 AV 更慢，直接对比实录仍应判为未超越（not_better），不可误报更优
+        slower_higher_dmg = SearchOutcome(
+            cleared=True,
+            downed_count=0,
+            final_av=395.0,
+            final_cycle=3,
+            remaining_hp_share=0.0,
+            total_damage=95_000_000.0,
+            hits_taken=4,
+            support_skills=12,
+            override_count=6,
+            final_wave_av=264.0,
+            moc_cycles=2,
+            scoring_mode="pf_score",
+        )
+        s_worse = server_app._build_optimize_summary(
+            real_log_out,
+            slower_higher_dmg,
+            [{"member": "大丽花", "field": "rotation"}],
+            scoring_mode="pf_score",
+            against_real_log=True,
+        )
+        self.assertEqual(s_worse["status"], "not_better")
+        self.assertIn("未超越原日志实录", s_worse["headline"])
+
+        # /api/optimize 传入 original_outcome 时，结果与缓存均直接以原日志实录为对比基准
+        _, _, raw = _asgi_request("POST", "/api/logs/analyze", {"sample_file": self.sample_name})
+        analyzed = json.loads(raw.decode("utf-8"))
+        orig_meta = analyzed["meta"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = Path(tmpdir) / "last_optimized_axis.json"
+            with patch.object(server_app, "LAST_OPTIMIZED_AXIS_CACHE_PATH", cache_path):
+                code, _, sse_raw = _asgi_request(
+                    "POST",
+                    "/api/optimize",
+                    {
+                        "stage_id": orig_meta["stage_id"],
+                        "pre_battle_team": analyzed["pre_battle_team"],
+                        "extra_maze_buff_ids": orig_meta["maze_buff_ids"],
+                        "technique_users": orig_meta["technique_users"],
+                        "plan": analyzed["inferred_plan"],
+                        "original_outcome": {
+                            "cleared": True,
+                            "final_cycle": orig_meta["final_cycle"],
+                            "moc_cycles": orig_meta.get("moc_cycles", orig_meta["final_cycle"]),
+                            "final_av": orig_meta["final_av"],
+                            "final_wave_av": orig_meta.get("final_wave_av", orig_meta["final_av"]),
+                            "total_damage": orig_meta["total_damage"],
+                            "downed_count": 0,
+                        },
+                        "av_budget": 110.0,
+                        "mode": "local",
+                        "run_sensitivity": False,
+                        "search_params": {
+                            "workers": 1,
+                            "lanes": 1,
+                            "explore_budget_per_lane": 1,
+                            "pair_budget": 1,
+                            "pacing_budget": 1,
+                            "refine_budget": 2,
+                            "max_action_idx": 3,
+                        },
+                    },
+                )
+            self.assertEqual(code, 200)
+            events = _parse_sse(sse_raw)
+            res_payload = [e[1] for e in events if e[0] == "result"][-1]
+            self.assertEqual(res_payload["compare_source"], "real_log")
+            self.assertAlmostEqual(res_payload["baseline_outcome"]["final_av"], round(float(orig_meta["final_av"]), 2), places=2)
+            self.assertIsNotNone(res_payload["vm_baseline_outcome"])
+            self.assertIn("原日志实录", res_payload["summary"]["headline"])
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(cached["compare_source"], "real_log")
+            self.assertAlmostEqual(cached["baseline_outcome"]["final_av"], round(float(orig_meta["final_av"]), 2), places=2)
 
 
 if __name__ == "__main__":

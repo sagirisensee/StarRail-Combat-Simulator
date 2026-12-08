@@ -702,6 +702,12 @@ class SimulatorCombatPort:
             old_e = ent.energy
             ent.energy = min(ent.max_energy, ent.energy + amount)
             actual = ent.energy - old_e
+            if amount > 0.0:
+                overflow = (old_e + amount) - ent.max_energy
+                if overflow > 1e-6:
+                    on_ovf = getattr(self.sim, "_on_energy_overflow", None)
+                    if callable(on_ovf):
+                        on_ovf(ent.name, float(overflow), str(cause or ""))
             if (
                 abs(amount) > 1e-9
                 and getattr(self.sim, "_timeline_diag_energy", False)

@@ -23,9 +23,12 @@ from simulator.events import (
     ActionEndEvent,
     ActionExecuteEvent,
     DamageAppliedEvent,
+    EnemyDefeatedEvent,
+    EnemySpawnedEvent,
     HealAppliedEvent,
     ShieldAppliedEvent,
     SpiritSummonedEvent,
+    WeaknessBreakEvent,
 )
 from simulator.freerun.policy import PolicyController, TeamPolicy, UltWindow
 from simulator.freerun.rng import CritMode, FreeRunRNG
@@ -124,6 +127,35 @@ def _quantile(sorted_vals: Sequence[float], q: float) -> float:
     return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
 
 
+def parse_enemy_retarget_overrides(raw: Any) -> Tuple[Tuple[int, str], ...]:
+    """解析敌方单体/扩散选靶覆写表，规范化为可哈希且确定有序的 `(hit_idx, ally_name)` 元组。"""
+    items: Dict[int, str] = {}
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            name = str(v or "").strip()
+            if not name:
+                continue
+            try:
+                idx = int(k)
+            except (TypeError, ValueError):
+                continue
+            if idx >= 0:
+                items[idx] = name
+    elif isinstance(raw, (tuple, list)):
+        for entry in raw:
+            if isinstance(entry, (tuple, list)) and len(entry) == 2:
+                name = str(entry[1] or "").strip()
+                if not name:
+                    continue
+                try:
+                    idx = int(entry[0])
+                except (TypeError, ValueError):
+                    continue
+                if idx >= 0:
+                    items[idx] = name
+    return tuple(sorted(items.items(), key=lambda pair: pair[0]))
+
+
 @dataclass(frozen=True)
 class FreeRunConfig:
     """单次无日志自由仿真的完整输入配置。"""
@@ -142,12 +174,15 @@ class FreeRunConfig:
     logs_dir: str = "battle_logs"
     entry_element: Optional[str] = None
     entry_toughness: float = 10.0
+    team_leader: Optional[str] = None
+    enemy_retarget_overrides: Tuple[Tuple[int, str], ...] = ()
     auto_ult: bool = True
     check_invariants: bool = False
     score_only: bool = False
     early_stop_av: Optional[float] = None
     early_stop_moc_cycles: Optional[int] = None
     early_stop_final_wave_av: Optional[float] = None
+    early_stop_max_downed: Optional[int] = None
 
     def with_overrides(self, **kwargs: Any) -> "FreeRunConfig":
         return replace(self, **kwargs)
@@ -193,6 +228,8 @@ class FreeRunConfig:
             logs_dir=str(data.get("logs_dir", "battle_logs")),
             entry_element=data.get("entry_element"),
             entry_toughness=float(data.get("entry_toughness", 10.0)),
+            team_leader=data.get("team_leader") or None,
+            enemy_retarget_overrides=parse_enemy_retarget_overrides(data.get("enemy_retarget_overrides")),
             auto_ult=bool(data.get("auto_ult", True)),
             check_invariants=bool(data.get("check_invariants", False)),
             score_only=bool(data.get("score_only", False)),
@@ -202,6 +239,9 @@ class FreeRunConfig:
             ),
             early_stop_final_wave_av=(
                 float(data["early_stop_final_wave_av"]) if data.get("early_stop_final_wave_av") is not None else None
+            ),
+            early_stop_max_downed=(
+                int(data["early_stop_max_downed"]) if data.get("early_stop_max_downed") is not None else None
             ),
         )
 
@@ -353,6 +393,10 @@ class ActionRecord:
     heal_total: float = 0.0
     shield_total: float = 0.0
     state_after: Optional[Dict[str, Any]] = None
+    triggered_break: bool = False
+    triggered_kill: bool = False
+    triggered_phase: bool = False
+    energy_overflows: Tuple[Tuple[str, float], ...] = ()
 
 
 @dataclass
@@ -387,6 +431,10 @@ class BattleResult:
     global_cycle: int = 0
     wave_avs: Tuple[float, ...] = ()
     final_wave_av: float = 0.0
+    ult_energy_overflow: float = 0.0
+    ult_overflow_targets: Tuple[Tuple[str, int, str, float], ...] = ()
+    ally_target_capable_members: Tuple[str, ...] = ()
+    unapplied_overrides: Tuple[Tuple[str, str, int], ...] = ()
 
     def summary_text(self, *, include_timeline: bool = False) -> str:
         status = "通关" if self.cleared else ("团灭" if self.team_wiped else "到达预算上限")
@@ -603,6 +651,9 @@ def run_battle(
         seed=config.seed,
         crit_mode=config.crit_mode,
         deterministic_targets=config.deterministic_targets,
+        enemy_retarget_overrides=(
+            dict(config.enemy_retarget_overrides) if config.enemy_retarget_overrides else None
+        ),
     )
     policy_ctrl = controller if controller is not None else PolicyController(team_policy)
     score_only = bool(config.score_only)
@@ -624,6 +675,9 @@ def run_battle(
     support_skills = 0
     downed_allies: set[str] = set()
     first_down_av: Optional[float] = None
+    active_ally_ult_stack: List[Tuple[int, str, int]] = []
+    ult_energy_overflow = 0.0
+    ult_ovf_map: Dict[Tuple[str, int, str], float] = {}
 
     def _snapshot_ally_energies(sim_inst: Any) -> Tuple[List[str], Dict[str, float]]:
         order: List[str] = []
@@ -711,6 +765,31 @@ def run_battle(
     def _pre_battle_wire(sim_inst: Any) -> None:
         active_rng.attach(sim_inst)
         policy_ctrl.bind(sim_inst)
+
+        def _on_energy_overflow(target_name: str, overflow_val: float, _cause: str = "") -> None:
+            nonlocal ult_energy_overflow
+            if overflow_val <= 1e-6:
+                return
+            tgt = sim_inst.get_entity(target_name) if hasattr(sim_inst, "get_entity") else None
+            if tgt is not None and (
+                getattr(tgt, "is_enemy", False)
+                or getattr(tgt, "is_countdown", False)
+                or getattr(tgt, "is_battle_event", False)
+            ):
+                return
+            tname = str(target_name or "")
+            if active_ally_ult_stack:
+                _, caster_name, u_idx = active_ally_ult_stack[-1]
+                if tname and tname != caster_name:
+                    ult_energy_overflow += float(overflow_val)
+                    if not score_only:
+                        ov_k = (caster_name, u_idx, tname)
+                        ult_ovf_map[ov_k] = ult_ovf_map.get(ov_k, 0.0) + float(overflow_val)
+            if not score_only and open_stack and tname:
+                ov_dict = raw_actions[open_stack[-1]]["energy_overflows"]
+                ov_dict[tname] = ov_dict.get(tname, 0.0) + float(overflow_val)
+
+        sim_inst._on_energy_overflow = _on_energy_overflow
         if not score_only:
             active_sim_ref[:] = [sim_inst]
             sim_inst._on_before_ult_cost = lambda actor_name, old_e: pending_pre_ult.__setitem__(
@@ -810,8 +889,12 @@ def run_battle(
             nonlocal support_skills
             ent = sim_inst.get_entity(ev.actor_name)
             is_en = bool(getattr(ent, "is_enemy", False)) if ent is not None else False
+            sched = getattr(sim_inst, "scheduler", None)
+            if getattr(sched, "_action_frame_depth", 0) == 0:
+                active_ally_ult_stack.clear()
+            aid = int(getattr(ev, "action_id", 0) or 0)
+            ak = str(getattr(getattr(ev, "action_kind", None), "name", "") or "").upper()
             if not score_only:
-                sched = getattr(sim_inst, "scheduler", None)
                 if open_stack and (getattr(sched, "_action_frame_depth", 0) == 0 or int(raw_actions[open_stack[-1]]["aid"]) == 0):
                     if getattr(sched, "_action_frame_depth", 0) == 0:
                         _flush_open_rows()
@@ -820,9 +903,7 @@ def run_battle(
                         _close_row(top_idx)
 
                 wave_num = int(getattr(sim_inst, "current_wave", 1) or 1)
-                aid = int(getattr(ev, "action_id", 0) or 0)
                 _, en_before = _snapshot_ally_energies(sim_inst)
-                ak = str(getattr(getattr(ev, "action_kind", None), "name", "") or "").upper()
                 if (ak == "ULTIMATE" or str(ev.action_type).startswith("Ultimate")) and ev.actor_name in pending_pre_ult:
                     en_before[ev.actor_name] = pending_pre_ult.pop(ev.actor_name)
                 r_idx = len(raw_actions)
@@ -855,6 +936,10 @@ def run_battle(
                         "sp_delta": 0,
                         "energy_changes": (),
                         "state_after": None,
+                        "triggered_break": False,
+                        "triggered_kill": False,
+                        "triggered_phase": False,
+                        "energy_overflows": {},
                         "closed": False,
                     }
                 )
@@ -863,9 +948,10 @@ def run_battle(
                     aid_to_row[aid] = r_idx
             if not is_en:
                 action_counts[ev.actor_name] = action_counts.get(ev.actor_name, 0) + 1
-                ak = str(getattr(getattr(ev, "action_kind", None), "name", "") or "").upper()
                 if ak == "ULTIMATE" or str(ev.action_type).startswith("Ultimate"):
-                    ult_counts[ev.actor_name] = ult_counts.get(ev.actor_name, 0) + 1
+                    u_cnt = ult_counts.get(ev.actor_name, 0) + 1
+                    ult_counts[ev.actor_name] = u_cnt
+                    active_ally_ult_stack.append((aid, str(ev.actor_name), u_cnt))
                 elif ak == "SKILL" or str(ev.action_type) == "Skill":
                     sp_cost = 1
                     kit = getattr(ent, "kit", None) if ent is not None else None
@@ -877,9 +963,38 @@ def run_battle(
                     if sp_cost > 0:
                         support_skills += 1
 
+        def _on_action_end(ev: ActionEndEvent) -> None:
+            aid = int(getattr(ev, "action_id", 0) or 0)
+            if active_ally_ult_stack:
+                if aid > 0:
+                    for pos in range(len(active_ally_ult_stack) - 1, -1, -1):
+                        if active_ally_ult_stack[pos][0] == aid:
+                            del active_ally_ult_stack[pos]
+                            break
+                elif active_ally_ult_stack[-1][1] == str(ev.actor_name):
+                    active_ally_ult_stack.pop()
+            if score_only:
+                return
+            match_idx: Optional[int] = aid_to_row.pop(aid, None) if aid > 0 else None
+            if match_idx is None and open_stack:
+                if str(raw_actions[open_stack[-1]]["actor_name"]) == str(ev.actor_name):
+                    match_idx = open_stack[-1]
+            if match_idx is not None and match_idx in open_stack:
+                while open_stack:
+                    top_idx = open_stack.pop()
+                    top_aid = int(raw_actions[top_idx].get("aid") or 0)
+                    if top_aid > 0 and aid_to_row.get(top_aid) == top_idx:
+                        aid_to_row.pop(top_aid, None)
+                    _close_row(top_idx)
+                    if top_idx == match_idx:
+                        break
+            elif match_idx is not None:
+                _close_row(match_idx)
+
         sim_inst.event_bus.subscribe(SpiritSummonedEvent, _on_spirit_summoned)
         sim_inst.event_bus.subscribe(DamageAppliedEvent, _on_dmg)
         sim_inst.event_bus.subscribe(ActionExecuteEvent, _on_action)
+        sim_inst.event_bus.subscribe(ActionEndEvent, _on_action_end)
 
         if not score_only:
             def _on_heal(ev: HealAppliedEvent) -> None:
@@ -896,27 +1011,23 @@ def run_battle(
                 if open_stack:
                     raw_actions[open_stack[-1]]["shield_total"] += max(0.0, _safe_finite(ev.amount))
 
-            def _on_action_end(ev: ActionEndEvent) -> None:
-                aid = int(getattr(ev, "action_id", 0) or 0)
-                match_idx: Optional[int] = aid_to_row.pop(aid, None) if aid > 0 else None
-                if match_idx is None and open_stack:
-                    if str(raw_actions[open_stack[-1]]["actor_name"]) == str(ev.actor_name):
-                        match_idx = open_stack[-1]
-                if match_idx is not None and match_idx in open_stack:
-                    while open_stack:
-                        top_idx = open_stack.pop()
-                        top_aid = int(raw_actions[top_idx].get("aid") or 0)
-                        if top_aid > 0 and aid_to_row.get(top_aid) == top_idx:
-                            aid_to_row.pop(top_aid, None)
-                        _close_row(top_idx)
-                        if top_idx == match_idx:
-                            break
-                elif match_idx is not None:
-                    _close_row(match_idx)
+            def _on_weakness_break(_ev: WeaknessBreakEvent) -> None:
+                if open_stack:
+                    raw_actions[open_stack[-1]]["triggered_break"] = True
+
+            def _on_enemy_defeated(_ev: EnemyDefeatedEvent) -> None:
+                if open_stack:
+                    raw_actions[open_stack[-1]]["triggered_kill"] = True
+
+            def _on_enemy_spawned(ev: EnemySpawnedEvent) -> None:
+                if getattr(ev, "is_transition", False) and open_stack:
+                    raw_actions[open_stack[-1]]["triggered_phase"] = True
 
             sim_inst.event_bus.subscribe(HealAppliedEvent, _on_heal)
             sim_inst.event_bus.subscribe(ShieldAppliedEvent, _on_shield)
-            sim_inst.event_bus.subscribe(ActionEndEvent, _on_action_end)
+            sim_inst.event_bus.subscribe(WeaknessBreakEvent, _on_weakness_break)
+            sim_inst.event_bus.subscribe(EnemyDefeatedEvent, _on_enemy_defeated)
+            sim_inst.event_bus.subscribe(EnemySpawnedEvent, _on_enemy_spawned)
 
     sim, director = build_data_driven_stage(
         config.stage_id,
@@ -926,6 +1037,7 @@ def run_battle(
         extra_maze_buff_ids=tuple(config.extra_maze_buff_ids),
         entry_element=config.entry_element,
         entry_toughness=config.entry_toughness,
+        team_leader=config.team_leader,
         initial_energies=init_energies or None,
         stage_factory=s_factory,
         pre_battle_hook=_pre_battle_wire,
@@ -968,6 +1080,9 @@ def run_battle(
             return True
         return False
 
+    def _exceeds_downed_early_stop() -> bool:
+        return config.early_stop_max_downed is not None and len(downed_allies) > int(config.early_stop_max_downed)
+
     prev_av = float(sim.current_av)
     if config.check_invariants:
         _assert_step_invariants(sim, prev_av)
@@ -975,6 +1090,7 @@ def run_battle(
     steps = 0
     cleared = _is_stage_cleared(sim, director)
     wiped = _is_team_wiped(sim)
+    early_stopped = False
 
     if not cleared and not wiped and not getattr(policy_ctrl, "should_stop", False):
         w_start = tracked_wave
@@ -989,7 +1105,9 @@ def run_battle(
             _assert_step_invariants(sim, float(sim.current_av))
         cleared = _is_stage_cleared(sim, director)
         wiped = _is_team_wiped(sim)
-        if (
+        if not cleared and not wiped and _exceeds_downed_early_stop():
+            early_stopped = True
+        elif (
             not cleared
             and not wiped
             and not getattr(policy_ctrl, "should_stop", False)
@@ -1006,9 +1124,16 @@ def run_battle(
                 _assert_step_invariants(sim, float(sim.current_av))
             cleared = _is_stage_cleared(sim, director)
             wiped = _is_team_wiped(sim)
+            if not cleared and not wiped and _exceeds_downed_early_stop():
+                early_stopped = True
 
-    early_stopped = False
-    while not cleared and not wiped and not getattr(policy_ctrl, "should_stop", False) and steps < int(config.max_steps):
+    while (
+        not early_stopped
+        and not cleared
+        and not wiped
+        and not getattr(policy_ctrl, "should_stop", False)
+        and steps < int(config.max_steps)
+    ):
         landing_av = float(sim.peek_landing_av())
         if landing_av > float(config.av_budget) + 1e-9:
             break
@@ -1048,6 +1173,9 @@ def run_battle(
             _assert_step_invariants(sim, prev_av)
         cleared = _is_stage_cleared(sim, director)
         wiped = _is_team_wiped(sim)
+        if not cleared and not wiped and _exceeds_downed_early_stop():
+            early_stopped = True
+            break
         wave_after = tracked_wave
         if (
             wave_after > wave_before
@@ -1067,9 +1195,10 @@ def run_battle(
                 _assert_step_invariants(sim, prev_av)
             cleared = _is_stage_cleared(sim, director)
             wiped = _is_team_wiped(sim)
-        if not cleared and (
+        if not cleared and not wiped and (
             (config.early_stop_av is not None and prev_av > float(config.early_stop_av) + 1e-9)
             or _exceeds_moc_early_stop(prev_av, tracked_wave)
+            or _exceeds_downed_early_stop()
         ):
             early_stopped = True
             break
@@ -1121,6 +1250,13 @@ def run_battle(
             heal_total=float(row["heal_total"]),
             shield_total=float(row["shield_total"]),
             state_after=row["state_after"],
+            triggered_break=bool(row.get("triggered_break", False)),
+            triggered_kill=bool(row.get("triggered_kill", False)),
+            triggered_phase=bool(row.get("triggered_phase", False)),
+            energy_overflows=tuple(
+                (str(k), round(float(v), 2))
+                for k, v in sorted((row.get("energy_overflows") or {}).items(), key=lambda kv: (-kv[1], kv[0]))
+            ),
         )
 
     timeline = () if score_only else tuple(_build_action_record(i, row) for i, row in enumerate(raw_actions))
@@ -1129,6 +1265,36 @@ def run_battle(
         if director is not None and getattr(director, "runner", None) is not None
         else int(getattr(sim, "current_wave", 1) or 1)
     )
+
+    ally_target_capable: Tuple[str, ...] = ()
+    ult_overflow_targets: Tuple[Tuple[str, int, str, float], ...] = ()
+    if not score_only:
+        capable_list: List[str] = []
+        is_ally_tgt_fn = getattr(policy_ctrl, "_is_ally_target_skill", None)
+        if callable(is_ally_tgt_fn):
+            for ent in getattr(sim, "entities", ()) or ():
+                if (
+                    getattr(ent, "is_enemy", False)
+                    or getattr(ent, "is_countdown", False)
+                    or getattr(ent, "is_battle_event", False)
+                    or getattr(ent, "_is_stage_controller", False)
+                    or getattr(ent, "is_memosprite", False)
+                ):
+                    continue
+                if (
+                    is_ally_tgt_fn(ent, ActionKind.SKILL) is True
+                    or is_ally_tgt_fn(ent, ActionKind.ULTIMATE) is True
+                ):
+                    capable_list.append(str(ent.name))
+        ally_target_capable = tuple(capable_list)
+        ult_overflow_targets = tuple(
+            (c, u, t, round(v, 2))
+            for (c, u, t), v in sorted(ult_ovf_map.items(), key=lambda kv: (-kv[1], kv[0]))
+        )
+
+    unapplied_overrides: Tuple[Tuple[str, str, int], ...] = ()
+    if not early_stopped and hasattr(policy_ctrl, "get_unapplied_overrides"):
+        unapplied_overrides = tuple(policy_ctrl.get_unapplied_overrides())
 
     return BattleResult(
         stage_id=int(config.stage_id),
@@ -1159,6 +1325,10 @@ def run_battle(
         global_cycle=global_cycle,
         wave_avs=tuple(round(float(x), 4) for x in wave_avs),
         final_wave_av=final_wave_av,
+        ult_energy_overflow=round(float(ult_energy_overflow), 2),
+        ult_overflow_targets=ult_overflow_targets,
+        ally_target_capable_members=ally_target_capable,
+        unapplied_overrides=unapplied_overrides,
     )
 
 

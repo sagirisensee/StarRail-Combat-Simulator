@@ -15,11 +15,16 @@ from simulator.freerun.scoring import (
     challenge_mode_label,
     default_scoring_mode_for_challenge,
     scoring_mode_label,
+    wave_cycle_from_elapsed,
 )
 from simulator.golden.models import SERVANT_NAMES
 from simulator.vm.factory import extract_relic_set_pairs, has_complete_pre_battle_panel
 from simulator.vm.reconcile.golden_cases import GOLDEN_CASES_BY_LOG
 from simulator.vm.reconcile.metadata import _match_v2_team_profile
+from simulator.vm.reconcile.metadata_post import (
+    _get_skill_maze_show_stance,
+    resolve_v2_maze_buffs_and_entry,
+)
 from simulator.vm.reconcile.runner import reconcile_log
 
 from server.engine_cache import get_engine_assets, get_simulation_lock
@@ -274,6 +279,10 @@ def analyze_v2_log_text(
     cur_wave = 1
     wave_start_av_val = 0.0
     wave_avs_list: List[float] = []
+    wave_start_av_by_wave: Dict[int, float] = {1: 0.0}
+    v2_wave0_max_stance: Dict[int, float] = {}
+    v2_pre_battle_stance: Dict[int, float] = {}
+    v2_enter_battle_owner_uid = 0
     cur_turn_owner_team = ""
     cur_turn_owner_uid: Optional[int] = None
     sprout_cnt = 0
@@ -289,6 +298,7 @@ def analyze_v2_log_text(
     observed_turn_tokens: Dict[str, List[str]] = {}
     observed_turn_targets: Dict[str, Dict[int, str]] = {}
     observed_ult_targets: Dict[str, Dict[int, str]] = {}
+    observed_enemy_targets: List[str] = []
     damage_by_owner: Dict[str, float] = {}
     damage_by_type: Dict[str, float] = {}
     total_player_damage = 0.0
@@ -313,6 +323,9 @@ def analyze_v2_log_text(
     last_operable_ally: Optional[Dict[str, Any]] = None
     wave_had_operable = False
     observed_ult_delays: Dict[str, Dict[int, UltAnchor]] = {}
+    ult_bursts: List[List[str]] = []
+    cur_ult_burst_wave = 0
+    cur_ult_burst_av: Optional[float] = None
     open_action_idx: Optional[int] = None
     open_action_en_before: Dict[int, float] = {}
 
@@ -603,6 +616,8 @@ def analyze_v2_log_text(
                     c_hp = float(props.get("CurrentHP") or m_hp)
                     m_st = float(props.get("MaxStance") or 0.0)
                     c_st = float(props.get("CurrentStance") if props.get("CurrentStance") is not None else m_st)
+                    if m_st > 0.0:
+                        v2_wave0_max_stance.setdefault(euid, m_st)
                     enemy_states[euid] = {
                         "name": ename,
                         "current_hp": c_hp,
@@ -631,6 +646,8 @@ def analyze_v2_log_text(
                 c_hp = float(props.get("CurrentHP") or m_hp)
                 m_st = float(props.get("MaxStance") or 0.0)
                 c_st = float(props.get("CurrentStance") if props.get("CurrentStance") is not None else m_st)
+                if not battle_started and m_st > 0.0:
+                    v2_wave0_max_stance.setdefault(iu, m_st)
                 enemy_states[iu] = {
                     "name": enemy_names[iu],
                     "current_hp": c_hp,
@@ -646,6 +663,7 @@ def analyze_v2_log_text(
             if battle_started and new_wave > cur_wave:
                 wave_avs_list.append(round(max(0.0, cur_av - wave_start_av_val), 2))
                 wave_start_av_val = cur_av
+                wave_start_av_by_wave[new_wave] = cur_av
                 enemy_states.clear()
                 wave_had_operable = False
                 cur_player_turn_actor = None
@@ -697,6 +715,16 @@ def analyze_v2_log_text(
 
         elif ev in ("OnModifierAdd", "OnModifierStack"):
             mod_name = str(data.get("modifier_name") or "").strip()
+            if ev == "OnModifierAdd" and not battle_started and v2_enter_battle_owner_uid == 0:
+                behavior_flags = tuple(str(f) for f in (data.get("behavior_flags") or ()) if f)
+                if (
+                    mod_name.startswith("StageAbility_MazeCommon_EnterBattle_")
+                    and mod_name.endswith("_Modifier")
+                    and mod_name != "StageAbility_MazeCommon_EnterBattle_MarkTeamLeader"
+                ) or ("STAT_TriggerBattleCharacter" in behavior_flags):
+                    owner_eb = data.get("owner") if isinstance(data.get("owner"), Mapping) else {}
+                    if owner_eb.get("team") == "Player" and owner_eb.get("uid") is not None:
+                        v2_enter_battle_owner_uid = int(owner_eb["uid"])
             st_meta = statuses_dict.get(mod_name)
             if st_meta and st_meta.get("name"):
                 owner = data.get("owner") if isinstance(data.get("owner"), Mapping) else {}
@@ -720,7 +748,7 @@ def analyze_v2_log_text(
                             "caster": str(caster_ref.get("name") or ""),
                         }
 
-        elif ev == "OnStatChange" and battle_started:
+        elif ev == "OnStatChange":
             ent_ref = data.get("entity") if isinstance(data.get("entity"), Mapping) else {}
             prop = data.get("property") if isinstance(data.get("property"), Mapping) else {}
             ptype = str(prop.get("type") or "")
@@ -733,6 +761,10 @@ def analyze_v2_log_text(
             if euid_raw is None:
                 continue
             euid = int(euid_raw)
+            if not battle_started:
+                if eteam == "Enemy" and euid > 0 and ptype == "CurrentStance":
+                    v2_pre_battle_stance.setdefault(euid, fval)
+                continue
             if eteam == "Player" and euid in ally_states:
                 ast = ally_states[euid]
                 if ptype == "CurrentHP":
@@ -876,6 +908,18 @@ def analyze_v2_log_text(
 
             sk_eff = str(sk_dict_entry.get("effect") or "")
             sk_tag = str(sk_dict_entry.get("tag") or "")
+            if (
+                is_enemy
+                and sk_eff != "AoEAttack"
+                and sk_tag != "群攻"
+                and isinstance(sel_ref, Mapping)
+                and sel_ref.get("team") == "Player"
+                and not bool(sel_ref.get("is_servant"))
+                and sel_ref.get("entity_type") != "Servant"
+                and sel_tgt
+                and len(unique_ally_uids) < max(2, len(ally_order))
+            ):
+                observed_enemy_targets.append(sel_tgt)
             if is_aha or sk_eff == "AoEAttack" or sk_tag == "群攻":
                 target_scope = "all_enemies"
             elif sk_eff == "Blast" or sk_tag == "扩散" or bool(sub_targets):
@@ -933,6 +977,7 @@ def analyze_v2_log_text(
                     ally_turn_seq += 1
                     ally_operable_seq += 1
                     wave_had_operable = True
+                    cur_ult_burst_av = None
                     is_extra_turn = not is_natural_turn
                     if cur_player_turn_actor == actor:
                         cur_player_turn_acted = True
@@ -1045,6 +1090,17 @@ def analyze_v2_log_text(
 
                     ally_operable_seq += 1
                     wave_had_operable = True
+                    if (
+                        cur_ult_burst_av is not None
+                        and cur_wave == cur_ult_burst_wave
+                        and abs(cur_av - cur_ult_burst_av) <= 0.08
+                    ):
+                        if actor not in ult_bursts[-1]:
+                            ult_bursts[-1].append(actor)
+                    else:
+                        ult_bursts.append([actor])
+                        cur_ult_burst_wave = cur_wave
+                    cur_ult_burst_av = cur_av
                     last_ally_ult = {
                         "actor": actor,
                         "action": ult_idx_for_actor,
@@ -1276,10 +1332,67 @@ def analyze_v2_log_text(
                 ult_delays=observed_ult_delays.get(cname, {}),
             )
         )
-    inferred_plan = RotationPlan(members=tuple(member_plans), aim="boss").to_canonical_dict()
+    default_slot_names = [ch["name"] for ch in characters]
+    slot_rank = {name: i for i, name in enumerate(default_slot_names)}
+    edge_weights: Dict[Tuple[str, str], int] = {}
+    for burst in ult_bursts:
+        if len(burst) < 2:
+            continue
+        for i in range(len(burst)):
+            for j in range(i + 1, len(burst)):
+                if burst[i] in slot_rank and burst[j] in slot_rank and burst[i] != burst[j]:
+                    pair = (burst[i], burst[j])
+                    edge_weights[pair] = edge_weights.get(pair, 0) + 1
+
+    inferred_ult_order: Optional[Tuple[str, ...]] = None
+    if edge_weights and len(default_slot_names) >= 2:
+        clean_edges: Dict[Tuple[str, str], int] = {}
+        for a in default_slot_names:
+            for b in default_slot_names:
+                if a >= b:
+                    continue
+                w_ab = edge_weights.get((a, b), 0)
+                w_ba = edge_weights.get((b, a), 0)
+                if w_ab > w_ba:
+                    clean_edges[(a, b)] = w_ab - w_ba
+                elif w_ba > w_ab:
+                    clean_edges[(b, a)] = w_ba - w_ab
+                elif w_ab > 0:
+                    if slot_rank[a] < slot_rank[b]:
+                        clean_edges[(a, b)] = w_ab
+                    else:
+                        clean_edges[(b, a)] = w_ba
+        if clean_edges:
+            remaining = set(default_slot_names)
+            ordered: List[str] = []
+            while remaining:
+                indeg = {
+                    n: sum(1 for (u, v) in clean_edges if u in remaining and v == n)
+                    for n in remaining
+                }
+                zero_in = [n for n in remaining if indeg[n] == 0]
+                if zero_in:
+                    pick = min(zero_in, key=lambda n: slot_rank[n])
+                else:
+                    pick = min(
+                        remaining,
+                        key=lambda n: (
+                            sum(w for (u, v), w in clean_edges.items() if u in remaining and v == n),
+                            slot_rank[n],
+                        ),
+                    )
+                ordered.append(pick)
+                remaining.remove(pick)
+            if ordered != default_slot_names:
+                inferred_ult_order = tuple(ordered)
+
+    inferred_plan = RotationPlan(
+        members=tuple(member_plans),
+        aim="boss",
+        ult_order=inferred_ult_order,
+    ).to_canonical_dict()
 
     final_av = battle_end_av if battle_end_av is not None else cur_av
-    final_cycle = battle_end_cycle if battle_end_cycle is not None else _cycle_of_av(final_av)
     final_wave_av = round(max(0.0, float(final_av) - wave_start_av_val), 2)
     wave_avs_out = wave_avs_list + [final_wave_av]
     final_total_dmg = (
@@ -1296,6 +1409,47 @@ def analyze_v2_log_text(
         else str(stage_meta.get("mode") or "Other")
     )
     scoring_mode = default_scoring_mode_for_challenge(challenge_mode)
+    if challenge_mode == "MoC":
+        prior_cycles_by_wave: Dict[int, int] = {1: 0}
+        for w_idx in range(2, len(wave_avs_list) + 2):
+            prior_cycles_by_wave[w_idx] = prior_cycles_by_wave[w_idx - 1] + wave_cycle_from_elapsed(
+                wave_avs_list[w_idx - 2]
+            )
+        for row in timeline:
+            w_num = int(row.get("wave") or 1)
+            w_start = wave_start_av_by_wave.get(w_num, 0.0)
+            row["cycle"] = prior_cycles_by_wave.get(w_num, 0) + wave_cycle_from_elapsed(
+                max(0.0, float(row["av"]) - w_start)
+            )
+        final_cycle = sum(wave_cycle_from_elapsed(w_av) for w_av in wave_avs_out)
+    else:
+        for row in timeline:
+            row["cycle"] = wave_cycle_from_elapsed(float(row["av"]))
+        final_cycle = wave_cycle_from_elapsed(float(final_av))
+
+    auto_extra_mb_ids, entry_element, entry_toughness, entry_actor_uid = resolve_v2_maze_buffs_and_entry(
+        maze_buff_ids,
+        ally_order,
+        v2_wave0_max_stance,
+        v2_pre_battle_stance,
+    )
+    leader_uid: Optional[int] = (
+        v2_enter_battle_owner_uid
+        if v2_enter_battle_owner_uid > 0 and v2_enter_battle_owner_uid in ally_order
+        else (entry_actor_uid if entry_actor_uid in ally_order else None)
+    )
+    if leader_uid is not None and entry_element and entry_element != "NoWeakness":
+        base_maze_st = _get_skill_maze_show_stance(assets.loader, leader_uid)
+        if base_maze_st > 0.0 and (
+            entry_toughness > base_maze_st + 1e-3
+            or (
+                entry_toughness == 10.0
+                and any(float(st) <= 1e-6 for st in v2_pre_battle_stance.values())
+            )
+        ):
+            entry_toughness = float(base_maze_st)
+    team_leader = _resolve_ally_name(leader_uid) if leader_uid is not None else None
+
     buff_dict = tmap.get("maze_buffs") or {}
     maze_buff_names = [
         str((buff_dict.get(str(bid)) or {}).get("name") or f"Buff#{bid}")
@@ -1312,7 +1466,12 @@ def analyze_v2_log_text(
             "scoring_mode": scoring_mode,
             "scoring_mode_label": scoring_mode_label(scoring_mode),
             "maze_buff_ids": maze_buff_ids,
+            "extra_maze_buff_ids": list(auto_extra_mb_ids),
             "maze_buff_names": maze_buff_names,
+            "entry_element": entry_element,
+            "entry_toughness": round(float(entry_toughness), 2),
+            "team_leader": team_leader,
+            "enemy_retarget_overrides": {str(i): name for i, name in enumerate(observed_enemy_targets)},
             "wave_count": max(max_waves, len(wave_avs_out)),
             "max_cycles": max_cycles,
             "final_av": round(float(final_av), 2),

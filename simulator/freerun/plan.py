@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import json
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from simulator.actions import ActionKind
 from simulator.events import ActionExecuteEvent
@@ -341,9 +341,168 @@ class RotationPlan:
 
 def _aim_to_target_spec(aim: str) -> str:
     low = str(aim or "boss").strip().lower()
-    if low == "adds":
-        return "lowest_hp"
     return low or "boss"
+
+
+def normalize_plan_for_search(plan: RotationPlan) -> RotationPlan:
+    """规范化搜轴方案的等效冗余覆写（严格保留 `PlanLock` 前缀锁内的全部条目）。
+
+    去除与成员 `rotation` 相位完全一致的未锁定 `actions[t]`，以及与默认目标
+    （友方 `default_target` 或敌方全局 `aim`）等效的未锁定 `targets[t]` / `ult_targets[u]`，
+    使等效方案收敛到同一个 `canonical_key()`，避免重复仿真评测。
+    """
+    if not plan.members:
+        return plan
+
+    lock = plan.lock
+    team_norm_keys = {_norm_key(mp.member) for mp in plan.members}
+    aim_spec = _aim_to_target_spec(plan.aim)
+
+    def _is_ally_spec(spec: str) -> bool:
+        low = str(spec or "").strip().lower()
+        if not low:
+            return False
+        if low.startswith(("ally:", "ally_slot:")) or low in (
+            "self",
+            "lowest_hp_ally",
+            "highest_atk_ally",
+            "highest_hp_ally",
+        ):
+            return True
+        return _norm_key(spec) in team_norm_keys
+
+    changed = False
+    new_members: List[MemberPlan] = []
+    for mp in plan.members:
+        new_actions = dict(mp.actions)
+        new_targets = dict(mp.targets)
+        new_ult_targets = dict(mp.ult_targets)
+        mp_changed = False
+
+        if mp.rotation is not None and new_actions:
+            cycle = rotation_to_cycle(mp.rotation, fallback="EAA")
+            for act_idx, tok in list(new_actions.items()):
+                if lock is not None and lock.is_action_locked(mp.member, act_idx):
+                    continue
+                ch = cycle[(act_idx - 1) % len(cycle)]
+                default_tok = "skill" if ch == "E" else "basic"
+                if tok == default_tok:
+                    new_actions.pop(act_idx, None)
+                    mp_changed = True
+
+        dt = mp.default_target
+        dt_is_ally = dt is not None and _is_ally_spec(dt)
+        eff_enemy_default = aim_spec if (dt is None or dt_is_ally) else str(dt).strip().lower()
+
+        if new_targets:
+            for act_idx, spec in list(new_targets.items()):
+                if lock is not None and lock.is_action_locked(mp.member, act_idx):
+                    continue
+                if dt_is_ally and dt is not None and _is_ally_spec(spec):
+                    if spec == dt or _norm_key(spec) == _norm_key(dt):
+                        new_targets.pop(act_idx, None)
+                        mp_changed = True
+                elif not _is_ally_spec(spec):
+                    if str(spec).strip().lower() == eff_enemy_default:
+                        new_targets.pop(act_idx, None)
+                        mp_changed = True
+
+        if new_ult_targets:
+            for ult_idx, spec in list(new_ult_targets.items()):
+                if lock is not None and lock.is_ult_locked(mp.member, ult_idx):
+                    continue
+                if dt_is_ally and dt is not None and _is_ally_spec(spec):
+                    if spec == dt or _norm_key(spec) == _norm_key(dt):
+                        new_ult_targets.pop(ult_idx, None)
+                        mp_changed = True
+                elif not _is_ally_spec(spec):
+                    # 注意 `PlanController.decide_ultimates` 对敌方默认读取 `plan.aim`
+                    if str(spec).strip().lower() == aim_spec:
+                        new_ult_targets.pop(ult_idx, None)
+                        mp_changed = True
+
+        if mp_changed:
+            changed = True
+            new_members.append(
+                replace(
+                    mp,
+                    actions=new_actions,
+                    targets=new_targets,
+                    ult_targets=new_ult_targets,
+                )
+            )
+        else:
+            new_members.append(mp)
+
+    return replace(plan, members=tuple(new_members)) if changed else plan
+
+
+def strip_overrides(
+    plan: RotationPlan,
+    overrides: Sequence[Tuple[str, str, int]],
+) -> RotationPlan:
+    """按 `(member, kind, index)` 列表移除未锁定的冗余或未生效覆写（严格保留 `PlanLock` 前缀锁）。"""
+    if not overrides or not plan.members:
+        return plan
+
+    lock = plan.lock
+    by_norm_member: Dict[str, List[Tuple[str, int]]] = {}
+    for member, kind, idx in overrides:
+        nk = _norm_key(str(member))
+        by_norm_member.setdefault(nk, []).append((str(kind), int(idx)))
+
+    changed = False
+    new_members: List[MemberPlan] = []
+    for mp in plan.members:
+        items = list(by_norm_member.get(_norm_key(mp.member), ()))
+        if not items:
+            new_members.append(mp)
+            continue
+        new_actions = dict(mp.actions)
+        new_targets = dict(mp.targets)
+        new_ult_targets = dict(mp.ult_targets)
+        new_ult_delays = dict(mp.ult_delays)
+        mp_changed = False
+        for kind, idx in items:
+            if kind == "action":
+                if lock is not None and lock.is_action_locked(mp.member, idx):
+                    continue
+                if idx in new_actions:
+                    new_actions.pop(idx, None)
+                    mp_changed = True
+            elif kind == "target":
+                if lock is not None and lock.is_action_locked(mp.member, idx):
+                    continue
+                if idx in new_targets:
+                    new_targets.pop(idx, None)
+                    mp_changed = True
+            elif kind == "ult_target":
+                if lock is not None and lock.is_ult_locked(mp.member, idx):
+                    continue
+                if idx in new_ult_targets:
+                    new_ult_targets.pop(idx, None)
+                    mp_changed = True
+            elif kind == "ult_delay":
+                if lock is not None and lock.is_ult_locked(mp.member, idx):
+                    continue
+                if idx in new_ult_delays:
+                    new_ult_delays.pop(idx, None)
+                    mp_changed = True
+        if mp_changed:
+            changed = True
+            new_members.append(
+                replace(
+                    mp,
+                    actions=new_actions,
+                    targets=new_targets,
+                    ult_targets=new_ult_targets,
+                    ult_delays=new_ult_delays,
+                )
+            )
+        else:
+            new_members.append(mp)
+
+    return replace(plan, members=tuple(new_members)) if changed else plan
 
 
 class PlanController(PolicyController):
@@ -360,24 +519,56 @@ class PlanController(PolicyController):
         self._ult_cast_counts: Dict[str, int] = {}
         self._member_plan_cache: Dict[str, Optional[MemberPlan]] = {}
         self._bound_event_bus_id: Optional[int] = None
+        self._pending_turn_override: Dict[str, Tuple[str, int, str]] = {}
+        self._executed_turn_actions: Dict[Tuple[str, int], str] = {}
+        self._applied_target_overrides: Set[Tuple[str, int]] = set()
+        self._applied_ult_target_overrides: Set[Tuple[str, int]] = set()
+        self._ult_delay_held: Set[Tuple[str, int]] = set()
+        self._ult_delay_released: Set[Tuple[str, int]] = set()
 
     def bind(self, sim: Any) -> "PlanController":
         super().bind(sim)
         self._ult_cast_counts.clear()
         self._member_plan_cache.clear()
+        self._pending_turn_override.clear()
+        self._executed_turn_actions.clear()
+        self._applied_target_overrides.clear()
+        self._applied_ult_target_overrides.clear()
+        self._ult_delay_held.clear()
+        self._ult_delay_released.clear()
         bus = getattr(sim, "event_bus", None)
         if bus is not None and id(bus) != self._bound_event_bus_id:
 
             def _on_action_execute(ev: ActionExecuteEvent) -> None:
-                is_ult = getattr(ev, "action_kind", None) == ActionKind.ULTIMATE or str(
-                    getattr(ev, "action_type", "")
-                ).startswith("Ultimate")
-                if not is_ult:
-                    return
                 ent = sim.get_entity(ev.actor_name) if hasattr(sim, "get_entity") else None
                 if ent is not None and getattr(ent, "is_enemy", False):
                     return
-                self._ult_cast_counts[ev.actor_name] = self._ult_cast_counts.get(ev.actor_name, 0) + 1
+                ak = getattr(ev, "action_kind", None)
+                atype = str(getattr(ev, "action_type", "") or "")
+                is_ult = ak == ActionKind.ULTIMATE or atype.startswith("Ultimate")
+                if is_ult:
+                    self._ult_cast_counts[ev.actor_name] = self._ult_cast_counts.get(ev.actor_name, 0) + 1
+                    return
+                is_skill = ak == ActionKind.SKILL or (
+                    ak is None
+                    and (
+                        atype in ("Skill", "BPSkill", "战技", "强化战技")
+                        or atype.startswith(("Skill ", "BPSkill ", "战技", "强化战技"))
+                    )
+                )
+                is_basic = ak == ActionKind.BASIC or (
+                    ak is None
+                    and (
+                        atype in ("BasicAttack", "Basic", "Normal", "普攻", "强化普攻")
+                        or atype.startswith(("BasicAttack", "Basic ", "Normal ", "普攻", "强化普攻"))
+                    )
+                )
+                if is_skill or is_basic:
+                    pending = self._pending_turn_override.pop(ev.actor_name, None)
+                    if pending is not None:
+                        m_key, t_cnt, _req_tok = pending
+                        actual_tok = "skill" if is_skill else "basic"
+                        self._executed_turn_actions[(m_key, t_cnt)] = actual_tok
 
             bus.subscribe(ActionExecuteEvent, _on_action_execute)
             self._bound_event_bus_id = id(bus)
@@ -479,6 +670,7 @@ class PlanController(PolicyController):
         override_tok = mplan.actions.get(t_cnt)
         if override_tok is not None:
             want_skill = override_tok == "skill"
+            self._pending_turn_override[actor.name] = (mplan.member, t_cnt, override_tok)
         else:
             cycle = rotation_to_cycle(mplan.rotation, fallback=strat.fallback_cycle or "EAA")
             ch = cycle[(t_cnt - 1) % len(cycle)]
@@ -491,15 +683,24 @@ class PlanController(PolicyController):
         else:
             chosen_kind = ActionKind.SKILL if want_skill else ActionKind.BASIC
 
-        explicit_tgt: Optional[Any] = mplan.targets.get(t_cnt)
+        raw_tgt_override = mplan.targets.get(t_cnt)
+        explicit_tgt: Optional[Any] = raw_tgt_override
+        for_ally = self._is_ally_target_skill(actor, chosen_kind)
         if explicit_tgt is None:
-            for_ally = self._is_ally_target_skill(actor, chosen_kind)
             if for_ally is True and mplan.default_target is not None:
                 explicit_tgt = mplan.default_target
             elif for_ally is False:
-                explicit_tgt = mplan.default_target if mplan.default_target is not None else _aim_to_target_spec(self.plan.aim)
+                ally_keys = {_norm_key(getattr(e, "name", "")) for e in ctx.living_allies} | {
+                    _norm_key(mp.member) for mp in self.plan.members
+                }
+                if mplan.default_target is not None and _norm_key(mplan.default_target) not in ally_keys:
+                    explicit_tgt = mplan.default_target
+                else:
+                    explicit_tgt = _aim_to_target_spec(self.plan.aim)
 
         tgts = self._resolve_for_action(actor, chosen_kind, strat, ctx, explicit_tgt)
+        if raw_tgt_override is not None and for_ally is not None and tgts:
+            self._applied_target_overrides.add((mplan.member, t_cnt))
         return chosen_kind, tgts
 
     def decide_ultimates(
@@ -545,16 +746,22 @@ class PlanController(PolicyController):
                 if not mplan.auto_ult:
                     continue
                 anchor = mplan.ult_delays.get(next_ult_idx)
-                if anchor is not None and not self._matches_ult_anchor(anchor, ctx):
-                    continue
-                explicit_tgt: Optional[Any] = mplan.ult_targets.get(next_ult_idx)
+                if anchor is not None:
+                    if not self._matches_ult_anchor(anchor, ctx):
+                        self._ult_delay_held.add((mplan.member, next_ult_idx))
+                        continue
+                    self._ult_delay_released.add((mplan.member, next_ult_idx))
+                raw_ult_tgt = mplan.ult_targets.get(next_ult_idx)
+                explicit_tgt: Optional[Any] = raw_ult_tgt
+                for_ally = self._is_ally_target_skill(ent, ActionKind.ULTIMATE)
                 if explicit_tgt is None:
-                    for_ally = self._is_ally_target_skill(ent, ActionKind.ULTIMATE)
                     if for_ally is True and mplan.default_target is not None:
                         explicit_tgt = mplan.default_target
                     elif for_ally is False:
                         explicit_tgt = _aim_to_target_spec(self.plan.aim)
                 tgt = self._resolve_for_action(ent, ActionKind.ULTIMATE, strat, ctx, explicit_tgt)
+                if raw_ult_tgt is not None and for_ally is not None and tgt:
+                    self._applied_ult_target_overrides.add((mplan.member, next_ult_idx))
             else:
                 if not strat.auto_ult:
                     continue
@@ -567,3 +774,31 @@ class PlanController(PolicyController):
 
         selected.sort(key=lambda item: (item[0], item[1]))
         return [(name, tgt) for _, _, name, tgt in selected]
+
+    def get_unapplied_overrides(self) -> Tuple[Tuple[str, str, int], ...]:
+        """返回本局仿真中未真正生效（未触发 / 被 SP 降级 / 选靶无意义 / 延大从未拦截）的未锁定覆写项。"""
+        lock = self.plan.lock
+        unapplied: List[Tuple[str, str, int]] = []
+        for mp in self.plan.members:
+            for t, tok in mp.actions.items():
+                if lock is not None and lock.is_action_locked(mp.member, t):
+                    continue
+                if self._executed_turn_actions.get((mp.member, t)) != tok:
+                    unapplied.append((mp.member, "action", int(t)))
+            for t in mp.targets:
+                if lock is not None and lock.is_action_locked(mp.member, t):
+                    continue
+                if (mp.member, t) not in self._applied_target_overrides:
+                    unapplied.append((mp.member, "target", int(t)))
+            for u in mp.ult_targets:
+                if lock is not None and lock.is_ult_locked(mp.member, u):
+                    continue
+                if (mp.member, u) not in self._applied_ult_target_overrides:
+                    unapplied.append((mp.member, "ult_target", int(u)))
+            for u in mp.ult_delays:
+                if lock is not None and lock.is_ult_locked(mp.member, u):
+                    continue
+                if (mp.member, u) not in self._ult_delay_held:
+                    unapplied.append((mp.member, "ult_delay", int(u)))
+        unapplied.sort()
+        return tuple(unapplied)
