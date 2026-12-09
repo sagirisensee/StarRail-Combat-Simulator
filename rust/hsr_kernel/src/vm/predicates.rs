@@ -1,0 +1,863 @@
+//! Official ConfigAbility Predicate evaluator (Phase 2).
+//!
+//! 1-to-1 parity with `simulator/vm/ops/predicates.py`:
+//! - Exact `_compare_values` (`eps = 1e-6`)
+//! - `Inverse` negation wrapper
+//! - Boolean combinators (`ByAnd`, `ByAny`, `ByNot`)
+//! - Dynamic values, Modifier values/flags/callbacks, Target/Team/Alive/EntityType checks,
+//!   Skill/Attack/DamageType/Weakness/SP/HP/Wave/StatusCount predicates
+
+use crate::expr::dotnet_hash;
+use crate::vm::target_alias::{resolve_target_type, ExecutionContext, TargetWorld};
+use rustc_hash::FxHashSet;
+use serde_json::Value;
+
+pub const COMPARE_EPS: f64 = 1e-6;
+
+/// Exact parity with `simulator/vm/ops/predicates.py::_compare_values`.
+#[inline]
+pub fn compare_values(lhs: f64, rhs: f64, cmp_type: &str) -> Result<bool, String> {
+    match cmp_type {
+        "Equal" => Ok((lhs - rhs).abs() <= COMPARE_EPS),
+        "NotEqual" => Ok((lhs - rhs).abs() > COMPARE_EPS),
+        "Greater" => Ok(lhs > rhs + COMPARE_EPS),
+        "GreaterEqual" => Ok(lhs >= rhs - COMPARE_EPS),
+        "Less" => Ok(lhs < rhs - COMPARE_EPS),
+        "LessEqual" => Ok(lhs <= rhs + COMPARE_EPS),
+        other => Err(format!("Unknown CompareType: {other}")),
+    }
+}
+
+pub fn str_val(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(m)) => m
+            .get("Value")
+            .or_else(|| m.get("RawString"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+pub fn normalize_element(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "physical" | "物理" => "Physical",
+        "fire" | "火" => "Fire",
+        "ice" | "冰" => "Ice",
+        "lightning" | "thunder" | "雷" => "Lightning",
+        "wind" | "风" => "Wind",
+        "quantum" | "量子" => "Quantum",
+        "imaginary" | "虚数" => "Imaginary",
+        _ => "",
+    }
+}
+
+fn norm_skill_type(s: &str) -> &str {
+    match s {
+        "BPSkill" | "Skill" => "Skill",
+        other => other,
+    }
+}
+
+/// Extended read-only world interface required by `eval_predicate`.
+pub trait PredicateWorld: TargetWorld {
+    fn get_dynamic_value(&self, entity_id: &str, key_hash: i32, ctx: &ExecutionContext) -> f64;
+    fn has_modifier(&self, owner_id: &str, mod_name: &str, caster_filter: Option<&str>) -> bool;
+    fn has_behavior_flag(
+        &self,
+        owner_id: &str,
+        flag: &str,
+        caster_filter: Option<&FxHashSet<String>>,
+    ) -> bool;
+    fn read_modifier_value(
+        &self,
+        owner_id: &str,
+        mod_name: &str,
+        value_type: &str,
+        ctx_mod_uid: Option<u64>,
+    ) -> Option<f64>;
+    fn read_modifier_dynamic(&self, mod_uid: u64, key_hash: i32) -> f64;
+    fn is_modifier_alive(&self, mod_uid: u64) -> bool;
+    fn count_status_by_type(
+        &self,
+        owner_id: &str,
+        status_type: &str,
+        caster_filter: Option<&FxHashSet<String>>,
+    ) -> usize;
+    fn current_sp(&self) -> i32;
+    fn current_wave(&self) -> i32 {
+        1
+    }
+    fn in_elation_time(&self) -> bool {
+        false
+    }
+    fn is_rank_activated(&self, entity_id: &str, trigger_hash: i32) -> bool {
+        let _ = (entity_id, trigger_hash);
+        false
+    }
+}
+
+/// Evaluate a ConfigAbility Predicate JSON node with `Inverse` support.
+pub fn eval_predicate(
+    world: &dyn PredicateWorld,
+    pred: Option<&Value>,
+    ctx: &ExecutionContext,
+) -> Result<bool, String> {
+    let Some(val) = pred else {
+        return Ok(true);
+    };
+    let Some(map) = val.as_object() else {
+        return Ok(true);
+    };
+    if map.is_empty() {
+        return Ok(true);
+    }
+    let raw = eval_predicate_raw(world, map, ctx)?;
+    let inverse = map.get("Inverse").and_then(Value::as_bool).unwrap_or(false);
+    Ok(if inverse { !raw } else { raw })
+}
+
+fn eval_predicate_raw(
+    world: &dyn PredicateWorld,
+    pred: &serde_json::Map<String, Value>,
+    ctx: &ExecutionContext,
+) -> Result<bool, String> {
+    let t = pred.get("$type").and_then(Value::as_str).unwrap_or("");
+    let eval_num = |k: &str, def: f64| -> f64 {
+        pred.get(k)
+            .map(|v| world.eval_dynamic_num(v, ctx, def))
+            .unwrap_or(def)
+    };
+    let cmp_type = pred
+        .get("CompareType")
+        .and_then(Value::as_str)
+        .unwrap_or("Equal");
+
+    match t {
+        "RPG.GameCore.ByAnd" => {
+            if let Some(Value::Array(list)) = pred.get("PredicateList") {
+                for p in list {
+                    if !eval_predicate(world, Some(p), ctx)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        "RPG.GameCore.ByAny" => {
+            if let Some(Value::Array(list)) = pred.get("PredicateList") {
+                for p in list {
+                    if eval_predicate(world, Some(p), ctx)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        "RPG.GameCore.ByNot" => Ok(!eval_predicate(world, pred.get("Predicate"), ctx)?),
+
+        "RPG.GameCore.ByCompareDynamicValue" => {
+            let lhs = if let Some(dv) = pred.get("DynamicValue") {
+                world.eval_dynamic_num(dv, ctx, 0.0)
+            } else {
+                let kh = dotnet_hash(&str_val(pred.get("DynamicKey")));
+                if pred.get("ContextScope").and_then(Value::as_str) == Some("ContextTaskTemplate") {
+                    if let Some(val) = ctx.template_dynamics.as_ref().and_then(|m| m.get(&kh)) {
+                        *val
+                    } else {
+                        let tid = resolve_target_type(world, pred.get("TargetType"), ctx)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| ctx.caster_id.clone());
+                        world.get_dynamic_value(&tid, kh, ctx)
+                    }
+                } else {
+                    let tid = if pred.contains_key("TargetType") {
+                        resolve_target_type(world, pred.get("TargetType"), ctx)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| ctx.caster_id.clone())
+                    } else {
+                        ctx.caster_id.clone()
+                    };
+                    world.get_dynamic_value(&tid, kh, ctx)
+                }
+            };
+            compare_values(lhs, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByCompareModifierValue" => {
+            let mname = str_val(pred.get("ModifierName"));
+            let vtype = pred.get("ValueType").and_then(Value::as_str).unwrap_or("Layer");
+            let search_ids = if pred.contains_key("TargetType") {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                let mut ids = vec![ctx.caster_id.clone()];
+                if let Some(oid) = &ctx.modifier_owner_id {
+                    ids.push(oid.clone());
+                }
+                ids
+            };
+            let mut found = None;
+            for sid in search_ids {
+                if let Some(v) = world.read_modifier_value(&sid, &mname, vtype, ctx.modifier_uid) {
+                    found = Some(v);
+                    break;
+                }
+            }
+            let Some(lhs) = found else {
+                return Ok(false);
+            };
+            compare_values(lhs, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByCompareParamValue" | "RPG.GameCore.ByCompareChangeValue" => {
+            compare_values(ctx.change_value, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByCompareAbilityProperty" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let prop = pred.get("Property").and_then(Value::as_str).unwrap_or("");
+            let lhs = targets
+                .first()
+                .map(|tid| world.entity_property(tid, prop))
+                .unwrap_or(0.0);
+            compare_values(lhs, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByCompareHPRatio" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let lhs = targets
+                .first()
+                .map(|tid| world.entity_property(tid, "HPRatio"))
+                .unwrap_or(0.0);
+            compare_values(lhs, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByCompareHP" => {
+            let targets = if pred.contains_key("TargetType") {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                vec![ctx
+                    .modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())]
+            };
+            let rhs = eval_num("CompareValue", 0.0);
+            for tid in targets {
+                if let Some(e) = world.get_entity(&tid) {
+                    if compare_values(e.current_hp, rhs, cmp_type)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        "RPG.GameCore.ByCompareSPRatio" | "RPG.GameCore.ByCompareSpecialSPRatio" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let lhs = targets
+                .first()
+                .map(|tid| world.entity_property(tid, "SPRatio"))
+                .unwrap_or(0.0);
+            compare_values(lhs, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByCompareBP" => {
+            compare_values(world.current_sp() as f64, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByCompareWaveCount" => {
+            compare_values(world.current_wave() as f64, eval_num("CompareValue", 1.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByIsStageFirstWave" => Ok(world.current_wave() == 1),
+
+        "RPG.GameCore.ByIsContainModifier" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let mname = str_val(pred.get("ModifierName"));
+            let c_filter = if pred.get("OnlyCheckCasterAdded").and_then(Value::as_bool).unwrap_or(false) {
+                Some(ctx.caster_id.as_str())
+            } else {
+                None
+            };
+            Ok(targets.iter().any(|tid| world.has_modifier(tid, &mname, c_filter)))
+        }
+
+        "RPG.GameCore.ByContainBehaviorFlag" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let flag = pred
+                .get("BehaviorFlag")
+                .or_else(|| pred.get("Flag"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cf: Option<FxHashSet<String>> = pred.get("CasterFilter").map(|spec| {
+                resolve_target_type(world, Some(spec), ctx).into_iter().collect()
+            });
+            Ok(targets
+                .iter()
+                .any(|tid| world.has_behavior_flag(tid, flag, cf.as_ref())))
+        }
+
+        "RPG.GameCore.ByRankActivated" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let th = pred
+                .get("TriggerKey")
+                .and_then(|v| v.get("Hash"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32;
+            Ok(targets.iter().any(|tid| world.is_rank_activated(tid, th)))
+        }
+
+        "RPG.GameCore.BySkillPointActivated" => Ok(true),
+
+        "RPG.GameCore.ByCompareTarget" => {
+            let t1: FxHashSet<String> = resolve_target_type(world, pred.get("TargetType"), ctx)
+                .into_iter()
+                .collect();
+            if t1.is_empty() {
+                return Ok(false);
+            }
+            let t2: FxHashSet<String> = resolve_target_type(world, pred.get("CompareType"), ctx)
+                .into_iter()
+                .collect();
+            Ok(!t2.is_empty() && t1 == t2)
+        }
+
+        "RPG.GameCore.ByTargetListIntersects" => {
+            let t1: FxHashSet<String> = resolve_target_type(world, pred.get("FirstTargetType"), ctx)
+                .into_iter()
+                .collect();
+            if t1.is_empty() {
+                return Ok(false);
+            }
+            let t2 = resolve_target_type(world, pred.get("SecondTargetType"), ctx);
+            Ok(t2.iter().any(|x| t1.contains(x)))
+        }
+
+        "RPG.GameCore.ByTargetListAny" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let sub_pred = pred.get("Predicate");
+            for tid in targets {
+                let sub_ctx = ctx.clone_with_param(Some(tid));
+                if eval_predicate(world, sub_pred, &sub_ctx)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        "RPG.GameCore.ByTargetListAll" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            if targets.is_empty() {
+                return Ok(false);
+            }
+            let sub_pred = pred.get("Predicate");
+            for tid in targets {
+                let sub_ctx = ctx.clone_with_param(Some(tid));
+                if !eval_predicate(world, sub_pred, &sub_ctx)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+
+        "RPG.GameCore.ByTargetTeam" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let want = pred.get("Team").and_then(Value::as_str).unwrap_or("");
+            for tid in targets {
+                if tid.is_empty() || tid == "__LEVEL__" {
+                    continue;
+                }
+                let Some(e) = world.get_entity(&tid) else { continue };
+                if e.is_battle_event_entity() {
+                    if matches!(want, "TeamNeutral" | "Neutral") {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                if matches!(want, "TeamDark" | "Dark") && e.is_enemy {
+                    return Ok(true);
+                }
+                if matches!(want, "TeamLight" | "Light") && !e.is_enemy {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        "RPG.GameCore.ByIsTeammate" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let oid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+            let Some(oent) = world.get_entity(oid) else {
+                return Ok(false);
+            };
+            Ok(targets.iter().any(|tid| {
+                tid != "__LEVEL__"
+                    && world
+                        .get_entity(tid)
+                        .is_some_and(|e| e.is_enemy == oent.is_enemy)
+            }))
+        }
+
+        "RPG.GameCore.ByCurrentSkillType" => {
+            let want = pred.get("SkillType").and_then(Value::as_str).unwrap_or("Normal");
+            Ok(norm_skill_type(&ctx.current_skill_type) == norm_skill_type(want))
+        }
+
+        "RPG.GameCore.ByAttackType" => {
+            if let Some(Value::Array(list)) = pred.get("AttackTypes") {
+                return Ok(list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| s == ctx.current_attack_type));
+            }
+            let want = pred.get("AttackType").and_then(Value::as_str).unwrap_or("");
+            Ok(!want.is_empty() && ctx.current_attack_type == want)
+        }
+
+        "RPG.GameCore.ByCheckModifierCallBackName" => {
+            let want = str_val(pred.get("ModifierName"));
+            Ok(ctx.callback_modifier_name == want)
+        }
+
+        "RPG.GameCore.ByCheckModifierCallBackBehaviorFlag" => {
+            let want = pred
+                .get("BehaviorFlag")
+                .or_else(|| pred.get("Flag"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Ok(ctx.callback_behavior_flags.iter().any(|f| f == want))
+        }
+
+        "RPG.GameCore.ByCheckModifierCallBackStatusType"
+        | "RPG.GameCore.ByCompareCurrentModifierStatusType" => {
+            let want = pred.get("TargetStatusType").and_then(Value::as_str).unwrap_or("");
+            Ok(!want.is_empty() && ctx.callback_status_type == want)
+        }
+
+        "RPG.GameCore.ByCompareModifierCallBackDynamicValue" => {
+            let Some(uid) = ctx.callback_modifier_uid.or(ctx.modifier_uid) else {
+                return Ok(false);
+            };
+            let kh = dotnet_hash(&str_val(pred.get("DynamicKey")));
+            let lhs = world.read_modifier_dynamic(uid, kh);
+            compare_values(lhs, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByCheckModifierCallBackIsSelf" => {
+            if let (Some(cb_u), Some(cur_u)) = (ctx.callback_modifier_uid, ctx.modifier_uid) {
+                return Ok(cb_u == cur_u);
+            }
+            let oid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+            Ok(!oid.is_empty() && ctx.param_entity_id.as_deref() == Some(oid))
+        }
+
+        "RPG.GameCore.ByIsCurrentModifierAlive" => {
+            Ok(ctx.modifier_uid.is_some_and(|u| world.is_modifier_alive(u)))
+        }
+
+        "RPG.GameCore.ByCompareTargetCount" | "RPG.GameCore.ByCompareTargetCountClientOnly" => {
+            let mut targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            if pred.get("AliveOnly").and_then(Value::as_bool).unwrap_or(false) {
+                targets.retain(|tid| {
+                    tid == "__LEVEL__"
+                        || world
+                            .get_entity(tid)
+                            .is_some_and(|e| e.is_alive() && !e.in_deathrattle_limbo)
+                });
+            }
+            compare_values(targets.len() as f64, eval_num("Number", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByCompareCharacterNumber" => {
+            let mut targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            if pred.get("AliveOnly").and_then(Value::as_bool).unwrap_or(true) {
+                targets.retain(|tid| {
+                    tid == "__LEVEL__"
+                        || world
+                            .get_entity(tid)
+                            .is_some_and(|e| e.is_alive() && !e.in_deathrattle_limbo)
+                });
+            }
+            if let Some(sub_p) = pred.get("Predicate") {
+                let mut kept = Vec::new();
+                for tid in targets {
+                    if eval_predicate(world, Some(sub_p), &ctx.clone_with_param(Some(tid.clone())))? {
+                        kept.push(tid);
+                    }
+                }
+                targets = kept;
+            }
+            let rhs_spec = pred
+                .get("CompareNumber")
+                .or_else(|| pred.get("Number"))
+                .or_else(|| pred.get("CompareValue"));
+            let rhs = rhs_spec
+                .map(|v| world.eval_dynamic_num(v, ctx, 0.0))
+                .unwrap_or(0.0);
+            compare_values(targets.len() as f64, rhs, cmp_type)
+        }
+
+        "RPG.GameCore.ByCompareAliveEnemyNumber" => {
+            let cnt = world
+                .entities()
+                .iter()
+                .filter(|e| {
+                    e.is_enemy
+                        && !e.is_battle_event_entity()
+                        && !e.is_unselectable
+                        && e.is_alive()
+                })
+                .count();
+            compare_values(cnt as f64, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
+        "RPG.GameCore.ByHaveEnemyAlive" => Ok(world.entities().iter().any(|e| {
+            e.is_enemy
+                && !e.is_battle_event_entity()
+                && !e.vm_limbo_pending
+                && !e.is_unselectable
+                && (e.current_hp > 0.0 || e.is_infinite_hp)
+        })),
+
+        "RPG.GameCore.ByCheckDarkTeamDestroy" => Ok(!world.entities().iter().any(|e| {
+            e.is_enemy && !e.is_battle_event_entity() && !e.is_unselectable && e.is_alive()
+        })),
+
+        "RPG.GameCore.ByTargetEntityType" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let want = pred
+                .get("EntityType")
+                .or_else(|| pred.get("EntityTypeMask"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            for tid in targets {
+                let Some(e) = world.get_entity(&tid) else { continue };
+                if want.contains("BattleEvent") && e.is_battle_event_entity() {
+                    return Ok(true);
+                }
+                if want.contains("Servant") && e.is_memosprite {
+                    return Ok(true);
+                }
+                if want.contains("Avatar")
+                    && !e.is_enemy
+                    && !e.is_memosprite
+                    && !e.is_proxy
+                    && !e.is_battle_event_entity()
+                {
+                    return Ok(true);
+                }
+                if want.contains("Monster") && e.is_enemy {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        "RPG.GameCore.ByTargetAliveState" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let mask = pred.get("AliveStateMask").and_then(Value::as_str).unwrap_or("");
+            let want_dead = mask.contains("Dead")
+                || pred.get("AliveState").and_then(Value::as_str) == Some("Dead");
+            let allow_limbo = mask.contains("Limbo")
+                || mask.contains("Revivable")
+                || mask.contains("Deathrattle")
+                || mask.contains("Dying");
+            for tid in targets {
+                let Some(e) = world.get_entity(&tid) else { continue };
+                let alive = e.is_alive()
+                    || (allow_limbo && (e.in_deathrattle_limbo || e.vm_limbo_pending));
+                if !want_dead && alive {
+                    return Ok(true);
+                }
+                if want_dead && !alive {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        "RPG.GameCore.ByIsTargetValid" => {
+            let mut targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            if pred.get("AliveOnly").and_then(Value::as_bool).unwrap_or(false) {
+                let inc = world.include_limbo();
+                targets.retain(|tid| {
+                    tid == "__LEVEL__"
+                        || world.get_entity(tid).is_some_and(|e| {
+                            e.is_alive() || (inc && (e.in_deathrattle_limbo || e.vm_limbo_pending))
+                        })
+                });
+            }
+            Ok(!targets.is_empty())
+        }
+
+        "RPG.GameCore.ByIsTargetUnselectable" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            Ok(targets
+                .iter()
+                .any(|tid| world.get_entity(tid).is_some_and(|e| e.is_unselectable)))
+        }
+
+        "RPG.GameCore.ByIsTurnOwnerEntity" | "RPG.GameCore.ByIsTurnActionEntity" => {
+            let Some(cur) = world.current_turn_entity() else {
+                return Ok(false);
+            };
+            let targets = if pred.contains_key("TargetType") {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                vec![ctx
+                    .modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())]
+            };
+            Ok(targets.iter().any(|t| t == cur))
+        }
+
+        "RPG.GameCore.ByStatusCount" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let want_st = pred.get("StatusType").and_then(Value::as_str).unwrap_or("Debuff");
+            let cf: Option<FxHashSet<String>> = pred.get("CasterFilter").map(|spec| {
+                resolve_target_type(world, Some(spec), ctx).into_iter().collect()
+            });
+            let cnt: usize = targets
+                .iter()
+                .map(|tid| world.count_status_by_type(tid, want_st, cf.as_ref()))
+                .sum();
+            let cmp = pred
+                .get("CompareType")
+                .and_then(Value::as_str)
+                .unwrap_or("GreaterEqual");
+            compare_values(cnt as f64, eval_num("CompareValue", 0.0), cmp)
+        }
+
+        "RPG.GameCore.ByHasStanceWeak" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let raw_elem = match pred.get("WeakType") {
+                Some(Value::Object(m)) => {
+                    if m.get("SourceType").and_then(Value::as_str) == Some("ReadTargetType") {
+                        resolve_target_type(world, m.get("ReadTargetType"), ctx)
+                            .first()
+                            .and_then(|sid| world.get_entity(sid))
+                            .map(|e| e.element.clone())
+                            .unwrap_or_default()
+                    } else {
+                        m.get("DamageType").and_then(Value::as_str).unwrap_or("").to_string()
+                    }
+                }
+                Some(Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let elem = normalize_element(&raw_elem);
+            Ok(!elem.is_empty()
+                && targets.iter().any(|tid| {
+                    world
+                        .get_entity(tid)
+                        .is_some_and(|e| e.weaknesses.iter().any(|w| normalize_element(w) == elem))
+                }))
+        }
+
+        "RPG.GameCore.ByIsDamageType" => {
+            let mut allowed = FxHashSet::default();
+            if let Some(Value::Array(arr)) = pred.get("DamageTypeList") {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        let ne = normalize_element(s);
+                        if !ne.is_empty() {
+                            allowed.insert(ne);
+                        }
+                    }
+                }
+            }
+            if allowed.is_empty() {
+                if let Some(dt) = pred.get("DamageType") {
+                    let s = dt
+                        .as_str()
+                        .or_else(|| dt.get("DamageType").and_then(Value::as_str))
+                        .unwrap_or("");
+                    let ne = normalize_element(s);
+                    if !ne.is_empty() {
+                        allowed.insert(ne);
+                    }
+                }
+            }
+            if allowed.is_empty() {
+                return Ok(false);
+            }
+            if let Some(elem) = ctx.damage_meta.as_ref().and_then(|m| m.get("Element")) {
+                return Ok(allowed.contains(normalize_element(elem)));
+            }
+            if pred.contains_key("TargetType") {
+                let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+                return Ok(targets.iter().any(|tid| {
+                    world
+                        .get_entity(tid)
+                        .is_some_and(|e| allowed.contains(normalize_element(&e.element)))
+                }));
+            }
+            Ok(false)
+        }
+
+        "RPG.GameCore.ByIsDamageCritical" => Ok(ctx
+            .damage_data
+            .as_ref()
+            .and_then(|d| d.get("IsCrit"))
+            .is_some_and(|&v| v > 0.5)),
+
+        "RPG.GameCore.ByIsConvertDamage" => Ok(ctx
+            .damage_data
+            .as_ref()
+            .and_then(|d| d.get("IsConvertDamage"))
+            .is_some_and(|&v| v > 0.5)),
+
+        "RPG.GameCore.ByIsSplitDamage" => Ok(ctx
+            .damage_data
+            .as_ref()
+            .and_then(|d| d.get("IsSplitDamage"))
+            .is_some_and(|&v| v > 0.5)),
+
+        "RPG.GameCore.ByIsInElationTime" => Ok(world.in_elation_time()),
+        "RPG.GameCore.ByIsInsertAction" => {
+            Ok(matches!(ctx.current_attack_type.as_str(), "Insert" | "Pursued"))
+        }
+        "RPG.GameCore.ByContainsParamFlag" => {
+            let fl = pred.get("Flag").and_then(Value::as_str).unwrap_or("");
+            Ok(!fl.is_empty() && ctx.param_flags.iter().any(|x| x == fl))
+        }
+        "RPG.GameCore.ByCompareParamString" => {
+            let want = str_val(pred.get("CompareValue"));
+            Ok(!want.is_empty() && ctx.param_strings.iter().any(|x| x == &want))
+        }
+        "RPG.GameCore.ByRandomChance" => {
+            let chance = eval_num("Chance", 0.0);
+            Ok(chance >= 0.5)
+        }
+        "RPG.GameCore.ByDieAnimFinished"
+        | "RPG.GameCore.ByInTurnBasedGameModeState"
+        | "RPG.GameCore.ByBattleMissionTalkFinish" => Ok(true),
+        "RPG.GameCore.BySimulateSpeedUp"
+        | "RPG.GameCore.ByIsAutoBattle"
+        | "RPG.GameCore.ByInTimelinePerform"
+        | "RPG.GameCore.ByHaveUniqueNameEffect" => Ok(false),
+
+        other => Err(format!("Unimplemented Predicate type: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::target_alias::TargetEntityView;
+    use serde_json::json;
+
+    struct DummyPredWorld {
+        entities: Vec<TargetEntityView>,
+        sp: i32,
+        dyns: rustc_hash::FxHashMap<(String, i32), f64>,
+    }
+
+    impl TargetWorld for DummyPredWorld {
+        fn entities(&self) -> &[TargetEntityView] {
+            &self.entities
+        }
+    }
+
+    impl PredicateWorld for DummyPredWorld {
+        fn get_dynamic_value(&self, entity_id: &str, key_hash: i32, _ctx: &ExecutionContext) -> f64 {
+            self.dyns
+                .get(&(entity_id.to_string(), key_hash))
+                .copied()
+                .unwrap_or(0.0)
+        }
+        fn has_modifier(&self, _owner_id: &str, _mod_name: &str, _caster_filter: Option<&str>) -> bool {
+            false
+        }
+        fn has_behavior_flag(
+            &self,
+            _owner_id: &str,
+            _flag: &str,
+            _caster_filter: Option<&FxHashSet<String>>,
+        ) -> bool {
+            false
+        }
+        fn read_modifier_value(
+            &self,
+            _owner_id: &str,
+            _mod_name: &str,
+            _value_type: &str,
+            _ctx_mod_uid: Option<u64>,
+        ) -> Option<f64> {
+            None
+        }
+        fn read_modifier_dynamic(&self, _mod_uid: u64, _key_hash: i32) -> f64 {
+            0.0
+        }
+        fn is_modifier_alive(&self, _mod_uid: u64) -> bool {
+            true
+        }
+        fn count_status_by_type(
+            &self,
+            _owner_id: &str,
+            _status_type: &str,
+            _caster_filter: Option<&FxHashSet<String>>,
+        ) -> usize {
+            0
+        }
+        fn current_sp(&self) -> i32 {
+            self.sp
+        }
+    }
+
+    #[test]
+    fn test_boolean_and_dynamic_predicates() {
+        let mut w = DummyPredWorld {
+            entities: vec![TargetEntityView {
+                name: "DPS".to_string(),
+                current_hp: 600.0,
+                max_hp: 1000.0,
+                element: "Quantum".to_string(),
+                ..Default::default()
+            }],
+            sp: 4,
+            dyns: Default::default(),
+        };
+        w.dyns.insert(("DPS".to_string(), dotnet_hash("Stack")), 3.0);
+        let ctx = ExecutionContext::new("DPS", "Ab");
+
+        let pred = json!({
+            "$type": "RPG.GameCore.ByAnd",
+            "PredicateList": [
+                {
+                    "$type": "RPG.GameCore.ByCompareDynamicValue",
+                    "DynamicKey": {"Value": "Stack"},
+                    "CompareType": "GreaterEqual",
+                    "CompareValue": {"FixedValue": {"Value": 3.0}}
+                },
+                {
+                    "$type": "RPG.GameCore.ByCompareBP",
+                    "CompareType": "Greater",
+                    "CompareValue": {"FixedValue": {"Value": 2.0}}
+                },
+                {
+                    "$type": "RPG.GameCore.ByCompareHPRatio",
+                    "TargetType": {"Alias": "Caster"},
+                    "CompareType": "LessEqual",
+                    "CompareValue": {"FixedValue": {"Value": 0.6}},
+                    "Inverse": false
+                }
+            ]
+        });
+        assert!(eval_predicate(&w, Some(&pred), &ctx).unwrap());
+
+        let inv = json!({
+            "$type": "RPG.GameCore.ByCompareBP",
+            "CompareType": "Equal",
+            "CompareValue": {"FixedValue": {"Value": 4.0}},
+            "Inverse": true
+        });
+        assert!(!eval_predicate(&w, Some(&inv), &ctx).unwrap());
+    }
+}

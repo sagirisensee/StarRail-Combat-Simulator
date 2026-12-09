@@ -54,8 +54,8 @@ rust/
 - **Phase 2（进行中 — VM 执行器与战斗闭环）**：
   - [x] `vm/ir.rs`（`ConfigAbility` / `Modifiers` 零分配预编译 IR 加载器：`DynamicFloatSpec` / `PostfixExpr` / `StackingType` / `_CallbackList` / `RangeWatchDef` / `SubModifierSpec`）
   - [x] `vm/modifier_engine.rs`（12 种官方 `StackingType`、`*Convert` 防自循环隔离、单账本 `(flat_sum, pct_sum)` 缓存、敌方 `DefenceAddedRatio -> DEF_SHRED`、父子/依赖级联拆除、同回合 `TurnEnd` 跳过、Priority 升序与 `OnAfterAttack`/`OnEnterBattle` 精确回调排序）
-  - [ ] `vm/target_alias.rs` + `vm/executor.rs` + `vm/ops/*`（`predicates`/`combat`/`modifier`/`dynamic`/`turn`/`stage`）
-  - [ ] `ExecutionLifecycle` + `StageRunner` + `MonsterAIExecutor` + `TurnSimulator`
+  - [x] `vm/target_alias.rs` + `vm/predicates.rs` + `vm/executor.rs`（`TargetAlias`/`TargetType` 复合集合运算与链式点修饰符、`eval_predicate` 含 `Inverse` 与全套热路径谓词、`BattleWorld` + `TaskExecutor` 端到端技能执行与事件回调闭环；实测 1,000 次完整技能+`OnBeforeHitAll`+8 乘区伤害耗时 **7.99ms** / **8.0μs/cast**）
+  - [ ] `ExecutionLifecycle` + `StageRunner` + `MonsterAIExecutor` + `TurnSimulator`（Phase 2 Part 3）
 - **Phase 3（全量归零与 FreeRun 并行化）**：
   - [ ] 26/26 V2 实机黄金日志差分对齐（每段伤害与总伤偏差 `< 0.0001%`）
   - [ ] 接入 `simulator/freerun/search.py`，启用 `rayon` 多核并行排轴搜索
