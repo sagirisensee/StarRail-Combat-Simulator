@@ -12,6 +12,7 @@ use ::hsr_kernel::status::{
     StatusInstance, StatusManager, StatusTagMask,
 };
 use ::hsr_kernel::entity::{Entity, EntityId};
+use ::hsr_kernel::simulator::{ActorSkillSet, TurnSimulator, WaveSpec};
 use ::hsr_kernel::vm::executor::BattleWorld;
 use ::hsr_kernel::vm::ir::CompiledAbilityBundle;
 use ::hsr_kernel::vm::modifier_engine::{AddModifierParams, ModifierEngine};
@@ -1107,6 +1108,200 @@ impl PyBattleWorld {
     }
 }
 
+#[pyclass(name = "TurnSimulator")]
+#[derive(Clone)]
+struct PyTurnSimulator {
+    inner: TurnSimulator,
+    next_eid: u32,
+}
+
+#[pymethods]
+impl PyTurnSimulator {
+    #[new]
+    #[pyo3(signature = (crit_mode="expected", auto_ult=true, initial_sp=3, max_sp=5))]
+    fn new(crit_mode: &str, auto_ult: bool, initial_sp: i32, max_sp: i32) -> Self {
+        let mut sim = TurnSimulator::new();
+        sim.auto_ult = auto_ult;
+        sim.world.sp = SkillPointManager::new(initial_sp, max_sp, false);
+        sim.world.crit_mode = match crit_mode {
+            "always" => CritMode::Always,
+            "never" => CritMode::Never,
+            "sample" => CritMode::Sample,
+            _ => CritMode::Expected,
+        };
+        Self {
+            inner: sim,
+            next_eid: 1,
+        }
+    }
+
+    fn load_ability_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
+        self.inner
+            .world
+            .bundle
+            .load_ability_json(name, json_str)
+            .map_err(PyValueError::new_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        name,
+        base_speed=100.0,
+        max_hp=3000.0,
+        is_enemy=false,
+        base_atk=1000.0,
+        base_white_atk=0.0,
+        base_crit_rate=0.05,
+        base_crit_dmg=0.50,
+        level=80,
+        element="",
+        weaknesses=vec![],
+        max_toughness=0.0,
+        max_energy=120.0,
+        initial_energy=0.0,
+        policy="E",
+        basic_ability="",
+        skill_ability="",
+        ult_ability="",
+        talent_ability="",
+        enemy_skills=vec![],
+    ))]
+    fn add_entity(
+        &mut self,
+        name: String,
+        base_speed: f64,
+        max_hp: f64,
+        is_enemy: bool,
+        base_atk: f64,
+        base_white_atk: f64,
+        base_crit_rate: f64,
+        base_crit_dmg: f64,
+        level: i32,
+        element: &str,
+        weaknesses: Vec<String>,
+        max_toughness: f64,
+        max_energy: f64,
+        initial_energy: f64,
+        policy: &str,
+        basic_ability: &str,
+        skill_ability: &str,
+        ult_ability: &str,
+        talent_ability: &str,
+        enemy_skills: Vec<String>,
+    ) {
+        let eid = EntityId(self.next_eid);
+        self.next_eid += 1;
+        let mut e = Entity::new(eid, name, base_speed, max_hp, is_enemy);
+        e.base_atk = base_atk;
+        e.base_white_atk = base_white_atk;
+        e.base_crit_rate = base_crit_rate;
+        e.base_crit_dmg = base_crit_dmg;
+        e.level = level;
+        e.element = element.to_string();
+        e.weaknesses = weaknesses;
+        e.max_toughness = max_toughness;
+        e.current_toughness = max_toughness;
+        e.max_energy = max_energy;
+        e.energy = initial_energy;
+        e.policy = policy.to_string();
+        let mut ss = if is_enemy {
+            ActorSkillSet::enemy(enemy_skills)
+        } else {
+            ActorSkillSet::ally(basic_ability, skill_ability, ult_ability)
+        };
+        ss.talent_ability = talent_ability.to_string();
+        self.inner.add_entity(e, ss);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        wave_index,
+        enemy_name,
+        base_speed=100.0,
+        max_hp=100000.0,
+        level=90,
+        weaknesses=vec![],
+        max_toughness=120.0,
+        enemy_skills=vec![],
+    ))]
+    fn add_wave_enemy(
+        &mut self,
+        wave_index: i32,
+        enemy_name: String,
+        base_speed: f64,
+        max_hp: f64,
+        level: i32,
+        weaknesses: Vec<String>,
+        max_toughness: f64,
+        enemy_skills: Vec<String>,
+    ) {
+        let eid = EntityId(self.next_eid);
+        self.next_eid += 1;
+        let mut e = Entity::new(eid, enemy_name, base_speed, max_hp, true);
+        e.level = level;
+        e.weaknesses = weaknesses;
+        e.max_toughness = max_toughness;
+        e.current_toughness = max_toughness;
+        self.inner.add_wave(WaveSpec {
+            wave_index,
+            enemies: vec![(e, ActorSkillSet::enemy(enemy_skills))],
+        });
+    }
+
+    fn clone_sim(&self) -> Self {
+        self.clone()
+    }
+
+    #[pyo3(signature = (max_av=150.0, max_turns=100))]
+    fn run_until_av(&mut self, max_av: f64, max_turns: usize) -> PyResult<HashMap<String, f64>> {
+        let s = self
+            .inner
+            .run_until_av(max_av, max_turns)
+            .map_err(PyValueError::new_err)?;
+        let mut out = HashMap::new();
+        out.insert("total_turns".to_string(), s.total_turns as f64);
+        out.insert("total_actions".to_string(), s.total_actions as f64);
+        out.insert("final_av".to_string(), s.final_av);
+        out.insert("final_cycle".to_string(), s.final_cycle as f64);
+        out.insert("final_wave".to_string(), s.final_wave as f64);
+        out.insert("total_damage".to_string(), s.total_damage);
+        out.insert("total_hits".to_string(), s.total_hits as f64);
+        out.insert("victory".to_string(), if s.victory { 1.0 } else { 0.0 });
+        Ok(out)
+    }
+
+    /// Benchmark helper: clone and run N complete battles in pure Rust without GIL overhead.
+    #[pyo3(signature = (max_av=250.0, max_turns=50, rollouts=100))]
+    fn bench_rollouts(&self, max_av: f64, max_turns: usize, rollouts: usize) -> PyResult<f64> {
+        let mut total = 0.0;
+        for _ in 0..rollouts {
+            let mut sim = self.inner.clone();
+            let s = sim
+                .run_until_av(max_av, max_turns)
+                .map_err(PyValueError::new_err)?;
+            total += s.total_damage;
+        }
+        Ok(total / rollouts.max(1) as f64)
+    }
+
+    fn turn_log_actions(&self) -> Vec<(i64, i32, f64, String, String, f64)> {
+        self.inner
+            .turn_log
+            .iter()
+            .map(|r| {
+                (
+                    r.turn_id,
+                    r.wave,
+                    r.av,
+                    r.actor_name.clone(),
+                    r.action_kind.clone(),
+                    r.damage_dealt,
+                )
+            })
+            .collect()
+    }
+}
+
 #[pymodule]
 fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dotnet_hash, m)?)?;
@@ -1124,5 +1319,6 @@ fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCompiledAbilityBundle>()?;
     m.add_class::<PyModifierEngine>()?;
     m.add_class::<PyBattleWorld>()?;
+    m.add_class::<PyTurnSimulator>()?;
     Ok(())
 }

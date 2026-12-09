@@ -591,6 +591,157 @@ class TestRustKernelParity(unittest.TestCase):
         print(f"\n[Rust VM BattleWorld 1,000x full ability+OnBeforeHitAll+Damage] {dt_ms:.2f}ms ({dt_ms/1000:.4f}ms/cast)")
         self.assertEqual(w.damage_count, 1001)
 
+    def test_turn_simulator_full_loop_and_rollout_speed(self) -> None:
+        import json
+
+        sim = hsr_kernel.TurnSimulator(crit_mode="always", auto_ult=True, initial_sp=3, max_sp=5)
+        sim.load_ability_json(
+            "Ab_Basic",
+            json.dumps({
+                "OnStart": [{
+                    "$type": "RPG.GameCore.DamageByAttackProperty",
+                    "TargetType": {"Alias": "AbilityTargetEntity"},
+                    "AttackProperty": {
+                        "DamageType": "Quantum",
+                        "DamageProperty": "Attack",
+                        "DamagePercentage": {"FixedValue": {"Value": 1.0}},
+                        "StanceValue": {"FixedValue": {"Value": 10.0}},
+                        "SPHitRatio": {"FixedValue": {"Value": 20.0}},
+                    },
+                }]
+            }),
+        )
+        sim.load_ability_json(
+            "Ab_Skill",
+            json.dumps({
+                "OnStart": [
+                    {
+                        "$type": "RPG.GameCore.AddModifier",
+                        "TargetType": {"Alias": "Caster"},
+                        "ModifierName": "M_AtkUp",
+                    },
+                    {
+                        "$type": "RPG.GameCore.DamageByAttackProperty",
+                        "TargetType": {"Alias": "AbilityTargetEntity"},
+                        "AttackProperty": {
+                            "DamageType": "Quantum",
+                            "DamageProperty": "Attack",
+                            "DamagePercentage": {"FixedValue": {"Value": 2.2}},
+                            "StanceValue": {"FixedValue": {"Value": 30.0}},
+                            "SPHitRatio": {"FixedValue": {"Value": 35.0}},
+                        },
+                    },
+                ],
+                "Modifiers": {
+                    "M_AtkUp": {
+                        "Stacking": "Replace",
+                        "LifeTime": {"FixedValue": {"Value": 2}},
+                        "Properties": {"AttackAddedRatio": {"FixedValue": {"Value": 0.40}}},
+                    }
+                },
+            }),
+        )
+        sim.load_ability_json(
+            "Ab_Ult",
+            json.dumps({
+                "OnStart": [{
+                    "$type": "RPG.GameCore.DamageByAttackProperty",
+                    "TargetType": {"Alias": "AbilityTargetEntity"},
+                    "AttackProperty": {
+                        "DamageType": "Quantum",
+                        "DamageProperty": "Attack",
+                        "DamagePercentage": {"FixedValue": {"Value": 4.0}},
+                        "StanceValue": {"FixedValue": {"Value": 60.0}},
+                        "SPHitRatio": {"FixedValue": {"Value": 5.0}},
+                    },
+                }]
+            }),
+        )
+        sim.load_ability_json(
+            "Ab_Enemy",
+            json.dumps({
+                "OnStart": [{
+                    "$type": "RPG.GameCore.DamageByAttackProperty",
+                    "TargetType": {"Alias": "AllLightTeam.SelectFirst"},
+                    "AttackProperty": {
+                        "DamageType": "Physical",
+                        "DamageProperty": "Attack",
+                        "DamagePercentage": {"FixedValue": {"Value": 0.5}},
+                    },
+                }]
+            }),
+        )
+
+        sim.add_entity(
+            "DPS",
+            base_speed=134.0,
+            max_hp=3500.0,
+            is_enemy=False,
+            base_atk=3000.0,
+            base_white_atk=1200.0,
+            base_crit_rate=1.0,
+            base_crit_dmg=1.5,
+            level=80,
+            element="Quantum",
+            max_energy=100.0,
+            initial_energy=65.0,
+            policy="EE",
+            basic_ability="Ab_Basic",
+            skill_ability="Ab_Skill",
+            ult_ability="Ab_Ult",
+        )
+        sim.add_entity(
+            "Sup",
+            base_speed=160.0,
+            max_hp=4000.0,
+            is_enemy=False,
+            base_atk=1800.0,
+            element="Quantum",
+            max_energy=120.0,
+            policy="A",
+            basic_ability="Ab_Basic",
+            skill_ability="Ab_Skill",
+        )
+        sim.add_entity(
+            "Wave1_Mob",
+            base_speed=100.0,
+            max_hp=35000.0,
+            is_enemy=True,
+            level=90,
+            weaknesses=["Quantum"],
+            max_toughness=60.0,
+            enemy_skills=["Ab_Enemy"],
+        )
+        sim.add_wave_enemy(
+            2,
+            "Wave2_Boss",
+            base_speed=110.0,
+            max_hp=500000.0,
+            level=90,
+            weaknesses=["Quantum"],
+            max_toughness=120.0,
+            enemy_skills=["Ab_Enemy"],
+        )
+
+        # Single full battle run (2 waves, 250 AV, auto-ult, AV runway tie-breaking)
+        base_clone = sim.clone_sim()
+        summary = sim.run_until_av(max_av=250.0, max_turns=50)
+        self.assertGreaterEqual(summary["total_turns"], 6)
+        self.assertEqual(summary["final_wave"], 2)
+        self.assertGreater(summary["total_damage"], 35000.0)
+        actions = sim.turn_log_actions()
+        self.assertTrue(any(a[4] == "Ultimate" for a in actions))
+
+        # Benchmark: 500 full multi-wave battle rollouts (clone + run_until_av(250.0))
+        t0 = time.perf_counter()
+        avg_dmg = base_clone.bench_rollouts(max_av=250.0, max_turns=50, rollouts=500)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertAlmostEqual(avg_dmg, summary["total_damage"], places=6)
+        print(
+            f"\n[Rust TurnSimulator 500x full multi-wave rollouts (250 AV)] "
+            f"{dt_ms:.2f}ms total ({dt_ms/500:.3f}ms/battle | {500/(dt_ms/1000):.0f} battles/s)"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

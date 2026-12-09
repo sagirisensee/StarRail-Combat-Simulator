@@ -37,6 +37,7 @@ pub struct DamageEventRecord {
 
 /// Complete mutable battle state host implementing `TargetWorld`, `PredicateWorld`,
 /// and ConfigAbility `TaskExecutor`.
+#[derive(Debug, Clone)]
 pub struct BattleWorld {
     pub entities: Vec<Entity>,
     entity_views: Vec<TargetEntityView>,

@@ -51,11 +51,11 @@ rust/
   - [x] `entity.rs` + `status.rs`（`Entity` / `StatusManager` 单账本动态属性与父子级联闭包移除）
   - [x] `scheduler.rs`（`ActionScheduler` 四层队列 + 常规组循环左移 + 三条阶段栅栏）
   - [x] `hsr_py` PyO3 绑定 + Python↔Rust 差分一致性测试 (`simulator/test_rust_kernel_parity.py`)
-- **Phase 2（进行中 — VM 执行器与战斗闭环）**：
+- **Phase 2（核心已完成 ✅ — VM 执行器与战斗主循环）**：
   - [x] `vm/ir.rs`（`ConfigAbility` / `Modifiers` 零分配预编译 IR 加载器：`DynamicFloatSpec` / `PostfixExpr` / `StackingType` / `_CallbackList` / `RangeWatchDef` / `SubModifierSpec`）
   - [x] `vm/modifier_engine.rs`（12 种官方 `StackingType`、`*Convert` 防自循环隔离、单账本 `(flat_sum, pct_sum)` 缓存、敌方 `DefenceAddedRatio -> DEF_SHRED`、父子/依赖级联拆除、同回合 `TurnEnd` 跳过、Priority 升序与 `OnAfterAttack`/`OnEnterBattle` 精确回调排序）
-  - [x] `vm/target_alias.rs` + `vm/predicates.rs` + `vm/executor.rs`（`TargetAlias`/`TargetType` 复合集合运算与链式点修饰符、`eval_predicate` 含 `Inverse` 与全套热路径谓词、`BattleWorld` + `TaskExecutor` 端到端技能执行与事件回调闭环；实测 1,000 次完整技能+`OnBeforeHitAll`+8 乘区伤害耗时 **7.99ms** / **8.0μs/cast**）
-  - [ ] `ExecutionLifecycle` + `StageRunner` + `MonsterAIExecutor` + `TurnSimulator`（Phase 2 Part 3）
-- **Phase 3（全量归零与 FreeRun 并行化）**：
-  - [ ] 26/26 V2 实机黄金日志差分对齐（每段伤害与总伤偏差 `< 0.0001%`）
+  - [x] `vm/target_alias.rs` + `vm/predicates.rs` + `vm/executor.rs`（`TargetAlias`/`TargetType` 复合集合运算与链式点修饰符、`eval_predicate` 含 `Inverse` 与全套热路径谓词、`BattleWorld` + `TaskExecutor` 端到端技能执行与事件回调闭环；实测 1,000 次完整技能+`OnBeforeHitAll`+8 乘区伤害耗时 **6.89ms** / **6.9μs/cast**）
+  - [x] `simulator.rs`（纯 Rust `TurnSimulator` 回合调度主循环：精确 AV 跑道推进与同速/同 AV 排序、`ReadyQueue` 拉条插队、大招抢断与 `ActionScheduler` 排空、敌方破韧恢复、多波次切换与 `Clone` 无锁快照；单核实测 500 场 250 AV 多波次完整战斗仅耗时 **38.43ms**，即 **0.077ms/场**、**13,010 场/秒**）
+- **Phase 3（下一步 — 全量 Ops/V2 实机归零与 FreeRun 并行化）**：
+  - [ ] 补全长尾 Ops / `StageRunner` / `MonsterAIExecutor` 并接入 26/26 V2 实机黄金日志差分对齐（每段伤害与总伤偏差 `< 0.0001%`）
   - [ ] 接入 `simulator/freerun/search.py`，启用 `rayon` 多核并行排轴搜索

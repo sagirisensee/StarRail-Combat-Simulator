@@ -14,6 +14,7 @@ pub mod entity;
 pub mod expr;
 pub mod priority_table;
 pub mod scheduler;
+pub mod simulator;
 pub mod sp;
 pub mod status;
 pub mod vm;
