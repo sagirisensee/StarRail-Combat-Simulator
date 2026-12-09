@@ -982,6 +982,60 @@ class TestRustKernelParity(unittest.TestCase):
                 f"Evernight Servant 3-enemy hit #{idx}: py={py_d:.6f} vs rs={rs_d:.6f} (rel={rel_err:.8%})",
             )
 
+    def test_v2_golden_case_420564_5turn_step_parity(self) -> None:
+        from simulator.events import DamageAppliedEvent
+        from simulator.vm.rust_bridge import build_v2_case_pair
+
+        py_sim, rs_sim, _, _ = build_v2_case_pair(
+            "battle_20261124_085116.jsonl",
+            crit_mode="always",
+            sync_modifiers=True,
+        )
+        py_sim.auto_ult = False
+        rs_sim.set_auto_ult(False)
+
+        py_dmgs: list[float] = []
+        py_sim.event_bus.subscribe(
+            DamageAppliedEvent,
+            lambda ev: py_dmgs.append(float(ev.damage)),
+        )
+
+        for turn in range(1, 6):
+            py_before = len(py_dmgs)
+            rs_before = len(rs_sim.damage_log_records())
+            py_ent = py_sim.step()
+            rs_actor = rs_sim.step()
+            py_actor = py_ent.name if hasattr(py_ent, "name") else str(py_ent)
+
+            self.assertEqual(rs_actor, py_actor, f"Turn {turn} actor mismatch")
+            self.assertLess(
+                abs(rs_sim.current_av - py_sim.current_av),
+                1e-4,
+                f"Turn {turn} AV mismatch: py={py_sim.current_av:.6f} vs rs={rs_sim.current_av:.6f}",
+            )
+            self.assertEqual(
+                rs_sim.current_sp,
+                py_sim.sp.current_sp,
+                f"Turn {turn} SP mismatch",
+            )
+
+            py_turn = py_dmgs[py_before:]
+            rs_turn = [rec[5] for rec in rs_sim.damage_log_records()[rs_before:]]
+            self.assertEqual(
+                len(rs_turn),
+                len(py_turn),
+                f"Turn {turn} ({py_actor}) hit count mismatch: py={len(py_turn)} vs rs={len(rs_turn)}",
+            )
+            py_sum = sum(py_turn)
+            rs_sum = sum(rs_turn)
+            if py_sum > 0.0 or rs_sum > 0.0:
+                rel_err = abs(rs_sum - py_sum) / max(abs(py_sum), 1e-12)
+                self.assertLess(
+                    rel_err,
+                    1e-6,
+                    f"Turn {turn} ({py_actor}) damage sum mismatch: py={py_sum:.6f} vs rs={rs_sum:.6f} (rel={rel_err:.8%})",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@
 //! - Full `Clone` support for zero-allocation-overhead FreeRun beam search & parallel rollouts
 
 use crate::entity::Entity;
+use crate::expr::dotnet_hash;
 use crate::priority_table::{ActionKind, ActionScheduleCategory, FollowUpPhase};
 use crate::scheduler::{
     PopResult, ScheduledActionIntent, SchedulerEntityInfo, SchedulerWorld,
@@ -19,8 +20,154 @@ use crate::scheduler::{
 };
 use crate::status::StatType;
 use crate::vm::executor::BattleWorld;
-use crate::vm::target_alias::ExecutionContext;
+use crate::vm::predicates::eval_predicate;
+use crate::vm::target_alias::{resolve_target_type, ExecutionContext};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EnemySkillMeta {
+    #[serde(default)]
+    pub trigger_key: String,
+    #[serde(default)]
+    pub skill_id: i32,
+    #[serde(default)]
+    pub entry_ability: String,
+    #[serde(default = "default_one_f64")]
+    pub delay_ratio: f64,
+    #[serde(default)]
+    pub target_type: String,
+    #[serde(default)]
+    pub is_passive: bool,
+    #[serde(default)]
+    pub has_damage: bool,
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+fn default_equal_str() -> String {
+    "Equal".to_string()
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EnemyUsabilityAxis {
+    #[serde(default)]
+    pub skill_name: String,
+    #[serde(default)]
+    pub initial_cd: i32,
+    #[serde(default)]
+    pub cd: i32,
+    #[serde(default)]
+    pub check_score: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EnemyAIDecision {
+    #[serde(default)]
+    pub decision_name: String,
+    #[serde(default)]
+    pub phase_condition: Option<i32>,
+    #[serde(default = "default_equal_str")]
+    pub phase_compare_type: String,
+    #[serde(default)]
+    pub ai_flag_condition: Option<i32>,
+    #[serde(default)]
+    pub next_ai_flag: Option<i32>,
+    #[serde(default)]
+    pub use_skills: Vec<String>,
+    #[serde(default)]
+    pub condition_predicates: Vec<Value>,
+    #[serde(default)]
+    pub root_task: Value,
+    #[serde(default = "default_one_f64")]
+    pub success_score: f64,
+    #[serde(default)]
+    pub usability_axes: Vec<EnemyUsabilityAxis>,
+}
+
+impl EnemyAIDecision {
+    fn matches_phase(&self, phase: i32) -> bool {
+        let Some(cond) = self.phase_condition else {
+            return true;
+        };
+        match self.phase_compare_type.as_str() {
+            "Equal" => phase == cond,
+            "GreaterEqual" => phase >= cond,
+            "Greater" => phase > cond,
+            "LessEqual" => phase <= cond,
+            "Less" => phase < cond,
+            _ => phase == cond,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EnemyAISpec {
+    #[serde(default = "default_one_i32")]
+    pub initial_ai_flag: i32,
+    #[serde(default)]
+    pub has_one_more: bool,
+    #[serde(default)]
+    pub decisions: Vec<EnemyAIDecision>,
+    #[serde(default)]
+    pub skills_by_key: FxHashMap<String, EnemySkillMeta>,
+    #[serde(default)]
+    pub override_ai_skill_sequence: Vec<i32>,
+}
+
+fn default_one_i32() -> i32 {
+    1
+}
+
+#[derive(Debug, Clone)]
+pub struct EnemyAIState {
+    pub spec: EnemyAISpec,
+    pub phase: i32,
+    pub ai_flag: i32,
+    pub turn_count: i32,
+    pub skill_last_used_turn: FxHashMap<String, i32>,
+    pub has_one_more: bool,
+    pub vm_manages_one_more: bool,
+    pub ai_selected_targets: FxHashMap<String, Vec<String>>,
+}
+
+impl EnemyAIState {
+    pub fn from_spec(spec: EnemyAISpec) -> Self {
+        let ai_flag = spec.initial_ai_flag;
+        let has_one_more = spec.has_one_more;
+        Self {
+            spec,
+            phase: 1,
+            ai_flag,
+            turn_count: 0,
+            skill_last_used_turn: FxHashMap::default(),
+            has_one_more,
+            vm_manages_one_more: false,
+            ai_selected_targets: FxHashMap::default(),
+        }
+    }
+
+    fn passes_usability(&self, dec: &EnemyAIDecision) -> bool {
+        for ax in &dec.usability_axes {
+            match self.skill_last_used_turn.get(&ax.skill_name) {
+                None => {
+                    if self.turn_count < ax.initial_cd {
+                        return false;
+                    }
+                }
+                Some(&last) => {
+                    if (self.turn_count - last) < ax.cd.max(1) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
 
 /// Per-entity ConfigAbility bindings for Basic / Skill / Ultimate / Talent / Technique / Enemy AI.
 #[derive(Debug, Clone, Default)]
@@ -33,6 +180,7 @@ pub struct ActorSkillSet {
     pub talent_ability: String,
     pub technique_ability: String,
     pub enemy_skills: Vec<String>,
+    pub skill_abilities_by_key: FxHashMap<String, String>,
 }
 
 impl ActorSkillSet {
@@ -50,6 +198,7 @@ impl ActorSkillSet {
             talent_ability: String::new(),
             technique_ability: String::new(),
             enemy_skills: Vec::new(),
+            skill_abilities_by_key: FxHashMap::default(),
         }
     }
 
@@ -135,8 +284,6 @@ pub struct TurnSimulator {
     pub auto_ult: bool,
     pub battle_started: bool,
 
-    ready_queue: Vec<String>,
-    natural_due_names: FxHashSet<String>,
     av_tie_epoch: FxHashMap<String, u64>,
     spawn_seq: FxHashMap<String, usize>,
     next_spawn_seq: usize,
@@ -147,6 +294,7 @@ pub struct TurnSimulator {
 
     pub skill_sets: FxHashMap<String, ActorSkillSet>,
     enemy_turn_cursor: FxHashMap<String, usize>,
+    pub enemy_ai_states: FxHashMap<String, EnemyAIState>,
     pending_waves: Vec<WaveSpec>,
 
     next_payload_id: u64,
@@ -168,8 +316,6 @@ impl TurnSimulator {
             world: BattleWorld::new(),
             auto_ult: true,
             battle_started: false,
-            ready_queue: Vec::new(),
-            natural_due_names: FxHashSet::default(),
             av_tie_epoch: FxHashMap::default(),
             spawn_seq: FxHashMap::default(),
             next_spawn_seq: 0,
@@ -178,11 +324,40 @@ impl TurnSimulator {
             turn_began_broken: false,
             skill_sets: FxHashMap::default(),
             enemy_turn_cursor: FxHashMap::default(),
+            enemy_ai_states: FxHashMap::default(),
             pending_waves: Vec::new(),
             next_payload_id: 1,
             scheduled_payloads: FxHashMap::default(),
             pending_ult_actors: FxHashSet::default(),
             turn_log: Vec::new(),
+        }
+    }
+
+    pub fn set_enemy_ai_json(&mut self, entity_name: &str, ai_json: &str) -> Result<(), String> {
+        let spec: EnemyAISpec = serde_json::from_str(ai_json)
+            .map_err(|e| format!("invalid EnemyAISpec json for {entity_name}: {e}"))?;
+        let mut state = EnemyAIState::from_spec(spec);
+        if let Some(ent) = self.world.get_entity(entity_name) {
+            state.phase = ent.monster_phase.max(1);
+        }
+        self.enemy_ai_states.insert(entity_name.to_string(), state);
+        Ok(())
+    }
+
+    pub fn sync_newly_summoned_enemies(&mut self) {
+        if self.world.newly_summoned_enemies.is_empty() {
+            return;
+        }
+        let spawned = std::mem::take(&mut self.world.newly_summoned_enemies);
+        for (sname, ai_opt) in spawned {
+            if !self.spawn_seq.contains_key(&sname) {
+                self.next_spawn_seq += 1;
+                self.spawn_seq.insert(sname.clone(), self.next_spawn_seq);
+                self.av_tie_epoch.insert(sname.clone(), self.av_batch_seq);
+            }
+            if let Some(ai_json) = ai_opt {
+                let _ = self.set_enemy_ai_json(&sname, &ai_json);
+            }
         }
     }
 
@@ -304,27 +479,15 @@ impl TurnSimulator {
         (v * 10000.0).round_ties_even() / 10000.0
     }
 
+    /// Synchronize post-init `ready_queue` and `natural_due_names` from an initialized Python simulator.
+    pub fn sync_ready_queue(&mut self, ready: Vec<String>, natural_due: Vec<String>) {
+        self.world.ready_queue = ready;
+        self.world.natural_due_names = natural_due.into_iter().collect();
+    }
+
     /// Exact parity with `simulator/core.py::TurnSimulator::notify_entity_ready`.
     pub fn notify_entity_ready(&mut self, entity_name: &str, allow_jump_natural: bool) {
-        let alive = self
-            .world
-            .get_entity(entity_name)
-            .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
-        if !alive || self.ready_queue.iter().any(|n| n == entity_name) {
-            return;
-        }
-        self.natural_due_names.remove(entity_name);
-        if allow_jump_natural {
-            self.ready_queue.insert(0, entity_name.to_string());
-            return;
-        }
-        let mut insert_idx = 0;
-        while insert_idx < self.ready_queue.len()
-            && self.natural_due_names.contains(&self.ready_queue[insert_idx])
-        {
-            insert_idx += 1;
-        }
-        self.ready_queue.insert(insert_idx, entity_name.to_string());
+        self.world.notify_entity_ready(entity_name, allow_jump_natural);
     }
 
     fn alive_names(&self) -> Vec<String> {
@@ -352,7 +515,7 @@ impl TurnSimulator {
             if cur_name.as_deref() == Some(name.as_str()) {
                 continue;
             }
-            if self.ready_queue.iter().any(|n| n == name) {
+            if self.world.ready_queue.iter().any(|n| n == name) {
                 continue;
             }
             let spd = self.entity_speed(name);
@@ -376,8 +539,8 @@ impl TurnSimulator {
                 .then_with(|| a.4.cmp(&b.4))
         });
         for (name, _, _, _, _) in due {
-            self.natural_due_names.insert(name.clone());
-            self.ready_queue.push(name);
+            self.world.natural_due_names.insert(name.clone());
+            self.world.ready_queue.push(name);
         }
     }
 
@@ -414,12 +577,12 @@ impl TurnSimulator {
             return self.world.current_av;
         }
         let alive_set: FxHashSet<String> = alive.iter().cloned().collect();
-        self.ready_queue.retain(|n| alive_set.contains(n));
-        self.natural_due_names.retain(|n| alive_set.contains(n));
-        if self.ready_queue.is_empty() {
+        self.world.ready_queue.retain(|n| alive_set.contains(n));
+        self.world.natural_due_names.retain(|n| alive_set.contains(n));
+        if self.world.ready_queue.is_empty() {
             self.scan_due_turns(&alive);
         }
-        if !self.ready_queue.is_empty() {
+        if !self.world.ready_queue.is_empty() {
             return self.world.current_av;
         }
         let mut min_av = f64::INFINITY;
@@ -448,12 +611,12 @@ impl TurnSimulator {
             return None;
         }
         let alive_set: FxHashSet<String> = alive.iter().cloned().collect();
-        self.ready_queue.retain(|n| alive_set.contains(n));
-        self.natural_due_names.retain(|n| alive_set.contains(n));
-        if self.ready_queue.is_empty() {
+        self.world.ready_queue.retain(|n| alive_set.contains(n));
+        self.world.natural_due_names.retain(|n| alive_set.contains(n));
+        if self.world.ready_queue.is_empty() {
             self.scan_due_turns(&alive);
         }
-        if let Some(first) = self.ready_queue.first() {
+        if let Some(first) = self.world.ready_queue.first() {
             return Some(first.clone());
         }
         let mut best: Option<(String, f64, f64, u64, usize)> = None;
@@ -494,12 +657,12 @@ impl TurnSimulator {
             return Ok(None);
         }
         let alive_set: FxHashSet<String> = alive.iter().cloned().collect();
-        self.ready_queue.retain(|n| alive_set.contains(n));
-        self.natural_due_names.retain(|n| alive_set.contains(n));
+        self.world.ready_queue.retain(|n| alive_set.contains(n));
+        self.world.natural_due_names.retain(|n| alive_set.contains(n));
 
         self.scan_due_turns(&alive);
 
-        if self.ready_queue.is_empty() {
+        if self.world.ready_queue.is_empty() {
             let mut min_av = f64::INFINITY;
             for name in &alive {
                 let spd = self.entity_speed(name);
@@ -516,32 +679,43 @@ impl TurnSimulator {
             self.scan_due_turns(&alive);
         }
 
-        if self.ready_queue.is_empty() {
+        if self.world.ready_queue.is_empty() {
             return Ok(None);
         }
 
-        let actor_name = self.ready_queue.remove(0);
-        self.natural_due_names.remove(&actor_name);
+        let actor_name = self.world.ready_queue.remove(0);
+        self.world.natural_due_names.remove(&actor_name);
 
         self.world.current_turn_entity = Some(actor_name.clone());
         self.world.current_turn_id += 1;
+        self.world.pending_turn_reset_distance = None;
+        self.world.pending_turn_immediate_jump = false;
+        if let Some(mapped) = self
+            .world
+            .control_skill_mapping
+            .get(&(actor_name.clone(), "ControlSkill01".to_string()))
+            .cloned()
+        {
+            self.world
+                .turn_control_skill_snapshot
+                .insert(actor_name.clone(), mapped);
+        }
 
-        // TurnBegin lifecycle: StatusManager tick -> OnPhase1 -> OnTurnBegin -> enemy break recovery
+        // TurnBegin lifecycle (1-to-1 with runtime.py::on_turn_begin)
         self.world.status_mgr.tick_on_turn_begin(&actor_name);
-        let is_broken_start = self
+        let (is_broken_start, is_enemy_actor) = self
             .world
             .get_entity(&actor_name)
-            .is_some_and(|e| e.is_broken);
+            .map(|e| (e.is_broken, e.is_enemy))
+            .unwrap_or((false, false));
         self.turn_began_broken = is_broken_start;
 
         let mut tb_ctx = ExecutionContext::new(actor_name.clone(), "");
         tb_ctx.param_entity_id = Some(actor_name.clone());
         self.world
-            .dispatch_event("OnPhase1", Some(&actor_name), &mut tb_ctx)?;
-        self.world.in_turn_phase1_end = true;
+            .dispatch_event("OnListenTurnBegin", None, &mut tb_ctx)?;
         self.world
-            .dispatch_event("OnTurnBegin", Some(&actor_name), &mut tb_ctx)?;
-        self.world.in_turn_phase1_end = false;
+            .dispatch_event("OnPhase1", Some(&actor_name), &mut tb_ctx)?;
 
         // Enemy toughness recovery on turn begin (after OnPhase1 DoT tick)
         let should_recover = self
@@ -562,27 +736,74 @@ impl TurnSimulator {
                 .dispatch_event("OnListenEndBreak", None, &mut br_ctx)?;
         }
 
+        self.world
+            .dispatch_event("OnListenTurnPhase1Begin", None, &mut tb_ctx)?;
+        self.world.in_turn_phase1_end = true;
+        self.world
+            .dispatch_event("OnListenBeforeTurnPhase1End", None, &mut tb_ctx)?;
+        self.world
+            .dispatch_event("OnTurnBegin", Some(&actor_name), &mut tb_ctx)?;
+        self.world.in_turn_phase1_end = false;
+
+        if !is_enemy_actor {
+            self.drain_scheduler()?;
+        }
+        self.world.modifier_engine.tick_life_step(
+            &self.world.bundle,
+            "ModifierPhase1End",
+            &actor_name,
+            self.world.current_turn_id,
+        );
+        self.world
+            .dispatch_event("OnActionPhaseBegin", Some(&actor_name), &mut tb_ctx)?;
+        if !is_enemy_actor {
+            self.drain_scheduler()?;
+        }
+        let can_allow = self
+            .world
+            .get_entity(&actor_name)
+            .is_some_and(|e| (e.current_hp > 0.0 || e.is_infinite_hp) && !e.is_countdown)
+            && !self
+                .world
+                .modifier_engine
+                .has_behavior_flag(&actor_name, "DisableAction", None);
+        if can_allow {
+            self.world
+                .dispatch_event("OnListenAllowAction", None, &mut tb_ctx)?;
+        }
+
         self.world.sync_views();
         Ok(Some(actor_name))
     }
 
     fn default_targets_for(&self, actor_name: &str, actor_is_enemy: bool) -> Vec<String> {
-        let mut out = Vec::new();
-        for e in &self.world.entities {
-            if e.is_countdown || e.is_battle_event || e.is_unselectable {
-                continue;
-            }
-            if !(e.current_hp > 0.0 || e.is_infinite_hp) {
-                continue;
-            }
-            if e.is_enemy != actor_is_enemy {
-                out.push(e.name.clone());
-            }
+        let mut candidates: Vec<&Entity> = self
+            .world
+            .entities
+            .iter()
+            .filter(|e| {
+                !e.is_countdown
+                    && !e.is_battle_event
+                    && !e.is_unselectable
+                    && (e.current_hp > 0.0 || e.is_infinite_hp)
+                    && e.is_enemy != actor_is_enemy
+            })
+            .collect();
+        if candidates.is_empty() {
+            return vec![actor_name.to_string()];
         }
-        if out.is_empty() {
-            out.push(actor_name.to_string());
+        if !actor_is_enemy {
+            // Single primary enemy target matching Python ConfigAbilityKitAdapter.execute:
+            // max by (is_boss, max_hp, current_hp)
+            candidates.sort_by(|a, b| {
+                b.is_boss
+                    .cmp(&a.is_boss)
+                    .then_with(|| b.base_max_hp.total_cmp(&a.base_max_hp))
+                    .then_with(|| b.current_hp.total_cmp(&a.current_hp))
+            });
+            return vec![candidates[0].name.clone()];
         }
-        out
+        candidates.into_iter().map(|e| e.name.clone()).collect()
     }
 
     fn build_scheduler_world(&self) -> SimSchedulerWorld {
@@ -851,6 +1072,767 @@ impl TurnSimulator {
         Ok(executed)
     }
 
+    /// Run a unified skill ability frame (1-to-1 with `lifecycle.py::run_ability_frame`).
+    fn execute_skill_frame(
+        &mut self,
+        actor_name: &str,
+        ability_name: &str,
+        targets: Vec<String>,
+        skill_type: &str,
+        attack_type: &str,
+        emit_ultra_prepare: bool,
+    ) -> Result<(), String> {
+        let mut frame_ctx = ExecutionContext::new(actor_name.to_string(), ability_name.to_string());
+        frame_ctx.skill_target_ids = targets.clone();
+        frame_ctx.ability_target_ids = targets.clone();
+        frame_ctx.current_skill_type = skill_type.to_string();
+        frame_ctx.current_attack_type = attack_type.to_string();
+        frame_ctx.param_entity_id = Some(actor_name.to_string());
+
+        if emit_ultra_prepare {
+            self.world
+                .dispatch_event("OnListenUltraSkillPrepare", None, &mut frame_ctx)?;
+        }
+        self.world
+            .dispatch_event("OnBeforeAction", Some(actor_name), &mut frame_ctx)?;
+        self.world
+            .dispatch_event("OnBeforeSkillUse", Some(actor_name), &mut frame_ctx)?;
+        self.world
+            .dispatch_event("OnListenBeforeSkillUse", None, &mut frame_ctx)?;
+
+        if !ability_name.is_empty() {
+            let mut ab_ctx = ExecutionContext::new(actor_name.to_string(), ability_name.to_string());
+            ab_ctx.skill_target_ids = targets.clone();
+            ab_ctx.ability_target_ids = targets;
+            ab_ctx.current_skill_type = skill_type.to_string();
+            ab_ctx.current_attack_type = attack_type.to_string();
+            self.world.execute_ability(ability_name, ab_ctx, "OnStart")?;
+            self.sync_newly_summoned_enemies();
+        }
+
+        self.world
+            .dispatch_event("OnAfterSkillUse", Some(actor_name), &mut frame_ctx)?;
+        self.world
+            .dispatch_event("OnActionEnd", Some(actor_name), &mut frame_ctx)?;
+        self.world
+            .dispatch_event("OnListenAfterSkillUse", None, &mut frame_ctx)?;
+        self.world
+            .dispatch_event("OnListenActionEnd", None, &mut frame_ctx)?;
+        self.world
+            .dispatch_event("OnAfterAction", Some(actor_name), &mut frame_ctx)?;
+        self.world
+            .dispatch_event("OnListenAfterAction", None, &mut frame_ctx)?;
+        self.sync_newly_summoned_enemies();
+        Ok(())
+    }
+
+    fn living_allies_ordered(&self) -> Vec<String> {
+        let mut avatars: Vec<&Entity> = Vec::new();
+        let mut memos: Vec<&Entity> = Vec::new();
+        for e in &self.world.entities {
+            if !e.is_enemy
+                && !e.is_countdown
+                && !e.is_unselectable
+                && (e.current_hp > 0.0 || e.is_infinite_hp)
+            {
+                if e.is_memosprite {
+                    memos.push(e);
+                } else {
+                    avatars.push(e);
+                }
+            }
+        }
+        let avatar_rank: FxHashMap<&str, usize> = avatars
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.name.as_str(), i))
+            .collect();
+        memos.sort_by_key(|m| {
+            m.master_name
+                .as_deref()
+                .and_then(|mn| avatar_rank.get(mn).copied())
+                .unwrap_or(99)
+        });
+        let mut out = Vec::with_capacity(avatars.len() + memos.len());
+        for a in avatars {
+            out.push(a.name.clone());
+        }
+        for m in memos {
+            out.push(m.name.clone());
+        }
+        out
+    }
+
+    fn resolve_enemy_skill_targets(
+        &self,
+        actor_name: &str,
+        sk: &EnemySkillMeta,
+        ai_picked: &[String],
+    ) -> Vec<String> {
+        let living_allies = self.living_allies_ordered();
+        let ai_picked_alive: Vec<String> = ai_picked
+            .iter()
+            .filter(|tid| {
+                self.world
+                    .get_entity(tid)
+                    .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp)
+            })
+            .cloned()
+            .collect();
+        match sk.target_type.as_str() {
+            "Caster" | "Self" => vec![actor_name.to_string()],
+            "AllEnemy" => {
+                if living_allies.is_empty() {
+                    vec![actor_name.to_string()]
+                } else {
+                    living_allies
+                }
+            }
+            "FriendSelect" => {
+                if let Some(first) = ai_picked_alive.first() {
+                    return vec![first.clone()];
+                }
+                for e in &self.world.entities {
+                    if e.is_enemy
+                        && !e.is_countdown
+                        && (e.current_hp > 0.0 || e.is_infinite_hp)
+                        && e.name != actor_name
+                    {
+                        return vec![e.name.clone()];
+                    }
+                }
+                vec![actor_name.to_string()]
+            }
+            "SkillPointEntity" => {
+                let mut others: Vec<&Entity> = self
+                    .world
+                    .entities
+                    .iter()
+                    .filter(|e| {
+                        e.is_enemy
+                            && !e.is_countdown
+                            && (e.current_hp > 0.0 || e.is_infinite_hp)
+                            && e.name != actor_name
+                    })
+                    .collect();
+                others.sort_by(|a, b| {
+                    b.is_boss
+                        .cmp(&a.is_boss)
+                        .then_with(|| b.base_max_hp.total_cmp(&a.base_max_hp))
+                });
+                others
+                    .first()
+                    .map(|e| vec![e.name.clone()])
+                    .unwrap_or_else(|| vec![actor_name.to_string()])
+            }
+            _ => {
+                let cand_allies: Vec<String> = if ai_picked_alive.is_empty() {
+                    Vec::new()
+                } else {
+                    living_allies
+                        .iter()
+                        .filter(|a| ai_picked_alive.contains(a))
+                        .cloned()
+                        .collect()
+                };
+                if !sk.has_damage && !ai_picked_alive.is_empty() && cand_allies.is_empty() {
+                    return vec![ai_picked_alive[0].clone()];
+                }
+                if let Some(first) = cand_allies.first() {
+                    return vec![first.clone()];
+                }
+                if (sk.has_damage || sk.target_type == "EnemySelect") && !living_allies.is_empty() {
+                    return vec![living_allies[0].clone()];
+                }
+                vec![actor_name.to_string()]
+            }
+        }
+    }
+
+    fn eval_ai_root_task(
+        &mut self,
+        actor_name: &str,
+        node: &Value,
+        ai_ctx: &mut ExecutionContext,
+        out_skills: &mut Vec<String>,
+        can_one_more: &mut bool,
+        next_turn_one_more: &mut bool,
+        ai_flag_out: &mut i32,
+        selected_targets: &mut FxHashMap<String, Vec<String>>,
+    ) -> Result<(), String> {
+        if let Some(arr) = node.as_array() {
+            for item in arr {
+                self.eval_ai_root_task(
+                    actor_name,
+                    item,
+                    ai_ctx,
+                    out_skills,
+                    can_one_more,
+                    next_turn_one_more,
+                    ai_flag_out,
+                    selected_targets,
+                )?;
+            }
+            return Ok(());
+        }
+        let Some(obj) = node.as_object() else {
+            return Ok(());
+        };
+        let nt = obj.get("$type").and_then(Value::as_str).unwrap_or("");
+        match nt {
+            "RPG.GameCore.UseSkill" => {
+                if let Some(sk) = obj.get("SkillName").and_then(Value::as_str) {
+                    if !sk.is_empty() {
+                        out_skills.push(sk.to_string());
+                    }
+                }
+            }
+            "RPG.GameCore.SequenceConfig" => {
+                if let Some(tl) = obj.get("TaskList") {
+                    self.eval_ai_root_task(
+                        actor_name,
+                        tl,
+                        ai_ctx,
+                        out_skills,
+                        can_one_more,
+                        next_turn_one_more,
+                        ai_flag_out,
+                        selected_targets,
+                    )?;
+                }
+            }
+            "RPG.GameCore.PredicateTaskList" => {
+                let ok = match obj.get("Predicate") {
+                    Some(pred) => eval_predicate(&self.world, Some(pred), ai_ctx).unwrap_or(false),
+                    None => true,
+                };
+                let branch = if ok {
+                    obj.get("SuccessTaskList")
+                } else {
+                    obj.get("FailedTaskList")
+                };
+                if let Some(b) = branch {
+                    self.eval_ai_root_task(
+                        actor_name,
+                        b,
+                        ai_ctx,
+                        out_skills,
+                        can_one_more,
+                        next_turn_one_more,
+                        ai_flag_out,
+                        selected_targets,
+                    )?;
+                }
+            }
+            "RPG.GameCore.Retarget" => {
+                let cands = resolve_target_type(&self.world, obj.get("TargetType"), ai_ctx);
+                let pred = obj.get("Predicate");
+                let mut matched = false;
+                for tid in cands {
+                    if let Some(p) = pred {
+                        let t_ctx = ai_ctx.clone_with_param(Some(tid));
+                        if !eval_predicate(&self.world, Some(p), &t_ctx).unwrap_or(false) {
+                            continue;
+                        }
+                    }
+                    matched = true;
+                    break;
+                }
+                let branch = if matched {
+                    obj.get("TaskList")
+                } else {
+                    obj.get("FailedTaskList")
+                };
+                if let Some(b) = branch {
+                    self.eval_ai_root_task(
+                        actor_name,
+                        b,
+                        ai_ctx,
+                        out_skills,
+                        can_one_more,
+                        next_turn_one_more,
+                        ai_flag_out,
+                        selected_targets,
+                    )?;
+                }
+            }
+            "RPG.GameCore.AddModifier" | "RPG.GameCore.RemoveModifier" => {
+                self.world.execute_task(node, ai_ctx)?;
+                let mval = obj
+                    .get("ModifierName")
+                    .and_then(|v| v.get("Value").and_then(Value::as_str).or_else(|| v.as_str()))
+                    .unwrap_or("");
+                if mval == "OneMorePerTurn" {
+                    if nt == "RPG.GameCore.RemoveModifier" {
+                        *can_one_more = false;
+                        *next_turn_one_more = false;
+                    } else {
+                        *next_turn_one_more = true;
+                    }
+                }
+            }
+            "RPG.GameCore.DefineDynamicValue"
+            | "RPG.GameCore.SetDynamicValue"
+            | "RPG.GameCore.SetDynamicValueByAddValue" => {
+                self.world.execute_task(node, ai_ctx)?;
+                let dk = obj
+                    .get("DynamicKey")
+                    .or_else(|| obj.get("Key"))
+                    .and_then(|v| v.get("Value").and_then(Value::as_str).or_else(|| v.as_str()))
+                    .unwrap_or("");
+                if dk == "AIFlag" {
+                    let h = dotnet_hash("AIFlag");
+                    let nf = self
+                        .world
+                        .entity_dynamics
+                        .get(&(actor_name.to_string(), h))
+                        .copied()
+                        .unwrap_or(0.0);
+                    if nf > 0.0 {
+                        *ai_flag_out = nf.round() as i32;
+                    }
+                }
+            }
+            "RPG.GameCore.SelectAISkillTarget" => {
+                if let Some(sk_name) = obj.get("SkillName").and_then(Value::as_str) {
+                    if !sk_name.is_empty() {
+                        let cands = self.living_allies_ordered();
+                        if !cands.is_empty() {
+                            selected_targets.insert(sk_name.to_string(), cands);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn execute_enemy_ai_turn(&mut self, actor_name: &str) -> Result<(), String> {
+        let Some(mut state) = self.enemy_ai_states.remove(actor_name) else {
+            return Ok(());
+        };
+        let cur_phase = self
+            .world
+            .get_entity(actor_name)
+            .map(|e| e.monster_phase.max(1))
+            .unwrap_or(1);
+        if state.phase != cur_phase {
+            state.phase = cur_phase;
+            state.ai_flag = 1;
+        }
+        let h_aiflag = dotnet_hash("AIFlag");
+        let vm_flag = self
+            .world
+            .entity_dynamics
+            .get(&(actor_name.to_string(), h_aiflag))
+            .copied()
+            .unwrap_or(0.0);
+        if vm_flag > 0.0 {
+            state.ai_flag = vm_flag.round() as i32;
+        }
+        let has_vm_om = self
+            .world
+            .modifier_engine
+            .has_modifier(actor_name, "OneMorePerTurn", None);
+        if has_vm_om
+            || state.vm_manages_one_more
+            || self
+                .world
+                .modifier_engine
+                .one_more_per_turn_owners
+                .contains(actor_name)
+        {
+            state.vm_manages_one_more = true;
+            state.has_one_more = has_vm_om;
+        }
+
+        let mut can_one_more = state.has_one_more;
+        let mut next_turn_one_more = state.has_one_more;
+        let mut pending_skills: Vec<String> = Vec::new();
+        let mut action_idx: usize = 0;
+        let mut sub_idx: usize = 0;
+
+        loop {
+            let alive = self
+                .world
+                .get_entity(actor_name)
+                .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+            if !alive {
+                break;
+            }
+            if pending_skills.is_empty() {
+                if action_idx >= 8 {
+                    break;
+                }
+                let has_rt_om = self
+                    .world
+                    .modifier_engine
+                    .has_modifier(actor_name, "OneMore", None);
+                if action_idx == 1 && !can_one_more && !has_rt_om {
+                    break;
+                }
+                if action_idx >= 2 && !has_rt_om {
+                    break;
+                }
+                action_idx += 1;
+                if action_idx >= 2 && has_rt_om {
+                    let uids = self
+                        .world
+                        .modifier_engine
+                        .get_owner_modifier_uids(actor_name, Some("OneMore"));
+                    let mut decremented = false;
+                    if action_idx == 2 {
+                        if let Some(&uid) = uids.first() {
+                            if let Some(m) = self.world.modifier_engine.get_modifier_mut(uid) {
+                                if let Some(lt) = m.life_time {
+                                    if lt >= 2.0 {
+                                        m.life_time = Some(lt - 1.0);
+                                        decremented = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !decremented {
+                        let bundle = self.world.bundle.clone();
+                        for uid in uids {
+                            self.world.modifier_engine.destroy_modifier(&bundle, uid);
+                        }
+                    }
+                }
+
+                let vm_flag2 = self
+                    .world
+                    .entity_dynamics
+                    .get(&(actor_name.to_string(), h_aiflag))
+                    .copied()
+                    .unwrap_or(0.0);
+                if vm_flag2 > 0.0 {
+                    state.ai_flag = vm_flag2.round() as i32;
+                } else {
+                    self.world
+                        .entity_dynamics
+                        .insert((actor_name.to_string(), h_aiflag), state.ai_flag as f64);
+                }
+                let prev_ai_flag = state.ai_flag;
+                state.turn_count += 1;
+
+                self.world.sync_views();
+                let eval_ctx = ExecutionContext::new(actor_name.to_string(), "");
+                let mut matched_idx: Option<usize> = None;
+                let mut best_score = -1.0_f64;
+                for (idx, dec) in state.spec.decisions.iter().enumerate() {
+                    if !dec.matches_phase(state.phase) {
+                        continue;
+                    }
+                    if let Some(fc) = dec.ai_flag_condition {
+                        if fc != state.ai_flag {
+                            continue;
+                        }
+                    }
+                    if !state.passes_usability(dec) {
+                        continue;
+                    }
+                    if !dec.condition_predicates.is_empty() {
+                        let mut ok = true;
+                        for pred in &dec.condition_predicates {
+                            if !eval_predicate(&self.world, Some(pred), &eval_ctx).unwrap_or(false)
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                    } else if dec.ai_flag_condition.is_none() && dec.usability_axes.is_empty() {
+                        continue;
+                    }
+                    if dec.success_score > best_score {
+                        best_score = dec.success_score;
+                        matched_idx = Some(idx);
+                    }
+                }
+                if matched_idx.is_none() {
+                    for (idx, dec) in state.spec.decisions.iter().enumerate() {
+                        if dec.matches_phase(state.phase)
+                            && dec.ai_flag_condition == Some(state.ai_flag)
+                            && state.passes_usability(dec)
+                        {
+                            matched_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if matched_idx.is_none() {
+                    for (idx, dec) in state.spec.decisions.iter().enumerate() {
+                        if dec.matches_phase(state.phase)
+                            && dec.ai_flag_condition == Some(state.ai_flag)
+                        {
+                            matched_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if matched_idx.is_none() {
+                    for (idx, dec) in state.spec.decisions.iter().enumerate() {
+                        if dec.matches_phase(state.phase) && state.passes_usability(dec) {
+                            matched_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if matched_idx.is_none() {
+                    for (idx, dec) in state.spec.decisions.iter().enumerate() {
+                        if dec.matches_phase(state.phase) {
+                            matched_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                let Some(d_idx) = matched_idx else {
+                    break;
+                };
+                let dec = state.spec.decisions[d_idx].clone();
+                if let Some(nf) = dec.next_ai_flag {
+                    state.ai_flag = nf;
+                }
+                for sk_nm in &dec.use_skills {
+                    state
+                        .skill_last_used_turn
+                        .insert(sk_nm.clone(), state.turn_count);
+                }
+                let mut chosen_keys: Vec<String> = dec.use_skills.clone();
+                if chosen_keys.is_empty() && !state.spec.override_ai_skill_sequence.is_empty() {
+                    let seq = &state.spec.override_ai_skill_sequence;
+                    let sid = seq[(state.turn_count.max(1) as usize - 1) % seq.len()];
+                    if let Some((k, _)) = state
+                        .spec
+                        .skills_by_key
+                        .iter()
+                        .find(|(_, v)| v.skill_id == sid)
+                    {
+                        chosen_keys.push(k.clone());
+                    }
+                }
+                if !dec.root_task.is_null() {
+                    let root_type = dec
+                        .root_task
+                        .get("$type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let root_tasks_val = if !root_type.is_empty()
+                        && root_type != "RPG.GameCore.SequenceConfig"
+                    {
+                        Value::Array(vec![dec.root_task.clone()])
+                    } else {
+                        dec.root_task
+                            .get("TaskList")
+                            .cloned()
+                            .unwrap_or(Value::Array(Vec::new()))
+                    };
+                    let has_dynamic_root = root_tasks_val
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter().any(|t| {
+                                matches!(
+                                    t.get("$type").and_then(Value::as_str),
+                                    Some(
+                                        "RPG.GameCore.PredicateTaskList"
+                                            | "RPG.GameCore.Retarget"
+                                            | "RPG.GameCore.SetDynamicValueByAddValue"
+                                            | "RPG.GameCore.SequenceConfig"
+                                    )
+                                )
+                            })
+                        })
+                        .unwrap_or(false);
+                    let mut ai_ctx = ExecutionContext::new(actor_name.to_string(), "");
+                    ai_ctx.ability_target_ids = vec![actor_name.to_string()];
+                    ai_ctx.modifier_owner_id = Some(actor_name.to_string());
+                    if has_dynamic_root {
+                        state.ai_flag = prev_ai_flag;
+                        self.world
+                            .entity_dynamics
+                            .insert((actor_name.to_string(), h_aiflag), prev_ai_flag as f64);
+                        let mut dyn_skills = Vec::new();
+                        self.eval_ai_root_task(
+                            actor_name,
+                            &root_tasks_val,
+                            &mut ai_ctx,
+                            &mut dyn_skills,
+                            &mut can_one_more,
+                            &mut next_turn_one_more,
+                            &mut state.ai_flag,
+                            &mut state.ai_selected_targets,
+                        )?;
+                        if !dyn_skills.is_empty() {
+                            chosen_keys = dyn_skills;
+                        }
+                    } else {
+                        self.world
+                            .entity_dynamics
+                            .insert((actor_name.to_string(), h_aiflag), state.ai_flag as f64);
+                        if let Some(arr) = root_tasks_val.as_array() {
+                            for t in arr {
+                                let tt = t.get("$type").and_then(Value::as_str).unwrap_or("");
+                                if matches!(
+                                    tt,
+                                    "RPG.GameCore.AddModifier" | "RPG.GameCore.RemoveModifier"
+                                ) {
+                                    let mut dummy = Vec::new();
+                                    self.eval_ai_root_task(
+                                        actor_name,
+                                        t,
+                                        &mut ai_ctx,
+                                        &mut dummy,
+                                        &mut can_one_more,
+                                        &mut next_turn_one_more,
+                                        &mut state.ai_flag,
+                                        &mut state.ai_selected_targets,
+                                    )?;
+                                } else if matches!(
+                                    tt,
+                                    "RPG.GameCore.DefineDynamicValue"
+                                        | "RPG.GameCore.SetDynamicValue"
+                                ) {
+                                    let dk = t
+                                        .get("DynamicKey")
+                                        .and_then(|v| v.get("Value").and_then(Value::as_str))
+                                        .unwrap_or("");
+                                    if dk != "AIFlag" {
+                                        self.world.execute_task(t, &mut ai_ctx)?;
+                                    }
+                                } else if tt == "RPG.GameCore.SelectAISkillTarget" {
+                                    let mut dummy = Vec::new();
+                                    self.eval_ai_root_task(
+                                        actor_name,
+                                        t,
+                                        &mut ai_ctx,
+                                        &mut dummy,
+                                        &mut can_one_more,
+                                        &mut next_turn_one_more,
+                                        &mut state.ai_flag,
+                                        &mut state.ai_selected_targets,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+                if chosen_keys.is_empty() {
+                    break;
+                }
+                pending_skills.extend(chosen_keys);
+            }
+            if pending_skills.is_empty() {
+                break;
+            }
+            let sk_key = pending_skills.remove(0);
+            let Some(sk_meta) = state.spec.skills_by_key.get(&sk_key).cloned() else {
+                continue;
+            };
+            if sk_meta.is_passive {
+                continue;
+            }
+            sub_idx += 1;
+            self.action_seq += 1;
+            self.av_batch_seq += 1;
+            self.world.pending_turn_reset_distance = Some(10000.0 * sk_meta.delay_ratio);
+            let ai_picked = state
+                .ai_selected_targets
+                .remove(&sk_key)
+                .unwrap_or_default();
+            let targets = self.resolve_enemy_skill_targets(actor_name, &sk_meta, &ai_picked);
+            let dmg_before = self.world.damage_log.len();
+            self.execute_skill_frame(
+                actor_name,
+                &sk_meta.entry_ability,
+                targets,
+                "Skill",
+                "Skill",
+                false,
+            )?;
+            let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
+                .iter()
+                .map(|r| r.breakdown.final_damage)
+                .sum();
+            self.turn_log.push(TurnEventRecord {
+                turn_id: self.world.current_turn_id,
+                action_seq: self.action_seq,
+                wave: self.world.current_wave,
+                av: self.world.current_av,
+                cycle: self.current_cycle(),
+                actor_name: actor_name.to_string(),
+                action_kind: "EnemySkill".to_string(),
+                ability_name: sk_meta.entry_ability,
+                sp_after: self.world.sp.current_sp,
+                damage_dealt: dmg_dealt,
+            });
+
+            if state.vm_manages_one_more
+                || self
+                    .world
+                    .modifier_engine
+                    .one_more_per_turn_owners
+                    .contains(actor_name)
+            {
+                state.vm_manages_one_more = true;
+                if !self
+                    .world
+                    .modifier_engine
+                    .has_modifier(actor_name, "OneMorePerTurn", None)
+                {
+                    can_one_more = false;
+                    next_turn_one_more = false;
+                } else {
+                    next_turn_one_more = true;
+                }
+            }
+            if self.auto_ult {
+                self.enqueue_ready_ultimates();
+            }
+            self.drain_scheduler()?;
+            if sub_idx >= 32 {
+                break;
+            }
+        }
+
+        if state.vm_manages_one_more
+            || self
+                .world
+                .modifier_engine
+                .one_more_per_turn_owners
+                .contains(actor_name)
+        {
+            state.vm_manages_one_more = true;
+            state.has_one_more = self
+                .world
+                .modifier_engine
+                .has_modifier(actor_name, "OneMorePerTurn", None);
+        } else {
+            state.has_one_more = next_turn_one_more;
+        }
+        if self
+            .world
+            .modifier_engine
+            .has_modifier(actor_name, "MCommon_FastAction", None)
+        {
+            let uids = self
+                .world
+                .modifier_engine
+                .get_owner_modifier_uids(actor_name, Some("MCommon_FastAction"));
+            let bundle = self.world.bundle.clone();
+            for uid in uids {
+                self.world.modifier_engine.destroy_modifier(&bundle, uid);
+            }
+            self.world.pending_turn_reset_distance = Some(0.0);
+        }
+        self.enemy_ai_states.insert(actor_name.to_string(), state);
+        Ok(())
+    }
+
     fn execute_ultimate_now(
         &mut self,
         actor_name: &str,
@@ -874,12 +1856,7 @@ impl TurnSimulator {
         self.av_batch_seq += 1;
         let targets = target_ids.unwrap_or_else(|| self.default_targets_for(actor_name, false));
         let dmg_before = self.world.damage_log.len();
-        let mut ctx = ExecutionContext::new(actor_name.to_string(), ult_ab.clone());
-        ctx.skill_target_ids = targets.clone();
-        ctx.ability_target_ids = targets;
-        ctx.current_skill_type = "Ultra".to_string();
-        ctx.current_attack_type = "Ultra".to_string();
-        self.world.execute_ability(&ult_ab, ctx, "OnStart")?;
+        self.execute_skill_frame(actor_name, &ult_ab, targets, "Ultra", "Ultra", true)?;
         let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
             .iter()
             .map(|r| r.breakdown.final_damage)
@@ -925,9 +1902,10 @@ impl TurnSimulator {
             },
         };
 
-        let (is_enemy, is_dead, policy, policy_idx) = match self.world.get_entity(&actor_name) {
+        let (is_enemy, is_memosprite, is_dead, policy, policy_idx) = match self.world.get_entity(&actor_name) {
             Some(e) => (
                 e.is_enemy,
+                e.is_memosprite,
                 e.current_hp <= 0.0 && !e.is_infinite_hp,
                 e.policy.clone(),
                 e.policy_index,
@@ -941,6 +1919,9 @@ impl TurnSimulator {
 
         let no_living_enemies_for_ally = !is_enemy && !self.has_living_side(true);
         if !is_dead && !disabled && !no_living_enemies_for_ally {
+            if is_enemy && self.enemy_ai_states.contains_key(&actor_name) {
+                self.execute_enemy_ai_turn(&actor_name)?;
+            } else {
             self.action_seq += 1;
             self.av_batch_seq += 1;
 
@@ -959,6 +1940,31 @@ impl TurnSimulator {
                     chosen
                 };
                 ("EnemySkill".to_string(), ab, "Skill".to_string())
+            } else if is_memosprite {
+                let ss = self
+                    .skill_sets
+                    .get(&actor_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let mapped_key = self
+                    .world
+                    .control_skill_mapping
+                    .get(&(actor_name.clone(), "ControlSkill01".to_string()))
+                    .or_else(|| self.world.turn_control_skill_snapshot.get(&actor_name))
+                    .cloned();
+                let mapped_ab = mapped_key
+                    .as_deref()
+                    .and_then(|k| ss.skill_abilities_by_key.get(k))
+                    .cloned()
+                    .unwrap_or_default();
+                let ab = if !mapped_ab.is_empty() {
+                    mapped_ab
+                } else if !ss.basic_ability.is_empty() {
+                    ss.basic_ability
+                } else {
+                    ss.skill_ability
+                };
+                ("Servant".to_string(), ab, "Servant".to_string())
             } else {
                 let intent_char = if policy.is_empty() {
                     'E'
@@ -1004,7 +2010,7 @@ impl TurnSimulator {
                             self.world.current_av,
                         );
                     }
-                    ("Skill".to_string(), ss.skill_ability, "Skill".to_string())
+                    ("Skill".to_string(), ss.skill_ability, "BPSkill".to_string())
                 } else {
                     if ss.basic_sp_delta > 0 {
                         self.world.sp.generate(
@@ -1028,14 +2034,14 @@ impl TurnSimulator {
             let targets =
                 target_ids.unwrap_or_else(|| self.default_targets_for(&actor_name, is_enemy));
             let dmg_before = self.world.damage_log.len();
-            if !ability_name.is_empty() {
-                let mut ctx = ExecutionContext::new(actor_name.clone(), ability_name.clone());
-                ctx.skill_target_ids = targets.clone();
-                ctx.ability_target_ids = targets;
-                ctx.current_skill_type = skill_type_str.clone();
-                ctx.current_attack_type = skill_type_str;
-                self.world.execute_ability(&ability_name, ctx, "OnStart")?;
-            }
+            self.execute_skill_frame(
+                &actor_name,
+                &ability_name,
+                targets,
+                &skill_type_str,
+                &skill_type_str,
+                false,
+            )?;
             let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
                 .iter()
                 .map(|r| r.breakdown.final_damage)
@@ -1052,6 +2058,7 @@ impl TurnSimulator {
                 sp_after: self.world.sp.current_sp,
                 damage_dealt: dmg_dealt,
             });
+            }
         }
 
         // Enqueue auto-ultimates & drain scheduler
@@ -1075,29 +2082,47 @@ impl TurnSimulator {
 
     fn end_current_turn(&mut self, actor_name: &str) -> Result<(), String> {
         self.world.status_mgr.tick_on_turn_end(actor_name);
+        let mut te_ctx = ExecutionContext::new(actor_name.to_string(), "");
+        te_ctx.param_entity_id = Some(actor_name.to_string());
+
+        self.world.in_turn_phase1_end = true;
+        self.world
+            .dispatch_event("OnListenBeforeTurnPhase1End", None, &mut te_ctx)?;
+        self.world
+            .dispatch_event("OnListenTurnEnd", None, &mut te_ctx)?;
         self.world.modifier_engine.tick_life_step(
             &self.world.bundle,
             "TurnEnd",
             actor_name,
             self.world.current_turn_id,
         );
-
-        let mut te_ctx = ExecutionContext::new(actor_name.to_string(), "");
-        te_ctx.param_entity_id = Some(actor_name.to_string());
+        self.world.in_turn_phase1_end = false;
         self.world
             .dispatch_event("OnTurnEnd", Some(actor_name), &mut te_ctx)?;
 
+        let run_phase2 = self.world.get_entity(actor_name).is_some_and(|e| {
+            (!e.is_countdown || e.is_battle_event) && (e.current_hp > 0.0 || e.is_infinite_hp)
+        });
+        if run_phase2 {
+            self.world
+                .dispatch_event("OnPhase2", Some(actor_name), &mut te_ctx)?;
+            self.drain_scheduler()?;
+        }
+
+        let reset_dist = self.world.pending_turn_reset_distance.take().unwrap_or(10000.0);
+        let immediate_jump = std::mem::take(&mut self.world.pending_turn_immediate_jump);
         if let Some(e) = self.world.get_entity_mut(actor_name) {
-            e.reset_distance(10000.0);
+            e.reset_distance(reset_dist);
         }
         if self
             .world
             .get_entity(actor_name)
-            .is_some_and(|e| e.distance_remaining <= 0.0)
+            .is_some_and(|e| e.distance_remaining <= 1e-6)
         {
-            self.notify_entity_ready(actor_name, false);
+            self.notify_entity_ready(actor_name, immediate_jump);
         }
 
+        self.world.turn_control_skill_snapshot.remove(actor_name);
         self.world.current_turn_entity = None;
         self.turn_began_broken = false;
         self.world.sync_views();
@@ -1115,8 +2140,8 @@ impl TurnSimulator {
         for e in &mut self.world.entities {
             e.distance_remaining = 10000.0;
         }
-        self.ready_queue.clear();
-        self.natural_due_names.clear();
+        self.world.ready_queue.clear();
+        self.world.natural_due_names.clear();
 
         // Spawn next wave enemies
         for (enemy, skills) in next_wave.enemies {
