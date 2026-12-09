@@ -1,0 +1,12 @@
+[package]
+name = "hsr_kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Rust Honkai: Star Rail battle simulator micro-kernel and ConfigAbility VM"
+
+[dependencies]
+base64 = "0.22"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -1,0 +1,15 @@
+[package]
+name = "hsr_py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PyO3 Python bindings for hsr_kernel"
+
+[lib]
+name = "hsr_kernel"
+crate-type = ["cdylib"]
+
+[dependencies]
+hsr_kernel = { path = "../hsr_kernel" }
+pyo3 = { version = "0.24", features = ["extension-module"] }
+rustc-hash = "2.1"
