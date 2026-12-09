@@ -13,7 +13,7 @@ use ::hsr_kernel::status::{
 };
 use ::hsr_kernel::entity::{Entity, EntityId};
 use ::hsr_kernel::simulator::{ActorSkillSet, TurnSimulator, WaveSpec};
-use ::hsr_kernel::vm::executor::BattleWorld;
+use ::hsr_kernel::vm::executor::{BattleWorld, SummonMonsterBlueprint};
 use ::hsr_kernel::vm::ir::{CompiledAbilityBundle, StackingType};
 use ::hsr_kernel::vm::modifier_engine::{AddModifierParams, ModifierEngine, VmModifierInstance};
 use ::hsr_kernel::vm::predicates::eval_predicate;
@@ -1302,6 +1302,74 @@ impl PyTurnSimulator {
         self.inner.world.stage_type = stage_type.to_string();
         self.inner.world.elation_points = elation_points;
         self.inner.world.invasion_monster_params = invasion_params;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        monster_id,
+        monster_template_id,
+        name,
+        rank="",
+        level=80,
+        max_hp=10000.0,
+        base_atk=500.0,
+        base_def=500.0,
+        base_speed=100.0,
+        max_toughness=30.0,
+        initial_distance=10000.0,
+        initial_delay_ratio=1.0,
+        is_boss=false,
+        weaknesses=vec![],
+        damage_res=None,
+        effect_res=0.10,
+        ability_list=vec![],
+    ))]
+    fn register_summon_blueprint(
+        &mut self,
+        monster_id: i32,
+        monster_template_id: i32,
+        name: String,
+        rank: &str,
+        level: i32,
+        max_hp: f64,
+        base_atk: f64,
+        base_def: f64,
+        base_speed: f64,
+        max_toughness: f64,
+        initial_distance: f64,
+        initial_delay_ratio: f64,
+        is_boss: bool,
+        weaknesses: Vec<String>,
+        damage_res: Option<HashMap<String, f64>>,
+        effect_res: f64,
+        ability_list: Vec<String>,
+    ) {
+        self.inner.world.summon_blueprints.insert(
+            monster_id,
+            SummonMonsterBlueprint {
+                monster_id,
+                monster_template_id,
+                name,
+                rank: rank.to_string(),
+                level,
+                max_hp,
+                base_atk,
+                base_def,
+                base_speed,
+                max_toughness,
+                initial_distance,
+                initial_delay_ratio,
+                is_boss,
+                weaknesses,
+                damage_res: damage_res.unwrap_or_default().into_iter().collect(),
+                effect_res,
+                ability_list,
+            },
+        );
+    }
+
+    fn entity_names(&self) -> Vec<String> {
+        self.inner.world.entities.iter().map(|e| e.name.clone()).collect()
     }
 
     #[allow(clippy::too_many_arguments)]

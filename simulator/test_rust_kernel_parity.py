@@ -889,6 +889,99 @@ class TestRustKernelParity(unittest.TestCase):
                 f"Tribbie Ult hit #{idx}: py={py_d:.6f} vs rs={rs_d:.6f} (rel={rel_err:.8%})",
             )
 
+    def test_v2_golden_case_420564_evernight_servant_6hit_and_summon_parity(self) -> None:
+        from simulator.events import DamageAppliedEvent
+        from simulator.vm.rust_bridge import build_v2_case_pair
+
+        def _clear_py_scheduler(sim) -> None:
+            for attr in ("_staging_intents", "_immediate_queue", "_followup_queue", "_reserved_queue", "_voyage_queue"):
+                q = getattr(sim.scheduler, attr, None)
+                if isinstance(q, list):
+                    q.clear()
+
+        target = "含辛茹苦的列车长"
+
+        # Case A: 1-enemy state (Evernight E1 1.5x BaseDamageMultiRatio + grouped attack lifecycle)
+        py_a, rs_a, _, _ = build_v2_case_pair(
+            "battle_20261124_085116.jsonl",
+            crit_mode="always",
+            sync_modifiers=True,
+        )
+        py_a.auto_ult = False
+        for ent in py_a.entities:
+            ent.energy = 0.0
+        _clear_py_scheduler(py_a)
+
+        py_dmgs_a: list[float] = []
+        py_a.event_bus.subscribe(DamageAppliedEvent, lambda ev: py_dmgs_a.append(float(ev.damage)))
+        py_a.vm_runtime.trigger_ability(
+            caster_id="长夜",
+            ability_name="Servant_EvernightServant_00_Skill01_Phase01",
+            target_ids=[target],
+            current_skill_type="Servant",
+            current_attack_type="Servant",
+        )
+        rs_a.execute_ability("Servant_EvernightServant_00_Skill01_Phase01", "长夜", [target], "Servant", "Servant")
+        rs_dmgs_a = [rec[5] for rec in rs_a.damage_log_records()]
+
+        self.assertEqual(len(py_dmgs_a), 6, f"Case A expected 6 hits in Python, got {py_dmgs_a}")
+        self.assertEqual(len(rs_dmgs_a), 6, f"Case A expected 6 hits in Rust, got {rs_dmgs_a}")
+        for idx, (py_d, rs_d) in enumerate(zip(py_dmgs_a, rs_dmgs_a), start=1):
+            rel_err = abs(rs_d - py_d) / max(abs(py_d), 1e-12)
+            self.assertLess(
+                rel_err,
+                1e-6,
+                f"Evernight Servant 1-enemy hit #{idx}: py={py_d:.6f} vs rs={rs_d:.6f} (rel={rel_err:.8%})",
+            )
+
+        # Case B: 3-enemy post-SummonMonster state (Evernight E1 shifts 1.5x -> 1.25x)
+        py_b, rs_b, _, _ = build_v2_case_pair(
+            "battle_20261124_085116.jsonl",
+            crit_mode="always",
+            sync_modifiers=True,
+        )
+        py_b.auto_ult = False
+        for ent in py_b.entities:
+            ent.energy = 0.0
+        _clear_py_scheduler(py_b)
+
+        be_name = next(e.name for e in py_b.entities if getattr(e, "is_battle_event", False))
+        py_b.vm_runtime.trigger_ability(
+            caster_id=be_name,
+            ability_name="BattleEventAbility_W5_Pam_SummonMonster_IF",
+            target_ids=[be_name],
+        )
+        _clear_py_scheduler(py_b)
+        rs_b.execute_ability("BattleEventAbility_W5_Pam_SummonMonster_IF", be_name, [be_name])
+
+        rs_names = rs_b.entity_names()
+        self.assertIn("破晓战队•赤焰_1", rs_names)
+        self.assertIn("破晓战队•灰烬_1", rs_names)
+
+        py_dmgs_b: list[float] = []
+        py_b.event_bus.subscribe(DamageAppliedEvent, lambda ev: py_dmgs_b.append(float(ev.damage)))
+        py_b.vm_runtime.trigger_ability(
+            caster_id="长夜",
+            ability_name="Servant_EvernightServant_00_Skill01_Phase01",
+            target_ids=[target],
+            current_skill_type="Servant",
+            current_attack_type="Servant",
+        )
+        rs_b.execute_ability("Servant_EvernightServant_00_Skill01_Phase01", "长夜", [target], "Servant", "Servant")
+        rs_dmgs_b = [rec[5] for rec in rs_b.damage_log_records()]
+
+        self.assertEqual(len(py_dmgs_b), 6, f"Case B expected 6 hits in Python, got {py_dmgs_b}")
+        self.assertEqual(len(rs_dmgs_b), 6, f"Case B expected 6 hits in Rust, got {rs_dmgs_b}")
+        # Verify E1 ratio shifted 1.5x -> 1.25x (5/6 = 0.833333...)
+        self.assertAlmostEqual(rs_dmgs_b[0] / rs_dmgs_a[0], 1.25 / 1.50, places=9)
+        for idx, (py_d, rs_d) in enumerate(zip(py_dmgs_b, rs_dmgs_b), start=1):
+            rel_err = abs(rs_d - py_d) / max(abs(py_d), 1e-12)
+            self.assertLess(
+                rel_err,
+                1e-6,
+                f"Evernight Servant 3-enemy hit #{idx}: py={py_d:.6f} vs rs={rs_d:.6f} (rel={rel_err:.8%})",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
