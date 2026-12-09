@@ -133,7 +133,7 @@ def export_sim_to_rust(
     sync_modifiers: bool = True,
 ) -> Tuple[hsr_kernel.TurnSimulator, BridgeExportStats]:
     """Export an initialized Python `TurnSimulator` into a pure-Rust `hsr_kernel.TurnSimulator`."""
-    sp_mgr = getattr(py_sim, "sp_manager", None)
+    sp_mgr = getattr(py_sim, "sp", None) or getattr(py_sim, "sp_manager", None)
     init_sp = int(getattr(sp_mgr, "current_sp", 3)) if sp_mgr is not None else 3
     max_sp = int(getattr(sp_mgr, "max_sp", 5)) if sp_mgr is not None else 5
 
@@ -153,6 +153,48 @@ def export_sim_to_rust(
     loaded_gmods: Set[str] = set()
     loaded_gtpls: Set[str] = set()
 
+    def _load_ability_recursive(start_name: str) -> None:
+        if not start_name or start_name in loaded_abilities or loader is None:
+            return
+        queue: List[str] = [start_name]
+        while queue:
+            ab_name = queue.pop(0)
+            if not ab_name or ab_name in loaded_abilities:
+                continue
+            ab_obj = loader.get_ability(ab_name)
+            if not isinstance(ab_obj, Mapping):
+                continue
+            rsim.load_ability_json(ab_name, json.dumps(ab_obj, ensure_ascii=False))
+            loaded_abilities.add(ab_name)
+            stats.abilities_loaded += 1
+
+            def _scan_refs(node: Any) -> None:
+                if isinstance(node, Mapping):
+                    nt = node.get("$type", "")
+                    if nt in (
+                        "RPG.GameCore.TriggerAbility",
+                        "RPG.GameCore.TurnInsertAbility",
+                        "RPG.GameCore.TurnInsertAction",
+                    ):
+                        an = node.get("AbilityName")
+                        aval = an.get("Value") if isinstance(an, Mapping) else an
+                        if aval and str(aval) not in loaded_abilities:
+                            queue.append(str(aval))
+                    elif nt == "RPG.GameCore.TriggerParallelAbility":
+                        for p_ent in node.get("ParallelAbilityList") or ():
+                            if isinstance(p_ent, Mapping):
+                                an = p_ent.get("AbilityName")
+                                aval = an.get("Value") if isinstance(an, Mapping) else an
+                                if aval and str(aval) not in loaded_abilities:
+                                    queue.append(str(aval))
+                    for v in node.values():
+                        _scan_refs(v)
+                elif isinstance(node, list):
+                    for item in node:
+                        _scan_refs(item)
+
+            _scan_refs(ab_obj)
+
     def _load_ability_dict(ab_map: Mapping[str, Any]) -> None:
         for ab_name, ab_obj in ab_map.items():
             if not ab_name or ab_name in loaded_abilities or not isinstance(ab_obj, Mapping):
@@ -160,6 +202,160 @@ def export_sim_to_rust(
             rsim.load_ability_json(ab_name, json.dumps(ab_obj, ensure_ascii=False))
             loaded_abilities.add(ab_name)
             stats.abilities_loaded += 1
+
+    def _ab_has_damage(ab_name: str, seen: Set[str]) -> bool:
+        if not ab_name or ab_name in seen or loader is None:
+            return False
+        seen.add(ab_name)
+        ab_doc = loader.get_ability(ab_name)
+        if not isinstance(ab_doc, Mapping):
+            return False
+        txt = json.dumps(ab_doc, ensure_ascii=False)
+        if "RPG.GameCore.DamageByAttackProperty" in txt:
+            return True
+        refs: List[str] = []
+        def _find_tr(node: Any) -> None:
+            if isinstance(node, Mapping):
+                if node.get("$type") == "RPG.GameCore.TriggerAbility":
+                    an = node.get("AbilityName")
+                    aval = an.get("Value") if isinstance(an, Mapping) else an
+                    if aval and "Camera" not in str(aval):
+                        refs.append(str(aval))
+                for v in node.values():
+                    _find_tr(v)
+            elif isinstance(node, list):
+                for it in node:
+                    _find_tr(it)
+        _find_tr(ab_doc.get("OnStart", []))
+        return any(_ab_has_damage(r, seen) for r in refs)
+
+    def _serialize_enemy_ai_spec(ai_spec: Any, char_cfg: Mapping[str, Any], has_one_more: bool) -> str:
+        entry_by_key: Dict[str, str] = {}
+        for sk_cfg in char_cfg.get("SkillList") or ():
+            if isinstance(sk_cfg, Mapping) and sk_cfg.get("Name") and sk_cfg.get("EntryAbility"):
+                entry_by_key[str(sk_cfg["Name"])] = str(sk_cfg["EntryAbility"])
+        skills_out: Dict[str, Any] = {}
+        for sk_key, sk in (getattr(ai_spec, "skills_by_key", None) or {}).items():
+            entry_ab = entry_by_key.get(str(sk_key), "")
+            if entry_ab:
+                _load_ability_recursive(entry_ab)
+            tinfo = ""
+            if entry_ab and loader is not None:
+                ab_doc = loader.get_ability(entry_ab)
+                if isinstance(ab_doc, Mapping):
+                    tinfo = str((ab_doc.get("TargetInfo") or {}).get("TargetType", ""))
+            sk_tinfo = str(getattr(sk, "target_type", None) or "")
+            if tinfo in ("SkillTargetEntityList", "") and sk_tinfo:
+                tinfo = sk_tinfo
+            has_dmg = _ab_has_damage(entry_ab, set()) if entry_ab else (getattr(sk, "damage_type", None) is not None)
+            skills_out[str(sk_key)] = {
+                "trigger_key": str(sk_key),
+                "skill_id": int(getattr(sk, "skill_id", 0) or 0),
+                "entry_ability": entry_ab,
+                "delay_ratio": float(getattr(sk, "delay_ratio", 1.0) or 1.0),
+                "target_type": tinfo,
+                "is_passive": bool(getattr(sk, "is_passive", False)),
+                "has_damage": bool(has_dmg),
+            }
+        decs_out: List[Dict[str, Any]] = []
+        for dec in getattr(ai_spec, "decisions", ()) or ():
+            u_axes = [
+                {
+                    "skill_name": str(ax[0]),
+                    "initial_cd": int(ax[1]),
+                    "cd": int(ax[2]),
+                    "check_score": float(ax[3]),
+                }
+                for ax in (getattr(dec, "usability_axes", ()) or ())
+            ]
+            decs_out.append({
+                "decision_name": str(getattr(dec, "decision_name", "") or ""),
+                "phase_condition": getattr(dec, "phase_condition", None),
+                "phase_compare_type": str(getattr(dec, "phase_compare_type", "Equal") or "Equal"),
+                "ai_flag_condition": getattr(dec, "ai_flag_condition", None),
+                "next_ai_flag": getattr(dec, "next_ai_flag", None),
+                "use_skills": [str(s) for s in (getattr(dec, "use_skills", ()) or ())],
+                "condition_predicates": list(getattr(dec, "condition_predicates", ()) or ()),
+                "root_task": dict(getattr(dec, "root_task", None) or {}),
+                "success_score": float(getattr(dec, "success_score", 1.0) or 1.0),
+                "usability_axes": u_axes,
+            })
+        payload = {
+            "initial_ai_flag": int(getattr(ai_spec, "initial_ai_flag", 1) or 1),
+            "has_one_more": bool(has_one_more),
+            "decisions": decs_out,
+            "skills_by_key": skills_out,
+            "override_ai_skill_sequence": [int(x) for x in (getattr(ai_spec, "override_ai_skill_sequence", ()) or ())],
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    def _collect_monster_blueprint_extras(
+        bp: Any,
+        stage_loader: Any,
+    ) -> Tuple[Mapping[str, Any], List[str], Dict[int, float]]:
+        char_cfg: Mapping[str, Any] = {}
+        if stage_loader is not None:
+            tpl_id = int(getattr(bp, "monster_template_id", 0) or 0)
+            trow = stage_loader.monster_templates.get(tpl_id, {})
+            jpath = stage_loader.resolve_monster_json_config_path(trow) or str(
+                getattr(bp, "json_config_path", "") or ""
+            )
+            if jpath:
+                char_cfg = stage_loader._load_char_config(jpath) or {}
+        passive_starts: List[str] = []
+        for ab in getattr(bp, "ability_list", ()) or ():
+            if ab:
+                _load_ability_recursive(str(ab))
+        for ab in char_cfg.get("AbilityList") or ():
+            if ab:
+                _load_ability_recursive(str(ab))
+        for sk_cfg in char_cfg.get("SkillList") or ():
+            if not isinstance(sk_cfg, Mapping):
+                continue
+            entry = str(sk_cfg.get("EntryAbility") or "")
+            if entry:
+                _load_ability_recursive(entry)
+                stype = str(sk_cfg.get("SkillType") or "")
+                utype = str(sk_cfg.get("UseType") or "")
+                sname = str(sk_cfg.get("Name") or "")
+                if stype == "Passive" or utype == "Passive" or sname.startswith("PassiveSkill"):
+                    if entry not in passive_starts:
+                        passive_starts.append(entry)
+        for sb in char_cfg.get("SkillAbilityList") or ():
+            if isinstance(sb, Mapping):
+                for ab in sb.get("AbilityList") or ():
+                    if ab:
+                        _load_ability_recursive(str(ab))
+        _load_ability_recursive("Monster_Common_PassiveSkill_StanceBreak_Action")
+
+        init_dyns: Dict[int, float] = {}
+        custom_vals = char_cfg.get("CustomValues") or {}
+        if isinstance(custom_vals, Mapping):
+            for ck, cv in custom_vals.items():
+                if ck == "AIFlag" or not isinstance(cv, (int, float)):
+                    continue
+                init_dyns[int(hsr_kernel.dotnet_hash(str(ck)))] = float(cv)
+        floats = (char_cfg.get("DynamicValues") or {}).get("Floats") or {}
+        if isinstance(floats, Mapping):
+            if int(getattr(bp, "max_phase", 1) or 1) > 1:
+                for pf in ("ChangePhase", "InsertCheck", "PhaseInsertCheck", "ChangePhaseCheck"):
+                    h_pf = int(hsr_kernel.dotnet_hash(pf))
+                    if str(h_pf) in floats and pf not in custom_vals:
+                        init_dyns.setdefault(h_pf, 1.0)
+            sk_map = getattr(bp, "skills_by_key", None) or {}
+            for h_str, entry in floats.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                ri = entry.get("ReadInfo") or {}
+                if ri.get("Type") != "SkillParam":
+                    continue
+                tkey = str(ri.get("TriggerKey", ""))
+                idx = int(ri.get("Index", 0))
+                sk_spec = sk_map.get(tkey)
+                eff = getattr(sk_spec, "effective_params", None) or ()
+                if 0 <= idx < len(eff):
+                    init_dyns[int(h_str)] = float(eff[idx])
+        return char_cfg, passive_starts, init_dyns
 
     def _load_gmod_dict(gm_map: Mapping[str, Any]) -> None:
         for m_name, m_obj in gm_map.items():
@@ -248,6 +444,18 @@ def export_sim_to_rust(
             talent_ability=talent_ab,
             enemy_skills=enemy_skills,
         )
+        if spec is not None:
+            cfg = getattr(spec, "config", None)
+            if isinstance(cfg, Mapping):
+                by_key: Dict[str, str] = {}
+                for sk in cfg.get("SkillList") or []:
+                    if isinstance(sk, Mapping):
+                        sk_name = str(sk.get("Name") or "")
+                        sk_entry = str(sk.get("EntryAbility") or "")
+                        if sk_name and sk_entry:
+                            by_key[sk_name] = sk_entry
+                if by_key:
+                    rsim.set_skill_abilities_by_key(name, by_key)
 
         # Configure extended metadata & full secondary stats
         raw_res = getattr(ent, "damage_res", None) or {}
@@ -303,6 +511,7 @@ def export_sim_to_rust(
             master_name=getattr(ent, "master_name", None),
             damage_res=dres or None,
             reinit_zero_props=reinit_zero_props or None,
+            custom_value_tag_hashes=[int(h) for h in (getattr(ent, "custom_value_tag_hashes", None) or ())] or None,
         )
         stats.entities_exported += 1
 
@@ -317,12 +526,27 @@ def export_sim_to_rust(
             rsim.set_rank_activated(name, ranks)
             stats.rank_hashes_loaded += len(ranks)
 
-    # 4. Export __LEVEL__ dynamics & stage metadata
+    # 4. Export __LEVEL__ dynamics, equip_dynamics, control_skill_mapping & stage metadata
     if rt is not None:
         lvl_dyns = _collect_entity_dynamics(rt, "__LEVEL__", None)
         if lvl_dyns:
             rsim.set_entity_dynamics("__LEVEL__", lvl_dyns)
             stats.dynamic_entries_loaded += len(lvl_dyns)
+        for (eq_ent, eq_ab), eq_map in (getattr(rt, "equip_dynamics", None) or {}).items():
+            if isinstance(eq_map, Mapping):
+                parsed_eq: Dict[int, float] = {}
+                for ek, ev in eq_map.items():
+                    try:
+                        eki = int(ek) if isinstance(ek, int) else hsr_kernel.dotnet_hash(str(ek))
+                        parsed_eq[eki] = float(ev)
+                    except (TypeError, ValueError):
+                        continue
+                if parsed_eq:
+                    rsim.set_equip_dynamics(str(eq_ent), str(eq_ab), parsed_eq)
+                    stats.dynamic_entries_loaded += len(parsed_eq)
+        for ck, cv in (getattr(rt, "control_skill_mapping", None) or {}).items():
+            if isinstance(ck, tuple) and len(ck) == 2 and cv:
+                rsim.set_control_skill_mapping(str(ck[0]), str(ck[1]), str(cv))
 
         stage_type = str(getattr(py_sim, "stage_type", "") or "")
         elation_pts = float(getattr(rt, "elation_points", 0.0) or 0.0)
@@ -337,25 +561,132 @@ def export_sim_to_rust(
             invasion_params=inv_params,
         )
 
-    # 4b. Export stage wave summon blueprints & their passive abilities
+    # 4b. Export enemy AI specs (initial enemies) & stage wave summon blueprints
     director = getattr(py_sim, "_stage_director", None)
     runner = getattr(director, "runner", None) if director is not None else None
+    factory = getattr(runner, "factory", None) if runner is not None else None
+    stage_loader = getattr(factory, "stage_loader", None) if factory is not None else None
+    ai_loader = getattr(factory, "ai_loader", None) if factory is not None else None
+    if ai_loader is None and stage_loader is not None:
+        from simulator.vm.stage_ai import StageAILoader
+        ai_loader = StageAILoader(stage_loader=stage_loader)
+
+    for ent in getattr(py_sim, "entities", ()):
+        if not getattr(ent, "is_enemy", False):
+            continue
+        kit = getattr(ent, "kit", None)
+        ai_spec = getattr(kit, "ai_spec", None) if kit is not None else None
+        if ai_spec is None or runner is None:
+            continue
+        try:
+            mrs = runner.get_enemy_state(str(ent.name))
+        except Exception:
+            continue
+        char_cfg, _pstarts, init_dyns = _collect_monster_blueprint_extras(mrs.blueprint, stage_loader)
+        existing_dyns = _collect_entity_dynamics(rt, str(ent.name), entity_specs.get(str(ent.name)))
+        missing_dyns = {k: v for k, v in init_dyns.items() if k not in existing_dyns}
+        if missing_dyns:
+            rsim.set_entity_dynamics(str(ent.name), missing_dyns)
+            stats.dynamic_entries_loaded += len(missing_dyns)
+        ai_json = _serialize_enemy_ai_spec(
+            ai_spec,
+            char_cfg,
+            bool(getattr(kit, "has_one_more", False)),
+        )
+        rsim.set_enemy_ai_json(str(ent.name), ai_json)
+
     built_stage = getattr(runner, "built_stage", None) if runner is not None else None
     if built_stage is not None:
         waves = getattr(built_stage, "waves", ()) or ()
+        src_waves = getattr(getattr(built_stage, "source_spec", None), "waves", ()) or ()
         wave_idx = int(getattr(getattr(runner, "state", None), "wave_index", 0) or 0)
         if 0 <= wave_idx < len(waves):
             s_bps = getattr(waves[wave_idx], "summon_blueprints", None) or {}
+            src_summons = (
+                getattr(src_waves[wave_idx], "summon_monsters", None) or {}
+                if 0 <= wave_idx < len(src_waves)
+                else {}
+            )
             for mid, bp in s_bps.items():
                 ab_list = [str(a) for a in (getattr(bp, "ability_list", None) or ())]
-                if loader is not None:
-                    for ab_name in ab_list:
-                        if ab_name and ab_name not in loaded_abilities:
-                            ab_obj = loader.get_ability(ab_name)
-                            if isinstance(ab_obj, Mapping):
-                                rsim.load_ability_json(ab_name, json.dumps(ab_obj, ensure_ascii=False))
-                                loaded_abilities.add(ab_name)
-                                stats.abilities_loaded += 1
+                char_cfg, passive_starts, init_dyns = _collect_monster_blueprint_extras(bp, stage_loader)
+                src_sm = src_summons.get(mid) or src_summons.get(int(getattr(bp, "monster_id", mid)))
+                if src_sm is not None:
+                    for ck, cv in (getattr(src_sm, "custom_values", None) or {}).items():
+                        if ck == "AIFlag" or not isinstance(cv, (int, float)):
+                            continue
+                        ki = int(ck) if isinstance(ck, int) else int(hsr_kernel.dotnet_hash(str(ck)))
+                        init_dyns[ki] = float(cv)
+                bp_tag_hashes = [
+                    int(hsr_kernel.dotnet_hash(str(t)))
+                    for t in (getattr(bp, "custom_value_tags", None) or ())
+                    if t
+                ]
+                ai_json_bp: Optional[str] = None
+                bp_ai_spec = getattr(bp, "ai_spec", None)
+                if bp_ai_spec is None and ai_loader is not None and stage_loader is not None:
+                    try:
+                        c_spec = stage_loader.compile_monster(
+                            int(getattr(bp, "monster_id", mid)),
+                            int(getattr(bp, "level", 80)),
+                        )
+                        bp_ai_spec = ai_loader.compile_monster_ai(c_spec)
+                    except Exception:
+                        bp_ai_spec = None
+                if bp_ai_spec is not None:
+                    bp_rank = str(getattr(bp, "rank", "") or "")
+                    has_om = False
+                    if bp_rank in ("Elite", "LittleBoss", "Boss", "BigBoss"):
+                        q_om: List[str] = [str(a) for a in ab_list if a]
+                        for a in char_cfg.get("AbilityList") or ():
+                            if a:
+                                q_om.append(str(a))
+                        for sk_c in char_cfg.get("SkillList") or ():
+                            if isinstance(sk_c, Mapping) and sk_c.get("EntryAbility"):
+                                q_om.append(str(sk_c["EntryAbility"]))
+                        for sb_c in char_cfg.get("SkillAbilityList") or ():
+                            if isinstance(sb_c, Mapping):
+                                for a in sb_c.get("AbilityList") or ():
+                                    if a:
+                                        q_om.append(str(a))
+                        seen_om: Set[str] = set()
+                        resolved_om = False
+                        found_om = False
+                        def _scan_om(node: Any) -> bool:
+                            if node == "OneMorePerTurn":
+                                return True
+                            if isinstance(node, Mapping):
+                                nt = node.get("$type", "")
+                                if nt == "RPG.GameCore.TriggerAbility":
+                                    an = node.get("AbilityName")
+                                    av = an.get("Value") if isinstance(an, Mapping) else an
+                                    if av and str(av) not in seen_om:
+                                        q_om.append(str(av))
+                                elif nt == "RPG.GameCore.TriggerParallelAbility":
+                                    for pe in node.get("ParallelAbilityList") or ():
+                                        if isinstance(pe, Mapping):
+                                            an = pe.get("AbilityName")
+                                            av = an.get("Value") if isinstance(an, Mapping) else an
+                                            if av and str(av) not in seen_om:
+                                                q_om.append(str(av))
+                                return any(_scan_om(v) for v in node.values())
+                            if isinstance(node, list):
+                                return any(_scan_om(it) for it in node)
+                            return False
+                        while q_om and loader is not None:
+                            ab_n = q_om.pop(0)
+                            if not ab_n or ab_n in seen_om:
+                                continue
+                            seen_om.add(ab_n)
+                            ab_d = loader.get_ability(ab_n)
+                            if not ab_d:
+                                continue
+                            resolved_om = True
+                            if _scan_om(ab_d):
+                                found_om = True
+                                break
+                        has_om = found_om if resolved_om else (bp_rank in ("Elite", "Boss", "BigBoss"))
+                    ai_json_bp = _serialize_enemy_ai_spec(bp_ai_spec, char_cfg, has_om)
                 phase_hps = getattr(bp, "phase_max_hps", None) or ()
                 hp_val = float(phase_hps[0]) if phase_hps else float(getattr(bp, "base_hp", 10000.0))
                 dres_bp = {
@@ -380,6 +711,10 @@ def export_sim_to_rust(
                     damage_res=dres_bp or None,
                     effect_res=float(getattr(bp, "effect_res", 0.10)),
                     ability_list=ab_list,
+                    passive_start_abilities=passive_starts,
+                    initial_dynamics=init_dyns or None,
+                    custom_value_tag_hashes=bp_tag_hashes or None,
+                    ai_json=ai_json_bp,
                 )
 
     # 5. Sync live VMModifierInstances (post-init techniques, passives, lightcones, relics, stage halos)
@@ -445,18 +780,36 @@ def export_sim_to_rust(
             )
             stats.modifiers_synced += 1
 
-    # 6. Sync live runtime entity state (HP, energy, toughness, AV distance, shield)
+    # 6. Sync live runtime entity state, battle_started, ready_queue & staged inserts
     if sync_modifiers:
         for ent in getattr(py_sim, "entities", ()):
+            raw_hp = getattr(ent, "current_hp", 0.0)
+            raw_en = getattr(ent, "energy", 0.0)
+            raw_tg = getattr(ent, "current_toughness", 0.0)
+            raw_dist = getattr(ent, "distance_remaining", 10000.0)
+            raw_sh = getattr(ent, "shield", 0.0)
             rsim.set_entity_runtime_state(
                 name=str(ent.name),
-                current_hp=float(getattr(ent, "current_hp", 0.0) or 0.0),
-                energy=float(getattr(ent, "energy", 0.0) or 0.0),
-                current_toughness=float(getattr(ent, "current_toughness", 0.0) or 0.0),
+                current_hp=0.0 if raw_hp is None else float(raw_hp),
+                energy=0.0 if raw_en is None else float(raw_en),
+                current_toughness=0.0 if raw_tg is None else float(raw_tg),
                 is_broken=bool(getattr(ent, "is_broken", False)),
-                distance_remaining=float(getattr(ent, "distance_remaining", 10000.0) or 10000.0),
-                shield=float(getattr(ent, "shield", 0.0) or 0.0),
+                distance_remaining=10000.0 if raw_dist is None else float(raw_dist),
+                shield=0.0 if raw_sh is None else float(raw_sh),
             )
+        rsim.set_battle_started(bool(getattr(py_sim, "battle_started", False)))
+        ready_q = [str(n) for n in (getattr(py_sim, "_ready_queue", None) or ())]
+        natural_due = [str(n) for n in (getattr(py_sim, "_natural_due_names", None) or ())]
+        rsim.sync_ready_queue(ready_q, natural_due)
+        rsim.seed_property_watches()
+        sched = getattr(py_sim, "scheduler", None)
+        if sched is not None:
+            for intent in getattr(sched, "_staging_intents", None) or ():
+                caster = str(getattr(intent, "actor_id", "") or getattr(intent, "caster_name", "") or "")
+                ab = str(getattr(intent, "name", "") or getattr(intent, "ability_name", "") or "")
+                prio = str(getattr(intent, "priority_key", "") or getattr(intent, "priority", "Normal") or "Normal")
+                if caster and ab:
+                    rsim.schedule_insert_ability(caster, ab, target_ids=[], priority_key=prio)
 
     return rsim, stats
 

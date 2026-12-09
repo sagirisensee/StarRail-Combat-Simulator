@@ -1200,6 +1200,7 @@ impl PyTurnSimulator {
         master_name=None,
         damage_res=None,
         reinit_zero_props=None,
+        custom_value_tag_hashes=None,
     ))]
     fn configure_entity_meta(
         &mut self,
@@ -1234,6 +1235,7 @@ impl PyTurnSimulator {
         master_name: Option<String>,
         damage_res: Option<HashMap<String, f64>>,
         reinit_zero_props: Option<Vec<String>>,
+        custom_value_tag_hashes: Option<Vec<i32>>,
     ) -> PyResult<()> {
         let Some(e) = self.inner.world.get_entity_mut(name) else {
             return Err(PyKeyError::new_err(format!("Entity not found: {name}")));
@@ -1269,6 +1271,9 @@ impl PyTurnSimulator {
         if let Some(dres) = damage_res {
             e.damage_res = dres.into_iter().collect();
         }
+        if let Some(cvth) = custom_value_tag_hashes {
+            e.custom_value_tag_hashes = cvth.into_iter().collect();
+        }
         if let Some(zp) = reinit_zero_props {
             self.inner
                 .world
@@ -1286,6 +1291,48 @@ impl PyTurnSimulator {
                 .entity_dynamics
                 .insert((entity_name.to_string(), k), v);
         }
+    }
+
+    fn set_equip_dynamics(
+        &mut self,
+        entity_name: &str,
+        ability_name: &str,
+        dynamics: HashMap<i32, f64>,
+    ) {
+        for (k, v) in dynamics {
+            self.inner.world.equip_dynamics.insert(
+                (entity_name.to_string(), ability_name.to_string(), k),
+                v,
+            );
+        }
+    }
+
+    fn set_control_skill_mapping(
+        &mut self,
+        entity_name: &str,
+        control_key: &str,
+        target_skill: &str,
+    ) {
+        self.inner.world.control_skill_mapping.insert(
+            (entity_name.to_string(), control_key.to_string()),
+            target_skill.to_string(),
+        );
+    }
+
+    fn set_skill_abilities_by_key(
+        &mut self,
+        entity_name: &str,
+        mapping: HashMap<String, String>,
+    ) {
+        if let Some(ss) = self.inner.skill_sets.get_mut(entity_name) {
+            for (k, v) in mapping {
+                ss.skill_abilities_by_key.insert(k, v);
+            }
+        }
+    }
+
+    fn seed_property_watches(&mut self) {
+        self.inner.world.seed_property_watches();
     }
 
     fn set_rank_activated(&mut self, entity_name: &str, trigger_hashes: Vec<i32>) {
@@ -1323,6 +1370,10 @@ impl PyTurnSimulator {
         damage_res=None,
         effect_res=0.10,
         ability_list=vec![],
+        passive_start_abilities=vec![],
+        initial_dynamics=None,
+        custom_value_tag_hashes=None,
+        ai_json=None,
     ))]
     fn register_summon_blueprint(
         &mut self,
@@ -1343,6 +1394,10 @@ impl PyTurnSimulator {
         damage_res: Option<HashMap<String, f64>>,
         effect_res: f64,
         ability_list: Vec<String>,
+        passive_start_abilities: Vec<String>,
+        initial_dynamics: Option<HashMap<i32, f64>>,
+        custom_value_tag_hashes: Option<Vec<i32>>,
+        ai_json: Option<String>,
     ) {
         self.inner.world.summon_blueprints.insert(
             monster_id,
@@ -1364,12 +1419,62 @@ impl PyTurnSimulator {
                 damage_res: damage_res.unwrap_or_default().into_iter().collect(),
                 effect_res,
                 ability_list,
+                passive_start_abilities,
+                initial_dynamics: initial_dynamics.unwrap_or_default().into_iter().collect(),
+                custom_value_tag_hashes: custom_value_tag_hashes
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+                ai_spec_json: ai_json,
             },
         );
     }
 
+    fn set_enemy_ai_json(&mut self, entity_name: &str, ai_json: &str) -> PyResult<()> {
+        self.inner
+            .set_enemy_ai_json(entity_name, ai_json)
+            .map_err(PyValueError::new_err)
+    }
+
     fn entity_names(&self) -> Vec<String> {
         self.inner.world.entities.iter().map(|e| e.name.clone()).collect()
+    }
+
+    fn set_battle_started(&mut self, started: bool) {
+        self.inner.battle_started = started;
+    }
+
+    fn set_auto_ult(&mut self, enabled: bool) {
+        self.inner.auto_ult = enabled;
+    }
+
+    #[pyo3(signature = (ready, natural_due=vec![]))]
+    fn sync_ready_queue(&mut self, ready: Vec<String>, natural_due: Vec<String>) {
+        self.inner.sync_ready_queue(ready, natural_due);
+    }
+
+    #[pyo3(signature = (actor_id, ability_name, target_ids=vec![], priority_key="Character_ChainSkill"))]
+    fn schedule_insert_ability(
+        &mut self,
+        actor_id: &str,
+        ability_name: &str,
+        target_ids: Vec<String>,
+        priority_key: &str,
+    ) -> u64 {
+        self.inner.schedule_followup_ability(
+            actor_id,
+            ability_name,
+            target_ids,
+            ActionScheduleCategory::FollowUp,
+            FollowUpPhase::Normal,
+            Some(priority_key.to_string()),
+        )
+    }
+
+    fn drain_scheduler(&mut self) -> PyResult<usize> {
+        self.inner
+            .drain_scheduler()
+            .map_err(PyValueError::new_err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1567,6 +1672,13 @@ impl PyTurnSimulator {
         })
     }
 
+    fn has_modifier(&self, owner: &str, name: &str) -> bool {
+        self.inner
+            .world
+            .modifier_engine
+            .has_modifier(owner, name, None)
+    }
+
     fn damage_log_records(&self) -> Vec<(String, String, String, String, String, f64, f64, bool)> {
         self.inner
             .world
@@ -1582,6 +1694,24 @@ impl PyTurnSimulator {
                     r.breakdown.final_damage,
                     r.toughness_damage,
                     r.breakdown.is_crit,
+                )
+            })
+            .collect()
+    }
+
+    fn damage_log_breakdowns(&self) -> Vec<(String, String, String, PyDamageBreakdown)> {
+        self.inner
+            .world
+            .damage_log
+            .iter()
+            .map(|r| {
+                (
+                    r.attacker_id.clone(),
+                    r.target_id.clone(),
+                    r.ability_name.clone(),
+                    PyDamageBreakdown {
+                        inner: r.breakdown.clone(),
+                    },
                 )
             })
             .collect()
