@@ -206,6 +206,10 @@ pub trait TargetWorld {
     fn include_limbo(&self) -> bool {
         false
     }
+    fn resolve_global_target_alias(&self, name: &str) -> Option<&Value> {
+        let _ = name;
+        None
+    }
 }
 
 pub fn dedup_preserve(items: Vec<String>) -> Vec<String> {
@@ -1024,11 +1028,19 @@ pub fn resolve_target_type(
                 vec![ctx.caster_id.clone()]
             }
         }
-        Value::String(s) => resolve_target_alias(world, s, ctx),
+        Value::String(s) => {
+            if let Some(g_spec) = world.resolve_global_target_alias(s.trim()) {
+                return resolve_target_type(world, Some(g_spec), ctx);
+            }
+            resolve_target_alias(world, s, ctx)
+        }
         Value::Object(map) => {
             let t = map.get("$type").and_then(Value::as_str).unwrap_or("");
             if t == "RPG.GameCore.TargetAlias" || (t.is_empty() && map.contains_key("Alias")) {
-                let alias = map.get("Alias").and_then(Value::as_str).unwrap_or("");
+                let alias = map.get("Alias").and_then(Value::as_str).unwrap_or("").trim();
+                if let Some(g_spec) = world.resolve_global_target_alias(alias) {
+                    return resolve_target_type(world, Some(g_spec), ctx);
+                }
                 return resolve_target_alias(world, alias, ctx);
             }
             if t == "RPG.GameCore.TargetConcat" {
@@ -1234,6 +1246,49 @@ pub fn resolve_target_type(
                                 cur = dedup_preserve(
                                     cur.iter().map(|tid| actual_owner_of(world, tid)).collect(),
                                 );
+                            }
+                            "RPG.GameCore.TargetShuffle" | "RPG.GameCore.TargetMapTeamFormation" => {}
+                            "RPG.GameCore.TargetMapAllTeamMember" => {
+                                let mut nxt = Vec::new();
+                                for tid in &cur {
+                                    let want_enemy = if tid == "__LIGHT_TEAM__" {
+                                        Some(false)
+                                    } else if tid == "__DARK_TEAM__" {
+                                        Some(true)
+                                    } else if tid == "__LEVEL__" {
+                                        None
+                                    } else {
+                                        world.get_entity(tid).map(|e| e.is_enemy)
+                                    };
+                                    if let Some(we) = want_enemy {
+                                        for e in world.entities() {
+                                            if !e.is_battle_event_entity() && e.is_enemy == we {
+                                                nxt.push(e.name.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                cur = dedup_preserve(nxt);
+                            }
+                            "RPG.GameCore.TargetMapAttackTargetList" => {
+                                let fallback = if !ctx.skill_target_ids.is_empty() {
+                                    &ctx.skill_target_ids
+                                } else if !ctx.param_skill_targets.is_empty() {
+                                    &ctx.param_skill_targets
+                                } else {
+                                    &ctx.ability_target_ids
+                                };
+                                let mut nxt = Vec::new();
+                                for tid in &cur {
+                                    if !ctx.attack_target_ids.is_empty()
+                                        && (ctx.caster_id.is_empty() || ctx.caster_id == *tid)
+                                    {
+                                        nxt.extend(ctx.attack_target_ids.iter().cloned());
+                                    } else {
+                                        nxt.extend(fallback.iter().cloned());
+                                    }
+                                }
+                                cur = dedup_preserve(nxt);
                             }
                             _ => {
                                 cur = resolve_target_type(world, Some(step), ctx);

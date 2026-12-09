@@ -90,18 +90,36 @@ def _collect_entity_dynamics(rt: Any, entity_name: str, spec: Any) -> Dict[int, 
     return merged
 
 
-def _collect_rank_hashes(spec: Any) -> List[int]:
+def _collect_rank_hashes(spec: Any, loader: Any = None) -> List[int]:
     """Extract unlocked eidolon / rank trigger hashes as `List[int]`."""
     if spec is None:
         return []
     raw = getattr(spec, "unlocked_ranks", None) or ()
     out: List[int] = []
+    seen: Set[int] = set()
     for item in raw:
         try:
             if isinstance(item, int):
-                out.append(item)
+                if item not in seen:
+                    seen.add(item)
+                    out.append(item)
+                if 1 <= item <= 6:
+                    if loader is not None and hasattr(loader, "get_rank_trigger_hashes"):
+                        for rh in loader.get_rank_trigger_hashes(item) or ():
+                            rh_i = int(rh)
+                            if rh_i not in seen:
+                                seen.add(rh_i)
+                                out.append(rh_i)
+                    for rname in (f"Rank0{item}", f"Rank{item}"):
+                        rh_i = int(hsr_kernel.dotnet_hash(rname))
+                        if rh_i not in seen:
+                            seen.add(rh_i)
+                            out.append(rh_i)
             elif isinstance(item, str) and item:
-                out.append(hsr_kernel.dotnet_hash(item))
+                rh_i = int(hsr_kernel.dotnet_hash(item))
+                if rh_i not in seen:
+                    seen.add(rh_i)
+                    out.append(rh_i)
         except (TypeError, ValueError):
             continue
     return out
@@ -166,10 +184,17 @@ def export_sim_to_rust(
         _load_gmod_dict(getattr(spec, "global_modifiers", None) or {})
         _load_gtpl_dict(getattr(spec, "global_templates", None) or {})
 
-    # Also export global templates/modifiers cached on GameDataLoader
+    # Also export global templates/modifiers/target_aliases cached on GameDataLoader
     if loader is not None:
         _load_gmod_dict(getattr(loader, "_global_mod_by_name", None) or {})
         _load_gtpl_dict(getattr(loader, "_global_tpl_by_name", None) or {})
+        gtas = getattr(loader, "_global_target_aliases", None) or getattr(loader, "_global_target_alias_by_name", None) or {}
+        if not gtas and hasattr(loader, "ensure_ability_index"):
+            loader.ensure_ability_index()
+            gtas = getattr(loader, "_global_target_aliases", None) or getattr(loader, "_global_target_alias_by_name", None) or {}
+        for a_name, a_obj in gtas.items():
+            if a_name and isinstance(a_obj, Mapping):
+                rsim.load_global_target_alias_json(a_name, json.dumps(a_obj, ensure_ascii=False))
 
     # Export all abilities referenced by active VMModifierInstances (lightcones, relics, stage/enemy passives)
     me = getattr(rt, "modifier_engine", None) if rt is not None else None
@@ -234,6 +259,18 @@ def export_sim_to_rust(
                 except (TypeError, ValueError):
                     continue
 
+        raw_bounds = getattr(ent, "_reinit_property_bounds", None) or {}
+        reinit_zero_props: List[str] = []
+        if isinstance(raw_bounds, Mapping):
+            for bk, bv in raw_bounds.items():
+                if (
+                    isinstance(bv, (tuple, list))
+                    and len(bv) == 2
+                    and bv[0] == 0.0
+                    and bv[1] == 0.0
+                ):
+                    reinit_zero_props.append(str(bk))
+
         rsim.configure_entity_meta(
             name=name,
             avatar_id=int(getattr(ent, "avatar_id", 0) or 0),
@@ -261,8 +298,11 @@ def export_sim_to_rust(
             is_battle_event=bool(getattr(ent, "is_battle_event", False)),
             is_unselectable=bool(getattr(ent, "is_unselectable", False)),
             is_memosprite=bool(getattr(ent, "is_memosprite", False)),
+            is_stage_controller=bool(getattr(ent, "_is_stage_controller", False)),
+            have_action_delay=bool(getattr(ent, "have_action_delay", True)),
             master_name=getattr(ent, "master_name", None),
             damage_res=dres or None,
+            reinit_zero_props=reinit_zero_props or None,
         )
         stats.entities_exported += 1
 
@@ -272,7 +312,7 @@ def export_sim_to_rust(
             rsim.set_entity_dynamics(name, dyns)
             stats.dynamic_entries_loaded += len(dyns)
 
-        ranks = _collect_rank_hashes(spec)
+        ranks = _collect_rank_hashes(spec, loader=loader)
         if ranks:
             rsim.set_rank_activated(name, ranks)
             stats.rank_hashes_loaded += len(ranks)

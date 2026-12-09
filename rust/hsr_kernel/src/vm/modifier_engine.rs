@@ -227,6 +227,7 @@ pub struct ModifierEngine {
     by_event: FxHashMap<String, FxHashSet<u64>>,
     by_event_owner: FxHashMap<(String, String), FxHashSet<u64>>,
     stat_cache_by_owner: FxHashMap<String, FxHashMap<StatCacheKey, FxHashMap<StatType, (f64, f64)>>>,
+    reinit_zero_props_by_owner: FxHashMap<String, FxHashSet<String>>,
     deferred_prev_props_by_uid: FxHashMap<u64, FxHashMap<String, f64>>,
     skip_turn_end_uids: FxHashSet<u64>,
     turn_end_ticked_turn_key: Option<(String, i64)>,
@@ -248,6 +249,34 @@ impl ModifierEngine {
 
     pub fn invalidate_stat_cache(&mut self, owner_id: &str) {
         self.stat_cache_by_owner.remove(owner_id);
+    }
+
+    pub fn set_reinit_zero_props(&mut self, owner_id: &str, props: FxHashSet<String>) {
+        if props.is_empty() {
+            self.reinit_zero_props_by_owner.remove(owner_id);
+        } else {
+            self.reinit_zero_props_by_owner
+                .insert(owner_id.to_string(), props);
+        }
+        self.invalidate_stat_cache(owner_id);
+    }
+
+    pub fn set_modifier_is_halo(&mut self, uid: u64, is_halo: bool) {
+        if let Some(m) = self.by_uid.get_mut(&uid) {
+            m.is_halo = is_halo;
+        }
+    }
+
+    pub fn record_sub_modifier_link(
+        &mut self,
+        parent_uid: u64,
+        target_id: String,
+        sub_name: String,
+        child_uid: u64,
+    ) {
+        if let Some(m) = self.by_uid.get_mut(&parent_uid) {
+            m.sub_modifier_links.push((target_id, sub_name, child_uid));
+        }
     }
 
     pub fn get_modifier(&self, uid: u64) -> Option<&VmModifierInstance> {
@@ -843,6 +872,7 @@ impl ModifierEngine {
         }
 
         let mut table: FxHashMap<StatType, (f64, f64)> = FxHashMap::default();
+        let zero_props = self.reinit_zero_props_by_owner.get(entity_name);
         if let Some(uids) = self.by_owner.get(entity_name) {
             for &uid in uids {
                 let Some(m) = self.by_uid.get(&uid) else {
@@ -866,6 +896,9 @@ impl ModifierEngine {
 
                 for (prop_name, &fval) in props {
                     if fval.abs() < 1e-12 {
+                        continue;
+                    }
+                    if zero_props.is_some_and(|zp| zp.contains(prop_name)) {
                         continue;
                     }
                     if is_enemy && prop_name == "DefenceAddedRatio" {
