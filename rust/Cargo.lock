@@ -43,6 +43,7 @@ dependencies = [
  "hsr_kernel",
  "pyo3",
  "rustc-hash",
+ "serde_json",
 ]
 
 [[package]]

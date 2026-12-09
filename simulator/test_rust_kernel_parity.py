@@ -438,6 +438,159 @@ class TestRustKernelParity(unittest.TestCase):
         self.assertIn(dep_uid, expired)
         self.assertFalse(eng.has_modifier("DPS", "M_Dep"))
 
+    def test_vm_battle_world_executor_parity_and_speed(self) -> None:
+        import json
+
+        w = hsr_kernel.BattleWorld(crit_mode="always")
+        w.add_entity(
+            "DPS",
+            base_speed=134.0,
+            max_hp=3000.0,
+            is_enemy=False,
+            base_atk=3000.0,
+            base_white_atk=1200.0,
+            base_crit_rate=1.0,
+            base_crit_dmg=1.50,
+            level=80,
+            element="Quantum",
+            max_energy=120.0,
+        )
+        w.add_entity("Sup", base_speed=160.0, max_hp=2500.0, is_enemy=False)
+        w.add_entity("MemoDPS", base_speed=100.0, max_hp=1500.0, is_enemy=False, is_memosprite=True, master_name="DPS")
+        w.add_entity(
+            "Boss",
+            base_speed=100.0,
+            max_hp=10_000_000.0,
+            is_enemy=True,
+            level=90,
+            weaknesses=["Quantum"],
+            max_toughness=120.0,
+        )
+        w.add_entity("Mob", base_speed=95.0, max_hp=50000.0, is_enemy=True, level=90)
+
+        # TargetAlias parity
+        self.assertEqual(w.resolve_target_alias("AllLightTeam - Caster", "DPS"), ["Sup", "MemoDPS"])
+        self.assertEqual(
+            w.resolve_target_alias("AllLightTeam.RemoveServant.SortByHP.SelectFirst", "DPS"),
+            ["Sup"],
+        )
+        self.assertEqual(
+            w.resolve_target_alias("Caster.GetServant + AbilityTargetAdjoinEntity", "DPS", ["Boss"]),
+            ["MemoDPS", "Mob"],
+        )
+
+        # Predicate parity
+        pred = json.dumps({
+            "$type": "RPG.GameCore.ByAnd",
+            "PredicateList": [
+                {
+                    "$type": "RPG.GameCore.ByCompareBP",
+                    "CompareType": "GreaterEqual",
+                    "CompareValue": {"FixedValue": {"Value": 3}},
+                },
+                {
+                    "$type": "RPG.GameCore.ByHasStanceWeak",
+                    "TargetType": {"Alias": "AbilityTargetEntity"},
+                    "WeakType": {"DamageType": "Quantum"},
+                },
+            ],
+        })
+        self.assertTrue(w.eval_predicate_json(pred, "DPS", ["Boss"]))
+        self.assertFalse(w.eval_predicate_json(pred, "DPS", ["Mob"]))
+
+        # Full end-to-end ConfigAbility execution (Predicate -> BP -> Modifier -> OnBeforeHitAll -> Damage -> Toughness/Energy)
+        ab_json = json.dumps({
+            "OnStart": [
+                {
+                    "$type": "RPG.GameCore.PredicateTaskList",
+                    "Predicate": {
+                        "$type": "RPG.GameCore.ByCompareBP",
+                        "CompareType": "GreaterEqual",
+                        "CompareValue": {"FixedValue": {"Value": 1}},
+                    },
+                    "SuccessTaskList": [
+                        {
+                            "$type": "RPG.GameCore.ModifyTeamBoostPoint",
+                            "AddValue": {"FixedValue": {"Value": -1}},
+                        },
+                        {
+                            "$type": "RPG.GameCore.AddModifier",
+                            "TargetType": {"Alias": "Caster"},
+                            "ModifierName": "M_SkillBuff",
+                        },
+                        {
+                            "$type": "RPG.GameCore.DamageByAttackProperty",
+                            "TargetType": {"Alias": "AbilityTargetEntity"},
+                            "AttackProperty": {
+                                "DamageType": "Quantum",
+                                "DamageProperty": "Attack",
+                                "DamagePercentage": {"FixedValue": {"Value": 2.0}},
+                                "StanceValue": {"FixedValue": {"Value": 30.0}},
+                                "SPHitRatio": {"FixedValue": {"Value": 30.0}},
+                            },
+                        },
+                    ],
+                }
+            ],
+            "Modifiers": {
+                "M_SkillBuff": {
+                    "Stacking": "Replace",
+                    "LifeTime": {"FixedValue": {"Value": 2}},
+                    "Properties": {
+                        "AttackAddedRatio": {"FixedValue": {"Value": 0.50}},
+                    },
+                    "_CallbackList": [
+                        {
+                            "Event": "OnBeforeHitAll",
+                            "Priority": -80,
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.ModifyDamageData",
+                                    "Property": "AllDamageTypeAddedRatio",
+                                    "Value": {"FixedValue": {"Value": 0.30}},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            },
+        })
+        w.load_ability_json("Ab_Skill", ab_json)
+        w.execute_ability("Ab_Skill", "DPS", ["Boss"])
+
+        self.assertEqual(w.current_sp, 2)
+        self.assertTrue(w.has_modifier("DPS", "M_SkillBuff"))
+        expected_dmg = (3000.0 + 1200.0 * 0.50) * 2.0 * 2.5 * 1.3 * (1000.0 / 2100.0) * 1.0 * 1.0 * 0.9
+        self.assertAlmostEqual(w.total_damage, expected_dmg, places=6)
+        self.assertAlmostEqual(w.entity_toughness("Boss"), 90.0, places=6)
+        self.assertAlmostEqual(w.entity_energy("DPS"), 30.0, places=6)
+
+        # Throughput benchmark: 1,000 full ability executions (Modifier + OnBeforeHitAll + Damage)
+        bench_ab = json.dumps({
+            "OnStart": [
+                {
+                    "$type": "RPG.GameCore.AddModifier",
+                    "TargetType": {"Alias": "Caster"},
+                    "ModifierName": "M_SkillBuff",
+                },
+                {
+                    "$type": "RPG.GameCore.DamageByAttackProperty",
+                    "TargetType": {"Alias": "AbilityTargetEntity"},
+                    "AttackProperty": {
+                        "DamageType": "Quantum",
+                        "DamageProperty": "Attack",
+                        "DamagePercentage": {"FixedValue": {"Value": 2.0}},
+                    },
+                },
+            ]
+        })
+        w.load_ability_json("Ab_Bench", bench_ab)
+        t0 = time.perf_counter()
+        w.bench_execute_ability("Ab_Bench", "DPS", ["Boss"], 1000)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"\n[Rust VM BattleWorld 1,000x full ability+OnBeforeHitAll+Damage] {dt_ms:.2f}ms ({dt_ms/1000:.4f}ms/cast)")
+        self.assertEqual(w.damage_count, 1001)
+
 
 if __name__ == "__main__":
     unittest.main()

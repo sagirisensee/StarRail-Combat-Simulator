@@ -11,8 +11,12 @@ use ::hsr_kernel::status::{
     DurationTiming, ModifierOp, StackPolicy, StatModifier, StatType, StatusCategory,
     StatusInstance, StatusManager, StatusTagMask,
 };
+use ::hsr_kernel::entity::{Entity, EntityId};
+use ::hsr_kernel::vm::executor::BattleWorld;
 use ::hsr_kernel::vm::ir::CompiledAbilityBundle;
 use ::hsr_kernel::vm::modifier_engine::{AddModifierParams, ModifierEngine};
+use ::hsr_kernel::vm::predicates::eval_predicate;
+use ::hsr_kernel::vm::target_alias::{resolve_target_alias, ExecutionContext};
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
@@ -919,6 +923,190 @@ impl PyModifierEngine {
     }
 }
 
+#[pyclass(name = "BattleWorld")]
+struct PyBattleWorld {
+    inner: BattleWorld,
+    next_eid: u32,
+}
+
+#[pymethods]
+impl PyBattleWorld {
+    #[new]
+    #[pyo3(signature = (crit_mode="expected"))]
+    fn new(crit_mode: &str) -> Self {
+        let mut w = BattleWorld::new();
+        w.crit_mode = match crit_mode {
+            "always" => CritMode::Always,
+            "never" => CritMode::Never,
+            "sample" => CritMode::Sample,
+            _ => CritMode::Expected,
+        };
+        Self { inner: w, next_eid: 1 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        name,
+        base_speed=100.0,
+        max_hp=3000.0,
+        is_enemy=false,
+        base_atk=1000.0,
+        base_white_atk=0.0,
+        base_crit_rate=0.05,
+        base_crit_dmg=0.50,
+        level=80,
+        element="",
+        weaknesses=vec![],
+        max_toughness=0.0,
+        max_energy=120.0,
+        is_memosprite=false,
+        master_name=None,
+    ))]
+    fn add_entity(
+        &mut self,
+        name: String,
+        base_speed: f64,
+        max_hp: f64,
+        is_enemy: bool,
+        base_atk: f64,
+        base_white_atk: f64,
+        base_crit_rate: f64,
+        base_crit_dmg: f64,
+        level: i32,
+        element: &str,
+        weaknesses: Vec<String>,
+        max_toughness: f64,
+        max_energy: f64,
+        is_memosprite: bool,
+        master_name: Option<String>,
+    ) {
+        let eid = EntityId(self.next_eid);
+        self.next_eid += 1;
+        let mut e = Entity::new(eid, name, base_speed, max_hp, is_enemy);
+        e.base_atk = base_atk;
+        e.base_white_atk = base_white_atk;
+        e.base_crit_rate = base_crit_rate;
+        e.base_crit_dmg = base_crit_dmg;
+        e.level = level;
+        e.element = element.to_string();
+        e.weaknesses = weaknesses;
+        e.max_toughness = max_toughness;
+        e.current_toughness = max_toughness;
+        e.max_energy = max_energy;
+        e.is_memosprite = is_memosprite;
+        e.master_name = master_name;
+        self.inner.add_entity(e);
+    }
+
+    fn load_ability_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
+        self.inner
+            .bundle
+            .load_ability_json(name, json_str)
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (alias, caster_id, ability_targets=vec![]))]
+    fn resolve_target_alias(
+        &mut self,
+        alias: &str,
+        caster_id: &str,
+        ability_targets: Vec<String>,
+    ) -> Vec<String> {
+        self.inner.sync_views();
+        let mut ctx = ExecutionContext::new(caster_id, "");
+        ctx.ability_target_ids = ability_targets;
+        resolve_target_alias(&self.inner, alias, &ctx)
+    }
+
+    #[pyo3(signature = (pred_json, caster_id, ability_targets=vec![]))]
+    fn eval_predicate_json(
+        &mut self,
+        pred_json: &str,
+        caster_id: &str,
+        ability_targets: Vec<String>,
+    ) -> PyResult<bool> {
+        self.inner.sync_views();
+        let val: serde_json::Value = serde_json::from_str(pred_json)
+            .map_err(|e| PyValueError::new_err(format!("invalid predicate json: {e}")))?;
+        let mut ctx = ExecutionContext::new(caster_id, "");
+        ctx.ability_target_ids = ability_targets;
+        eval_predicate(&self.inner, Some(&val), &ctx).map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (ability_name, caster_id, ability_targets=vec![], skill_type="Skill", attack_type="Skill", phase="OnStart"))]
+    fn execute_ability(
+        &mut self,
+        ability_name: &str,
+        caster_id: &str,
+        ability_targets: Vec<String>,
+        skill_type: &str,
+        attack_type: &str,
+        phase: &str,
+    ) -> PyResult<()> {
+        let mut ctx = ExecutionContext::new(caster_id, ability_name);
+        ctx.ability_target_ids = ability_targets;
+        ctx.current_skill_type = skill_type.to_string();
+        ctx.current_attack_type = attack_type.to_string();
+        self.inner
+            .execute_ability(ability_name, ctx, phase)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn bench_execute_ability(
+        &mut self,
+        ability_name: &str,
+        caster_id: &str,
+        ability_targets: Vec<String>,
+        iterations: usize,
+    ) -> PyResult<f64> {
+        for _ in 0..iterations {
+            let mut ctx = ExecutionContext::new(caster_id, ability_name);
+            ctx.ability_target_ids = ability_targets.clone();
+            ctx.current_skill_type = "Skill".to_string();
+            self.inner
+                .execute_ability(ability_name, ctx, "OnStart")
+                .map_err(PyValueError::new_err)?;
+        }
+        Ok(self.inner.damage_log.iter().map(|r| r.breakdown.final_damage).sum())
+    }
+
+    #[getter]
+    fn current_sp(&self) -> i32 {
+        self.inner.sp.current_sp
+    }
+
+    #[getter]
+    fn damage_count(&self) -> usize {
+        self.inner.damage_log.len()
+    }
+
+    #[getter]
+    fn total_damage(&self) -> f64 {
+        self.inner.damage_log.iter().map(|r| r.breakdown.final_damage).sum()
+    }
+
+    #[getter]
+    fn task_count(&self) -> u64 {
+        self.inner.task_count
+    }
+
+    fn entity_hp(&self, name: &str) -> Option<f64> {
+        self.inner.get_entity(name).map(|e| e.current_hp)
+    }
+
+    fn entity_energy(&self, name: &str) -> Option<f64> {
+        self.inner.get_entity(name).map(|e| e.energy)
+    }
+
+    fn entity_toughness(&self, name: &str) -> Option<f64> {
+        self.inner.get_entity(name).map(|e| e.current_toughness)
+    }
+
+    fn has_modifier(&self, owner: &str, name: &str) -> bool {
+        self.inner.modifier_engine.has_modifier(owner, name, None)
+    }
+}
+
 #[pymodule]
 fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dotnet_hash, m)?)?;
@@ -935,5 +1123,6 @@ fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyActionScheduler>()?;
     m.add_class::<PyCompiledAbilityBundle>()?;
     m.add_class::<PyModifierEngine>()?;
+    m.add_class::<PyBattleWorld>()?;
     Ok(())
 }

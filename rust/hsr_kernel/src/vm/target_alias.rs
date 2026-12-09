@@ -1,0 +1,1309 @@
+//! Official `TargetAlias` / `TargetType` compound expression evaluator (Phase 2).
+//!
+//! 1-to-1 parity with `simulator/vm/target_alias.py`:
+//! - Atomic anchors (`Caster`, `ModifierOwnerEntity`, `ParamEntity`, `AllLightTeam`, `AllEnemy`, etc.)
+//! - Compound set operators: `+` (order-preserving union), `-` (set difference), `|` (fallback if empty)
+//! - Chained dot-modifiers: `.GetServant`, `.GetSummoner`, `.RemoveBattleEvent`, `.RemoveUnselectable`,
+//!   `.GetAliveOnly`, `.GetAliveOrLimbo`, `.RemoveServant`, `.WithSummoner`, `.WithServant`,
+//!   `.SortByHP`, `.SortByHPRatio`, `.Reverse`, `.SortByFormation`, `.SelectFirst`, `.SelectLast`, `.Select<N>`
+//! - Structured `TargetType` JSON (`TargetAlias`, `TargetConcat`, `TargetFetchPartner`, `TargetSequence`, `TargetQuery`, etc.)
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde_json::Value;
+
+/// Runtime context for executing an Ability, Modifier callback, Task, or Predicate.
+#[derive(Debug, Clone, Default)]
+pub struct ExecutionContext {
+    pub caster_id: String,
+    pub ability_name: String,
+    pub modifier_owner_id: Option<String>,
+    pub modifier_uid: Option<u64>,
+    pub ability_target_ids: Vec<String>,
+    pub skill_target_ids: Vec<String>,
+    pub attack_target_ids: Vec<String>,
+    pub param_entity_id: Option<String>,
+    pub param_entity2_id: Option<String>,
+    pub param_skill_targets: Vec<String>,
+    pub template_param_targets: Vec<String>,
+    pub local_dynamics: FxHashMap<i32, f64>,
+    pub template_dynamics: Option<FxHashMap<i32, f64>>,
+    pub damage_data: Option<FxHashMap<String, f64>>,
+    pub damage_meta: Option<FxHashMap<String, String>>,
+    pub heal_data: Option<FxHashMap<String, f64>>,
+    pub callback_modifier_name: String,
+    pub callback_behavior_flags: Vec<String>,
+    pub callback_status_type: String,
+    pub callback_modifier_uid: Option<u64>,
+    pub change_value: f64,
+    pub change_value2: f64,
+    pub param_flags: Vec<String>,
+    pub current_skill_type: String,
+    pub current_attack_type: String,
+    pub custom_strings: FxHashMap<String, String>,
+    pub param_strings: Vec<String>,
+    pub change_reason: String,
+    pub custom_event_type: (i32, i32),
+    pub change_raw_delta: f64,
+    pub change_clamped_add: f64,
+    pub attack_attacker_id: Option<String>,
+    pub param_entity_stack: Vec<Option<String>>,
+}
+
+impl ExecutionContext {
+    pub fn new(caster_id: impl Into<String>, ability_name: impl Into<String>) -> Self {
+        Self {
+            caster_id: caster_id.into(),
+            ability_name: ability_name.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn clone_with_param(&self, param_entity_id: Option<String>) -> Self {
+        let mut next = self.clone();
+        next.param_entity_stack.push(self.param_entity_id.clone());
+        next.param_entity_id = param_entity_id;
+        next
+    }
+}
+
+/// Lightweight snapshot view of an entity needed by `TargetAlias` & `Predicate` evaluation.
+#[derive(Debug, Clone, Default)]
+pub struct TargetEntityView {
+    pub name: String,
+    pub avatar_id: i32,
+    pub monster_id: i32,
+    pub is_enemy: bool,
+    pub is_memosprite: bool,
+    pub is_countdown: bool,
+    pub is_battle_event: bool,
+    pub is_unselectable: bool,
+    pub is_departed: bool,
+    pub is_proxy: bool,
+    pub is_dummy: bool,
+    pub is_backup: bool,
+    pub is_infinite_hp: bool,
+    pub is_boss: bool,
+    pub current_hp: f64,
+    pub max_hp: f64,
+    pub current_toughness: f64,
+    pub max_toughness: f64,
+    pub is_broken: bool,
+    pub energy: f64,
+    pub max_energy: f64,
+    pub remaining_av: f64,
+    pub speed: f64,
+    pub element: String,
+    pub weaknesses: Vec<String>,
+    pub master_name: Option<String>,
+    pub summoner_name: Option<String>,
+    pub in_deathrattle_limbo: bool,
+    pub vm_limbo_pending: bool,
+    pub spawn_seq: usize,
+    pub formation_index: Option<f64>,
+    pub custom_value_tags: Vec<String>,
+    pub unique_name: String,
+    pub unselectable_by_teams: Vec<String>,
+}
+
+impl TargetEntityView {
+    #[inline]
+    pub fn is_battle_event_entity(&self) -> bool {
+        self.is_countdown || self.is_battle_event
+    }
+
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        if self.vm_limbo_pending {
+            return false;
+        }
+        self.current_hp > 0.0 || self.is_infinite_hp || self.in_deathrattle_limbo
+    }
+
+    #[inline]
+    pub fn is_unselectable_for(&self, viewer_is_enemy: Option<bool>) -> bool {
+        if self.is_unselectable || self.is_departed {
+            return true;
+        }
+        if !self.unselectable_by_teams.is_empty() {
+            if let Some(is_en) = viewer_is_enemy {
+                let team = if is_en { "TeamDark" } else { "TeamLight" };
+                return self.unselectable_by_teams.iter().any(|t| t == team);
+            }
+        }
+        false
+    }
+}
+
+/// Read-only world interface consumed by `resolve_target_alias` & `resolve_target_type`.
+pub trait TargetWorld {
+    fn entities(&self) -> &[TargetEntityView];
+    fn get_entity(&self, id: &str) -> Option<&TargetEntityView> {
+        self.entities().iter().find(|e| e.name == id)
+    }
+    fn current_turn_entity(&self) -> Option<&str> {
+        None
+    }
+    fn named_targets(&self, name: &str) -> Option<&[String]> {
+        let _ = name;
+        None
+    }
+    fn modifier_caster_id(&self, mod_uid: u64) -> Option<&str> {
+        let _ = mod_uid;
+        None
+    }
+    fn entity_property(&self, entity_id: &str, prop_name: &str) -> f64 {
+        let Some(e) = self.get_entity(entity_id) else {
+            return 0.0;
+        };
+        match prop_name {
+            "CurrentHP" => e.current_hp,
+            "MaxHP" => e.max_hp,
+            "HPRatio" => {
+                if e.max_hp > 0.0 {
+                    e.current_hp / e.max_hp
+                } else {
+                    1.0
+                }
+            }
+            "SPRatio" => {
+                if e.max_energy > 0.0 {
+                    e.energy / e.max_energy
+                } else {
+                    0.0
+                }
+            }
+            "Speed" => e.speed,
+            "CurrentStance" => e.current_toughness,
+            "MaxStance" => e.max_toughness,
+            "ActionDelay" => e.remaining_av / 10.0,
+            _ => 0.0,
+        }
+    }
+    fn eval_dynamic_num(&self, spec: &Value, ctx: &ExecutionContext, default: f64) -> f64 {
+        let _ = ctx;
+        match spec {
+            Value::Number(n) => n.as_f64().unwrap_or(default),
+            Value::Object(m) => m
+                .get("FixedValue")
+                .and_then(|fv| fv.as_f64().or_else(|| fv.get("Value").and_then(Value::as_f64)))
+                .or_else(|| m.get("Value").and_then(Value::as_f64))
+                .unwrap_or(default),
+            _ => default,
+        }
+    }
+    fn eval_filter_predicate(&self, pred: &Value, ctx: &ExecutionContext) -> bool {
+        let _ = (pred, ctx);
+        true
+    }
+    fn include_limbo(&self) -> bool {
+        false
+    }
+}
+
+pub fn dedup_preserve(items: Vec<String>) -> Vec<String> {
+    if items.len() <= 1 {
+        return items.into_iter().filter(|s| !s.is_empty()).collect();
+    }
+    let mut seen = FxHashSet::default();
+    let mut out = Vec::with_capacity(items.len());
+    for s in items {
+        if !s.is_empty() && seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn viewer_is_enemy(world: &dyn TargetWorld, ctx: &ExecutionContext) -> Option<bool> {
+    let vid = if !ctx.caster_id.is_empty() && ctx.caster_id != "__LEVEL__" {
+        ctx.caster_id.as_str()
+    } else if let Some(oid) = ctx.modifier_owner_id.as_deref() {
+        if !oid.is_empty() && oid != "__LEVEL__" {
+            oid
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    world.get_entity(vid).map(|e| e.is_enemy)
+}
+
+fn alive_avatars(world: &dyn TargetWorld, ctx: &ExecutionContext, include_unselectable: bool) -> Vec<String> {
+    let vie = viewer_is_enemy(world, ctx);
+    world
+        .entities()
+        .iter()
+        .filter(|e| {
+            !e.is_enemy
+                && !e.is_memosprite
+                && !e.is_battle_event_entity()
+                && e.is_alive()
+                && (include_unselectable || (!e.is_unselectable_for(vie) && !e.is_proxy))
+        })
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+fn alive_allies(
+    world: &dyn TargetWorld,
+    ctx: &ExecutionContext,
+    include_unselectable: bool,
+    include_countdown: bool,
+) -> Vec<String> {
+    let vie = viewer_is_enemy(world, ctx);
+    world
+        .entities()
+        .iter()
+        .filter(|e| {
+            !e.is_enemy
+                && e.is_alive()
+                && (include_countdown || !e.is_battle_event_entity())
+                && (include_unselectable || (!e.is_unselectable_for(vie) && !e.is_proxy))
+        })
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+fn alive_enemies(
+    world: &dyn TargetWorld,
+    ctx: &ExecutionContext,
+    include_unselectable: bool,
+    include_countdown: bool,
+    spatial_order: bool,
+) -> Vec<String> {
+    let vie = viewer_is_enemy(world, ctx);
+    let mut matched: Vec<(usize, &TargetEntityView)> = world
+        .entities()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.is_enemy
+                && e.is_alive()
+                && (include_countdown || !e.is_battle_event_entity())
+                && (include_unselectable || !e.is_unselectable_for(vie))
+        })
+        .collect();
+    if !spatial_order {
+        matched.sort_by_key(|(idx, e)| (e.spawn_seq, *idx));
+    } else if matched.iter().any(|(_, e)| e.formation_index.is_some()) {
+        matched.sort_by(|(ia, a), (ib, b)| {
+            let fa = a.formation_index.unwrap_or(2.0);
+            let fb = b.formation_index.unwrap_or(2.0);
+            fa.total_cmp(&fb).then_with(|| ia.cmp(ib))
+        });
+    }
+    matched.into_iter().map(|(_, e)| e.name.clone()).collect()
+}
+
+fn servants_of(world: &dyn TargetWorld, eid: &str) -> Vec<String> {
+    world
+        .entities()
+        .iter()
+        .filter(|e| e.is_memosprite && e.master_name.as_deref() == Some(eid) && e.is_alive())
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+fn dummies_of(world: &dyn TargetWorld, eid: &str) -> Vec<String> {
+    world
+        .entities()
+        .iter()
+        .filter(|e| {
+            e.is_dummy
+                && e.is_alive()
+                && (e.summoner_name.as_deref() == Some(eid)
+                    || e.master_name.as_deref() == Some(eid))
+        })
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+fn summoner_of(world: &dyn TargetWorld, eid: &str) -> Vec<String> {
+    if let Some(ent) = world.get_entity(eid) {
+        let owner = ent.master_name.as_deref().or(ent.summoner_name.as_deref());
+        if let Some(oname) = owner {
+            if let Some(m) = world.get_entity(oname) {
+                return vec![m.name.clone()];
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn actual_owner_of(world: &dyn TargetWorld, eid: &str) -> String {
+    if let Some(ent) = world.get_entity(eid) {
+        if !ent.is_memosprite {
+            if let Some(mname) = ent.master_name.as_deref() {
+                if world.get_entity(mname).is_some() {
+                    return mname.to_string();
+                }
+            }
+        }
+    }
+    eid.to_string()
+}
+
+fn adjoin_of(world: &dyn TargetWorld, ctx: &ExecutionContext, anchor_id: &str, dir: &str) -> Vec<String> {
+    let Some(anchor) = world.get_entity(anchor_id) else {
+        return Vec::new();
+    };
+    let mut pool = if anchor.is_enemy {
+        alive_enemies(world, ctx, false, false, true)
+    } else {
+        alive_allies(world, ctx, false, false)
+    };
+    if !pool.iter().any(|n| n == &anchor.name) {
+        let pool_set: FxHashSet<&str> = pool.iter().map(String::as_str).collect();
+        let mut rel_idx = 0usize;
+        let mut found = false;
+        for e in world.entities() {
+            if e.name == anchor.name {
+                found = true;
+                break;
+            }
+            if pool_set.contains(e.name.as_str()) {
+                rel_idx += 1;
+            }
+        }
+        if !found {
+            return Vec::new();
+        }
+        pool.insert(rel_idx, anchor.name.clone());
+    }
+    let Some(idx) = pool.iter().position(|n| n == &anchor.name) else {
+        return Vec::new();
+    };
+    let left = if idx > 0 { Some(pool[idx - 1].clone()) } else { None };
+    let right = if idx + 1 < pool.len() { Some(pool[idx + 1].clone()) } else { None };
+    match dir {
+        "left" => left.into_iter().collect(),
+        "right" => right.into_iter().collect(),
+        _ => left.into_iter().chain(right).collect(),
+    }
+}
+
+fn caster_is_enemy(world: &dyn TargetWorld, ctx: &ExecutionContext) -> bool {
+    !ctx.caster_id.is_empty()
+        && world
+            .get_entity(&ctx.caster_id)
+            .is_some_and(|e| e.is_enemy)
+}
+
+fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionContext) -> Vec<String> {
+    let parts: Vec<&str> = token
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let base = parts[0];
+    let vie = viewer_is_enemy(world, ctx);
+
+    let mut cur: Vec<String> = match base {
+        "Caster" => {
+            if ctx.caster_id.is_empty() {
+                Vec::new()
+            } else {
+                vec![ctx.caster_id.clone()]
+            }
+        }
+        "SnapshotPropertyEntity" => {
+            let eid = ctx
+                .modifier_uid
+                .and_then(|u| world.modifier_caster_id(u))
+                .unwrap_or(&ctx.caster_id);
+            if eid.is_empty() { Vec::new() } else { vec![eid.to_string()] }
+        }
+        "SnapshotEntityActualOwner" => {
+            let eid = ctx
+                .modifier_uid
+                .and_then(|u| world.modifier_caster_id(u))
+                .unwrap_or(&ctx.caster_id);
+            if eid.is_empty() {
+                Vec::new()
+            } else {
+                vec![actual_owner_of(world, eid)]
+            }
+        }
+        "ModifierOwnerEntity" => {
+            let eid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+            if eid.is_empty() { Vec::new() } else { vec![eid.to_string()] }
+        }
+        "ModifierOwnerSummoner" => {
+            let eid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+            if eid.is_empty() { Vec::new() } else { summoner_of(world, eid) }
+        }
+        "CasterSummoner" => {
+            if ctx.caster_id.is_empty() { Vec::new() } else { summoner_of(world, &ctx.caster_id) }
+        }
+        "CasterServant" => {
+            if ctx.caster_id.is_empty() { Vec::new() } else { servants_of(world, &ctx.caster_id) }
+        }
+        "ParamEntity" => ctx.param_entity_id.clone().into_iter().collect(),
+        "ProjectileHitEntity" => {
+            if let Some(pid) = &ctx.param_entity_id {
+                vec![pid.clone()]
+            } else {
+                ctx.ability_target_ids.clone()
+            }
+        }
+        "ParamEntity2" => ctx.param_entity2_id.clone().into_iter().collect(),
+        "AbilityTargetEntity" | "InherentTargetEntity" => {
+            if !ctx.ability_target_ids.is_empty() {
+                ctx.ability_target_ids.clone()
+            } else if !ctx.caster_id.is_empty() {
+                vec![ctx.caster_id.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+        "AbilityTargetGroup" => ctx.ability_target_ids.clone(),
+        "AbilityTargetAdjoinEntity" => ctx
+            .ability_target_ids
+            .first()
+            .map(|id| adjoin_of(world, ctx, id, "both"))
+            .unwrap_or_default(),
+        "AbilityTargetLeftEntity" => ctx
+            .ability_target_ids
+            .first()
+            .map(|id| adjoin_of(world, ctx, id, "left"))
+            .unwrap_or_default(),
+        "AbilityTargetRightEntity" => ctx
+            .ability_target_ids
+            .first()
+            .map(|id| adjoin_of(world, ctx, id, "right"))
+            .unwrap_or_default(),
+        "AbilityTargetAndAdjoinEntity" => {
+            let mut prim = resolve_single_token(world, "AbilityTargetEntity", ctx);
+            prim.extend(resolve_single_token(world, "AbilityTargetAdjoinEntity", ctx));
+            dedup_preserve(prim)
+        }
+        "SkillTargetEntityList" => {
+            if !ctx.skill_target_ids.is_empty() {
+                ctx.skill_target_ids.clone()
+            } else {
+                ctx.ability_target_ids.clone()
+            }
+        }
+        "SkillSubTargetEntityList" => {
+            if ctx.skill_target_ids.len() > 1 {
+                ctx.skill_target_ids[1..].to_vec()
+            } else {
+                Vec::new()
+            }
+        }
+        "ParamEntitySkillTargetEntityList" => {
+            if !ctx.param_skill_targets.is_empty() {
+                ctx.param_skill_targets.clone()
+            } else {
+                ctx.skill_target_ids.clone()
+            }
+        }
+        "TemplateParamEntityList" => {
+            if !ctx.template_param_targets.is_empty() {
+                ctx.template_param_targets.clone()
+            } else {
+                ctx.param_entity_id.clone().into_iter().collect()
+            }
+        }
+        "ParamEntityList" => {
+            if !ctx.template_param_targets.is_empty() {
+                ctx.template_param_targets.clone()
+            } else if !ctx.param_skill_targets.is_empty() {
+                ctx.param_skill_targets.clone()
+            } else if !ctx.skill_target_ids.is_empty() {
+                ctx.skill_target_ids.clone()
+            } else if !ctx.attack_target_ids.is_empty() {
+                ctx.attack_target_ids.clone()
+            } else {
+                ctx.param_entity_id.clone().into_iter().collect()
+            }
+        }
+        "AttackTargetList" | "ParamEntityAttackTargetList" | "AbilityAttackTargetList" => {
+            if !ctx.attack_target_ids.is_empty() {
+                ctx.attack_target_ids.clone()
+            } else {
+                ctx.ability_target_ids.clone()
+            }
+        }
+        "CurrentTurnOwnerEntity" | "CurrentTurnActionEntity" => {
+            world.current_turn_entity().map(str::to_string).into_iter().collect()
+        }
+        "CurrentAimAtTarget" => ctx.ability_target_ids.first().cloned().into_iter().collect(),
+        "AllLightTeam" | "AllLightMember" => alive_allies(world, ctx, false, false),
+        "AllLightTeamIgnoreServant" => alive_avatars(world, ctx, false),
+        "AllDarkTeamDyingCharacter" => {
+            let mut pairs: Vec<(usize, &TargetEntityView)> = world
+                .entities()
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.is_enemy && (e.in_deathrattle_limbo || e.vm_limbo_pending))
+                .collect();
+            pairs.sort_by_key(|(idx, e)| (e.spawn_seq, *idx));
+            pairs.into_iter().map(|(_, e)| e.name.clone()).collect()
+        }
+        "DamageAttackerEntity" => {
+            if ctx.caster_id.is_empty() { Vec::new() } else { vec![ctx.caster_id.clone()] }
+        }
+        "CurrentDamageAttackerEntity" => {
+            let aid = ctx
+                .damage_meta
+                .as_ref()
+                .and_then(|m| m.get("AttackerID").cloned())
+                .or_else(|| {
+                    if ctx.param_entity_id.is_some()
+                        && ctx.param_entity_id != ctx.modifier_owner_id
+                    {
+                        ctx.param_entity_id.clone()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| ctx.attack_attacker_id.clone())
+                .or_else(|| {
+                    if ctx.caster_id.is_empty() { None } else { Some(ctx.caster_id.clone()) }
+                });
+            aid.into_iter().collect()
+        }
+        "DamageDefenderEntity" => {
+            if let Some(pid) = &ctx.param_entity_id {
+                vec![pid.clone()]
+            } else if let Some(a) = ctx.attack_target_ids.first() {
+                vec![a.clone()]
+            } else {
+                ctx.ability_target_ids.first().cloned().into_iter().collect()
+            }
+        }
+        "DarkTeamEntity" => alive_enemies(world, ctx, false, false, false)
+            .into_iter()
+            .take(1)
+            .collect(),
+        "LightTeamEntity" => vec!["__LIGHT_TEAM__".to_string()],
+        "BattleAllEntity" => {
+            let mut all = alive_allies(world, ctx, true, true);
+            all.extend(alive_enemies(world, ctx, true, true, false));
+            dedup_preserve(all)
+        }
+        "LightTeamLeftWithoutServant" => alive_avatars(world, ctx, false)
+            .into_iter()
+            .take(1)
+            .collect(),
+        "DarkTeamLeft" => alive_enemies(world, ctx, false, false, true)
+            .into_iter()
+            .take(1)
+            .collect(),
+        "DarkTeamRight" => alive_enemies(world, ctx, false, false, true)
+            .into_iter()
+            .last()
+            .into_iter()
+            .collect(),
+        "ParamEntityActualOwner" => ctx
+            .param_entity_id
+            .as_deref()
+            .map(|p| actual_owner_of(world, p))
+            .into_iter()
+            .collect(),
+        "CasterAdjoinEntity" => adjoin_of(world, ctx, &ctx.caster_id, "both"),
+        "CasterLeftEntity" => adjoin_of(world, ctx, &ctx.caster_id, "left"),
+        "CasterRightEntity" => adjoin_of(world, ctx, &ctx.caster_id, "right"),
+        "ModifierOwnerAdjoinEntity" | "ModifierOwnerEntityAdjoinEntity" => {
+            let oid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+            adjoin_of(world, ctx, oid, "both")
+        }
+        "ModifierOwnerEntityAndAdjoinEntity" => {
+            let oid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+            let mut out = if oid.is_empty() { Vec::new() } else { vec![oid.to_string()] };
+            out.extend(adjoin_of(world, ctx, oid, "both"));
+            dedup_preserve(out)
+        }
+        "ParamEntityAdjoinEntity" | "ProjectileHitEntityAdjoinEntity" => ctx
+            .param_entity_id
+            .as_deref()
+            .map(|p| adjoin_of(world, ctx, p, "both"))
+            .unwrap_or_default(),
+        "AllTeamMember" => {
+            if caster_is_enemy(world, ctx) {
+                alive_enemies(world, ctx, false, false, false)
+            } else {
+                alive_allies(world, ctx, false, false)
+            }
+        }
+        "AllTeammate" => {
+            let list = if caster_is_enemy(world, ctx) {
+                alive_enemies(world, ctx, false, false, false)
+            } else {
+                alive_allies(world, ctx, false, false)
+            };
+            list.into_iter().filter(|id| id != &ctx.caster_id).collect()
+        }
+        "AllTeammateWithUnselectable" => {
+            let list = if caster_is_enemy(world, ctx) {
+                alive_enemies(world, ctx, true, false, false)
+            } else {
+                alive_allies(world, ctx, true, false)
+            };
+            let self_id = if !ctx.caster_id.is_empty() && ctx.caster_id != "__LEVEL__" {
+                ctx.caster_id.as_str()
+            } else {
+                ctx.modifier_owner_id.as_deref().unwrap_or("")
+            };
+            list.into_iter().filter(|id| id != self_id).collect()
+        }
+        "AllLightTeamWithAllLightTeamUnselectable"
+        | "AllLightTeamWithAllUnselectableLightTeam"
+        | "AllTeamMemberWithUnselectable"
+        | "TeamFormation" => alive_allies(world, ctx, true, false),
+        "AllDarkTeam" => alive_enemies(world, ctx, false, false, false),
+        "AllEnemy" | "TauntOrRandomEnemy" => {
+            if caster_is_enemy(world, ctx) {
+                alive_allies(world, ctx, false, false)
+            } else {
+                alive_enemies(world, ctx, false, false, false)
+            }
+        }
+        "AllEnemyIgnoreServant" | "TauntOrRandomEnemyWithoutServant" => {
+            if caster_is_enemy(world, ctx) {
+                alive_avatars(world, ctx, false)
+            } else {
+                alive_enemies(world, ctx, false, false, false)
+                    .into_iter()
+                    .filter(|id| !world.get_entity(id).is_some_and(|e| e.is_memosprite))
+                    .collect()
+            }
+        }
+        "AllDarkTeamWithAllDarkTeamUnselectable" => alive_enemies(world, ctx, true, false, false),
+        "AllEnemyWithUnSelectable" => {
+            if caster_is_enemy(world, ctx) {
+                alive_allies(world, ctx, true, false)
+            } else {
+                alive_enemies(world, ctx, true, false, false)
+            }
+        }
+        "AllEnemyWithUnSelectableIgnoreServant" => {
+            if caster_is_enemy(world, ctx) {
+                alive_avatars(world, ctx, true)
+            } else {
+                alive_enemies(world, ctx, true, false, false)
+                    .into_iter()
+                    .filter(|id| !world.get_entity(id).is_some_and(|e| e.is_memosprite))
+                    .collect()
+            }
+        }
+        "ServantEntityList" => world
+            .entities()
+            .iter()
+            .filter(|e| e.is_memosprite && !e.is_enemy && e.is_alive())
+            .map(|e| e.name.clone())
+            .collect(),
+        "LeftToRightLightTeamTarget" | "RightToLeftLightTeamTarget" => {
+            let allies = alive_allies(world, ctx, false, false);
+            let mut avatars = Vec::new();
+            let mut memos = Vec::new();
+            for n in allies {
+                if world.get_entity(&n).is_some_and(|e| e.is_memosprite) {
+                    memos.push(n);
+                } else {
+                    avatars.push(n);
+                }
+            }
+            let av_rank: FxHashMap<&str, usize> = avatars
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.as_str(), i))
+                .collect();
+            memos.sort_by_key(|m| {
+                world
+                    .get_entity(m)
+                    .and_then(|e| e.master_name.as_deref())
+                    .and_then(|mn| av_rank.get(mn).copied())
+                    .unwrap_or(99)
+            });
+            let mut ordered = Vec::with_capacity(avatars.len() + memos.len());
+            ordered.extend(avatars);
+            ordered.extend(memos);
+            if base == "LeftToRightLightTeamTarget" {
+                ordered.reverse();
+            }
+            ordered
+        }
+        "LeftToRightDarkTeamTarget" => alive_enemies(world, ctx, false, false, true),
+        "RightToLeftDarkTeamTarget" => {
+            let mut v = alive_enemies(world, ctx, false, false, true);
+            v.reverse();
+            v
+        }
+        "LightTeamCenter" | "DarkTeamCenter" | "AllTeamCenter" | "LevelEntity" => {
+            vec!["__LEVEL__".to_string()]
+        }
+        other => {
+            if let Some(named) = world.named_targets(other) {
+                named
+                    .iter()
+                    .filter(|n| world.get_entity(n).is_some())
+                    .cloned()
+                    .collect()
+            } else if let Some(ent) = world.get_entity(other) {
+                vec![ent.name.clone()]
+            } else {
+                world
+                    .entities()
+                    .iter()
+                    .filter(|e| {
+                        (e.unique_name == other || e.custom_value_tags.iter().any(|t| t == other))
+                            && (e.is_alive()
+                                || e.in_deathrattle_limbo
+                                || e.vm_limbo_pending
+                                || world.current_turn_entity() == Some(e.name.as_str()))
+                    })
+                    .map(|e| e.name.clone())
+                    .collect()
+            }
+        }
+    };
+
+    // Chained dot-modifiers
+    for &m in &parts[1..] {
+        match m {
+            "GetServant" => {
+                let mut nxt = Vec::new();
+                for eid in &cur {
+                    nxt.extend(servants_of(world, eid));
+                }
+                cur = dedup_preserve(nxt);
+            }
+            "GetSummoner" | "GetCreator" => {
+                let mut nxt = Vec::new();
+                for eid in &cur {
+                    nxt.extend(summoner_of(world, eid));
+                }
+                cur = dedup_preserve(nxt);
+            }
+            "RemoveBattleEvent" => {
+                cur.retain(|eid| {
+                    eid != "__LEVEL__"
+                        && !world
+                            .get_entity(eid)
+                            .is_some_and(TargetEntityView::is_battle_event_entity)
+                });
+            }
+            "RemoveUnselectable" => {
+                cur.retain(|eid| {
+                    !world
+                        .get_entity(eid)
+                        .is_some_and(|e| e.is_unselectable_for(vie))
+                });
+            }
+            "GetAliveOnly" => {
+                cur.retain(|eid| {
+                    world.get_entity(eid).is_some_and(|e| {
+                        !e.vm_limbo_pending
+                            && !e.in_deathrattle_limbo
+                            && (e.current_hp > 0.0 || e.is_infinite_hp)
+                    })
+                });
+            }
+            "GetAliveOrLimbo" => {
+                cur.retain(|eid| {
+                    world.get_entity(eid).is_some_and(|e| {
+                        e.current_hp > 0.0
+                            || e.is_infinite_hp
+                            || e.vm_limbo_pending
+                            || e.in_deathrattle_limbo
+                    })
+                });
+            }
+            "RemoveServant" | "RemoveBackupServant" => {
+                cur.retain(|eid| {
+                    !world
+                        .get_entity(eid)
+                        .is_some_and(|e| e.is_memosprite || e.is_backup)
+                });
+            }
+            "WithBattleEvent" => {}
+            "GetActualOwner" => {
+                let mapped: Vec<String> = cur.iter().map(|id| actual_owner_of(world, id)).collect();
+                cur = dedup_preserve(mapped);
+            }
+            "GetDummyCharacter" => {
+                let mut nxt = Vec::new();
+                for eid in &cur {
+                    if world.get_entity(eid).is_some_and(|e| e.is_dummy) {
+                        nxt.push(eid.clone());
+                    } else {
+                        nxt.extend(dummies_of(world, eid));
+                    }
+                }
+                cur = dedup_preserve(nxt);
+            }
+            "WithSummoner" => {
+                let mut nxt = cur.clone();
+                for eid in &cur {
+                    nxt.extend(summoner_of(world, eid));
+                }
+                cur = dedup_preserve(nxt);
+            }
+            "WithServant" => {
+                let mut nxt = cur.clone();
+                for eid in &cur {
+                    nxt.extend(servants_of(world, eid));
+                }
+                cur = dedup_preserve(nxt);
+            }
+            "GetSkillAllTarget" => {
+                let raw = if !ctx.skill_target_ids.is_empty() {
+                    ctx.skill_target_ids.clone()
+                } else if !ctx.param_skill_targets.is_empty() {
+                    ctx.param_skill_targets.clone()
+                } else {
+                    ctx.ability_target_ids.clone()
+                };
+                cur = dedup_preserve(raw);
+            }
+            "SortByHP" => {
+                cur.sort_by(|a, b| {
+                    let ha = world.get_entity(a).map(|e| e.current_hp).unwrap_or(0.0);
+                    let hb = world.get_entity(b).map(|e| e.current_hp).unwrap_or(0.0);
+                    ha.total_cmp(&hb)
+                });
+            }
+            "SortByHPRatio" => {
+                cur.sort_by(|a, b| {
+                    let ra = world.entity_property(a, "HPRatio");
+                    let rb = world.entity_property(b, "HPRatio");
+                    ra.total_cmp(&rb)
+                });
+            }
+            "Reverse" => cur.reverse(),
+            "SortByFormation" => {
+                let pos_map: FxHashMap<&str, usize> = world
+                    .entities()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.name.as_str(), i))
+                    .collect();
+                cur.sort_by(|a, b| {
+                    let pa = pos_map.get(a.as_str()).copied().unwrap_or(9999);
+                    let pb = pos_map.get(b.as_str()).copied().unwrap_or(9999);
+                    let fa = world.get_entity(a).and_then(|e| e.formation_index);
+                    let fb = world.get_entity(b).and_then(|e| e.formation_index);
+                    let ka = (if fa.is_some() { 0 } else { 1 }, fa.unwrap_or(pa as f64), pa);
+                    let kb = (if fb.is_some() { 0 } else { 1 }, fb.unwrap_or(pb as f64), pb);
+                    ka.0.cmp(&kb.0)
+                        .then_with(|| ka.1.total_cmp(&kb.1))
+                        .then_with(|| ka.2.cmp(&kb.2))
+                });
+            }
+            "SelectFirst" => {
+                if cur.len() > 1 {
+                    cur.truncate(1);
+                }
+            }
+            "SelectLast" => {
+                cur = cur.into_iter().last().into_iter().collect();
+            }
+            "GetAllTeamMember" => {
+                let mut nxt = Vec::new();
+                for eid in &cur {
+                    if eid == "__LEVEL__" {
+                        continue;
+                    }
+                    if let Some(ent) = world.get_entity(eid) {
+                        if ent.is_enemy {
+                            nxt.extend(alive_enemies(world, ctx, true, true, false));
+                        } else {
+                            nxt.extend(alive_allies(world, ctx, true, true));
+                        }
+                    }
+                }
+                cur = dedup_preserve(nxt);
+            }
+            other => {
+                if let Some(num_s) = other.strip_prefix("Select") {
+                    if let Ok(n) = num_s.parse::<usize>() {
+                        if n >= 1 && n <= cur.len() {
+                            cur = vec![cur[n - 1].clone()];
+                        } else {
+                            cur.clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    cur
+}
+
+/// Evaluate a compound `TargetAlias` expression supporting `+`, `-`, and `|`.
+pub fn resolve_target_alias(world: &dyn TargetWorld, alias: &str, ctx: &ExecutionContext) -> Vec<String> {
+    let s = alias.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    // Fast paths for the hottest atomic aliases
+    match s {
+        "Caster" => return if ctx.caster_id.is_empty() { Vec::new() } else { vec![ctx.caster_id.clone()] },
+        "ParamEntity" => return ctx.param_entity_id.clone().into_iter().collect(),
+        "ModifierOwnerEntity" => {
+            let eid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+            return if eid.is_empty() { Vec::new() } else { vec![eid.to_string()] };
+        }
+        "ParamEntity2" => return ctx.param_entity2_id.clone().into_iter().collect(),
+        _ => {}
+    }
+
+    if !s.contains('+') && !s.contains('-') && !s.contains('|') {
+        return dedup_preserve(resolve_single_token(world, s, ctx));
+    }
+
+    let mut result: Vec<String> = Vec::new();
+    let mut cur_op = '+';
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    for i in 0..=bytes.len() {
+        let is_sep = i == bytes.len() || matches!(bytes[i], b'+' | b'-' | b'|');
+        if is_sep {
+            let term = s[start..i].trim();
+            if !term.is_empty() {
+                let items = resolve_single_token(world, term, ctx);
+                match cur_op {
+                    '|' => {
+                        if result.is_empty() {
+                            result = dedup_preserve(items);
+                        }
+                    }
+                    '+' => {
+                        result.extend(items);
+                        result = dedup_preserve(result);
+                    }
+                    '-' => {
+                        let drop_set: FxHashSet<String> = items.into_iter().collect();
+                        result.retain(|x| !drop_set.contains(x));
+                    }
+                    _ => {}
+                }
+            }
+            if i < bytes.len() {
+                cur_op = bytes[i] as char;
+                start = i + 1;
+            }
+        }
+    }
+    result
+}
+
+/// Evaluate any official `TargetType` JSON node (`TargetAlias`, `TargetConcat`, `TargetSequence`, `TargetQuery`, etc.).
+pub fn resolve_target_type(
+    world: &dyn TargetWorld,
+    spec: Option<&Value>,
+    ctx: &ExecutionContext,
+) -> Vec<String> {
+    let Some(val) = spec else {
+        return if ctx.caster_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![ctx.caster_id.clone()]
+        };
+    };
+    match val {
+        Value::Null => {
+            if ctx.caster_id.is_empty() {
+                Vec::new()
+            } else {
+                vec![ctx.caster_id.clone()]
+            }
+        }
+        Value::String(s) => resolve_target_alias(world, s, ctx),
+        Value::Object(map) => {
+            let t = map.get("$type").and_then(Value::as_str).unwrap_or("");
+            if t == "RPG.GameCore.TargetAlias" || (t.is_empty() && map.contains_key("Alias")) {
+                let alias = map.get("Alias").and_then(Value::as_str).unwrap_or("");
+                return resolve_target_alias(world, alias, ctx);
+            }
+            if t == "RPG.GameCore.TargetConcat" {
+                let mut acc = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("Targets") {
+                    for sub in arr {
+                        acc.extend(resolve_target_type(world, Some(sub), ctx));
+                    }
+                }
+                return dedup_preserve(acc);
+            }
+            if t == "RPG.GameCore.TargetFetchCaster" || t == "RPG.GameCore.TargetFetchCurrentInsertTurnSource" {
+                return if ctx.caster_id.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ctx.caster_id.clone()]
+                };
+            }
+            if t == "RPG.GameCore.TargetFetchParamEntityByIndex" {
+                let idx = map.get("Index").and_then(Value::as_i64).unwrap_or(0) as usize;
+                if idx == 0 {
+                    return ctx.param_entity_id.clone().into_iter().collect();
+                }
+                if ctx.param_entity_stack.len() >= idx {
+                    return ctx.param_entity_stack[ctx.param_entity_stack.len() - idx]
+                        .clone()
+                        .into_iter()
+                        .collect();
+                }
+                if idx == 1 {
+                    return ctx.param_entity2_id.clone().into_iter().collect();
+                }
+                return Vec::new();
+            }
+            if t == "RPG.GameCore.TargetFetchPartner" {
+                let partner_id = map
+                    .get("PartnerID")
+                    .or_else(|| map.get("AvatarID"))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or(0) as i32;
+                if partner_id <= 0 {
+                    return Vec::new();
+                }
+                return dedup_preserve(
+                    world
+                        .entities()
+                        .iter()
+                        .filter(|e| !e.is_enemy && e.avatar_id == partner_id)
+                        .map(|e| e.name.clone())
+                        .collect(),
+                );
+            }
+            if t == "RPG.GameCore.TargetFetchMonsterByID" {
+                let mid = map
+                    .get("MonsterID")
+                    .map(|v| world.eval_dynamic_num(v, ctx, 0.0).round_ties_even() as i32)
+                    .unwrap_or(0);
+                if mid <= 0 {
+                    return Vec::new();
+                }
+                let alive_only = map.get("AliveOnly").and_then(Value::as_bool).unwrap_or(true);
+                let vie = viewer_is_enemy(world, ctx);
+                return dedup_preserve(
+                    world
+                        .entities()
+                        .iter()
+                        .filter(|e| {
+                            e.is_enemy
+                                && !e.is_battle_event_entity()
+                                && e.monster_id == mid
+                                && (!alive_only || (e.is_alive() && !e.is_unselectable_for(vie)))
+                        })
+                        .map(|e| e.name.clone())
+                        .collect(),
+                );
+            }
+            if t == "RPG.GameCore.TargetQuery" {
+                let team_mask = map.get("TeamTypeMask").and_then(Value::as_str).unwrap_or("");
+                let alive_mask = map.get("AliveStateMask").and_then(Value::as_str).unwrap_or("");
+                let want_enemy = if team_mask.is_empty() {
+                    None
+                } else {
+                    Some(team_mask.contains("TeamDark"))
+                };
+                let dying = alive_mask.contains("Bit_Dying")
+                    || alive_mask.contains("Bit_Deathrattle")
+                    || alive_mask == "Dead";
+                let vie = viewer_is_enemy(world, ctx);
+                let mut matched: Vec<(usize, &TargetEntityView)> = world
+                    .entities()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        if e.is_battle_event_entity() {
+                            return false;
+                        }
+                        if let Some(we) = want_enemy {
+                            if e.is_enemy != we {
+                                return false;
+                            }
+                        }
+                        if dying {
+                            e.current_hp <= 0.0 && (e.in_deathrattle_limbo || e.vm_limbo_pending)
+                        } else {
+                            (e.current_hp > 0.0 || e.is_infinite_hp) && !e.is_unselectable_for(vie)
+                        }
+                    })
+                    .collect();
+                if dying && matched.len() >= 2 {
+                    matched.sort_by_key(|(i, e)| (e.spawn_seq, *i));
+                }
+                return matched.into_iter().map(|(_, e)| e.name.clone()).collect();
+            }
+            if t == "RPG.GameCore.TargetSequence" {
+                if let Some(Value::Array(steps)) = map.get("Sequence") {
+                    if steps.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut cur = resolve_target_type(world, Some(&steps[0]), ctx);
+                    for step in &steps[1..] {
+                        let Some(sm) = step.as_object() else { continue };
+                        let st = sm.get("$type").and_then(Value::as_str).unwrap_or("");
+                        match st {
+                            "RPG.GameCore.TargetFilter" => {
+                                if let Some(pred) = sm.get("Predicate") {
+                                    cur.retain(|tid| {
+                                        let sub = ctx.clone_with_param(Some(tid.clone()));
+                                        world.eval_filter_predicate(pred, &sub)
+                                    });
+                                }
+                            }
+                            "RPG.GameCore.TargetReverse" => cur.reverse(),
+                            "RPG.GameCore.TargetTake" => {
+                                let cnt = sm
+                                    .get("Count")
+                                    .map(|v| world.eval_dynamic_num(v, ctx, 1.0).round_ties_even().max(0.0) as usize)
+                                    .unwrap_or(1);
+                                cur.truncate(cnt);
+                            }
+                            "RPG.GameCore.TargetIndex" => {
+                                let spec_i = sm.get("IndexValue").or_else(|| sm.get("Index"));
+                                let idx = spec_i
+                                    .map(|v| world.eval_dynamic_num(v, ctx, 0.0).round_ties_even() as isize)
+                                    .unwrap_or(0);
+                                if idx >= 0 && (idx as usize) < cur.len() {
+                                    cur = vec![cur[idx as usize].clone()];
+                                } else {
+                                    cur.clear();
+                                }
+                            }
+                            "RPG.GameCore.TargetSortByProperty" | "RPG.GameCore.TargetSortByPropertyRatio" => {
+                                let (prop, highest) = if st == "RPG.GameCore.TargetSortByPropertyRatio" {
+                                    (
+                                        sm.get("PropertyRatioType").and_then(Value::as_str).unwrap_or("HPRatio"),
+                                        sm.get("HighestFirst").and_then(Value::as_bool).unwrap_or(false),
+                                    )
+                                } else {
+                                    (
+                                        sm.get("PropertyType").and_then(Value::as_str).unwrap_or("CurrentHP"),
+                                        sm.get("HighestFirst").and_then(Value::as_bool).unwrap_or(true),
+                                    )
+                                };
+                                if sm.get("AliveOnly").and_then(Value::as_bool).unwrap_or(true) {
+                                    cur.retain(|tid| {
+                                        world.get_entity(tid).is_some_and(|e| {
+                                            !e.vm_limbo_pending
+                                                && !e.in_deathrattle_limbo
+                                                && (e.current_hp > 0.0 || e.is_infinite_hp)
+                                        })
+                                    });
+                                }
+                                cur.sort_by(|a, b| {
+                                    let va = world.entity_property(a, prop);
+                                    let vb = world.entity_property(b, prop);
+                                    if highest {
+                                        vb.total_cmp(&va)
+                                    } else {
+                                        va.total_cmp(&vb)
+                                    }
+                                });
+                            }
+                            "RPG.GameCore.TargetSortMonsterRank" => {
+                                let highest = sm.get("HighestFirst").and_then(Value::as_bool).unwrap_or(true);
+                                cur.sort_by(|a, b| {
+                                    let va = world.get_entity(a).map(|e| e.max_hp).unwrap_or(0.0);
+                                    let vb = world.get_entity(b).map(|e| e.max_hp).unwrap_or(0.0);
+                                    if highest { vb.total_cmp(&va) } else { va.total_cmp(&vb) }
+                                });
+                            }
+                            "RPG.GameCore.TargetFilterAliveState" => {
+                                let mask = sm.get("Mask").and_then(Value::as_str).unwrap_or("Mask_AliveOnly");
+                                if mask.contains("Dead") || mask.contains("Died") {
+                                    cur.retain(|tid| world.get_entity(tid).is_some_and(|e| e.current_hp <= 0.0));
+                                } else {
+                                    cur.retain(|tid| {
+                                        world.get_entity(tid).is_some_and(|e| {
+                                            !e.vm_limbo_pending && (e.current_hp > 0.0 || e.is_infinite_hp)
+                                        })
+                                    });
+                                }
+                            }
+                            "RPG.GameCore.TargetFetchActualOwner" => {
+                                cur = dedup_preserve(
+                                    cur.iter().map(|tid| actual_owner_of(world, tid)).collect(),
+                                );
+                            }
+                            _ => {
+                                cur = resolve_target_type(world, Some(step), ctx);
+                            }
+                        }
+                    }
+                    return cur;
+                }
+                if let Some(Value::Array(arr)) = map.get("Targets") {
+                    for sub in arr {
+                        let r = resolve_target_type(world, Some(sub), ctx);
+                        if !r.is_empty() {
+                            return r;
+                        }
+                    }
+                }
+                return Vec::new();
+            }
+            if let Some(alias) = map.get("Alias").and_then(Value::as_str) {
+                return resolve_target_alias(world, alias, ctx);
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockWorld {
+        entities: Vec<TargetEntityView>,
+    }
+
+    impl TargetWorld for MockWorld {
+        fn entities(&self) -> &[TargetEntityView] {
+            &self.entities
+        }
+    }
+
+    fn mk_ent(name: &str, is_enemy: bool, hp: f64, is_memo: bool, master: Option<&str>) -> TargetEntityView {
+        TargetEntityView {
+            name: name.to_string(),
+            is_enemy,
+            is_memosprite: is_memo,
+            current_hp: hp,
+            max_hp: 1000.0,
+            master_name: master.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_compound_alias_and_suffixes() {
+        let w = MockWorld {
+            entities: vec![
+                mk_ent("A", false, 800.0, false, None),
+                mk_ent("B", false, 400.0, false, None),
+                mk_ent("MemoA", false, 500.0, true, Some("A")),
+                mk_ent("E1", true, 900.0, false, None),
+                mk_ent("E2", true, 300.0, false, None),
+            ],
+        };
+        let mut ctx = ExecutionContext::new("A", "Ab");
+        ctx.ability_target_ids = vec!["E1".to_string()];
+
+        assert_eq!(
+            resolve_target_alias(&w, "AllLightTeam - Caster", &ctx),
+            vec!["B".to_string(), "MemoA".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "AllLightTeam.RemoveServant.SortByHP.SelectFirst", &ctx),
+            vec!["B".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "Caster.GetServant + AbilityTargetAdjoinEntity", &ctx),
+            vec!["MemoA".to_string(), "E2".to_string()]
+        );
+    }
+}
