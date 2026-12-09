@@ -11,6 +11,8 @@ use ::hsr_kernel::status::{
     DurationTiming, ModifierOp, StackPolicy, StatModifier, StatType, StatusCategory,
     StatusInstance, StatusManager, StatusTagMask,
 };
+use ::hsr_kernel::vm::ir::CompiledAbilityBundle;
+use ::hsr_kernel::vm::modifier_engine::{AddModifierParams, ModifierEngine};
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
@@ -740,6 +742,183 @@ impl PyActionScheduler {
     }
 }
 
+#[pyclass(name = "CompiledAbilityBundle")]
+struct PyCompiledAbilityBundle {
+    inner: CompiledAbilityBundle,
+}
+
+#[pymethods]
+impl PyCompiledAbilityBundle {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: CompiledAbilityBundle::new(),
+        }
+    }
+
+    fn load_ability_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
+        self.inner
+            .load_ability_json(name, json_str)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn load_global_modifier_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
+        self.inner
+            .load_global_modifier_json(name, json_str)
+            .map_err(PyValueError::new_err)
+    }
+
+    #[getter]
+    fn ability_count(&self) -> usize {
+        self.inner.abilities.len()
+    }
+
+    fn modifier_count(&self, ability_name: &str) -> usize {
+        self.inner
+            .abilities
+            .get(ability_name)
+            .map(|a| a.modifiers.len())
+            .unwrap_or(0)
+    }
+}
+
+#[pyclass(name = "ModifierEngine")]
+struct PyModifierEngine {
+    inner: ModifierEngine,
+}
+
+#[pymethods]
+impl PyModifierEngine {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: ModifierEngine::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        bundle,
+        owner_id,
+        caster_id,
+        mod_name,
+        ability_name="",
+        reference_mod_name="",
+        life_time=None,
+        count=None,
+        max_layer=None,
+        is_layer_add=false,
+        current_turn_entity=None,
+        current_turn_id=0,
+    ))]
+    fn add_modifier(
+        &mut self,
+        bundle: &PyCompiledAbilityBundle,
+        owner_id: &str,
+        caster_id: &str,
+        mod_name: &str,
+        ability_name: &str,
+        reference_mod_name: &str,
+        life_time: Option<f64>,
+        count: Option<i32>,
+        max_layer: Option<i32>,
+        is_layer_add: bool,
+        current_turn_entity: Option<&str>,
+        current_turn_id: i64,
+    ) -> Option<(u64, bool)> {
+        let out = self.inner.add_modifier(
+            &bundle.inner,
+            AddModifierParams {
+                owner_id,
+                caster_id,
+                mod_name,
+                ability_name,
+                reference_mod_name,
+                life_time,
+                count,
+                max_layer,
+                halo_parent_uid: None,
+                resolved_dynamics: FxHashMap::default(),
+                custom_strings: FxHashMap::default(),
+                is_layer_add,
+                current_turn_entity,
+                current_turn_id,
+            },
+            |_| 0.0,
+        )?;
+        Some((out.uid, out.is_new))
+    }
+
+    #[pyo3(signature = (uid, prop_name, value, is_convert=false, is_refresh=false))]
+    fn stack_property(
+        &mut self,
+        uid: u64,
+        prop_name: &str,
+        value: f64,
+        is_convert: bool,
+        is_refresh: bool,
+    ) {
+        self.inner
+            .stack_property(uid, prop_name, value, is_convert, is_refresh);
+    }
+
+    #[pyo3(signature = (entity_name, stat_type, exclude_transfers=false, category=None, is_enemy=false))]
+    fn get_stat_sums(
+        &mut self,
+        entity_name: &str,
+        stat_type: &str,
+        exclude_transfers: bool,
+        category: Option<&str>,
+        is_enemy: bool,
+    ) -> PyResult<(f64, f64)> {
+        let st = StatType::from_str_name(stat_type)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown StatType: {stat_type}")))?;
+        let cat = category.map(StatusCategory::from_str_lossy);
+        Ok(self
+            .inner
+            .get_stat_sums(entity_name, st, exclude_transfers, cat, is_enemy))
+    }
+
+    #[pyo3(signature = (owner_id, name, caster_id=None))]
+    fn has_modifier(&self, owner_id: &str, name: &str, caster_id: Option<&str>) -> bool {
+        self.inner.has_modifier(owner_id, name, caster_id)
+    }
+
+    fn get_layer(&self, uid: u64) -> Option<i32> {
+        self.inner.get_modifier(uid).map(|m| m.layer)
+    }
+
+    fn destroy_modifier(&mut self, bundle: &PyCompiledAbilityBundle, uid: u64) -> Vec<u64> {
+        self.inner.destroy_modifier(&bundle.inner, uid)
+    }
+
+    #[pyo3(signature = (bundle, moment, actor_id, current_turn_id=0))]
+    fn tick_life_step(
+        &mut self,
+        bundle: &PyCompiledAbilityBundle,
+        moment: &str,
+        actor_id: &str,
+        current_turn_id: i64,
+    ) -> Vec<u64> {
+        self.inner
+            .tick_life_step(&bundle.inner, moment, actor_id, current_turn_id)
+    }
+
+    #[pyo3(signature = (bundle, event_name, owner_id=None))]
+    fn collect_event_callbacks(
+        &self,
+        bundle: &PyCompiledAbilityBundle,
+        event_name: &str,
+        owner_id: Option<&str>,
+    ) -> Vec<(i32, u64, String, String)> {
+        self.inner
+            .collect_event_callbacks(&bundle.inner, event_name, owner_id, None, None, None, None, None)
+            .into_iter()
+            .map(|c| (c.priority, c.mod_uid, c.mod_name, c.ability_name))
+            .collect()
+    }
+}
+
 #[pymodule]
 fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dotnet_hash, m)?)?;
@@ -754,5 +933,7 @@ fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDamageBreakdown>()?;
     m.add_class::<PyStatusManager>()?;
     m.add_class::<PyActionScheduler>()?;
+    m.add_class::<PyCompiledAbilityBundle>()?;
+    m.add_class::<PyModifierEngine>()?;
     Ok(())
 }

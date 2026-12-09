@@ -51,10 +51,10 @@ rust/
   - [x] `entity.rs` + `status.rs`（`Entity` / `StatusManager` 单账本动态属性与父子级联闭包移除）
   - [x] `scheduler.rs`（`ActionScheduler` 四层队列 + 常规组循环左移 + 三条阶段栅栏）
   - [x] `hsr_py` PyO3 绑定 + Python↔Rust 差分一致性测试 (`simulator/test_rust_kernel_parity.py`)
-- **Phase 2（VM 执行器与战斗闭环）**：
-  - [ ] 紧凑扁平 IR 序列化契约（Python `AbilityIRCompiler` -> Rust `CompiledBundle`）
-  - [ ] `ModifierEngine`（叠层/生命周期/Priority 回调/光环/`*Convert` 防自循环）
-  - [ ] `TargetAlias` + `TaskExecutor` + `ops/*`（`predicates`/`combat`/`modifier`/`dynamic`/`turn`/`stage`）
+- **Phase 2（进行中 — VM 执行器与战斗闭环）**：
+  - [x] `vm/ir.rs`（`ConfigAbility` / `Modifiers` 零分配预编译 IR 加载器：`DynamicFloatSpec` / `PostfixExpr` / `StackingType` / `_CallbackList` / `RangeWatchDef` / `SubModifierSpec`）
+  - [x] `vm/modifier_engine.rs`（12 种官方 `StackingType`、`*Convert` 防自循环隔离、单账本 `(flat_sum, pct_sum)` 缓存、敌方 `DefenceAddedRatio -> DEF_SHRED`、父子/依赖级联拆除、同回合 `TurnEnd` 跳过、Priority 升序与 `OnAfterAttack`/`OnEnterBattle` 精确回调排序）
+  - [ ] `vm/target_alias.rs` + `vm/executor.rs` + `vm/ops/*`（`predicates`/`combat`/`modifier`/`dynamic`/`turn`/`stage`）
   - [ ] `ExecutionLifecycle` + `StageRunner` + `MonsterAIExecutor` + `TurnSimulator`
 - **Phase 3（全量归零与 FreeRun 并行化）**：
   - [ ] 26/26 V2 实机黄金日志差分对齐（每段伤害与总伤偏差 `< 0.0001%`）

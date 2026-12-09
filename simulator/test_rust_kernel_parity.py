@@ -343,6 +343,101 @@ class TestRustKernelParity(unittest.TestCase):
         rs_sched.set_continuous_action_hold(False)
         self.assertEqual(rs_sched.pop_next_intent(), ("INTENT", 10, "A"))
 
+    def test_vm_ir_and_modifier_engine_parity(self) -> None:
+        import json
+        from simulator.vm.loader import GameDataLoader
+
+        # 1. Load real TurnBasedGameData abilities into Rust CompiledAbilityBundle
+        loader = GameDataLoader()
+        loader.ensure_ability_index()
+        bundle = hsr_kernel.CompiledAbilityBundle()
+        sample_names = sorted(loader._ability_by_name.keys())[:40]
+        for ab_name in sample_names:
+            ab = loader.get_ability(ab_name)
+            if ab is not None:
+                bundle.load_ability_json(ab_name, json.dumps(ab, ensure_ascii=False))
+        self.assertEqual(bundle.ability_count, len(sample_names))
+
+        # 2. Verify Stacking, *Convert isolation, enemy DEF_SHRED, Dependency cascade, and Priority ordering
+        bundle.load_ability_json(
+            "Ab_Synthetic",
+            json.dumps({
+                "Modifiers": {
+                    "M_Stack": {
+                        "Stacking": "Stack",
+                        "MaxLayer": {"FixedValue": {"Value": 3}},
+                        "LifeTime": {"FixedValue": {"Value": 2}},
+                        "LifeStepMoment": "TurnEnd",
+                        "Properties": {"AttackAddedRatio": {"FixedValue": {"Value": 0.2}}},
+                        "_CallbackList": [
+                            {"Event": "OnBeforeHitAll", "Priority": -80, "CallbackConfig": []}
+                        ],
+                    },
+                    "M_First": {
+                        "Stacking": "Unique",
+                        "_CallbackList": [
+                            {"Event": "OnBeforeHitAll", "Priority": -92, "CallbackConfig": []}
+                        ],
+                    },
+                    "M_Dep": {
+                        "Stacking": "Unique",
+                        "AdditionConfig": {
+                            "DependencyOnAdd": {"DependentModifier": "M_Stack"},
+                            "DependencyOnRemove": {"DependentModifier": "M_Stack"},
+                        },
+                    },
+                    "M_DefDown": {
+                        "Stacking": "Replace",
+                        "StatusType": "Debuff",
+                        "Properties": {"DefenceAddedRatio": {"FixedValue": {"Value": -0.30}}},
+                    },
+                }
+            }),
+        )
+        eng = hsr_kernel.ModifierEngine()
+        self.assertIsNone(eng.add_modifier(bundle, "DPS", "Sup", "M_Dep", "Ab_Synthetic"))
+
+        u1, is_new1 = eng.add_modifier(
+            bundle, "DPS", "Sup", "M_Stack", "Ab_Synthetic", current_turn_entity="DPS", current_turn_id=1
+        )
+        self.assertTrue(is_new1)
+        u2, is_new2 = eng.add_modifier(bundle, "DPS", "Sup", "M_Stack", "Ab_Synthetic")
+        self.assertFalse(is_new2)
+        self.assertEqual(u1, u2)
+        self.assertEqual(eng.get_layer(u1), 2)
+
+        dep_uid, _ = eng.add_modifier(bundle, "DPS", "Sup", "M_Dep", "Ab_Synthetic")
+        self.assertTrue(eng.has_modifier("DPS", "M_Dep"))
+
+        # SpeedConvert excluded when exclude_transfers=True
+        eng.stack_property(u1, "SpeedConvert", 15.0, is_convert=True)
+        self.assertEqual(eng.get_stat_sums("DPS", "SPEED", exclude_transfers=False), (15.0, 0.0))
+        self.assertEqual(eng.get_stat_sums("DPS", "SPEED", exclude_transfers=True), (0.0, 0.0))
+
+        # Enemy DefenceAddedRatio=-0.30 -> DEF_SHRED=+0.30 (debuff)
+        eng.add_modifier(bundle, "Boss", "Sup", "M_DefDown", "Ab_Synthetic")
+        self.assertEqual(
+            eng.get_stat_sums("Boss", "DEF_SHRED", category="debuff", is_enemy=True),
+            (0.30, 0.0),
+        )
+        self.assertEqual(
+            eng.get_stat_sums("Boss", "DEF_SHRED", category="buff", is_enemy=True),
+            (0.0, 0.0),
+        )
+
+        # Priority ordering (-92 before -80)
+        eng.add_modifier(bundle, "DPS", "Sup", "M_First", "Ab_Synthetic")
+        cbs = eng.collect_event_callbacks(bundle, "OnBeforeHitAll", owner_id="DPS")
+        self.assertEqual([c[2] for c in cbs], ["M_First", "M_Stack"])
+
+        # Same-turn TurnEnd skip: turn 1 skipped (life_time stays 2), turn 2 -> 1, turn 3 -> expires & cascades M_Dep
+        self.assertEqual(eng.tick_life_step(bundle, "TurnEnd", "DPS", current_turn_id=1), [])
+        self.assertEqual(eng.tick_life_step(bundle, "TurnEnd", "DPS", current_turn_id=2), [])
+        expired = eng.tick_life_step(bundle, "TurnEnd", "DPS", current_turn_id=3)
+        self.assertIn(u1, expired)
+        self.assertIn(dep_uid, expired)
+        self.assertFalse(eng.has_modifier("DPS", "M_Dep"))
+
 
 if __name__ == "__main__":
     unittest.main()
