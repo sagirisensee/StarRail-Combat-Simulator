@@ -337,6 +337,51 @@ def export_sim_to_rust(
             invasion_params=inv_params,
         )
 
+    # 4b. Export stage wave summon blueprints & their passive abilities
+    director = getattr(py_sim, "_stage_director", None)
+    runner = getattr(director, "runner", None) if director is not None else None
+    built_stage = getattr(runner, "built_stage", None) if runner is not None else None
+    if built_stage is not None:
+        waves = getattr(built_stage, "waves", ()) or ()
+        wave_idx = int(getattr(getattr(runner, "state", None), "wave_index", 0) or 0)
+        if 0 <= wave_idx < len(waves):
+            s_bps = getattr(waves[wave_idx], "summon_blueprints", None) or {}
+            for mid, bp in s_bps.items():
+                ab_list = [str(a) for a in (getattr(bp, "ability_list", None) or ())]
+                if loader is not None:
+                    for ab_name in ab_list:
+                        if ab_name and ab_name not in loaded_abilities:
+                            ab_obj = loader.get_ability(ab_name)
+                            if isinstance(ab_obj, Mapping):
+                                rsim.load_ability_json(ab_name, json.dumps(ab_obj, ensure_ascii=False))
+                                loaded_abilities.add(ab_name)
+                                stats.abilities_loaded += 1
+                phase_hps = getattr(bp, "phase_max_hps", None) or ()
+                hp_val = float(phase_hps[0]) if phase_hps else float(getattr(bp, "base_hp", 10000.0))
+                dres_bp = {
+                    str(k): float(v)
+                    for k, v in (getattr(bp, "damage_res", None) or {}).items()
+                }
+                rsim.register_summon_blueprint(
+                    monster_id=int(getattr(bp, "monster_id", mid)),
+                    monster_template_id=int(getattr(bp, "monster_template_id", 0)),
+                    name=str(getattr(bp, "name", f"Monster_{mid}")),
+                    rank=str(getattr(bp, "rank", "") or ""),
+                    level=int(getattr(bp, "level", 80)),
+                    max_hp=hp_val,
+                    base_atk=float(getattr(bp, "base_atk", 500.0)),
+                    base_def=float(getattr(bp, "base_def", 500.0)),
+                    base_speed=float(getattr(bp, "base_speed", 100.0)),
+                    max_toughness=float(getattr(bp, "max_toughness", 30.0)),
+                    initial_distance=float(getattr(bp, "initial_distance", 10000.0)),
+                    initial_delay_ratio=float(getattr(bp, "initial_delay_ratio", 1.0)),
+                    is_boss=bool(getattr(bp, "is_boss", False)),
+                    weaknesses=[str(w) for w in (getattr(bp, "weaknesses", None) or ())],
+                    damage_res=dres_bp or None,
+                    effect_res=float(getattr(bp, "effect_res", 0.10)),
+                    ability_list=ab_list,
+                )
+
     # 5. Sync live VMModifierInstances (post-init techniques, passives, lightcones, relics, stage halos)
     if sync_modifiers and me is not None:
         live_mods = sorted(
