@@ -217,7 +217,7 @@ pub struct DispatchedCallbackRef {
 
 type StatCacheKey = (bool, Option<StatusCategory>, bool);
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ModifierEngine {
     next_uid: u64,
     next_order: u64,
