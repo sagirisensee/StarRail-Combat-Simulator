@@ -248,6 +248,7 @@ pub struct ModifierDef {
     pub dependency_on_remove: Option<String>,
     pub static_properties: Vec<(String, DynamicFloatSpec)>,
     pub default_dynamic_strings: Vec<(String, String)>,
+    pub dynamic_float_keys: FxHashSet<i32>,
     pub value_binds: Vec<ValueBindSpec>,
     pub sub_modifiers: Vec<SubModifierSpec>,
     pub callbacks_by_event: FxHashMap<String, Vec<CallbackDef>>,
@@ -276,6 +277,7 @@ impl Default for ModifierDef {
             dependency_on_remove: None,
             static_properties: Vec::new(),
             default_dynamic_strings: Vec::new(),
+            dynamic_float_keys: FxHashSet::default(),
             value_binds: Vec::new(),
             sub_modifiers: Vec::new(),
             callbacks_by_event: FxHashMap::default(),
@@ -399,6 +401,15 @@ impl ModifierDef {
             for (k, pv) in props {
                 def.static_properties
                     .push((k.clone(), DynamicFloatSpec::from_json(pv, 0.0)));
+            }
+        }
+
+        if let Some(Value::Object(dvals)) = map.get("DynamicValues") {
+            if let Some(Value::Object(floats)) = dvals.get("Floats") {
+                for fk in floats.keys() {
+                    let fh = fk.parse::<i32>().unwrap_or_else(|_| dotnet_hash(fk));
+                    def.dynamic_float_keys.insert(fh);
+                }
             }
         }
 

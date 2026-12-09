@@ -231,6 +231,7 @@ pub struct ModifierEngine {
     deferred_prev_props_by_uid: FxHashMap<u64, FxHashMap<String, f64>>,
     skip_turn_end_uids: FxHashSet<u64>,
     turn_end_ticked_turn_key: Option<(String, i64)>,
+    pub one_more_per_turn_owners: FxHashSet<String>,
 }
 
 impl ModifierEngine {
@@ -720,6 +721,11 @@ impl ModifierEngine {
             new_uid
         };
 
+        if eff_mod_name == "OneMorePerTurn" && !params.owner_id.is_empty() {
+            self.one_more_per_turn_owners
+                .insert(params.owner_id.to_string());
+        }
+
         // Apply static Properties from ModifierDef
         if !def.static_properties.is_empty() {
             let mut static_vals = Vec::with_capacity(def.static_properties.len());
@@ -780,6 +786,71 @@ impl ModifierEngine {
             is_new,
             replaced_existing,
         })
+    }
+
+    /// Clear dynamic `properties` & `convert_properties` before `OnStack` and re-apply static
+    /// `Properties` from `ModifierDef` (1-to-1 with `modifier_engine.py::add_modifier`).
+    pub fn reset_properties_for_on_stack<F>(
+        &mut self,
+        bundle: &CompiledAbilityBundle,
+        uid: u64,
+        mut hash_resolver: F,
+    ) where
+        F: FnMut(i32) -> f64,
+    {
+        let (owner_id, mod_name, ability_name, had_props) = {
+            let Some(m) = self.by_uid.get_mut(&uid) else {
+                return;
+            };
+            if m.destroyed {
+                return;
+            }
+            let hp = !m.properties.is_empty() || !m.convert_properties.is_empty();
+            m.properties.clear();
+            m.convert_properties.clear();
+            (
+                m.owner_id.clone(),
+                m.name.clone(),
+                m.ability_name.clone(),
+                hp,
+            )
+        };
+        let mut wrote_static = false;
+        if let Some(def) = bundle.lookup_modifier(&mod_name, &ability_name) {
+            if !def.static_properties.is_empty() {
+                let mut static_vals = Vec::with_capacity(def.static_properties.len());
+                if let Some(m) = self.by_uid.get(&uid) {
+                    for (prop_name, spec) in &def.static_properties {
+                        let val = spec.eval(
+                            |h| {
+                                if let Some(bv) = m.resolve_bound_value(h) {
+                                    return bv;
+                                }
+                                if let Some(&dv) = m.dynamic_values.get(&h) {
+                                    return dv;
+                                }
+                                hash_resolver(h)
+                            },
+                            0.0,
+                        );
+                        if val != 0.0 {
+                            static_vals.push((prop_name.clone(), val));
+                        }
+                    }
+                }
+                if !static_vals.is_empty() {
+                    if let Some(m) = self.by_uid.get_mut(&uid) {
+                        for (pn, val) in static_vals {
+                            *m.properties.entry(pn).or_insert(0.0) += val;
+                        }
+                        wrote_static = true;
+                    }
+                }
+            }
+        }
+        if had_props || wrote_static {
+            self.invalidate_stat_cache(&owner_id);
+        }
     }
 
     /// Stack or refresh a dynamic property on a modifier, maintaining `*Convert` isolation.
@@ -1022,6 +1093,9 @@ impl ModifierEngine {
             )
         };
         destroyed_uids.push(uid);
+        if mod_name == "OneMorePerTurn" && !owner_id.is_empty() {
+            self.one_more_per_turn_owners.insert(owner_id.clone());
+        }
 
         // Cascade SubModifierList children
         for (_, _, child_uid) in sub_links {
@@ -1367,6 +1441,9 @@ impl ModifierEngine {
 
         let owner_id = inst.owner_id.clone();
         let mod_name = inst.name.clone();
+        if mod_name == "OneMorePerTurn" && !owner_id.is_empty() {
+            self.one_more_per_turn_owners.insert(owner_id.clone());
+        }
         self.by_uid.insert(uid, inst);
         self.by_owner.entry(owner_id.clone()).or_default().push(uid);
         self.by_owner_name
@@ -1382,6 +1459,18 @@ impl ModifierEngine {
             Some(oid) => self.get_owner_modifier_uids(oid, None).len(),
             None => self.by_uid.values().filter(|m| !m.destroyed).count(),
         }
+    }
+
+    /// Return all active (non-destroyed) modifier UIDs ordered by `spawn_order`.
+    pub fn all_active_uids(&self) -> Vec<u64> {
+        let mut pairs: Vec<(u64, u64)> = self
+            .by_uid
+            .values()
+            .filter(|m| !m.destroyed)
+            .map(|m| (m.spawn_order, m.uid))
+            .collect();
+        pairs.sort_unstable_by_key(|&(ord, uid)| (ord, uid));
+        pairs.into_iter().map(|(_, uid)| uid).collect()
     }
 }
 
