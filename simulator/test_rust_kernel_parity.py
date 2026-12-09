@@ -748,6 +748,7 @@ class TestRustKernelParity(unittest.TestCase):
         py_sim, rust_sim, export_stats, _meta = build_v2_case_pair(
             "battle_20261124_085116.jsonl",
             crit_mode="always",
+            sync_modifiers=False,
         )
         self.assertEqual(export_stats.entities_exported, 7)
         self.assertGreaterEqual(export_stats.abilities_loaded, 80)
@@ -791,6 +792,61 @@ class TestRustKernelParity(unittest.TestCase):
             f"\n[Real V2 420564 Bridge {rollouts}x rollouts (150 AV, 7599 gmods Arc-shared)] "
             f"{dt_ms:.2f}ms total ({dt_ms/rollouts:.3f}ms/battle | {rollouts/(dt_ms/1000):.0f} battles/s)"
         )
+
+    def test_v2_golden_case_420564_live_stat_and_hit1_damage_parity(self) -> None:
+        from simulator.events import DamageAppliedEvent
+        from simulator.vm.rust_bridge import build_v2_case_pair, verify_live_stat_parity
+
+        py_sim, rust_sim, export_stats, _meta = build_v2_case_pair(
+            "battle_20261124_085116.jsonl",
+            crit_mode="always",
+            sync_modifiers=True,
+        )
+        self.assertGreaterEqual(export_stats.modifiers_synced, 150)
+        self.assertGreaterEqual(export_stats.abilities_loaded, 100)
+
+        # 1. Exact 84/84 live post-init stat parity (including all 177 active modifiers)
+        live_parity = verify_live_stat_parity(py_sim, rust_sim)
+        self.assertEqual(live_parity["checked"], 84)
+        self.assertEqual(live_parity["mismatches"], [])
+
+        # 2. Bit-exact (< 0.0001%) live primary-hit damage parity across 3 real characters
+        target = "含辛茹苦的列车长"
+        for caster, ability_name in [
+            ("风堇", "Avatar_Hyacine_00_Skill01_Phase01"),
+            ("缇宝", "Avatar_Tribbie_00_Skill01_Phase01"),
+            ("长夜月", "Avatar_Evernight_00_Skill01_Phase01"),
+        ]:
+            py_case, rs_case, _, _ = build_v2_case_pair(
+                "battle_20261124_085116.jsonl",
+                crit_mode="always",
+                sync_modifiers=True,
+            )
+            py_dmgs: list[float] = []
+            py_case.event_bus.subscribe(
+                DamageAppliedEvent,
+                lambda ev, _buf=py_dmgs: _buf.append(float(ev.damage)),
+            )
+            py_case.vm_runtime.trigger_ability(
+                caster_id=caster,
+                ability_name=ability_name,
+                target_ids=[target],
+                current_skill_type="Normal",
+                current_attack_type="Normal",
+            )
+            rs_case.execute_ability(ability_name, caster, [target], "Normal", "Normal")
+            rs_records = rs_case.damage_log_records()
+
+            self.assertGreater(len(py_dmgs), 0, f"{caster} py damage missing")
+            self.assertGreater(len(rs_records), 0, f"{caster} rust damage missing")
+            py_hit1 = py_dmgs[0]
+            rs_hit1 = rs_records[0][5]
+            rel_err = abs(rs_hit1 - py_hit1) / max(abs(py_hit1), 1e-12)
+            self.assertLess(
+                rel_err,
+                1e-6,
+                f"{caster} {ability_name}: py={py_hit1:.6f} vs rs={rs_hit1:.6f} (rel={rel_err:.8%})",
+            )
 
 
 if __name__ == "__main__":
