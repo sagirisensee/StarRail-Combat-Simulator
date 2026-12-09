@@ -1,0 +1,1535 @@
+//! Official ConfigAbility Task Executor & BattleWorld Host (Phase 2 Part 2).
+//!
+//! Integrates `Entity`, `StatusManager`, `ModifierEngine`, `SkillPointManager`,
+//! `ActionScheduler`, `TargetAlias`, `Predicate`, and `DamageCalculator` into a
+//! single zero-GIL Rust execution engine.
+
+use crate::damage::{calculate_damage, CritMode, DamageBreakdown, DamageInput};
+use crate::entity::Entity;
+use crate::expr::{dotnet_hash, eval_compiled_expr};
+use crate::priority_table::DamageType;
+use crate::scheduler::ActionScheduler;
+use crate::sp::SkillPointManager;
+use crate::status::{StatType, StatusCategory, StatusManager, StatusTagMask};
+use crate::vm::ir::{
+    parse_hash_from_value, parse_postfix_expr, CompiledAbilityBundle, DynamicFloatSpec,
+};
+use crate::vm::modifier_engine::{AddModifierParams, ModifierEngine};
+use crate::vm::predicates::{eval_predicate, normalize_element, str_val, PredicateWorld};
+use crate::vm::target_alias::{
+    resolve_target_type, ExecutionContext, TargetEntityView, TargetWorld,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde_json::Value;
+
+/// Recorded damage event emitted by `DamageByAttackProperty`.
+#[derive(Debug, Clone)]
+pub struct DamageEventRecord {
+    pub attacker_id: String,
+    pub target_id: String,
+    pub ability_name: String,
+    pub element: String,
+    pub skill_type: String,
+    pub attack_type: String,
+    pub toughness_damage: f64,
+    pub breakdown: DamageBreakdown,
+}
+
+/// Complete mutable battle state host implementing `TargetWorld`, `PredicateWorld`,
+/// and ConfigAbility `TaskExecutor`.
+pub struct BattleWorld {
+    pub entities: Vec<Entity>,
+    entity_views: Vec<TargetEntityView>,
+    pub status_mgr: StatusManager,
+    pub modifier_engine: ModifierEngine,
+    pub sp: SkillPointManager,
+    pub scheduler: ActionScheduler,
+    pub bundle: CompiledAbilityBundle,
+
+    pub entity_dynamics: FxHashMap<(String, i32), f64>,
+    pub named_targets_map: FxHashMap<String, Vec<String>>,
+    pub rank_activated: FxHashSet<(String, i32)>,
+
+    pub current_wave: i32,
+    pub current_av: f64,
+    pub current_turn_entity: Option<String>,
+    pub current_turn_id: i64,
+    pub in_elation_time: bool,
+    pub elation_points: f64,
+    pub crit_mode: CritMode,
+
+    pub damage_log: Vec<DamageEventRecord>,
+    pub task_count: u64,
+}
+
+impl Default for BattleWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BattleWorld {
+    pub fn new() -> Self {
+        Self {
+            entities: Vec::new(),
+            entity_views: Vec::new(),
+            status_mgr: StatusManager::new(),
+            modifier_engine: ModifierEngine::new(),
+            sp: SkillPointManager::new(3, 5, false),
+            scheduler: ActionScheduler::new(),
+            bundle: CompiledAbilityBundle::new(),
+            entity_dynamics: FxHashMap::default(),
+            named_targets_map: FxHashMap::default(),
+            rank_activated: FxHashSet::default(),
+            current_wave: 1,
+            current_av: 0.0,
+            current_turn_entity: None,
+            current_turn_id: 0,
+            in_elation_time: false,
+            elation_points: 0.0,
+            crit_mode: CritMode::Expected,
+            damage_log: Vec::new(),
+            task_count: 0,
+        }
+    }
+
+    pub fn add_entity(&mut self, ent: Entity) {
+        self.entities.push(ent);
+        self.sync_views();
+    }
+
+    pub fn get_entity(&self, name: &str) -> Option<&Entity> {
+        self.entities.iter().find(|e| e.name == name)
+    }
+
+    pub fn get_entity_mut(&mut self, name: &str) -> Option<&mut Entity> {
+        self.entities.iter_mut().find(|e| e.name == name)
+    }
+
+    /// Synchronize lightweight `TargetEntityView` snapshots used by `TargetWorld` & `PredicateWorld`.
+    pub fn sync_views(&mut self) {
+        let count = self.entities.len();
+        let mut views = Vec::with_capacity(count);
+        for idx in 0..count {
+            let (name, is_enemy, base_spd, white_spd, base_hp, white_hp) = {
+                let e = &self.entities[idx];
+                (
+                    e.name.clone(),
+                    e.is_enemy,
+                    e.base_speed,
+                    e.base_white_speed,
+                    e.base_max_hp,
+                    e.base_white_hp,
+                )
+            };
+            let vm_spd = self.modifier_engine.get_stat_sums(
+                &name,
+                StatType::Speed,
+                false,
+                None,
+                is_enemy,
+            );
+            let cur_spd = self.status_mgr.calculate_stat(
+                &name,
+                base_spd,
+                StatType::Speed,
+                white_spd,
+                StatusTagMask::NONE,
+                None,
+                true,
+                vm_spd,
+            );
+            let vm_hp = self.modifier_engine.get_stat_sums(
+                &name,
+                StatType::MaxHpPercent,
+                false,
+                None,
+                is_enemy,
+            );
+            let cur_max_hp = self.status_mgr.calculate_stat(
+                &name,
+                base_hp,
+                StatType::MaxHpPercent,
+                white_hp,
+                StatusTagMask::NONE,
+                None,
+                true,
+                vm_hp,
+            );
+            let e = &self.entities[idx];
+            views.push(TargetEntityView {
+                name: e.name.clone(),
+                avatar_id: e.avatar_id as i32,
+                monster_id: if e.is_enemy { e.avatar_id as i32 } else { 0 },
+                is_enemy: e.is_enemy,
+                is_memosprite: e.is_memosprite,
+                is_countdown: e.is_countdown,
+                is_battle_event: e.is_battle_event,
+                is_unselectable: e.is_unselectable,
+                is_departed: false,
+                is_proxy: false,
+                is_dummy: false,
+                is_backup: false,
+                is_infinite_hp: e.is_infinite_hp,
+                is_boss: e.is_boss,
+                current_hp: e.current_hp,
+                max_hp: cur_max_hp,
+                current_toughness: e.current_toughness,
+                max_toughness: e.max_toughness,
+                is_broken: e.is_broken,
+                energy: e.energy,
+                max_energy: e.max_energy,
+                remaining_av: e.remaining_av(cur_spd),
+                speed: cur_spd,
+                element: e.element.clone(),
+                weaknesses: e.weaknesses.clone(),
+                master_name: e.master_name.clone(),
+                summoner_name: e.master_name.clone(),
+                in_deathrattle_limbo: e.in_deathrattle_limbo,
+                vm_limbo_pending: false,
+                spawn_seq: idx,
+                formation_index: Some(idx as f64),
+                custom_value_tags: Vec::new(),
+                unique_name: e.name.clone(),
+                unselectable_by_teams: Vec::new(),
+            });
+        }
+        self.entity_views = views;
+    }
+
+    /// Unified single-ledger stat calculation combining `StatusManager` and `ModifierEngine`.
+    pub fn calculate_entity_stat(
+        &mut self,
+        entity_name: &str,
+        stat_type: StatType,
+        exclude_transfers: bool,
+        category: Option<StatusCategory>,
+    ) -> f64 {
+        let Some(e) = self.entities.iter().find(|x| x.name == entity_name) else {
+            return 0.0;
+        };
+        let is_enemy = e.is_enemy;
+        let (base_val, white_base) = match stat_type {
+            StatType::Speed => (e.base_speed, e.base_white_speed),
+            StatType::Atk | StatType::AtkBase | StatType::AtkPercent => {
+                (e.base_atk, e.base_white_atk)
+            }
+            StatType::Def | StatType::DefBase | StatType::DefPercent => {
+                (e.base_def, e.base_white_def)
+            }
+            StatType::MaxHpPercent => (e.base_max_hp, e.base_white_hp),
+            StatType::CritRate => (e.base_crit_rate, 0.0),
+            StatType::CritDmg => (e.base_crit_dmg, 0.0),
+            StatType::DmgBoost => (e.base_dmg_boost + e.base_elem_dmg_boost, 0.0),
+            StatType::OutgoingHealing => (e.base_outgoing_healing, 0.0),
+            StatType::EffectRes => (e.base_effect_res, 0.0),
+            StatType::Ehr => (e.base_effect_hit_rate, 0.0),
+            StatType::BreakEffect => (e.base_break_effect, 0.0),
+            StatType::Err => (e.base_err, 0.0),
+            StatType::Elation => (e.base_elation, 0.0),
+            StatType::Aggro => (e.base_aggro, 0.0),
+            _ => (0.0, 0.0),
+        };
+        let vm_extra = self.modifier_engine.get_stat_sums(
+            entity_name,
+            stat_type,
+            exclude_transfers,
+            category,
+            is_enemy,
+        );
+        let exclude_tags = if exclude_transfers {
+            StatusTagMask(StatusTagMask::EXCLUDE_FROM_STAT_TRANSFERS)
+        } else {
+            StatusTagMask::NONE
+        };
+        self.status_mgr.calculate_stat(
+            entity_name,
+            base_val,
+            stat_type,
+            white_base,
+            exclude_tags,
+            category,
+            true,
+            vm_extra,
+        )
+    }
+
+    pub fn read_property_mut(&mut self, entity_name: &str, prop_name: &str) -> f64 {
+        let Some(idx) = self.entities.iter().position(|e| e.name == entity_name) else {
+            return 0.0;
+        };
+        match prop_name {
+            "CurrentHP" => self.entities[idx].current_hp,
+            "MaxHP" => self.calculate_entity_stat(entity_name, StatType::MaxHpPercent, false, None),
+            "BaseHP" => {
+                let e = &self.entities[idx];
+                if e.base_white_hp > 0.0 { e.base_white_hp } else { e.base_max_hp }
+            }
+            "HPRatio" => {
+                let max_hp =
+                    self.calculate_entity_stat(entity_name, StatType::MaxHpPercent, false, None);
+                if max_hp > 0.0 {
+                    self.entities[idx].current_hp / max_hp
+                } else {
+                    1.0
+                }
+            }
+            "Attack" => self.calculate_entity_stat(entity_name, StatType::AtkBase, false, None),
+            "BaseAttack" => {
+                let e = &self.entities[idx];
+                if e.base_white_atk > 0.0 { e.base_white_atk } else { e.base_atk }
+            }
+            "Defence" => self.calculate_entity_stat(entity_name, StatType::Def, false, None),
+            "BaseDefence" => {
+                let e = &self.entities[idx];
+                if e.base_white_def > 0.0 { e.base_white_def } else { e.base_def }
+            }
+            "Speed" => self.calculate_entity_stat(entity_name, StatType::Speed, false, None),
+            "BaseSpeed" => {
+                let e = &self.entities[idx];
+                if e.base_white_speed > 0.0 { e.base_white_speed } else { e.base_speed }
+            }
+            "CriticalChanceBase" => {
+                self.calculate_entity_stat(entity_name, StatType::CritRate, false, None)
+            }
+            "CriticalDamageBase" => {
+                self.calculate_entity_stat(entity_name, StatType::CritDmg, false, None)
+            }
+            "AllDamageTypeAddedRatio" => {
+                self.calculate_entity_stat(entity_name, StatType::DmgBoost, false, None)
+            }
+            "BreakDamageAddedRatioBase" | "BreakDamageAddedRatio" => {
+                self.calculate_entity_stat(entity_name, StatType::BreakEffect, false, None)
+            }
+            "HealRatioBase" => {
+                self.calculate_entity_stat(entity_name, StatType::OutgoingHealing, false, None)
+            }
+            "ElationDamageAddedRatioBase" | "ElationDamageAddedRatio" => {
+                self.calculate_entity_stat(entity_name, StatType::Elation, false, None)
+            }
+            "CurrentSP" => self.entities[idx].energy,
+            "MaxSP" => self.entities[idx].max_energy,
+            "SPRatio" => {
+                let e = &self.entities[idx];
+                if e.max_energy > 0.0 { e.energy / e.max_energy } else { 0.0 }
+            }
+            "CurrentStance" => self.entities[idx].current_toughness,
+            "MaxStance" => self.entities[idx].max_toughness,
+            "ActionDelay" => {
+                let spd = self.calculate_entity_stat(entity_name, StatType::Speed, false, None);
+                self.entities[idx].remaining_av(spd) / 10.0
+            }
+            _ => 0.0,
+        }
+    }
+
+    pub fn resolve_hash_value(&self, key_hash: i32, ctx: &ExecutionContext) -> f64 {
+        if let Some(td) = &ctx.template_dynamics {
+            if let Some(&v) = td.get(&key_hash) {
+                return v;
+            }
+        }
+        if let Some(&v) = ctx.local_dynamics.get(&key_hash) {
+            return v;
+        }
+        if let Some(uid) = ctx.modifier_uid {
+            if let Some(m) = self.modifier_engine.get_modifier(uid) {
+                if let Some(bv) = m.resolve_bound_value(key_hash) {
+                    return bv;
+                }
+                if let Some(&v) = m.dynamic_values.get(&key_hash) {
+                    return v;
+                }
+            }
+        }
+        if let Some(oid) = &ctx.modifier_owner_id {
+            if let Some(&v) = self.entity_dynamics.get(&(oid.clone(), key_hash)) {
+                return v;
+            }
+        }
+        if let Some(&v) = self.entity_dynamics.get(&(ctx.caster_id.clone(), key_hash)) {
+            return v;
+        }
+        if let Some(&v) = self.entity_dynamics.get(&("__LEVEL__".to_string(), key_hash)) {
+            return v;
+        }
+        0.0
+    }
+
+    pub fn eval_dynamic_value(&self, spec: Option<&Value>, ctx: &ExecutionContext, default: f64) -> f64 {
+        let Some(v) = spec else {
+            return default;
+        };
+        match v {
+            Value::Null => default,
+            Value::Number(n) => n.as_f64().unwrap_or(default),
+            Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+            Value::String(s) => s.parse::<f64>().unwrap_or(default),
+            Value::Object(map) => {
+                let is_dyn = map.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false);
+                if is_dyn {
+                    if let Some(pe_val) = map.get("PostfixExpr") {
+                        if let Ok(pe) = parse_postfix_expr(pe_val) {
+                            return eval_compiled_expr(&pe, &mut |h| self.resolve_hash_value(h, ctx))
+                                .unwrap_or(default);
+                        }
+                    }
+                    if let Some(dk) = map.get("DynamicKey") {
+                        if let Some(h) = parse_hash_from_value(dk) {
+                            return self.resolve_hash_value(h, ctx);
+                        }
+                    }
+                }
+                let parsed = DynamicFloatSpec::from_json(v, default);
+                parsed.eval(|h| self.resolve_hash_value(h, ctx), default)
+            }
+            _ => default,
+        }
+    }
+
+    /// Execute a compiled `ConfigAbility` (`OnAdd` / `OnStart`) by name.
+    pub fn execute_ability(
+        &mut self,
+        ability_name: &str,
+        mut ctx: ExecutionContext,
+        phase: &str,
+    ) -> Result<(), String> {
+        ctx.ability_name = ability_name.to_string();
+        let tasks = {
+            let Some(ab) = self.bundle.abilities.get(ability_name) else {
+                return Ok(());
+            };
+            if phase == "OnAdd" {
+                ab.on_add.clone()
+            } else {
+                ab.on_start.clone()
+            }
+        };
+        self.execute_tasks(&tasks, &mut ctx)
+    }
+
+    /// Dispatch a modifier lifecycle or combat event in exact official priority order.
+    pub fn dispatch_event(
+        &mut self,
+        event_name: &str,
+        owner_id: Option<&str>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views();
+        let entity_positions: FxHashMap<String, usize> = self
+            .entities
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.name.clone(), i))
+            .collect();
+        let cbs = self.modifier_engine.collect_event_callbacks(
+            &self.bundle,
+            event_name,
+            owner_id,
+            None,
+            ctx.param_entity_id.as_deref(),
+            None,
+            None,
+            Some(&entity_positions),
+        );
+        if cbs.is_empty() {
+            return Ok(());
+        }
+
+        for cb_ref in cbs {
+            // Re-check liveness before executing each callback
+            let Some(m_caster) = self
+                .modifier_engine
+                .get_modifier(cb_ref.mod_uid)
+                .map(|m| m.caster_id.clone())
+            else {
+                continue;
+            };
+            let tasks = {
+                let Some(def) = self
+                    .bundle
+                    .lookup_modifier(&cb_ref.mod_name, &cb_ref.ability_name)
+                else {
+                    continue;
+                };
+                let Some(list) = def.callbacks_by_event.get(event_name) else {
+                    continue;
+                };
+                let Some(cb) = list.iter().find(|c| c.cb_idx == cb_ref.cb_idx) else {
+                    continue;
+                };
+                cb.tasks.clone()
+            };
+            let mut sub_ctx = ctx.clone();
+            sub_ctx.caster_id = m_caster;
+            sub_ctx.modifier_owner_id = Some(cb_ref.owner_id.clone());
+            sub_ctx.modifier_uid = Some(cb_ref.mod_uid);
+            sub_ctx.ability_name = cb_ref.ability_name.clone();
+            self.execute_tasks(&tasks, &mut sub_ctx)?;
+
+            // Propagate mutable DamageData / HealData mutations back to caller context
+            if sub_ctx.damage_data.is_some() {
+                ctx.damage_data = sub_ctx.damage_data;
+            }
+            if sub_ctx.heal_data.is_some() {
+                ctx.heal_data = sub_ctx.heal_data;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn execute_tasks(&mut self, tasks: &[Value], ctx: &mut ExecutionContext) -> Result<(), String> {
+        for task in tasks {
+            self.execute_task(task, ctx)?;
+        }
+        Ok(())
+    }
+
+    pub fn execute_task(&mut self, task: &Value, ctx: &mut ExecutionContext) -> Result<(), String> {
+        let Some(map) = task.as_object() else {
+            return Ok(());
+        };
+        let t = map.get("$type").and_then(Value::as_str).unwrap_or("");
+        if t.is_empty() {
+            return Ok(());
+        }
+        self.task_count += 1;
+
+        match t {
+            // ==================== Control Flow ====================
+            "RPG.GameCore.SequenceConfig" => {
+                if let Some(Value::Array(list)) = map.get("TaskList") {
+                    self.execute_tasks(list, ctx)?;
+                }
+            }
+            "RPG.GameCore.PredicateTaskList" => {
+                self.sync_views();
+                let passed = eval_predicate(self, map.get("Predicate"), ctx)?;
+                let key = if passed { "SuccessTaskList" } else { "FailedTaskList" };
+                if let Some(Value::Array(list)) = map.get(key) {
+                    self.execute_tasks(list, ctx)?;
+                }
+            }
+            "RPG.GameCore.SwitchCase" => {
+                self.sync_views();
+                if let Some(Value::Array(cases)) = map.get("TaskList") {
+                    for c in cases {
+                        if let Some(cm) = c.as_object() {
+                            if eval_predicate(self, cm.get("Predicate"), ctx)? {
+                                if let Some(Value::Array(tl)) = cm.get("SuccessTaskList").or_else(|| cm.get("TaskList")) {
+                                    self.execute_tasks(tl, ctx)?;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.SwitchCaseByDynamicValue" => {
+                let val = self.eval_dynamic_value(map.get("DynamicValue"), ctx, 0.0);
+                let mut matched = false;
+                if let Some(Value::Array(cases)) = map.get("Cases") {
+                    for c in cases {
+                        if let Some(cm) = c.as_object() {
+                            let cv = self.eval_dynamic_value(cm.get("Value"), ctx, f64::NAN);
+                            if (val - cv).abs() <= 1e-6 {
+                                if let Some(Value::Array(tl)) = cm.get("TaskList") {
+                                    self.execute_tasks(tl, ctx)?;
+                                }
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    if let Some(Value::Array(def_tl)) = map.get("DefaultTaskList") {
+                        self.execute_tasks(def_tl, ctx)?;
+                    }
+                }
+            }
+            "RPG.GameCore.LoopExecuteTaskList" => {
+                let count = self
+                    .eval_dynamic_value(map.get("LoopCount").or_else(|| map.get("Count")), ctx, 1.0)
+                    .round_ties_even()
+                    .max(0.0) as usize;
+                let count = count.min(256);
+                if let Some(Value::Array(tl)) = map.get("TaskList") {
+                    for _ in 0..count {
+                        self.execute_tasks(tl, ctx)?;
+                    }
+                }
+            }
+            "RPG.GameCore.ConditionLoopExecuteTaskList" => {
+                let max_iter = self
+                    .eval_dynamic_value(map.get("MaxLoopCount"), ctx, 64.0)
+                    .round_ties_even()
+                    .clamp(1.0, 256.0) as usize;
+                if let Some(Value::Array(tl)) = map.get("TaskList") {
+                    for _ in 0..max_iter {
+                        self.sync_views();
+                        if !eval_predicate(self, map.get("Predicate"), ctx)? {
+                            break;
+                        }
+                        self.execute_tasks(tl, ctx)?;
+                    }
+                }
+            }
+            "RPG.GameCore.Retarget" | "RPG.GameCore.LoopTargetList" | "RPG.GameCore.RetargetList" => {
+                self.sync_views();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                if let Some(Value::Array(tl)) = map.get("TaskList") {
+                    for tid in targets {
+                        let mut sub = ctx.clone_with_param(Some(tid));
+                        self.execute_tasks(tl, &mut sub)?;
+                        if sub.damage_data.is_some() {
+                            ctx.damage_data = sub.damage_data;
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.Remodifier" => {
+                self.sync_views();
+                let mname = str_val(map.get("ModifierName"));
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                if let Some(Value::Array(tl)) = map.get("TaskList") {
+                    for tid in targets {
+                        let uids = self.modifier_engine.get_owner_modifier_uids(&tid, Some(&mname));
+                        for uid in uids {
+                            let mut sub = ctx.clone();
+                            sub.modifier_owner_id = Some(tid.clone());
+                            sub.modifier_uid = Some(uid);
+                            self.execute_tasks(tl, &mut sub)?;
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.FireProjectile" | "RPG.GameCore.FireMultiProjectile" => {
+                self.sync_views();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                if let Some(Value::Array(hit_tasks)) = map.get("OnProjectileHit") {
+                    for tid in &targets {
+                        let mut sub = ctx.clone_with_param(Some(tid.clone()));
+                        self.execute_tasks(hit_tasks, &mut sub)?;
+                    }
+                }
+                if let Some(Value::Array(fin_tasks)) = map.get("OnProjectileLifetimeFinish") {
+                    self.execute_tasks(fin_tasks, ctx)?;
+                }
+            }
+            "RPG.GameCore.TriggerAbility" | "RPG.GameCore.TriggerParallelAbility" => {
+                let ab_name = str_val(map.get("AbilityName"));
+                if !ab_name.is_empty() {
+                    self.sync_views();
+                    let targets = if map.contains_key("TargetType") {
+                        resolve_target_type(self, map.get("TargetType"), ctx)
+                    } else {
+                        ctx.ability_target_ids.clone()
+                    };
+                    let mut sub = ExecutionContext::new(ctx.caster_id.clone(), ab_name.clone());
+                    sub.ability_target_ids = targets;
+                    sub.skill_target_ids = ctx.skill_target_ids.clone();
+                    sub.attack_target_ids = ctx.attack_target_ids.clone();
+                    sub.current_skill_type = ctx.current_skill_type.clone();
+                    sub.current_attack_type = ctx.current_attack_type.clone();
+                    self.execute_ability(&ab_name, sub, "OnStart")?;
+                }
+            }
+
+            // ==================== Dynamic Value Ops ====================
+            "RPG.GameCore.DefineDynamicValue"
+            | "RPG.GameCore.SetDynamicValue"
+            | "RPG.GameCore.SetDynamicValueInRange" => {
+                self.sync_views();
+                let kh = map
+                    .get("DynamicKey")
+                    .or_else(|| map.get("Key"))
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let mut val = self.eval_dynamic_value(
+                    map.get("Value").or_else(|| map.get("ResetValue")),
+                    ctx,
+                    0.0,
+                );
+                if t == "RPG.GameCore.SetDynamicValueInRange" {
+                    let lo = self.eval_dynamic_value(map.get("Min"), ctx, -1e18);
+                    let hi = self.eval_dynamic_value(map.get("Max"), ctx, 1e18);
+                    val = val.clamp(lo, hi);
+                }
+                let scope = map.get("ContextScope").and_then(Value::as_str).unwrap_or("");
+                if scope == "ContextAbility" || scope == "ContextTaskTemplate" {
+                    ctx.local_dynamics.insert(kh, val);
+                } else {
+                    let targets = if map.contains_key("TargetType") {
+                        resolve_target_type(self, map.get("TargetType"), ctx)
+                    } else {
+                        vec![ctx.caster_id.clone()]
+                    };
+                    for tid in targets {
+                        self.entity_dynamics.insert((tid, kh), val);
+                    }
+                }
+            }
+            "RPG.GameCore.SetDynamicValueByAddValue" => {
+                self.sync_views();
+                let kh = map
+                    .get("DynamicKey")
+                    .or_else(|| map.get("Key"))
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let delta = self.eval_dynamic_value(
+                    map.get("AddValue").or_else(|| map.get("Value")),
+                    ctx,
+                    0.0,
+                );
+                let lo = map.get("Min").map(|v| self.eval_dynamic_value(Some(v), ctx, -1e18));
+                let hi = map.get("Max").map(|v| self.eval_dynamic_value(Some(v), ctx, 1e18));
+                let targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx.caster_id.clone()]
+                };
+                for tid in targets {
+                    let cur = self.entity_dynamics.get(&(tid.clone(), kh)).copied().unwrap_or(0.0);
+                    let mut nxt = cur + delta;
+                    if let Some(min_v) = lo {
+                        nxt = nxt.max(min_v);
+                    }
+                    if let Some(max_v) = hi {
+                        nxt = nxt.min(max_v);
+                    }
+                    self.entity_dynamics.insert((tid, kh), nxt);
+                }
+            }
+            "RPG.GameCore.SetDynamicValueByProperty" => {
+                self.sync_views();
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let prop = map.get("Property").and_then(Value::as_str).unwrap_or("");
+                let read_tid = resolve_target_type(self, map.get("ReadTargetType"), ctx)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| ctx.caster_id.clone());
+                let val = self.read_property_mut(&read_tid, prop);
+                let write_targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx.caster_id.clone()]
+                };
+                for tid in write_targets {
+                    self.entity_dynamics.insert((tid, kh), val);
+                }
+            }
+            "RPG.GameCore.SetDynamicValueByModifierValue" => {
+                self.sync_views();
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let mname = str_val(map.get("ModifierName"));
+                let vtype = map.get("ValueType").and_then(Value::as_str).unwrap_or("Layer");
+                let read_tid = resolve_target_type(self, map.get("ReadTargetType"), ctx)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| ctx.caster_id.clone());
+                let val = self
+                    .read_modifier_value(&read_tid, &mname, vtype, ctx.modifier_uid)
+                    .unwrap_or(0.0);
+                let write_targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx.caster_id.clone()]
+                };
+                for tid in write_targets {
+                    self.entity_dynamics.insert((tid, kh), val);
+                }
+            }
+            "RPG.GameCore.SetDynamicValueByCurrentBP" => {
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let val = self.sp.current_sp as f64;
+                self.entity_dynamics.insert((ctx.caster_id.clone(), kh), val);
+            }
+            "RPG.GameCore.SetDynamicValueByMaxBP" => {
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let val = self.sp.max_sp as f64;
+                self.entity_dynamics.insert((ctx.caster_id.clone(), kh), val);
+            }
+
+            // ==================== Modifier Ops ====================
+            "RPG.GameCore.AddModifier" => {
+                self.sync_views();
+                let mod_name = str_val(map.get("ModifierName"));
+                let ref_name = str_val(map.get("ReferenceModifierName"));
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let life_time = map
+                    .get("LifeTime")
+                    .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0));
+                let count = map
+                    .get("Count")
+                    .or_else(|| map.get("LayerAddWhenStack"))
+                    .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0).round_ties_even() as i32);
+                let max_layer = map
+                    .get("MaxLayer")
+                    .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0).round_ties_even() as i32);
+                let is_layer_add = map.contains_key("LayerAddWhenStack");
+
+                let mut resolved_dyn = FxHashMap::default();
+                if let Some(Value::Object(dmap)) = map.get("DynamicValues") {
+                    for (dk, dv) in dmap {
+                        resolved_dyn.insert(dotnet_hash(dk), self.eval_dynamic_value(Some(dv), ctx, 0.0));
+                    }
+                }
+                let mut custom_strings = FxHashMap::default();
+                if let Some(Value::Object(smap)) = map.get("DynamicStrings") {
+                    for (sk, sv) in smap {
+                        custom_strings.insert(sk.clone(), str_val(Some(sv)));
+                    }
+                }
+
+                for tid in targets {
+                    let cur_turn_ent = self.current_turn_entity.clone();
+                    let cur_turn_id = self.current_turn_id;
+                    // Snapshot hash resolver values needed during add_modifier
+                    let mut hash_cache = FxHashMap::default();
+                    for (&k, &v) in &ctx.local_dynamics {
+                        hash_cache.insert(k, v);
+                    }
+                    for ((eid, k), &v) in &self.entity_dynamics {
+                        if eid == &ctx.caster_id || eid == &tid {
+                            hash_cache.entry(*k).or_insert(v);
+                        }
+                    }
+                    let outcome = self.modifier_engine.add_modifier(
+                        &self.bundle,
+                        AddModifierParams {
+                            owner_id: &tid,
+                            caster_id: &ctx.caster_id,
+                            mod_name: &mod_name,
+                            ability_name: &ctx.ability_name,
+                            reference_mod_name: &ref_name,
+                            life_time,
+                            count,
+                            max_layer,
+                            halo_parent_uid: None,
+                            resolved_dynamics: resolved_dyn.clone(),
+                            custom_strings: custom_strings.clone(),
+                            is_layer_add,
+                            current_turn_entity: cur_turn_ent.as_deref(),
+                            current_turn_id: cur_turn_id,
+                        },
+                        |h| hash_cache.get(&h).copied().unwrap_or(0.0),
+                    );
+                    if let Some(out) = outcome {
+                        let ev = if out.is_new { "OnAdded" } else { "OnRefresh" };
+                        let mut cb_ctx = ctx.clone();
+                        cb_ctx.modifier_owner_id = Some(tid.clone());
+                        cb_ctx.modifier_uid = Some(out.uid);
+                        self.dispatch_single_modifier_event(out.uid, ev, &mut cb_ctx)?;
+                    }
+                }
+            }
+            "RPG.GameCore.RemoveModifier" => {
+                self.sync_views();
+                let mod_name = str_val(map.get("ModifierName"));
+                let only_caster = map
+                    .get("OnlyRemoveCasterAdded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                for tid in targets {
+                    self.modifier_engine.remove_modifier(
+                        &self.bundle,
+                        &tid,
+                        &mod_name,
+                        Some(&ctx.caster_id),
+                        only_caster,
+                    );
+                }
+            }
+            "RPG.GameCore.RemoveSelfModifier" => {
+                if let Some(uid) = ctx.modifier_uid {
+                    self.modifier_engine.destroy_modifier(&self.bundle, uid);
+                }
+            }
+            "RPG.GameCore.StackProperty" | "RPG.GameCore.ModifyProperty" => {
+                let prop_name = map.get("Property").and_then(Value::as_str).unwrap_or("");
+                let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
+                let is_refresh = map.get("IsRefresh").and_then(Value::as_bool).unwrap_or(false)
+                    || t == "RPG.GameCore.ModifyProperty";
+                let is_convert = prop_name.ends_with("Convert");
+                if let Some(uid) = ctx.modifier_uid {
+                    self.modifier_engine
+                        .stack_property(uid, prop_name, val, is_convert, is_refresh);
+                }
+            }
+            "RPG.GameCore.SetModifierDynamicValue" => {
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
+                if let Some(uid) = ctx.modifier_uid {
+                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                        m.dynamic_values.insert(kh, val);
+                    }
+                }
+            }
+            "RPG.GameCore.ModifyDamageData" => {
+                let field = map
+                    .get("Property")
+                    .or_else(|| map.get("DamageProperty"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
+                let op = map.get("ModifyType").and_then(Value::as_str).unwrap_or("Add");
+                if let Some(dd) = ctx.damage_data.as_mut() {
+                    let cur = dd.get(field).copied().unwrap_or(0.0);
+                    let nxt = match op {
+                        "Set" | "Replace" => val,
+                        "Multiply" => cur * val,
+                        _ => cur + val,
+                    };
+                    dd.insert(field.to_string(), nxt);
+                }
+            }
+            "RPG.GameCore.ModifyHealData" => {
+                let field = map
+                    .get("Property")
+                    .and_then(Value::as_str)
+                    .unwrap_or("HealRatio");
+                let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
+                if let Some(hd) = ctx.heal_data.as_mut() {
+                    *hd.entry(field.to_string()).or_insert(0.0) += val;
+                }
+            }
+
+            // ==================== Turn / Resource Ops ====================
+            "RPG.GameCore.ModifyActionDelay" => {
+                self.sync_views();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let delta = self.eval_dynamic_value(
+                    map.get("AddValue").or_else(|| map.get("NormalizedValue")),
+                    ctx,
+                    0.0,
+                );
+                for tid in targets {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        if delta < 0.0 {
+                            e.advance_action(-delta);
+                        } else if delta > 0.0 {
+                            e.delay_action(delta);
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.ModifySP" | "RPG.GameCore.ModifySPNew" | "RPG.GameCore.ModifySpecialSP" => {
+                self.sync_views();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let raw = self.eval_dynamic_value(
+                    map.get("AddValue").or_else(|| map.get("Value")),
+                    ctx,
+                    0.0,
+                );
+                let ignore_err = map
+                    .get("IgnoreSPRatio")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || t == "RPG.GameCore.ModifySpecialSP";
+                for tid in targets {
+                    let err = if ignore_err || raw <= 0.0 {
+                        1.0
+                    } else {
+                        self.calculate_entity_stat(&tid, StatType::Err, false, None)
+                    };
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.energy = (e.energy + raw * err).clamp(0.0, e.max_energy);
+                    }
+                }
+            }
+            "RPG.GameCore.ModifyTeamBoostPoint" | "RPG.GameCore.ModifyBP" => {
+                let delta = self
+                    .eval_dynamic_value(map.get("AddValue").or_else(|| map.get("Value")), ctx, 0.0)
+                    .round_ties_even() as i32;
+                if delta > 0 {
+                    self.sp.generate(delta, &ctx.caster_id, &ctx.ability_name, self.current_av);
+                } else if delta < 0 {
+                    self.sp.consume(-delta, &ctx.caster_id, &ctx.ability_name, self.current_av);
+                }
+            }
+            "RPG.GameCore.ModifyElationPoint" => {
+                let delta = self.eval_dynamic_value(
+                    map.get("AddValue").or_else(|| map.get("Value")),
+                    ctx,
+                    0.0,
+                );
+                self.elation_points = (self.elation_points + delta).max(0.0);
+            }
+
+            // ==================== Combat Ops ====================
+            "RPG.GameCore.DamageByAttackProperty" => {
+                self.exec_damage_by_attack_property(map, ctx)?;
+            }
+            "RPG.GameCore.HealHP" => {
+                self.exec_heal_hp(map, ctx)?;
+            }
+            "RPG.GameCore.LoseHP" | "RPG.GameCore.LoseHPByRatio" => {
+                self.sync_views();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let can_kill = map.get("CanKill").and_then(Value::as_bool).unwrap_or(false);
+                let is_ratio = t == "RPG.GameCore.LoseHPByRatio";
+                let amt = self.eval_dynamic_value(
+                    map.get("LoseHPValue")
+                        .or_else(|| map.get("Ratio"))
+                        .or_else(|| map.get("Value")),
+                    ctx,
+                    0.0,
+                );
+                for tid in targets {
+                    let max_hp = self.calculate_entity_stat(&tid, StatType::MaxHpPercent, false, None);
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        let loss = if is_ratio { max_hp * amt } else { amt };
+                        let floor = if can_kill { 0.0 } else { 1.0 };
+                        e.current_hp = (e.current_hp - loss).max(floor);
+                    }
+                }
+            }
+
+            // Visual / presentation / audio / camera no-op tasks
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    fn dispatch_single_modifier_event(
+        &mut self,
+        uid: u64,
+        event_name: &str,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let Some((mod_name, ability_name)) = self
+            .modifier_engine
+            .get_modifier(uid)
+            .map(|m| (m.name.clone(), m.ability_name.clone()))
+        else {
+            return Ok(());
+        };
+        let tasks_list: Vec<Vec<Value>> = {
+            let Some(def) = self.bundle.lookup_modifier(&mod_name, &ability_name) else {
+                return Ok(());
+            };
+            let Some(cbs) = def.callbacks_by_event.get(event_name) else {
+                return Ok(());
+            };
+            cbs.iter().map(|c| c.tasks.clone()).collect()
+        };
+        for tasks in tasks_list {
+            self.execute_tasks(&tasks, ctx)?;
+        }
+        Ok(())
+    }
+
+    fn exec_damage_by_attack_property(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let atk_prop = map.get("AttackProperty").and_then(Value::as_object);
+        let dmg_pct = self.eval_dynamic_value(
+            atk_prop
+                .and_then(|p| p.get("DamagePercentage"))
+                .or_else(|| map.get("DamagePercentage")),
+            ctx,
+            0.0,
+        );
+        let dmg_val = self.eval_dynamic_value(
+            atk_prop
+                .and_then(|p| p.get("DamageValue"))
+                .or_else(|| map.get("DamageValue")),
+            ctx,
+            0.0,
+        );
+        let stance_val = self.eval_dynamic_value(
+            atk_prop
+                .and_then(|p| p.get("StanceValue"))
+                .or_else(|| map.get("StanceValue")),
+            ctx,
+            0.0,
+        );
+        let sp_hit_ratio = self.eval_dynamic_value(
+            atk_prop
+                .and_then(|p| p.get("SPHitRatio"))
+                .or_else(|| map.get("SPHitRatio")),
+            ctx,
+            0.0,
+        );
+        let dmg_prop_name = atk_prop
+            .and_then(|p| p.get("DamageProperty"))
+            .and_then(Value::as_str)
+            .unwrap_or("Attack");
+        let raw_elem = atk_prop
+            .and_then(|p| p.get("DamageType"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let attacker_id = ctx.caster_id.clone();
+        let elem = if !raw_elem.is_empty() {
+            normalize_element(raw_elem).to_string()
+        } else {
+            self.get_entity(&attacker_id)
+                .map(|e| normalize_element(&e.element).to_string())
+                .unwrap_or_default()
+        };
+        let is_true_dmg = atk_prop
+            .and_then(|p| p.get("IsTrueDamage"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_elation = atk_prop
+            .and_then(|p| p.get("IsElationDamage"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let base_stat = match dmg_prop_name {
+            "MaxHP" => self.calculate_entity_stat(&attacker_id, StatType::MaxHpPercent, false, None),
+            "Defence" => self.calculate_entity_stat(&attacker_id, StatType::Def, false, None),
+            _ => self.calculate_entity_stat(&attacker_id, StatType::AtkBase, false, None),
+        };
+        let base_crit_rate = self.calculate_entity_stat(&attacker_id, StatType::CritRate, false, None);
+        let base_crit_dmg = self.calculate_entity_stat(&attacker_id, StatType::CritDmg, false, None);
+        let base_dmg_boost = self.calculate_entity_stat(&attacker_id, StatType::DmgBoost, false, None);
+        let base_res_pen = self.calculate_entity_stat(&attacker_id, StatType::ResPen, false, None)
+            + self.modifier_engine.get_element_res_pen(&attacker_id, &elem);
+        let base_def_ignore = self.calculate_entity_stat(&attacker_id, StatType::DefShred, false, None);
+        let base_elation = self.calculate_entity_stat(&attacker_id, StatType::Elation, false, None);
+        let base_elation_extra =
+            self.calculate_entity_stat(&attacker_id, StatType::ElationExtra, false, None);
+        let (attacker_level, attacker_is_enemy) = self
+            .get_entity(&attacker_id)
+            .map(|e| (e.level, e.is_enemy))
+            .unwrap_or((80, false));
+
+        for tid in targets {
+            let Some((tgt_level, tgt_is_enemy, tgt_is_broken, tgt_tdr, tgt_barrier, has_weak)) =
+                self.get_entity(&tid).map(|e| {
+                    let hw = !elem.is_empty()
+                        && e.weaknesses.iter().any(|w| normalize_element(w) == elem);
+                    (
+                        e.level,
+                        e.is_enemy,
+                        e.is_broken,
+                        e.toughness_dmg_reduction,
+                        e.barrier_guarded,
+                        hw,
+                    )
+                })
+            else {
+                continue;
+            };
+
+            let mut ddata: FxHashMap<String, f64> = FxHashMap::default();
+            ddata.insert("DamagePercentage".to_string(), dmg_pct);
+            ddata.insert("DamageValue".to_string(), dmg_val);
+            ddata.insert("CriticalChance".to_string(), 0.0);
+            ddata.insert("CriticalDamage".to_string(), 0.0);
+            ddata.insert("AllDamageTypeAddedRatio".to_string(), 0.0);
+            ddata.insert("AllDamageTypePenetrate".to_string(), 0.0);
+            ddata.insert("DefenceIgnore".to_string(), 0.0);
+            ddata.insert("AllDamageTypeTakenRatio".to_string(), 0.0);
+
+            let mut dmeta: FxHashMap<String, String> = FxHashMap::default();
+            dmeta.insert("AttackerID".to_string(), attacker_id.clone());
+            dmeta.insert("Element".to_string(), elem.clone());
+
+            let mut hit_ctx = ctx.clone_with_param(Some(tid.clone()));
+            hit_ctx.damage_data = Some(ddata);
+            hit_ctx.damage_meta = Some(dmeta);
+
+            // Dispatch pre-hit callbacks so modifiers can inject damage bonuses via ModifyDamageData
+            self.dispatch_event("OnBeforeHitAll", Some(&attacker_id), &mut hit_ctx)?;
+            self.dispatch_event("OnBeforeBeingHitAll", Some(&tid), &mut hit_ctx)?;
+
+            let dd = hit_ctx.damage_data.as_ref().unwrap();
+            let eff_mult = dd.get("DamagePercentage").copied().unwrap_or(dmg_pct);
+            let eff_flat = dd.get("DamageValue").copied().unwrap_or(dmg_val);
+            let bonus_cr = dd.get("CriticalChance").copied().unwrap_or(0.0);
+            let bonus_cd = dd.get("CriticalDamage").copied().unwrap_or(0.0);
+            let bonus_dmg = dd.get("AllDamageTypeAddedRatio").copied().unwrap_or(0.0);
+            let bonus_rp = dd.get("AllDamageTypePenetrate").copied().unwrap_or(0.0);
+            let bonus_di = dd.get("DefenceIgnore").copied().unwrap_or(0.0);
+            let bonus_vuln = dd.get("AllDamageTypeTakenRatio").copied().unwrap_or(0.0);
+
+            let tgt_def_shred = self.calculate_entity_stat(&tid, StatType::DefShred, false, None);
+            let tgt_vuln =
+                self.calculate_entity_stat(&tid, StatType::Vulnerability, false, None) + bonus_vuln;
+            let tgt_def_override = if !tgt_is_enemy {
+                Some(self.calculate_entity_stat(&tid, StatType::Def, false, None))
+            } else {
+                None
+            };
+            let base_res = if tgt_is_enemy {
+                if has_weak { 0.0 } else { 0.20 }
+            } else {
+                0.0
+            };
+
+            let dmg_input = DamageInput {
+                base_stat,
+                skill_multiplier: eff_mult,
+                flat_damage: eff_flat,
+                attacker_level,
+                target_level: tgt_level,
+                target_is_enemy: tgt_is_enemy,
+                attacker_is_enemy,
+                target_def_override: tgt_def_override,
+                target_base_res: base_res,
+                target_is_broken: tgt_is_broken,
+                toughness_dmg_reduction: tgt_tdr,
+                in_deathrattle_bypass: false,
+                crit_rate: base_crit_rate + bonus_cr,
+                crit_dmg: base_crit_dmg + bonus_cd,
+                force_crit: None,
+                crit_mode: self.crit_mode,
+                crit_roll: 0.99,
+                dmg_boost: base_dmg_boost + bonus_dmg,
+                target_def_shred: tgt_def_shred,
+                attacker_def_ignore: base_def_ignore + bonus_di,
+                res_pen: base_res_pen + bonus_rp,
+                vuln: tgt_vuln,
+                is_true_damage: is_true_dmg,
+                ignore_dmg_boost: false,
+                damage_type: DamageType::Direct,
+                is_elation_dmg: is_elation,
+                elation_val: base_elation,
+                elation_extra_val: base_elation_extra,
+                elation_point_num: self.elation_points,
+                barrier_guarded: tgt_barrier,
+                target_damage_reduction: 0.0,
+                fatigue: 0.0,
+                min_fatigue_ratio: 0.2,
+            };
+
+            let bd = calculate_damage(&dmg_input);
+
+            // Apply HP & toughness damage
+            let eff_toughness_dmg = if tgt_is_enemy && has_weak && stance_val > 0.0 {
+                let break_eff =
+                    self.calculate_entity_stat(&attacker_id, StatType::BreakEfficiency, false, None);
+                stance_val * (1.0 + break_eff)
+            } else {
+                0.0
+            };
+            if let Some(te) = self.get_entity_mut(&tid) {
+                if !te.is_infinite_hp {
+                    let mut rem = bd.final_damage;
+                    if te.shield > 0.0 {
+                        let absorbed = te.shield.min(rem);
+                        te.shield -= absorbed;
+                        rem -= absorbed;
+                    }
+                    te.current_hp = (te.current_hp - rem).max(0.0);
+                }
+                if eff_toughness_dmg > 0.0 && te.current_toughness > 0.0 {
+                    te.current_toughness = (te.current_toughness - eff_toughness_dmg).max(0.0);
+                    if te.current_toughness <= 0.0 {
+                        te.is_broken = true;
+                    }
+                }
+            }
+
+            // Optional energy gain from SPHitRatio
+            if sp_hit_ratio > 0.0 {
+                let err = self.calculate_entity_stat(&attacker_id, StatType::Err, false, None);
+                if let Some(ae) = self.get_entity_mut(&attacker_id) {
+                    ae.energy = (ae.energy + sp_hit_ratio * err).clamp(0.0, ae.max_energy);
+                }
+            }
+
+            self.damage_log.push(DamageEventRecord {
+                attacker_id: attacker_id.clone(),
+                target_id: tid.clone(),
+                ability_name: ctx.ability_name.clone(),
+                element: elem.clone(),
+                skill_type: ctx.current_skill_type.clone(),
+                attack_type: ctx.current_attack_type.clone(),
+                toughness_damage: eff_toughness_dmg,
+                breakdown: bd,
+            });
+
+            if let Some(dmap) = hit_ctx.damage_data.as_mut() {
+                dmap.insert("IsCrit".to_string(), if bd.is_crit { 1.0 } else { 0.0 });
+                dmap.insert("FinalDamage".to_string(), bd.final_damage);
+            }
+            self.dispatch_event("OnAfterHitAll", Some(&attacker_id), &mut hit_ctx)?;
+            self.dispatch_event("OnAfterBeingHitAll", Some(&tid), &mut hit_ctx)?;
+        }
+
+        self.dispatch_event("OnAfterAttack", Some(&attacker_id), ctx)?;
+        Ok(())
+    }
+
+    fn exec_heal_hp(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let pct = self.eval_dynamic_value(map.get("HealPercentage"), ctx, 0.0);
+        let flat = self.eval_dynamic_value(map.get("HealValue"), ctx, 0.0);
+        let prop = map.get("HealProperty").and_then(Value::as_str).unwrap_or("MaxHP");
+        let caster_id = ctx.caster_id.clone();
+        let ohb = self.calculate_entity_stat(&caster_id, StatType::OutgoingHealing, false, None);
+        let base_stat = match prop {
+            "Attack" => self.calculate_entity_stat(&caster_id, StatType::AtkBase, false, None),
+            "Defence" => self.calculate_entity_stat(&caster_id, StatType::Def, false, None),
+            _ => self.calculate_entity_stat(&caster_id, StatType::MaxHpPercent, false, None),
+        };
+        for tid in targets {
+            let max_hp = self.calculate_entity_stat(&tid, StatType::MaxHpPercent, false, None);
+            let heal_amt = (base_stat * pct + flat) * (1.0 + ohb);
+            if let Some(e) = self.get_entity_mut(&tid) {
+                e.current_hp += heal_amt;
+                e.clamp_hp(max_hp);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TargetWorld for BattleWorld {
+    fn entities(&self) -> &[TargetEntityView] {
+        &self.entity_views
+    }
+
+    fn current_turn_entity(&self) -> Option<&str> {
+        self.current_turn_entity.as_deref()
+    }
+
+    fn named_targets(&self, name: &str) -> Option<&[String]> {
+        self.named_targets_map.get(name).map(Vec::as_slice)
+    }
+
+    fn modifier_caster_id(&self, mod_uid: u64) -> Option<&str> {
+        self.modifier_engine
+            .get_modifier(mod_uid)
+            .map(|m| m.caster_id.as_str())
+    }
+
+    fn eval_dynamic_num(&self, spec: &Value, ctx: &ExecutionContext, default: f64) -> f64 {
+        self.eval_dynamic_value(Some(spec), ctx, default)
+    }
+
+    fn eval_filter_predicate(&self, pred: &Value, ctx: &ExecutionContext) -> bool {
+        eval_predicate(self, Some(pred), ctx).unwrap_or(false)
+    }
+}
+
+impl PredicateWorld for BattleWorld {
+    fn get_dynamic_value(&self, entity_id: &str, key_hash: i32, ctx: &ExecutionContext) -> f64 {
+        if let Some(&v) = self.entity_dynamics.get(&(entity_id.to_string(), key_hash)) {
+            return v;
+        }
+        self.resolve_hash_value(key_hash, ctx)
+    }
+
+    fn has_modifier(&self, owner_id: &str, mod_name: &str, caster_filter: Option<&str>) -> bool {
+        self.modifier_engine.has_modifier(owner_id, mod_name, caster_filter)
+    }
+
+    fn has_behavior_flag(
+        &self,
+        owner_id: &str,
+        flag: &str,
+        caster_filter: Option<&FxHashSet<String>>,
+    ) -> bool {
+        self.modifier_engine
+            .has_behavior_flag(owner_id, flag, caster_filter)
+    }
+
+    fn read_modifier_value(
+        &self,
+        owner_id: &str,
+        mod_name: &str,
+        value_type: &str,
+        ctx_mod_uid: Option<u64>,
+    ) -> Option<f64> {
+        if mod_name.is_empty() {
+            return ctx_mod_uid
+                .and_then(|u| self.modifier_engine.get_modifier(u))
+                .map(|m| m.read_value(value_type));
+        }
+        let uids = self
+            .modifier_engine
+            .get_owner_modifier_uids(owner_id, Some(mod_name));
+        uids.first()
+            .and_then(|&u| self.modifier_engine.get_modifier(u))
+            .map(|m| m.read_value(value_type))
+    }
+
+    fn read_modifier_dynamic(&self, mod_uid: u64, key_hash: i32) -> f64 {
+        self.modifier_engine
+            .get_modifier(mod_uid)
+            .and_then(|m| {
+                m.resolve_bound_value(key_hash)
+                    .or_else(|| m.dynamic_values.get(&key_hash).copied())
+            })
+            .unwrap_or(0.0)
+    }
+
+    fn is_modifier_alive(&self, mod_uid: u64) -> bool {
+        self.modifier_engine.get_modifier(mod_uid).is_some()
+    }
+
+    fn count_status_by_type(
+        &self,
+        owner_id: &str,
+        status_type: &str,
+        caster_filter: Option<&FxHashSet<String>>,
+    ) -> usize {
+        let uids = self.modifier_engine.get_owner_modifier_uids(owner_id, None);
+        uids.into_iter()
+            .filter(|&u| {
+                self.modifier_engine.get_modifier(u).is_some_and(|m| {
+                    m.status_type == status_type
+                        && caster_filter.map_or(true, |cf| cf.contains(&m.caster_id))
+                })
+            })
+            .count()
+    }
+
+    fn current_sp(&self) -> i32 {
+        self.sp.current_sp
+    }
+
+    fn current_wave(&self) -> i32 {
+        self.current_wave
+    }
+
+    fn in_elation_time(&self) -> bool {
+        self.in_elation_time
+    }
+
+    fn is_rank_activated(&self, entity_id: &str, trigger_hash: i32) -> bool {
+        self.rank_activated.contains(&(entity_id.to_string(), trigger_hash))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::EntityId;
+
+    #[test]
+    fn test_end_to_end_ability_execution_with_prehit_buff_and_damage() {
+        let mut world = BattleWorld::new();
+        world.crit_mode = CritMode::Always;
+
+        let mut dps = Entity::new(EntityId(1), "DPS", 134.0, 3000.0, false);
+        dps.base_atk = 3000.0;
+        dps.base_white_atk = 1200.0;
+        dps.base_crit_rate = 1.0;
+        dps.base_crit_dmg = 1.50;
+        dps.element = "Quantum".to_string();
+        dps.energy = 0.0;
+        dps.max_energy = 120.0;
+        world.add_entity(dps);
+
+        let mut boss = Entity::new(EntityId(2), "Boss", 100.0, 100000.0, true);
+        boss.level = 90;
+        boss.max_toughness = 120.0;
+        boss.current_toughness = 120.0;
+        boss.weaknesses = vec!["Quantum".to_string()];
+        world.add_entity(boss);
+
+        // Compile an ability that:
+        // 1. Checks BP >= 3
+        // 2. Consumes 1 BP, adds a modifier with +50% ATK & an OnBeforeHitAll callback that adds +0.30 DMG boost
+        // 3. Deals 200% ATK Quantum damage with 30 toughness & 30 energy
+        let ab_json = r#"{
+            "OnStart": [
+                {
+                    "$type": "RPG.GameCore.PredicateTaskList",
+                    "Predicate": {
+                        "$type": "RPG.GameCore.ByCompareBP",
+                        "CompareType": "GreaterEqual",
+                        "CompareValue": {"FixedValue": {"Value": 3}}
+                    },
+                    "SuccessTaskList": [
+                        {
+                            "$type": "RPG.GameCore.ModifyTeamBoostPoint",
+                            "AddValue": {"FixedValue": {"Value": -1}}
+                        },
+                        {
+                            "$type": "RPG.GameCore.AddModifier",
+                            "TargetType": {"Alias": "Caster"},
+                            "ModifierName": "M_SkillBuff"
+                        },
+                        {
+                            "$type": "RPG.GameCore.DamageByAttackProperty",
+                            "TargetType": {"Alias": "AbilityTargetEntity"},
+                            "AttackProperty": {
+                                "DamageType": "Quantum",
+                                "DamageProperty": "Attack",
+                                "DamagePercentage": {"FixedValue": {"Value": 2.0}},
+                                "StanceValue": {"FixedValue": {"Value": 30.0}},
+                                "SPHitRatio": {"FixedValue": {"Value": 30.0}}
+                            }
+                        }
+                    ]
+                }
+            ],
+            "Modifiers": {
+                "M_SkillBuff": {
+                    "Stacking": "Replace",
+                    "LifeTime": {"FixedValue": {"Value": 2}},
+                    "Properties": {
+                        "AttackAddedRatio": {"FixedValue": {"Value": 0.50}}
+                    },
+                    "_CallbackList": [
+                        {
+                            "Event": "OnBeforeHitAll",
+                            "Priority": -80,
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.ModifyDamageData",
+                                    "Property": "AllDamageTypeAddedRatio",
+                                    "Value": {"FixedValue": {"Value": 0.30}}
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        world.bundle.load_ability_json("Ab_Skill", ab_json).unwrap();
+        let mut ctx = ExecutionContext::new("DPS", "Ab_Skill");
+        ctx.ability_target_ids = vec!["Boss".to_string()];
+        ctx.current_skill_type = "Skill".to_string();
+
+        world.execute_ability("Ab_Skill", ctx, "OnStart").unwrap();
+
+        // SP consumed 3 -> 2
+        assert_eq!(world.sp.current_sp, 2);
+        // ATK = 3000 + 1200 * 0.50 = 3600; base_dmg = 7200; crit = 2.5; dmg_boost = 1.3;
+        // def_mult = 1000 / (1000 + 1100) = 10/21; res_mult = 1.0 (Quantum weak); toughness = 0.9
+        assert_eq!(world.damage_log.len(), 1);
+        let rec = &world.damage_log[0];
+        let expected = 7200.0 * 2.5 * 1.3 * (1000.0 / 2100.0) * 1.0 * 1.0 * 0.9;
+        assert!((rec.breakdown.final_damage - expected).abs() < 1e-6);
+        assert!((world.get_entity("Boss").unwrap().current_toughness - 90.0).abs() < 1e-6);
+        assert!((world.get_entity("DPS").unwrap().energy - 30.0).abs() < 1e-6);
+    }
+}
