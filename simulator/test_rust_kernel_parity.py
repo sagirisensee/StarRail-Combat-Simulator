@@ -232,6 +232,117 @@ class TestRustKernelParity(unittest.TestCase):
         self.assertAlmostEqual(rs_el.final_damage, py_el.final_damage, places=9)
         self.assertAlmostEqual(rs_el.punchline_mult, py_el.punchline_mult, places=12)
 
+    def test_status_manager_parity(self) -> None:
+        from simulator.status import (
+            DurationTiming,
+            Modifier,
+            ModifierOp,
+            StackPolicy,
+            StatType,
+            StatusInstance,
+            StatusManager,
+            StatusTag,
+        )
+
+        robin = Entity(name="Robin", base_speed=120.0, max_hp=4000.0, current_hp=4000.0, base_atk=2500.0, base_white_atk=1200.0)
+        dps = Entity(name="DPS", base_speed=134.0, max_hp=3000.0, current_hp=3000.0, base_atk=3000.0, base_white_atk=1300.0)
+
+        py_sm = StatusManager(simulator=None)
+        rs_sm = hsr_kernel.StatusManager()
+
+        py_sm.add_status(StatusInstance(
+            id="HostAura",
+            name="HostAura",
+            source=robin,
+            target=robin,
+            duration=1,
+            timing=DurationTiming.TARGET_TURN_END,
+            modifiers=[Modifier(StatType.ATK_PERCENT, ModifierOp.PERCENT, 0.50)],
+            stack_policy=StackPolicy.REPLACE,
+        ))
+        rs_sm.add_status(
+            "HostAura",
+            "Robin",
+            "Robin",
+            [("ATK_PERCENT", "PERCENT", 0.50)],
+            duration=1,
+            timing="TARGET_TURN_END",
+        )
+
+        py_sm.add_status(StatusInstance(
+            id="ChildCrit",
+            name="ChildCrit",
+            source=robin,
+            target=dps,
+            duration=None,
+            modifiers=[
+                Modifier(StatType.CRIT_DMG, ModifierOp.ADD, 0.45),
+                Modifier(StatType.BREAK_EFFECT, ModifierOp.ADD, 0.23405),
+            ],
+            tags=[StatusTag.AURA_SHARED],
+            parent_key="HostAura",
+            parent_target_name="Robin",
+        ))
+        rs_sm.add_status(
+            "ChildCrit",
+            "Robin",
+            "DPS",
+            [("CRIT_DMG", "ADD", 0.45), ("BREAK_EFFECT", "ADD", 0.23405)],
+            duration=None,
+            tags=["aura_shared"],
+            parent_key="HostAura",
+            parent_target_name="Robin",
+        )
+
+        self.assertAlmostEqual(
+            rs_sm.calculate_stat("Robin", 2500.0, "ATK_BASE", white_base=1200.0),
+            py_sm.calculate_stat("Robin", 2500.0, StatType.ATK_BASE, white_base=1200.0),
+            places=12,
+        )
+        self.assertAlmostEqual(
+            rs_sm.calculate_stat("DPS", 1.0, "BREAK_EFFECT"),
+            py_sm.calculate_stat("DPS", 1.0, StatType.BREAK_EFFECT),
+            places=12,
+        )
+
+        # Parent expires -> child cascades away identically
+        py_sm.tick_on_turn_end(robin)
+        rs_sm.tick_on_turn_end("Robin")
+        self.assertEqual(rs_sm.has_status("Robin", "HostAura"), py_sm.has_status("Robin", "HostAura"))
+        self.assertEqual(rs_sm.has_status("DPS", "ChildCrit"), py_sm.has_status("DPS", "ChildCrit"))
+        self.assertFalse(rs_sm.has_status("DPS", "ChildCrit"))
+
+    def test_scheduler_fences_and_circular_shift_parity(self) -> None:
+        rs_sched = hsr_kernel.ActionScheduler()
+        rs_sched.add_entity("A", is_enemy=False, is_alive=True, follow_up_phase="NORMAL")
+        rs_sched.add_entity("B", is_enemy=False, is_alive=True, follow_up_phase="NORMAL")
+        rs_sched.add_entity("C", is_enemy=False, is_alive=True, follow_up_phase="NORMAL")
+        rs_sched.add_entity("Mob", is_enemy=True, is_alive=True)
+
+        rs_sched.enqueue(1, "A", category="FOLLOW_UP", phase="NORMAL")
+        rs_sched.enqueue(2, "B", category="FOLLOW_UP", phase="NORMAL")
+        rs_sched.enqueue(3, "C", category="FOLLOW_UP", phase="NORMAL")
+        rs_sched.commit_staging_wave()
+
+        popped = []
+        while True:
+            status, pid, actor = rs_sched.pop_next_intent()
+            if status != "INTENT":
+                break
+            popped.append((pid, actor))
+        self.assertEqual(popped, [(2, "B"), (3, "C"), (1, "A")])
+
+        # Continuous action hold blocks non-Ultimate reserved head
+        rs_sched.set_continuous_action_hold(True)
+        rs_sched.enqueue(10, "A", category="RESERVED_EXTRA_TURN")
+        rs_sched.enqueue(11, "B", category="ULTIMATE")
+        rs_sched.commit_staging_wave()
+        # Same wave sorts ULTIMATE before RESERVED_EXTRA_TURN -> 11 pops, then 10 is BLOCKED
+        self.assertEqual(rs_sched.pop_next_intent(), ("INTENT", 11, "B"))
+        self.assertEqual(rs_sched.pop_next_intent(), ("BLOCKED", None, None))
+        rs_sched.set_continuous_action_hold(False)
+        self.assertEqual(rs_sched.pop_next_intent(), ("INTENT", 10, "A"))
+
 
 if __name__ == "__main__":
     unittest.main()
