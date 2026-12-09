@@ -109,6 +109,7 @@ enum ScheduledPayload {
         target_ids: Vec<String>,
         skill_type: String,
         attack_type: String,
+        dynamic_values: FxHashMap<i32, f64>,
     },
 }
 
@@ -237,6 +238,7 @@ impl TurnSimulator {
                 if !tech.is_empty() {
                     let targets = self.default_targets_for(name, false);
                     let mut ctx = ExecutionContext::new(name.clone(), tech.clone());
+                    ctx.skill_target_ids = targets.clone();
                     ctx.ability_target_ids = targets;
                     ctx.current_skill_type = "Maze".to_string();
                     self.world.execute_ability(&tech, ctx, "OnStart")?;
@@ -536,8 +538,10 @@ impl TurnSimulator {
         tb_ctx.param_entity_id = Some(actor_name.clone());
         self.world
             .dispatch_event("OnPhase1", Some(&actor_name), &mut tb_ctx)?;
+        self.world.in_turn_phase1_end = true;
         self.world
             .dispatch_event("OnTurnBegin", Some(&actor_name), &mut tb_ctx)?;
+        self.world.in_turn_phase1_end = false;
 
         // Enemy toughness recovery on turn begin (after OnPhase1 DoT tick)
         let should_recover = self
@@ -685,6 +689,7 @@ impl TurnSimulator {
                 target_ids,
                 skill_type: "FollowUp".to_string(),
                 attack_type: "Insert".to_string(),
+                dynamic_values: FxHashMap::default(),
             },
         );
         let sw = self.build_scheduler_world();
@@ -710,6 +715,59 @@ impl TurnSimulator {
         )
     }
 
+    /// Flush any `TurnInsertAbility` / `TurnInsertAction` emitted by `BattleWorld` into `ActionScheduler`.
+    pub fn flush_pending_inserts(&mut self) {
+        if self.world.pending_inserts.is_empty() {
+            return;
+        }
+        let inserts = std::mem::take(&mut self.world.pending_inserts);
+        for ins in inserts {
+            let pid = self.next_payload_id;
+            self.next_payload_id += 1;
+            let targets = if ins.target_ids.is_empty() {
+                let is_en = self
+                    .world
+                    .get_entity(&ins.actor_id)
+                    .is_some_and(|e| e.is_enemy);
+                self.default_targets_for(&ins.actor_id, is_en)
+            } else {
+                ins.target_ids
+            };
+            self.scheduled_payloads.insert(
+                pid,
+                ScheduledPayload::Ability {
+                    actor_name: ins.actor_id.clone(),
+                    ability_name: ins.ability_name.clone(),
+                    target_ids: targets,
+                    skill_type: "FollowUp".to_string(),
+                    attack_type: "Insert".to_string(),
+                    dynamic_values: ins.dynamic_values,
+                },
+            );
+            let sw = self.build_scheduler_world();
+            self.world.scheduler.enqueue(
+                &sw,
+                ScheduledActionIntent {
+                    payload_id: pid,
+                    actor_id: ins.actor_id.clone(),
+                    name: format!("{}:{}", ins.actor_id, ins.ability_name),
+                    category: ActionScheduleCategory::FollowUp,
+                    phase: FollowUpPhase::Normal,
+                    action_kind: ActionKind::FollowUp,
+                    skill_id: 0,
+                    enqueue_seq: 0,
+                    publish_execute_event: false,
+                    preempt_follow_up: false,
+                    immediate_priority: 10,
+                    priority_key: Some(ins.priority_key),
+                    allow_limbo: false,
+                    abort_on_wave_clear: false,
+                    has_dead_abort: false,
+                },
+            );
+        }
+    }
+
     pub fn enqueue_ready_ultimates(&mut self) -> Vec<String> {
         let ready: Vec<String> = self
             .world
@@ -730,6 +788,7 @@ impl TurnSimulator {
     pub fn drain_scheduler(&mut self) -> Result<usize, String> {
         let mut executed = 0usize;
         for _ in 0..MAX_SCHEDULED_ACTIONS_PER_DRAIN {
+            self.flush_pending_inserts();
             let sw = self.build_scheduler_world();
             self.world.scheduler.commit_staging_wave(&sw);
             match self.world.scheduler.pop_next_intent(&sw) {
@@ -753,15 +812,18 @@ impl TurnSimulator {
                             target_ids,
                             skill_type,
                             attack_type,
+                            dynamic_values,
                         } => {
                             self.action_seq += 1;
                             self.av_batch_seq += 1;
                             let dmg_before = self.world.damage_log.len();
                             let mut ctx =
                                 ExecutionContext::new(actor_name.clone(), ability_name.clone());
+                            ctx.skill_target_ids = target_ids.clone();
                             ctx.ability_target_ids = target_ids;
                             ctx.current_skill_type = skill_type.clone();
                             ctx.current_attack_type = attack_type;
+                            ctx.local_dynamics = dynamic_values;
                             self.world.execute_ability(&ability_name, ctx, "OnStart")?;
                             let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
                                 .iter()
@@ -813,6 +875,7 @@ impl TurnSimulator {
         let targets = target_ids.unwrap_or_else(|| self.default_targets_for(actor_name, false));
         let dmg_before = self.world.damage_log.len();
         let mut ctx = ExecutionContext::new(actor_name.to_string(), ult_ab.clone());
+        ctx.skill_target_ids = targets.clone();
         ctx.ability_target_ids = targets;
         ctx.current_skill_type = "Ultra".to_string();
         ctx.current_attack_type = "Ultra".to_string();
@@ -967,6 +1030,7 @@ impl TurnSimulator {
             let dmg_before = self.world.damage_log.len();
             if !ability_name.is_empty() {
                 let mut ctx = ExecutionContext::new(actor_name.clone(), ability_name.clone());
+                ctx.skill_target_ids = targets.clone();
                 ctx.ability_target_ids = targets;
                 ctx.current_skill_type = skill_type_str.clone();
                 ctx.current_attack_type = skill_type_str;
@@ -1206,10 +1270,10 @@ mod tests {
             ]
         }"#;
 
-        sim.world.bundle.load_ability_json("Ab_Basic", basic_json).unwrap();
-        sim.world.bundle.load_ability_json("Ab_Skill", skill_json).unwrap();
-        sim.world.bundle.load_ability_json("Ab_Ult", ult_json).unwrap();
-        sim.world.bundle.load_ability_json("Ab_Enemy", enemy_json).unwrap();
+        sim.world.bundle_mut().load_ability_json("Ab_Basic", basic_json).unwrap();
+        sim.world.bundle_mut().load_ability_json("Ab_Skill", skill_json).unwrap();
+        sim.world.bundle_mut().load_ability_json("Ab_Ult", ult_json).unwrap();
+        sim.world.bundle_mut().load_ability_json("Ab_Enemy", enemy_json).unwrap();
 
         let mut dps = Entity::new(EntityId(1), "DPS", 134.0, 3500.0, false);
         dps.base_atk = 3000.0;

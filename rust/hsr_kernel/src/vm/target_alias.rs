@@ -47,6 +47,7 @@ pub struct ExecutionContext {
     pub change_clamped_add: f64,
     pub attack_attacker_id: Option<String>,
     pub param_entity_stack: Vec<Option<String>>,
+    pub template_param_sequences: FxHashMap<String, Vec<Value>>,
 }
 
 impl ExecutionContext {
@@ -72,6 +73,11 @@ pub struct TargetEntityView {
     pub name: String,
     pub avatar_id: i32,
     pub monster_id: i32,
+    pub monster_template_id: i32,
+    pub monster_rank: String,
+    pub monster_phase: i32,
+    pub max_phase: i32,
+    pub avatar_base_type: String,
     pub is_enemy: bool,
     pub is_memosprite: bool,
     pub is_countdown: bool,
@@ -101,6 +107,8 @@ pub struct TargetEntityView {
     pub spawn_seq: usize,
     pub formation_index: Option<f64>,
     pub custom_value_tags: Vec<String>,
+    pub custom_value_tag_hashes: FxHashSet<i32>,
+    pub skill_tags: FxHashMap<String, Vec<(i32, i32)>>,
     pub unique_name: String,
     pub unselectable_by_teams: Vec<String>,
 }

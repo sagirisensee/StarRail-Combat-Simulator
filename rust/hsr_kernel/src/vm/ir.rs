@@ -254,6 +254,7 @@ pub struct ModifierDef {
     pub on_property_change: Vec<PropertyChangeWatch>,
     pub on_dynamic_value_change: Vec<DynamicValueChangeWatch>,
     pub on_elation_point_change: Vec<RangeWatchDef>,
+    pub task_list_templates: FxHashMap<String, Vec<Value>>,
 }
 
 impl Default for ModifierDef {
@@ -281,6 +282,7 @@ impl Default for ModifierDef {
             on_property_change: Vec::new(),
             on_dynamic_value_change: Vec::new(),
             on_elation_point_change: Vec::new(),
+            task_list_templates: FxHashMap::default(),
         }
     }
 }
@@ -572,6 +574,22 @@ impl ModifierDef {
             def.on_elation_point_change = epcs.iter().filter_map(parse_range_watch).collect();
         }
 
+        if let Some(Value::Array(tpls)) = map.get("TaskListTemplate") {
+            for tpl in tpls {
+                if let Some(tm) = tpl.as_object() {
+                    let tname = tm.get("Name").and_then(Value::as_str).unwrap_or("");
+                    if !tname.is_empty() {
+                        let tasks = tm
+                            .get("TaskList")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        def.task_list_templates.insert(tname.to_string(), tasks);
+                    }
+                }
+            }
+        }
+
         def
     }
 }
@@ -580,9 +598,11 @@ impl ModifierDef {
 #[derive(Debug, Clone, Default)]
 pub struct AbilityDef {
     pub name: String,
+    pub target_info_type: String,
     pub on_start: Vec<Value>,
     pub on_add: Vec<Value>,
     pub modifiers: FxHashMap<String, ModifierDef>,
+    pub task_list_templates: FxHashMap<String, Vec<Value>>,
 }
 
 impl AbilityDef {
@@ -594,6 +614,11 @@ impl AbilityDef {
         let Some(map) = v.as_object() else {
             return ab;
         };
+        if let Some(ti) = map.get("TargetInfo").and_then(Value::as_object) {
+            if let Some(tt) = ti.get("TargetType").and_then(Value::as_str) {
+                ab.target_info_type = tt.to_string();
+            }
+        }
         if let Some(Value::Array(arr)) = map.get("OnStart") {
             ab.on_start = arr.clone();
         }
@@ -606,15 +631,31 @@ impl AbilityDef {
                     .insert(mname.clone(), ModifierDef::from_json(mname, mval));
             }
         }
+        if let Some(Value::Array(tpls)) = map.get("TaskListTemplate") {
+            for tpl in tpls {
+                if let Some(tm) = tpl.as_object() {
+                    let tname = tm.get("Name").and_then(Value::as_str).unwrap_or("");
+                    if !tname.is_empty() {
+                        let tasks = tm
+                            .get("TaskList")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        ab.task_list_templates.insert(tname.to_string(), tasks);
+                    }
+                }
+            }
+        }
         ab
     }
 }
 
-/// Registry of all compiled abilities and global modifiers for a battle simulation.
+/// Registry of all compiled abilities, global modifiers, and global templates for a battle simulation.
 #[derive(Debug, Clone, Default)]
 pub struct CompiledAbilityBundle {
     pub abilities: FxHashMap<String, AbilityDef>,
     pub global_modifiers: FxHashMap<String, ModifierDef>,
+    pub global_templates: FxHashMap<String, Vec<Value>>,
     pub modifier_status_types: FxHashMap<String, String>,
     pub modifier_can_dispel: FxHashMap<String, bool>,
 }
@@ -638,6 +679,52 @@ impl CompiledAbilityBundle {
         let def = ModifierDef::from_json(name, &val);
         self.global_modifiers.insert(name.to_string(), def);
         Ok(())
+    }
+
+    pub fn load_global_template_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
+        let val: Value =
+            serde_json::from_str(json_str).map_err(|e| format!("Invalid template JSON: {e}"))?;
+        let tasks = match val {
+            Value::Array(arr) => arr,
+            Value::Object(mut m) => m
+                .remove("TaskList")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.global_templates.insert(name.to_string(), tasks);
+        Ok(())
+    }
+
+    pub fn find_template(
+        &self,
+        tpl_name: &str,
+        ability_name: &str,
+        mod_name: Option<&str>,
+    ) -> Option<&[Value]> {
+        if let Some(mname) = mod_name {
+            if let Some(mdef) = self.lookup_modifier(mname, ability_name) {
+                if let Some(t) = mdef.task_list_templates.get(tpl_name) {
+                    return Some(t.as_slice());
+                }
+            }
+        }
+        if !ability_name.is_empty() {
+            if let Some(ab) = self.abilities.get(ability_name) {
+                if let Some(t) = ab.task_list_templates.get(tpl_name) {
+                    return Some(t.as_slice());
+                }
+            }
+        }
+        if let Some(t) = self.global_templates.get(tpl_name) {
+            return Some(t.as_slice());
+        }
+        for ab in self.abilities.values() {
+            if let Some(t) = ab.task_list_templates.get(tpl_name) {
+                return Some(t.as_slice());
+            }
+        }
+        None
     }
 
     pub fn lookup_modifier(&self, mod_name: &str, ability_name: &str) -> Option<&ModifierDef> {

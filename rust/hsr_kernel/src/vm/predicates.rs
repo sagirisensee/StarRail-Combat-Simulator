@@ -98,6 +98,18 @@ pub trait PredicateWorld: TargetWorld {
         let _ = (entity_id, trigger_hash);
         false
     }
+    fn stage_type(&self) -> &str {
+        ""
+    }
+    fn in_turn_phase1_end(&self) -> bool {
+        false
+    }
+    fn has_active_battle_event_id(&self, _event_id: i32) -> bool {
+        false
+    }
+    fn check_invasion_target(&self, _entity_id: &str) -> bool {
+        false
+    }
 }
 
 /// Evaluate a ConfigAbility Predicate JSON node with `Inverse` support.
@@ -735,6 +747,229 @@ fn eval_predicate_raw(
             let chance = eval_num("Chance", 0.0);
             Ok(chance >= 0.5)
         }
+        "RPG.GameCore.ByCheckCustomValueBool" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let key_hash = pred
+                .get("Key")
+                .and_then(|v| {
+                    v.get("Hash")
+                        .and_then(Value::as_i64)
+                        .map(|h| h as i32)
+                        .or_else(|| v.get("Value").and_then(Value::as_str).map(dotnet_hash))
+                        .or_else(|| v.as_str().map(dotnet_hash))
+                })
+                .unwrap_or(0);
+            let expected = pred
+                .get("ExpectedValue")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let matched = targets.iter().any(|tid| {
+                let has_tag = world
+                    .get_entity(tid)
+                    .is_some_and(|e| e.custom_value_tag_hashes.contains(&key_hash));
+                let dyn_nz = world.get_dynamic_value(tid, key_hash, ctx).abs() > 1e-12;
+                has_tag || dyn_nz
+            });
+            Ok(matched == expected)
+        }
+        "RPG.GameCore.ByCharacterSomatoWidthType" => Ok(false),
+        "RPG.GameCore.ByCompareMonsterRank" => {
+            let rank_order = |r: &str, is_boss: bool| -> f64 {
+                match r {
+                    "Minion" => 1.0,
+                    "MinionLv2" => 2.0,
+                    "Elite" => 3.0,
+                    "LittleBoss" => 4.0,
+                    "BigBoss" | "Boss" => 5.0,
+                    _ => {
+                        if is_boss {
+                            4.0
+                        } else {
+                            2.0
+                        }
+                    }
+                }
+            };
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let rhs = if pred.contains_key("CompareValue") {
+                eval_num("CompareValue", 4.0)
+            } else {
+                let rstr = pred.get("Rank").and_then(Value::as_str).unwrap_or("Boss");
+                rank_order(rstr, true)
+            };
+            for tid in targets {
+                if let Some(e) = world.get_entity(&tid) {
+                    let lhs = rank_order(&e.monster_rank, e.is_boss);
+                    if compare_values(lhs, rhs, cmp_type)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        "RPG.GameCore.ByCompareMonsterPhase" => {
+            let targets = if pred.contains_key("TargetType") {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            let rhs = eval_num("CompareValue", 1.0);
+            for tid in targets {
+                if let Some(e) = world.get_entity(&tid) {
+                    let phase = if e.monster_phase > 0 {
+                        e.monster_phase
+                    } else {
+                        1
+                    };
+                    if compare_values(phase as f64, rhs, cmp_type)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        "RPG.GameCore.ByIsBattleEventEntity" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            Ok(targets.iter().any(|tid| {
+                world
+                    .get_entity(tid)
+                    .is_some_and(|e| e.is_countdown || e.is_battle_event || e.name == "阿哈")
+            }))
+        }
+        "RPG.GameCore.ByCompareMonsterID" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let want = if pred.contains_key("TargetMonsterID") {
+                eval_num("TargetMonsterID", 0.0).round_ties_even() as i32
+            } else {
+                str_val(pred.get("MonsterID")).parse::<i32>().unwrap_or(0)
+            };
+            Ok(want > 0
+                && targets
+                    .iter()
+                    .any(|tid| world.get_entity(tid).is_some_and(|e| e.monster_id == want)))
+        }
+        "RPG.GameCore.ByCompareBattleEventID" => {
+            let want = eval_num("TargetBattleEventID", 0.0).round_ties_even() as i32;
+            if want <= 0 {
+                return Ok(false);
+            }
+            if pred.contains_key("TargetType") {
+                let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+                Ok(targets
+                    .iter()
+                    .any(|tid| world.get_entity(tid).is_some_and(|e| e.avatar_id == want)))
+            } else {
+                Ok(world.has_active_battle_event_id(want))
+            }
+        }
+        "RPG.GameCore.ByAvatarBaseType" => {
+            let targets = if pred.contains_key("TargetType") {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            let mut allowed: Vec<String> = Vec::new();
+            if let Some(Value::Array(arr)) = pred.get("BaseTypeList") {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        allowed.push(s.to_string());
+                    }
+                }
+            }
+            if allowed.is_empty() {
+                let single = str_val(pred.get("AvatarBaseType"));
+                if !single.is_empty() {
+                    allowed.push(single);
+                }
+            }
+            if allowed.is_empty() {
+                return Ok(false);
+            }
+            Ok(targets.iter().any(|tid| {
+                world.get_entity(tid).is_some_and(|e| {
+                    !e.avatar_base_type.is_empty()
+                        && allowed.iter().any(|a| a == &e.avatar_base_type)
+                })
+            }))
+        }
+        "RPG.GameCore.ByHasSummonRelation" => {
+            let summoners: FxHashSet<String> =
+                resolve_target_type(world, pred.get("SummonerType"), ctx)
+                    .into_iter()
+                    .collect();
+            if summoners.is_empty() {
+                return Ok(false);
+            }
+            let servants = resolve_target_type(world, pred.get("ServantType"), ctx);
+            Ok(servants.iter().any(|sid| {
+                world.get_entity(sid).is_some_and(|e| {
+                    e.summoner_name
+                        .as_deref()
+                        .or(e.master_name.as_deref())
+                        .is_some_and(|m| summoners.contains(m))
+                })
+            }))
+        }
+        "DNILHDGHLGL" | "RPG.GameCore.DNILHDGHLGL" => {
+            let tspec = pred.get("HILNFHCPEAD").or_else(|| pred.get("TargetType"));
+            let targets = resolve_target_type(world, tspec, ctx);
+            Ok(targets.iter().any(|tid| world.check_invasion_target(tid)))
+        }
+        "RPG.GameCore.ByHasSkillTag" => {
+            let targets = if pred.contains_key("TargetType") {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            let tag_obj = pred.get("Tag").and_then(Value::as_object);
+            let want = (
+                tag_obj
+                    .and_then(|m| m.get("EnumIndex"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32,
+                tag_obj
+                    .and_then(|m| m.get("Value"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32,
+            );
+            Ok(targets.iter().any(|tid| {
+                world
+                    .get_entity(tid)
+                    .is_some_and(|e| e.skill_tags.values().any(|tags| tags.contains(&want)))
+            }))
+        }
+        "RPG.GameCore.ByTurnOwnerActionPhaseEnd" => Ok(world.in_turn_phase1_end()),
+        "RPG.GameCore.ByCompareMonsterTemplateID" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let want = pred
+                .get("TemplateID")
+                .or_else(|| pred.get("MonsterTemplateID"))
+                .map(|v| world.eval_dynamic_num(v, ctx, 0.0).round_ties_even() as i32)
+                .unwrap_or(0);
+            Ok(want > 0
+                && targets.iter().any(|tid| {
+                    world
+                        .get_entity(tid)
+                        .is_some_and(|e| e.monster_template_id == want)
+                }))
+        }
+        "RPG.GameCore.ByCompareCharacterID" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let want = eval_num("TargetCharacterID", 0.0).round_ties_even() as i32;
+            Ok(want > 0
+                && targets
+                    .iter()
+                    .any(|tid| world.get_entity(tid).is_some_and(|e| e.avatar_id == want)))
+        }
+        "RPG.GameCore.ByCompareStageType" => {
+            let want = str_val(
+                pred.get("StageType")
+                    .or_else(|| pred.get("CurrentStageType")),
+            );
+            let cur = world.stage_type();
+            Ok(!want.is_empty() && !cur.is_empty() && want == cur)
+        }
+
         "RPG.GameCore.ByDieAnimFinished"
         | "RPG.GameCore.ByInTurnBasedGameModeState"
         | "RPG.GameCore.ByBattleMissionTalkFinish" => Ok(true),
