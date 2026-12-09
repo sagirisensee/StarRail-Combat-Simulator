@@ -16,3 +16,4 @@ pub mod priority_table;
 pub mod scheduler;
 pub mod sp;
 pub mod status;
+pub mod vm;
