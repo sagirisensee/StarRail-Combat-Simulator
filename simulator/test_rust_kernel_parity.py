@@ -848,6 +848,47 @@ class TestRustKernelParity(unittest.TestCase):
                 f"{caster} {ability_name}: py={py_hit1:.6f} vs rs={rs_hit1:.6f} (rel={rel_err:.8%})",
             )
 
+    def test_v2_golden_case_420564_tribbie_ult_4hit_chain_parity(self) -> None:
+        from simulator.events import DamageAppliedEvent
+        from simulator.vm.rust_bridge import build_v2_case_pair
+
+        py_case, rs_case, _, _ = build_v2_case_pair(
+            "battle_20261124_085116.jsonl",
+            crit_mode="always",
+            sync_modifiers=True,
+        )
+        # Prevent Python TurnResolver from auto-firing a second queued Ultimate during resolve_all()
+        py_case.auto_ult = False
+        for ent in py_case.entities:
+            ent.energy = 0.0
+
+        target = "含辛茹苦的列车长"
+        py_dmgs: list[float] = []
+        py_case.event_bus.subscribe(
+            DamageAppliedEvent,
+            lambda ev, _buf=py_dmgs: _buf.append(float(ev.damage)),
+        )
+        py_case.vm_runtime.trigger_ability(
+            caster_id="缇宝",
+            ability_name="Avatar_Tribbie_00_Skill03_Phase01",
+            target_ids=[target],
+            current_skill_type="Ultra",
+            current_attack_type="Ultra",
+        )
+        rs_case.execute_ability("Avatar_Tribbie_00_Skill03_Phase01", "缇宝", [target], "Ultra", "Ultra")
+        rs_dmgs = [rec[5] for rec in rs_case.damage_log_records()]
+
+        # 4-hit chain: Ult primary hit + 2x E2 Additional hits + E1 True Damage
+        self.assertEqual(len(py_dmgs), 4, f"expected 4 hits in Python, got {py_dmgs}")
+        self.assertEqual(len(rs_dmgs), 4, f"expected 4 hits in Rust, got {rs_dmgs}")
+        for idx, (py_d, rs_d) in enumerate(zip(py_dmgs, rs_dmgs), start=1):
+            rel_err = abs(rs_d - py_d) / max(abs(py_d), 1e-12)
+            self.assertLess(
+                rel_err,
+                1e-6,
+                f"Tribbie Ult hit #{idx}: py={py_d:.6f} vs rs={rs_d:.6f} (rel={rel_err:.8%})",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
