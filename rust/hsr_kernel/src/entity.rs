@@ -3,6 +3,7 @@
 //! 1-to-1 parity with `simulator/entity.py`.
 
 use crate::priority_table::FollowUpPhase;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -13,6 +14,12 @@ pub struct Entity {
     pub id: EntityId,
     pub name: String,
     pub avatar_id: u32,
+    pub monster_id: i32,
+    pub monster_template_id: i32,
+    pub monster_rank: String,
+    pub monster_phase: i32,
+    pub max_phase: i32,
+    pub avatar_base_type: String,
     pub eidolon: u8,
     pub level: i32,
     pub element: String,
@@ -50,6 +57,7 @@ pub struct Entity {
     pub max_toughness: f64,
     pub current_toughness: f64,
     pub weaknesses: Vec<String>,
+    pub damage_res: FxHashMap<String, f64>,
     pub is_broken: bool,
     pub max_red_stance: f64,
     pub current_red_stance: f64,
@@ -69,6 +77,9 @@ pub struct Entity {
     pub have_action_delay: bool,
     pub barrier_guarded: bool,
     pub hp_lock_ratio: f64,
+    pub locked_hp_thresholds: FxHashMap<String, f64>,
+    pub custom_value_tag_hashes: FxHashSet<i32>,
+    pub skill_tags: FxHashMap<String, Vec<(i32, i32)>>,
     pub toughness_dmg_reduction: f64,
     pub uses_special_sp: bool,
 
@@ -92,6 +103,12 @@ impl Entity {
             id,
             name: name.into(),
             avatar_id: 0,
+            monster_id: 0,
+            monster_template_id: 0,
+            monster_rank: String::new(),
+            monster_phase: 1,
+            max_phase: 1,
+            avatar_base_type: String::new(),
             eidolon: 0,
             level: 80,
             element: String::new(),
@@ -123,6 +140,7 @@ impl Entity {
             max_toughness: 0.0,
             current_toughness: 0.0,
             weaknesses: Vec::new(),
+            damage_res: FxHashMap::default(),
             is_broken: false,
             max_red_stance: 0.0,
             current_red_stance: 0.0,
@@ -140,6 +158,9 @@ impl Entity {
             have_action_delay: true,
             barrier_guarded: false,
             hp_lock_ratio: 0.0,
+            locked_hp_thresholds: FxHashMap::default(),
+            custom_value_tag_hashes: FxHashSet::default(),
+            skill_tags: FxHashMap::default(),
             toughness_dmg_reduction: 0.10,
             uses_special_sp: false,
             master_name: None,
@@ -152,6 +173,14 @@ impl Entity {
             policy: "E".to_string(),
             policy_index: 0,
         }
+    }
+
+    #[inline]
+    pub fn min_locked_hp_floor(&self) -> f64 {
+        self.locked_hp_thresholds
+            .values()
+            .copied()
+            .fold(0.0_f64, f64::max)
     }
 
     #[inline]

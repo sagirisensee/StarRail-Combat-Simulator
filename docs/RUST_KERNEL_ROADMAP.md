@@ -56,6 +56,11 @@ rust/
   - [x] `vm/modifier_engine.rs`（12 种官方 `StackingType`、`*Convert` 防自循环隔离、单账本 `(flat_sum, pct_sum)` 缓存、敌方 `DefenceAddedRatio -> DEF_SHRED`、父子/依赖级联拆除、同回合 `TurnEnd` 跳过、Priority 升序与 `OnAfterAttack`/`OnEnterBattle` 精确回调排序）
   - [x] `vm/target_alias.rs` + `vm/predicates.rs` + `vm/executor.rs`（`TargetAlias`/`TargetType` 复合集合运算与链式点修饰符、`eval_predicate` 含 `Inverse` 与全套热路径谓词、`BattleWorld` + `TaskExecutor` 端到端技能执行与事件回调闭环；实测 1,000 次完整技能+`OnBeforeHitAll`+8 乘区伤害耗时 **6.89ms** / **6.9μs/cast**）
   - [x] `simulator.rs`（纯 Rust `TurnSimulator` 回合调度主循环：精确 AV 跑道推进与同速/同 AV 排序、`ReadyQueue` 拉条插队、大招抢断与 `ActionScheduler` 排空、敌方破韧恢复、多波次切换与 `Clone` 无锁快照；单核实测 500 场 250 AV 多波次完整战斗仅耗时 **38.43ms**，即 **0.077ms/场**、**13,010 场/秒**）
-- **Phase 3（下一步 — 全量 Ops/V2 实机归零与 FreeRun 并行化）**：
-  - [ ] 补全长尾 Ops / `StageRunner` / `MonsterAIExecutor` 并接入 26/26 V2 实机黄金日志差分对齐（每段伤害与总伤偏差 `< 0.0001%`）
-  - [ ] 接入 `simulator/freerun/search.py`，启用 `rayon` 多核并行排轴搜索
+- **Phase 3（进行中 — 全量 Ops/V2 实机归零与 FreeRun 并行化）**：
+  - [x] **Part 1 — 长尾 Predicates/Ops/Templates/V2 混淆指令 + Python→Rust 桥接层（已完成 ✅）**：
+    - `entity.rs` / `vm/target_alias.rs` / `vm/ir.rs`：扩展实体元数据（`monster_id`/`monster_template_id`/`monster_rank`/`monster_phase`/`max_phase`/`avatar_base_type`/`damage_res`/`locked_hp_thresholds`/`skill_tags`）、`AbilityDef.target_info_type`（`SkillTargetEntityList`）与 `TaskListTemplate` 全局/局部模板加载器。
+    - `vm/predicates.rs`：补齐 15 个长尾谓词（含无前缀/有前缀 V2 混淆谓词 `DNILHDGHLGL`、`ByCompareMonsterRank/Phase/ID/TemplateID`、`ByAvatarBaseType`、`ByHasSummonRelation`、`ByHasSkillTag`、`ByTurnOwnerActionPhaseEnd`、`ByCompareStageType` 等）。
+    - `vm/executor.rs` / `simulator.rs`：补齐 ~18 个长尾与 V2 混淆 Ops（`FBCGHKLKHJN`/`DIHCJLDIMNA`/`JDOLDFECMPL`/`IJJGPIPMNAE`/`HGHNFLIFOGP`/`LMKKFPJBAFD`、`IncludeTaskListTemplate`/`IncludeGlobalTaskListTemplate`/`TriggerParallelTaskListTemplate`/`TaskTemplateFetchParamSequence`、`DispelStatus`、`LockTargetHP`/`UnlockTargetHP`、`TurnInsertAbility`/`TurnInsertAction`、`ExitBreakState`/`ResetStance`、`SetActionDelay`）；修复 `DamageByAttackProperty` 对 `DamageType` 对象、`ByMaxHP`/`ByDefence`/`BySummonerMaxHP`/`ByElationDamage`、`HitSplitRatio` 与 `Phase01 -> Phase02` 链式 `skill_target_ids` 传递；`BattleWorld.bundle` 改为 `Arc<CompiledAbilityBundle>` 消除 rollout 克隆深拷贝。
+    - `simulator/vm/rust_bridge.py`：实现 Python→Rust V2 黄金用例桥接导出器与面板差分验证器；在实机日志 `420564`（`battle_20261124_085116.jsonl`，7 实体 / 83 技能 / 7,599 全局 Modifier / 729 全局模板 / 288 动态变量）上实现 **63/63 基础面板 0 误差对齐**，端到端跑通 `风堇`/`缇宝`/`长夜月`/`长夜`（6 段 `HitSplitRatio`）官方 `ConfigAbility`，单核实测 1,000 场真实 `420564` 150 AV 模拟耗时 **447.76ms**（**0.448ms/场**、**2,233 场/秒**，较 `Arc` 优化前提速 77 倍）。
+  - [ ] **Part 2 — 进场初始状态同步 + `StageRunner`/`MonsterAI` 实机日志归零**：同步开局秘技/被动 `OnAdd`/`OnEnterBattle` 初始 Modifier 与召唤物，接入 `StageRunner`/`MonsterAIExecutor`，驱动 26/26 V2 实机黄金日志每段伤害与总伤偏差 `< 0.0001%`。
+  - [ ] **Part 3 — FreeRun 并行化**：接入 `simulator/freerun/search.py`，启用 `rayon` 多核并行排轴搜索。
