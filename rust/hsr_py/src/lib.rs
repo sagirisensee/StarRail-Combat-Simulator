@@ -14,14 +14,14 @@ use ::hsr_kernel::status::{
 use ::hsr_kernel::entity::{Entity, EntityId};
 use ::hsr_kernel::simulator::{ActorSkillSet, TurnSimulator, WaveSpec};
 use ::hsr_kernel::vm::executor::BattleWorld;
-use ::hsr_kernel::vm::ir::CompiledAbilityBundle;
-use ::hsr_kernel::vm::modifier_engine::{AddModifierParams, ModifierEngine};
+use ::hsr_kernel::vm::ir::{CompiledAbilityBundle, StackingType};
+use ::hsr_kernel::vm::modifier_engine::{AddModifierParams, ModifierEngine, VmModifierInstance};
 use ::hsr_kernel::vm::predicates::eval_predicate;
 use ::hsr_kernel::vm::target_alias::{resolve_target_alias, ExecutionContext};
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 
 #[pyfunction]
@@ -1280,6 +1280,121 @@ impl PyTurnSimulator {
         self.inner.world.stage_type = stage_type.to_string();
         self.inner.world.elation_points = elation_points;
         self.inner.world.invasion_monster_params = invasion_params;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        uid,
+        spawn_order,
+        name,
+        caster_id,
+        owner_id,
+        ability_name="",
+        layer=1,
+        max_layer=1,
+        life_time=None,
+        life_step_moment="TurnEnd",
+        stacking="ReplaceByCaster",
+        status_type="",
+        behavior_flags=vec![],
+        dynamic_values=None,
+        properties=None,
+        convert_properties=None,
+        custom_strings=None,
+        sub_modifier_links=vec![],
+        is_halo=false,
+        halo_parent_uid=None,
+        shield_value=0.0,
+        shield_max=0.0,
+    ))]
+    fn restore_modifier_instance(
+        &mut self,
+        uid: u64,
+        spawn_order: u64,
+        name: String,
+        caster_id: String,
+        owner_id: String,
+        ability_name: &str,
+        layer: i32,
+        max_layer: i32,
+        life_time: Option<f64>,
+        life_step_moment: &str,
+        stacking: &str,
+        status_type: &str,
+        behavior_flags: Vec<String>,
+        dynamic_values: Option<HashMap<i32, f64>>,
+        properties: Option<HashMap<String, f64>>,
+        convert_properties: Option<HashMap<String, f64>>,
+        custom_strings: Option<HashMap<String, String>>,
+        sub_modifier_links: Vec<(String, String, u64)>,
+        is_halo: bool,
+        halo_parent_uid: Option<u64>,
+        shield_value: f64,
+        shield_max: f64,
+    ) -> u64 {
+        let inst = VmModifierInstance {
+            uid,
+            spawn_order,
+            name,
+            caster_id,
+            owner_id,
+            ability_name: ability_name.to_string(),
+            layer,
+            max_layer,
+            life_time,
+            life_step_moment: life_step_moment.to_string(),
+            stacking: StackingType::from_str_name(stacking),
+            status_type: status_type.to_string(),
+            behavior_flags: behavior_flags.into_iter().collect::<FxHashSet<_>>(),
+            dynamic_values: dynamic_values.unwrap_or_default().into_iter().collect(),
+            properties: properties.unwrap_or_default().into_iter().collect(),
+            convert_properties: convert_properties.unwrap_or_default().into_iter().collect(),
+            custom_strings: custom_strings.unwrap_or_default().into_iter().collect(),
+            value_binds: Vec::new(),
+            dependency_on_remove: None,
+            sub_modifier_links,
+            is_halo,
+            halo_parent_uid,
+            range_states: FxHashMap::default(),
+            shield_value,
+            shield_max,
+            destroyed: false,
+            stats_detached: false,
+        };
+        let bundle = self.inner.world.bundle.clone();
+        self.inner
+            .world
+            .modifier_engine
+            .restore_modifier_instance(&bundle, inst)
+    }
+
+    #[pyo3(signature = (name, current_hp, energy, current_toughness, is_broken=false, distance_remaining=10000.0, shield=0.0))]
+    fn set_entity_runtime_state(
+        &mut self,
+        name: &str,
+        current_hp: f64,
+        energy: f64,
+        current_toughness: f64,
+        is_broken: bool,
+        distance_remaining: f64,
+        shield: f64,
+    ) -> PyResult<()> {
+        let Some(e) = self.inner.world.get_entity_mut(name) else {
+            return Err(PyKeyError::new_err(format!("Entity not found: {name}")));
+        };
+        e.current_hp = current_hp;
+        e.energy = energy;
+        e.current_toughness = current_toughness;
+        e.is_broken = is_broken;
+        e.distance_remaining = distance_remaining;
+        e.shield = shield;
+        self.inner.world.sync_views();
+        Ok(())
+    }
+
+    #[pyo3(signature = (owner_id=None))]
+    fn modifier_count(&self, owner_id: Option<&str>) -> usize {
+        self.inner.world.modifier_engine.active_count(owner_id)
     }
 
     #[pyo3(signature = (use_techniques=false))]

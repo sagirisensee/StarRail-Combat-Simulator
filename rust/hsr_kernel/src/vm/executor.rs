@@ -14,7 +14,9 @@ use crate::status::{StatType, StatusCategory, StatusManager, StatusTagMask};
 use crate::vm::ir::{
     parse_hash_from_value, parse_postfix_expr, CompiledAbilityBundle, DynamicFloatSpec,
 };
-use crate::vm::modifier_engine::{AddModifierParams, ModifierEngine};
+use crate::vm::modifier_engine::{
+    convert_property_pair, element_penetrate_prop, AddModifierParams, ModifierEngine,
+};
 use crate::vm::predicates::{eval_predicate, normalize_element, str_val, PredicateWorld};
 use crate::vm::target_alias::{
     resolve_target_type, ExecutionContext, TargetEntityView, TargetWorld,
@@ -266,7 +268,7 @@ impl BattleWorld {
             StatType::MaxHpPercent => (e.base_max_hp, e.base_white_hp),
             StatType::CritRate => (e.base_crit_rate, 0.0),
             StatType::CritDmg => (e.base_crit_dmg, 0.0),
-            StatType::DmgBoost => (e.base_dmg_boost + e.base_elem_dmg_boost, 0.0),
+            StatType::DmgBoost => (e.base_dmg_boost, 0.0),
             StatType::OutgoingHealing => (e.base_outgoing_healing, 0.0),
             StatType::EffectRes => (e.base_effect_res, 0.0),
             StatType::Ehr => (e.base_effect_hit_rate, 0.0),
@@ -365,7 +367,14 @@ impl BattleWorld {
                 let spd = self.calculate_entity_stat(entity_name, StatType::Speed, false, None);
                 self.entities[idx].remaining_av(spd) / 10.0
             }
-            _ => 0.0,
+            _ => {
+                if let Some(base_prop) = convert_property_pair(prop_name) {
+                    self.modifier_engine
+                        .sum_convert_property(entity_name, prop_name, base_prop)
+                } else {
+                    0.0
+                }
+            }
         }
     }
 
@@ -800,22 +809,20 @@ impl BattleWorld {
                 self.sync_views();
                 let kh = map
                     .get("DynamicKey")
+                    .or_else(|| map.get("Key"))
                     .and_then(parse_hash_from_value)
                     .unwrap_or(0);
-                let prop = map.get("Property").and_then(Value::as_str).unwrap_or("");
+                let prop = map
+                    .get("Property")
+                    .or_else(|| map.get("Value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let read_tid = resolve_target_type(self, map.get("ReadTargetType"), ctx)
                     .into_iter()
                     .next()
                     .unwrap_or_else(|| ctx.caster_id.clone());
                 let val = self.read_property_mut(&read_tid, prop);
-                let write_targets = if map.contains_key("TargetType") {
-                    resolve_target_type(self, map.get("TargetType"), ctx)
-                } else {
-                    vec![ctx.caster_id.clone()]
-                };
-                for tid in write_targets {
-                    self.entity_dynamics.insert((tid, kh), val);
-                }
+                self.write_dynamic_scoped(map, ctx, kh, val);
             }
             "RPG.GameCore.SetDynamicValueByModifierValue" => {
                 self.sync_views();
@@ -879,7 +886,8 @@ impl BattleWorld {
                 let mut resolved_dyn = FxHashMap::default();
                 if let Some(Value::Object(dmap)) = map.get("DynamicValues") {
                     for (dk, dv) in dmap {
-                        resolved_dyn.insert(dotnet_hash(dk), self.eval_dynamic_value(Some(dv), ctx, 0.0));
+                        let dh = dk.parse::<i32>().unwrap_or_else(|_| dotnet_hash(dk));
+                        resolved_dyn.insert(dh, self.eval_dynamic_value(Some(dv), ctx, 0.0));
                     }
                 }
                 let mut custom_strings = FxHashMap::default();
@@ -894,8 +902,13 @@ impl BattleWorld {
                     let cur_turn_id = self.current_turn_id;
                     // Snapshot hash resolver values needed during add_modifier
                     let mut hash_cache = FxHashMap::default();
+                    if let Some(td) = &ctx.template_dynamics {
+                        for (&k, &v) in td {
+                            hash_cache.insert(k, v);
+                        }
+                    }
                     for (&k, &v) in &ctx.local_dynamics {
-                        hash_cache.insert(k, v);
+                        hash_cache.entry(k).or_insert(v);
                     }
                     for ((eid, k), &v) in &self.entity_dynamics {
                         if eid == &ctx.caster_id || eid == &tid {
@@ -923,11 +936,16 @@ impl BattleWorld {
                         |h| hash_cache.get(&h).copied().unwrap_or(0.0),
                     );
                     if let Some(out) = outcome {
-                        let ev = if out.is_new { "OnAdded" } else { "OnRefresh" };
                         let mut cb_ctx = ctx.clone();
                         cb_ctx.modifier_owner_id = Some(tid.clone());
                         cb_ctx.modifier_uid = Some(out.uid);
-                        self.dispatch_single_modifier_event(out.uid, ev, &mut cb_ctx)?;
+                        if out.is_new {
+                            self.dispatch_single_modifier_event(out.uid, "OnCreate", &mut cb_ctx)?;
+                            self.dispatch_single_modifier_event(out.uid, "OnAdded", &mut cb_ctx)?;
+                        } else {
+                            self.dispatch_single_modifier_event(out.uid, "OnRefresh", &mut cb_ctx)?;
+                        }
+                        self.dispatch_single_modifier_event(out.uid, "OnStack", &mut cb_ctx)?;
                     }
                 }
             }
@@ -956,7 +974,11 @@ impl BattleWorld {
             }
             "RPG.GameCore.StackProperty" | "RPG.GameCore.ModifyProperty" => {
                 let prop_name = map.get("Property").and_then(Value::as_str).unwrap_or("");
-                let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
+                let val = self.eval_dynamic_value(
+                    map.get("PropertyValue").or_else(|| map.get("Value")),
+                    ctx,
+                    0.0,
+                );
                 let is_refresh = map.get("IsRefresh").and_then(Value::as_bool).unwrap_or(false)
                     || t == "RPG.GameCore.ModifyProperty";
                 let is_convert = prop_name.ends_with("Convert");
@@ -978,21 +1000,53 @@ impl BattleWorld {
                 }
             }
             "RPG.GameCore.ModifyDamageData" => {
-                let field = map
+                // Legacy Property/DamageProperty + Value schema (synthetic tests)
+                if let Some(field) = map
                     .get("Property")
                     .or_else(|| map.get("DamageProperty"))
                     .and_then(Value::as_str)
-                    .unwrap_or("");
-                let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
-                let op = map.get("ModifyType").and_then(Value::as_str).unwrap_or("Add");
-                if let Some(dd) = ctx.damage_data.as_mut() {
-                    let cur = dd.get(field).copied().unwrap_or(0.0);
-                    let nxt = match op {
-                        "Set" | "Replace" => val,
-                        "Multiply" => cur * val,
-                        _ => cur + val,
-                    };
-                    dd.insert(field.to_string(), nxt);
+                {
+                    let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
+                    let op = map.get("ModifyType").and_then(Value::as_str).unwrap_or("Add");
+                    if let Some(dd) = ctx.damage_data.as_mut() {
+                        let cur = dd.get(field).copied().unwrap_or(0.0);
+                        let nxt = match op {
+                            "Set" | "Replace" => val,
+                            "Multiply" => cur * val,
+                            _ => cur + val,
+                        };
+                        dd.insert(field.to_string(), nxt);
+                    }
+                } else if ctx.damage_data.is_some() {
+                    // Official ConfigAbility top-level key schema (1-to-1 with modifier_ops.py)
+                    let mut updates: Vec<(String, f64, bool)> = Vec::new();
+                    for (k, v) in map {
+                        if matches!(k.as_str(), "$type" | "TargetType") {
+                            continue;
+                        }
+                        if !matches!(v, Value::Number(_) | Value::Bool(_) | Value::Object(_)) {
+                            continue;
+                        }
+                        let val = self.eval_dynamic_value(Some(v), ctx, 0.0);
+                        let is_set = matches!(
+                            k.as_str(),
+                            "AttackData_ConstFinalDamage"
+                                | "AttackData_ElationPointNum"
+                                | "AttackData_EnableElationPointMultiplier"
+                                | "Attacker_FixedCriticalChance"
+                                | "AttackData_ForceCritical"
+                        );
+                        updates.push((k.clone(), val, is_set));
+                    }
+                    if let Some(dd) = ctx.damage_data.as_mut() {
+                        for (k, val, is_set) in updates {
+                            if is_set {
+                                dd.insert(k, val);
+                            } else {
+                                *dd.entry(k).or_insert(0.0) += val;
+                            }
+                        }
+                    }
                 }
             }
             "RPG.GameCore.ModifyHealData" => {
@@ -1696,48 +1750,28 @@ impl BattleWorld {
                 .and_then(|p| p.get("IsElationDamage"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-        let hit_split = self.eval_dynamic_value(
-            atk_prop.and_then(|p| p.get("HitSplitRatio")),
-            ctx,
-            1.0,
-        );
-        let raw_pct = if is_elation && atk_prop.is_some_and(|p| p.contains_key("ElationDamagePercentage")) {
-            self.eval_dynamic_value(atk_prop.and_then(|p| p.get("ElationDamagePercentage")), ctx, 0.0)
-        } else {
-            self.eval_dynamic_value(
-                atk_prop
-                    .and_then(|p| p.get("DamagePercentage"))
-                    .or_else(|| map.get("DamagePercentage")),
-                ctx,
-                0.0,
-            )
-        };
-        let dmg_pct = raw_pct * hit_split;
-        let dmg_val = self.eval_dynamic_value(
-            atk_prop
-                .and_then(|p| p.get("DamageValue"))
-                .or_else(|| map.get("DamageValue")),
-            ctx,
-            0.0,
-        ) * hit_split;
-        let stance_val = self.eval_dynamic_value(
-            atk_prop
-                .and_then(|p| p.get("StanceValue"))
-                .or_else(|| map.get("StanceValue")),
-            ctx,
-            0.0,
-        ) * hit_split;
-        let sp_hit_ratio = self.eval_dynamic_value(
-            atk_prop
-                .and_then(|p| p.get("SPHitRatio"))
-                .or_else(|| map.get("SPHitRatio")),
-            ctx,
-            0.0,
-        );
         let dmg_prop_name = atk_prop
             .and_then(|p| p.get("DamageProperty"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let atk_type = atk_prop
+            .and_then(|p| p.get("AttackType"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if ctx.current_attack_type.is_empty() {
+                    "Normal".to_string()
+                } else {
+                    ctx.current_attack_type.clone()
+                }
+            });
+        let is_true_dmg = atk_type == "TrueDamage"
+            || atk_prop
+                .and_then(|p| p.get("IsTrueDamage"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let is_additional_dmg = atk_type == "Pursued" || atk_type == "ElementDamage";
+        let is_dot_dmg = atk_type == "DOT";
         let attacker_id = ctx.caster_id.clone();
         let raw_elem = match atk_prop.and_then(|p| p.get("DamageType")) {
             Some(Value::String(s)) => s.clone(),
@@ -1764,45 +1798,73 @@ impl BattleWorld {
                 .map(|e| normalize_element(&e.element).to_string())
                 .unwrap_or_default()
         };
-        let is_true_dmg = atk_prop
-            .and_then(|p| p.get("AttackType"))
-            .and_then(Value::as_str)
-            == Some("TrueDamage")
-            || atk_prop
-                .and_then(|p| p.get("IsTrueDamage"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
 
-        let base_stat = if formula_type == "ByMaxHP" || dmg_prop_name == "MaxHP" {
-            self.calculate_entity_stat(&attacker_id, StatType::MaxHpPercent, false, None)
-        } else if formula_type == "BySummonerMaxHP" {
-            let sum_id = self
-                .get_entity(&attacker_id)
-                .and_then(|e| e.master_name.clone())
-                .unwrap_or_else(|| attacker_id.clone());
-            self.calculate_entity_stat(&sum_id, StatType::MaxHpPercent, false, None)
-        } else if formula_type == "ByDefence" || dmg_prop_name == "Defence" {
-            self.calculate_entity_stat(&attacker_id, StatType::Def, false, None)
+        // Pre-attack lifecycle hooks (matches combat_ops.py::_prepare_attack_hooks)
+        // Dispatched BEFORE evaluating HitSplitRatio and reading attacker stats.
+        let mut prep_ctx = ctx.clone();
+        prep_ctx.attack_target_ids = targets.clone();
+        prep_ctx.current_attack_type = atk_type.clone();
+        if !is_true_dmg && !is_dot_dmg && !is_additional_dmg {
+            self.dispatch_event("OnAttackerPrepareAttackData", Some(&attacker_id), &mut prep_ctx)?;
+            self.dispatch_event("OnBeforeAttack", Some(&attacker_id), &mut prep_ctx)?;
+            let mut lba_ctx = prep_ctx.clone();
+            lba_ctx.param_entity_id = Some(attacker_id.clone());
+            lba_ctx.param_entity2_id = targets.first().cloned();
+            self.dispatch_event("OnListenBeforeAttack", None, &mut lba_ctx)?;
+        }
+
+        let mut base_ddata: FxHashMap<String, f64> = FxHashMap::default();
+        if !is_true_dmg {
+            let mut pdd_ctx = prep_ctx.clone();
+            pdd_ctx.damage_data = Some(base_ddata);
+            self.dispatch_event("OnAttackerPrepareDamageData", Some(&attacker_id), &mut pdd_ctx)?;
+            base_ddata = pdd_ctx.damage_data.unwrap_or_default();
+        }
+
+        let hit_split = self.eval_dynamic_value(
+            atk_prop.and_then(|p| p.get("HitSplitRatio")),
+            ctx,
+            1.0,
+        );
+        let raw_pct = if is_elation && atk_prop.is_some_and(|p| p.contains_key("ElationDamagePercentage")) {
+            self.eval_dynamic_value(atk_prop.and_then(|p| p.get("ElationDamagePercentage")), ctx, 0.0)
         } else {
-            self.calculate_entity_stat(&attacker_id, StatType::AtkBase, false, None)
+            self.eval_dynamic_value(
+                atk_prop
+                    .and_then(|p| p.get("DamagePercentage"))
+                    .or_else(|| map.get("DamagePercentage")),
+                ctx,
+                0.0,
+            )
         };
-        let base_crit_rate = self.calculate_entity_stat(&attacker_id, StatType::CritRate, false, None);
-        let base_crit_dmg = self.calculate_entity_stat(&attacker_id, StatType::CritDmg, false, None);
-        let base_dmg_boost = self.calculate_entity_stat(&attacker_id, StatType::DmgBoost, false, None);
-        let base_res_pen = self.calculate_entity_stat(&attacker_id, StatType::ResPen, false, None)
-            + self.modifier_engine.get_element_res_pen(&attacker_id, &elem);
-        let base_def_ignore = self.calculate_entity_stat(&attacker_id, StatType::DefShred, false, None);
-        let base_elation = self.calculate_entity_stat(&attacker_id, StatType::Elation, false, None);
-        let base_elation_extra =
-            self.calculate_entity_stat(&attacker_id, StatType::ElationExtra, false, None);
-        let (attacker_level, attacker_is_enemy) = self
-            .get_entity(&attacker_id)
-            .map(|e| (e.level, e.is_enemy))
-            .unwrap_or((80, false));
+        let raw_val = self.eval_dynamic_value(
+            atk_prop
+                .and_then(|p| p.get("DamageValue"))
+                .or_else(|| map.get("DamageValue")),
+            ctx,
+            0.0,
+        );
+        let stance_val = self.eval_dynamic_value(
+            atk_prop
+                .and_then(|p| p.get("StanceValue"))
+                .or_else(|| map.get("StanceValue")),
+            ctx,
+            0.0,
+        ) * hit_split;
+        let sp_hit_ratio = self.eval_dynamic_value(
+            atk_prop
+                .and_then(|p| p.get("SPHitRatio"))
+                .or_else(|| map.get("SPHitRatio")),
+            ctx,
+            0.0,
+        );
 
-        for tid in targets {
+        let elem_pen_key = element_penetrate_prop(&elem).map(|p| format!("Attacker_{p}"));
+        let mut total_captured = 0.0;
+
+        for tid in &targets {
             let Some((tgt_level, tgt_is_enemy, tgt_is_broken, tgt_tdr, tgt_barrier, has_weak)) =
-                self.get_entity(&tid).map(|e| {
+                self.get_entity(tid).map(|e| {
                     let hw = !elem.is_empty()
                         && e.weaknesses.iter().any(|w| normalize_element(w) == elem);
                     (
@@ -1818,48 +1880,201 @@ impl BattleWorld {
                 continue;
             };
 
-            let mut ddata: FxHashMap<String, f64> = FxHashMap::default();
-            ddata.insert("DamagePercentage".to_string(), dmg_pct);
-            ddata.insert("DamageValue".to_string(), dmg_val);
-            ddata.insert("CriticalChance".to_string(), 0.0);
-            ddata.insert("CriticalDamage".to_string(), 0.0);
-            ddata.insert("AllDamageTypeAddedRatio".to_string(), 0.0);
-            ddata.insert("AllDamageTypePenetrate".to_string(), 0.0);
-            ddata.insert("DefenceIgnore".to_string(), 0.0);
-            ddata.insert("AllDamageTypeTakenRatio".to_string(), 0.0);
+            let mut ddata = base_ddata.clone();
+            ddata.insert("DamagePercentage".to_string(), raw_pct * hit_split);
+            ddata.insert("DamageValue".to_string(), raw_val * hit_split);
 
             let mut dmeta: FxHashMap<String, String> = FxHashMap::default();
             dmeta.insert("AttackerID".to_string(), attacker_id.clone());
             dmeta.insert("Element".to_string(), elem.clone());
 
             let mut hit_ctx = ctx.clone_with_param(Some(tid.clone()));
+            hit_ctx.attack_target_ids = targets.clone();
+            hit_ctx.current_attack_type = atk_type.clone();
             hit_ctx.damage_data = Some(ddata);
             hit_ctx.damage_meta = Some(dmeta);
 
-            // Dispatch pre-hit callbacks so modifiers can inject damage bonuses via ModifyDamageData
-            self.dispatch_event("OnBeforeHitAll", Some(&attacker_id), &mut hit_ctx)?;
-            self.dispatch_event("OnBeforeBeingHitAll", Some(&tid), &mut hit_ctx)?;
+            // Pre-hit callbacks so modifiers can inject damage bonuses via ModifyDamageData
+            if !is_true_dmg {
+                self.dispatch_event("OnBeforeHitAll", Some(&attacker_id), &mut hit_ctx)?;
+                let mut lbha_ctx = hit_ctx.clone();
+                lbha_ctx.param_entity_id = Some(attacker_id.clone());
+                lbha_ctx.param_entity2_id = Some(tid.clone());
+                self.dispatch_event("OnListenBeforeHitAll", None, &mut lbha_ctx)?;
+                if lbha_ctx.damage_data.is_some() {
+                    hit_ctx.damage_data = lbha_ctx.damage_data;
+                }
+                let mut bbha_ctx = hit_ctx.clone();
+                bbha_ctx.param_entity_id = Some(attacker_id.clone());
+                self.dispatch_event("OnBeforeBeingHitAll", Some(tid), &mut bbha_ctx)?;
+                if bbha_ctx.damage_data.is_some() {
+                    hit_ctx.damage_data = bbha_ctx.damage_data;
+                }
+                if !is_dot_dmg {
+                    self.dispatch_event("OnBeforeHit", Some(&attacker_id), &mut hit_ctx)?;
+                    let mut lbh_ctx = hit_ctx.clone();
+                    lbh_ctx.param_entity_id = Some(attacker_id.clone());
+                    lbh_ctx.param_entity2_id = Some(tid.clone());
+                    self.dispatch_event("OnListenBeforeHit", None, &mut lbh_ctx)?;
+                    if lbh_ctx.damage_data.is_some() {
+                        hit_ctx.damage_data = lbh_ctx.damage_data;
+                    }
+                    if !is_additional_dmg {
+                        let mut bbh_ctx = hit_ctx.clone();
+                        bbh_ctx.param_entity_id = Some(attacker_id.clone());
+                        self.dispatch_event("OnBeforeBeingHit", Some(tid), &mut bbh_ctx)?;
+                        if bbh_ctx.damage_data.is_some() {
+                            hit_ctx.damage_data = bbh_ctx.damage_data;
+                        }
+                        let mut lbbh_ctx = hit_ctx.clone();
+                        lbbh_ctx.param_entity_id = Some(tid.clone());
+                        lbbh_ctx.param_entity2_id = Some(attacker_id.clone());
+                        self.dispatch_event("OnListenBeforeBeingHit", None, &mut lbbh_ctx)?;
+                        if lbbh_ctx.damage_data.is_some() {
+                            hit_ctx.damage_data = lbbh_ctx.damage_data;
+                        }
+                    }
+                }
+            }
+
+            // Recompute live attacker & target stats AFTER pre-attack and pre-hit callbacks
+            let base_stat = if formula_type == "ByMaxHP" || dmg_prop_name == "MaxHP" {
+                self.calculate_entity_stat(&attacker_id, StatType::MaxHpPercent, false, None)
+            } else if formula_type == "BySummonerMaxHP" {
+                let sum_id = self
+                    .get_entity(&attacker_id)
+                    .and_then(|e| e.master_name.clone())
+                    .unwrap_or_else(|| attacker_id.clone());
+                self.calculate_entity_stat(&sum_id, StatType::MaxHpPercent, false, None)
+            } else if formula_type == "ByDefence" || dmg_prop_name == "Defence" {
+                self.calculate_entity_stat(&attacker_id, StatType::Def, false, None)
+            } else {
+                self.calculate_entity_stat(&attacker_id, StatType::AtkBase, false, None)
+            };
+            let (attacker_level, attacker_is_enemy, elem_dmg_boost) = self
+                .get_entity(&attacker_id)
+                .map(|e| {
+                    let edb = if elem.is_empty()
+                        || e.element.is_empty()
+                        || normalize_element(&e.element) == elem
+                    {
+                        e.base_elem_dmg_boost
+                    } else {
+                        0.0
+                    };
+                    (e.level, e.is_enemy, edb)
+                })
+                .unwrap_or((80, false, 0.0));
+            let base_crit_rate = self.calculate_entity_stat(&attacker_id, StatType::CritRate, false, None);
+            let base_crit_dmg = self.calculate_entity_stat(&attacker_id, StatType::CritDmg, false, None);
+            let base_dmg_boost =
+                self.calculate_entity_stat(&attacker_id, StatType::DmgBoost, false, None)
+                    + elem_dmg_boost;
+            let base_res_pen = self.calculate_entity_stat(&attacker_id, StatType::ResPen, false, None)
+                + self.modifier_engine.get_element_res_pen(&attacker_id, &elem);
+            let base_def_ignore = self.calculate_entity_stat(
+                &attacker_id,
+                StatType::DefShred,
+                false,
+                Some(StatusCategory::Buff),
+            );
+            let base_elation = self.calculate_entity_stat(&attacker_id, StatType::Elation, false, None);
+            let base_elation_extra =
+                self.calculate_entity_stat(&attacker_id, StatType::ElationExtra, false, None);
+            let perm_base_mult = self.modifier_engine.get_base_damage_multi_ratio(&attacker_id);
 
             let dd = hit_ctx.damage_data.as_ref().unwrap();
-            let eff_mult = dd.get("DamagePercentage").copied().unwrap_or(dmg_pct);
-            let eff_flat = dd.get("DamageValue").copied().unwrap_or(dmg_val);
-            let bonus_cr = dd.get("CriticalChance").copied().unwrap_or(0.0);
-            let bonus_cd = dd.get("CriticalDamage").copied().unwrap_or(0.0);
-            let bonus_dmg = dd.get("AllDamageTypeAddedRatio").copied().unwrap_or(0.0);
-            let bonus_rp = dd.get("AllDamageTypePenetrate").copied().unwrap_or(0.0);
-            let bonus_di = dd.get("DefenceIgnore").copied().unwrap_or(0.0);
-            let bonus_vuln = dd.get("AllDamageTypeTakenRatio").copied().unwrap_or(0.0);
+            let dget = |k: &str| dd.get(k).copied().unwrap_or(0.0);
+            let base_mult_ratio = dget("Attacker_BaseDamageMultiRatio");
+            let added_pct = dget("AttackData_DamagePercentage");
+            let added_flat = dget("AttackData_DamageValue");
+            let mut eff_mult = dget("DamagePercentage") + added_pct * hit_split;
+            let mut eff_flat = dget("DamageValue") + added_flat * hit_split;
+            if base_mult_ratio > 0.0 {
+                eff_mult *= base_mult_ratio;
+                eff_flat *= base_mult_ratio;
+            }
+            if (perm_base_mult - 1.0).abs() > 1e-12 {
+                eff_mult *= perm_base_mult;
+                eff_flat *= perm_base_mult;
+            }
 
-            let tgt_def_shred = self.calculate_entity_stat(&tid, StatType::DefShred, false, None);
+            let bonus_cr = dget("Attacker_CriticalChanceBase")
+                + dget("Attacker_CriticalChance")
+                + dget("CriticalChance");
+            let bonus_cd = dget("Attacker_CriticalDamageBase")
+                + dget("Attacker_CriticalDamage")
+                + dget("CriticalDamage");
+            let bonus_dmg =
+                dget("Attacker_AllDamageTypeAddedRatio") + dget("AllDamageTypeAddedRatio");
+            let elem_pen_dd = elem_pen_key.as_deref().map(dget).unwrap_or(0.0);
+            let bonus_rp = dget("Attacker_AllDamageTypePenetrate")
+                + elem_pen_dd
+                + dget("AllDamageTypePenetrate")
+                - dget("Defender_AllDamageTypeResistance");
+            let bonus_di = -dget("Defender_DefenceAddedRatio") + dget("DefenceIgnore");
+            let bonus_vuln =
+                dget("Defender_AllDamageTypeTakenRatio") + dget("AllDamageTypeTakenRatio");
+
+            let eff_crit_rate = if let Some(&fixed_cr) = dd.get("Attacker_FixedCriticalChance") {
+                fixed_cr
+            } else {
+                base_crit_rate + bonus_cr
+            };
+            let force_crit = if dget("AttackData_ForceCritical") > 0.0 {
+                Some(true)
+            } else {
+                None
+            };
+
+            // Defender AllDamageReduce & AllDamageTypeResistance aggregation (combat_ops.py:900-910)
+            let mut red_mult = 1.0;
+            let def_red_dd = dget("Defender_AllDamageReduce");
+            if def_red_dd > 0.0 {
+                red_mult *= (1.0 - def_red_dd).max(0.0);
+            }
+            let mut tgt_res_mod = 0.0;
+            for uid in self.modifier_engine.get_owner_modifier_uids(tid, None) {
+                if let Some(m) = self.modifier_engine.get_modifier(uid) {
+                    if !m.stats_detached {
+                        if let Some(&m_red) = m.properties.get("AllDamageReduce") {
+                            if m_red > 0.0 {
+                                red_mult *= (1.0 - m_red).max(0.0);
+                            }
+                        }
+                        if let Some(&m_res) = m.properties.get("AllDamageTypeResistance") {
+                            tgt_res_mod += m_res;
+                        }
+                    }
+                }
+            }
+            if dd
+                .get("AttackData_ConstFinalDamage")
+                .is_some_and(|&v| v <= 0.0)
+            {
+                red_mult = 0.0;
+            }
+            let combined_dmg_red = (1.0 - red_mult).max(0.0);
+
+            let tgt_def_shred = self.calculate_entity_stat(
+                tid,
+                StatType::DefShred,
+                false,
+                if tgt_is_enemy {
+                    None
+                } else {
+                    Some(StatusCategory::Debuff)
+                },
+            );
             let tgt_vuln =
-                self.calculate_entity_stat(&tid, StatType::Vulnerability, false, None) + bonus_vuln;
+                self.calculate_entity_stat(tid, StatType::Vulnerability, false, None) + bonus_vuln;
             let tgt_def_override = if !tgt_is_enemy {
-                Some(self.calculate_entity_stat(&tid, StatType::Def, false, None))
+                Some(self.calculate_entity_stat(tid, StatType::Def, false, None))
             } else {
                 None
             };
             let base_res = if tgt_is_enemy {
-                self.get_entity(&tid)
+                self.get_entity(tid)
                     .and_then(|e| e.damage_res.get(&elem).copied())
                     .unwrap_or(if has_weak { 0.0 } else { 0.20 })
             } else {
@@ -1875,13 +2090,13 @@ impl BattleWorld {
                 target_is_enemy: tgt_is_enemy,
                 attacker_is_enemy,
                 target_def_override: tgt_def_override,
-                target_base_res: base_res,
+                target_base_res: base_res + tgt_res_mod,
                 target_is_broken: tgt_is_broken,
                 toughness_dmg_reduction: tgt_tdr,
                 in_deathrattle_bypass: false,
-                crit_rate: base_crit_rate + bonus_cr,
+                crit_rate: eff_crit_rate,
                 crit_dmg: base_crit_dmg + bonus_cd,
-                force_crit: None,
+                force_crit,
                 crit_mode: self.crit_mode,
                 crit_roll: 0.99,
                 dmg_boost: base_dmg_boost + bonus_dmg,
@@ -1897,12 +2112,13 @@ impl BattleWorld {
                 elation_extra_val: base_elation_extra,
                 elation_point_num: self.elation_points,
                 barrier_guarded: tgt_barrier,
-                target_damage_reduction: 0.0,
+                target_damage_reduction: combined_dmg_red,
                 fatigue: 0.0,
                 min_fatigue_ratio: 0.2,
             };
 
             let bd = calculate_damage(&dmg_input);
+            total_captured += bd.final_damage;
 
             // Apply HP & toughness damage (enforcing locked HP thresholds)
             let eff_toughness_dmg = if tgt_is_enemy && has_weak && stance_val > 0.0 {
@@ -1912,7 +2128,7 @@ impl BattleWorld {
             } else {
                 0.0
             };
-            if let Some(te) = self.get_entity_mut(&tid) {
+            if let Some(te) = self.get_entity_mut(tid) {
                 if !te.is_infinite_hp {
                     let mut rem = bd.final_damage;
                     if te.shield > 0.0 {
@@ -1945,7 +2161,7 @@ impl BattleWorld {
                 ability_name: ctx.ability_name.clone(),
                 element: elem.clone(),
                 skill_type: ctx.current_skill_type.clone(),
-                attack_type: ctx.current_attack_type.clone(),
+                attack_type: atk_type.clone(),
                 toughness_damage: eff_toughness_dmg,
                 breakdown: bd,
             });
@@ -1953,12 +2169,48 @@ impl BattleWorld {
             if let Some(dmap) = hit_ctx.damage_data.as_mut() {
                 dmap.insert("IsCrit".to_string(), if bd.is_crit { 1.0 } else { 0.0 });
                 dmap.insert("FinalDamage".to_string(), bd.final_damage);
+                dmap.insert("Result_FinalDamageBase".to_string(), bd.final_damage);
             }
-            self.dispatch_event("OnAfterHitAll", Some(&attacker_id), &mut hit_ctx)?;
-            self.dispatch_event("OnAfterBeingHitAll", Some(&tid), &mut hit_ctx)?;
+            if !is_true_dmg && !is_dot_dmg {
+                self.dispatch_event("OnAfterHit", Some(&attacker_id), &mut hit_ctx)?;
+                let mut lah_ctx = hit_ctx.clone();
+                lah_ctx.param_entity_id = Some(attacker_id.clone());
+                lah_ctx.param_entity2_id = Some(tid.clone());
+                self.dispatch_event("OnListenAfterHit", None, &mut lah_ctx)?;
+                if !is_additional_dmg {
+                    let mut abh_ctx = hit_ctx.clone();
+                    abh_ctx.param_entity_id = Some(attacker_id.clone());
+                    self.dispatch_event("OnAfterBeingHit", Some(tid), &mut abh_ctx)?;
+                    let mut labh_ctx = hit_ctx.clone();
+                    labh_ctx.param_entity_id = Some(tid.clone());
+                    labh_ctx.param_entity2_id = Some(attacker_id.clone());
+                    self.dispatch_event("OnListenAfterBeingHit", None, &mut labh_ctx)?;
+                }
+            }
+            let mut abha_ctx = hit_ctx.clone();
+            abha_ctx.param_entity_id = Some(attacker_id.clone());
+            self.dispatch_event("OnAfterBeingHitAll", Some(tid), &mut abha_ctx)?;
+            if !is_true_dmg {
+                self.dispatch_event("OnAfterHitAll", Some(&attacker_id), &mut hit_ctx)?;
+            }
         }
 
-        self.dispatch_event("OnAfterAttack", Some(&attacker_id), ctx)?;
+        let mut after_ctx = prep_ctx;
+        let mut final_dd = base_ddata;
+        final_dd.insert("FinalDamage".to_string(), total_captured);
+        final_dd.insert("Result_FinalDamageBase".to_string(), total_captured);
+        after_ctx.damage_data = Some(final_dd);
+        if !is_true_dmg {
+            let mut laha_ctx = after_ctx.clone();
+            laha_ctx.param_entity_id = Some(attacker_id.clone());
+            self.dispatch_event("OnListenAfterHitAll", None, &mut laha_ctx)?;
+        }
+        if !is_true_dmg && !is_dot_dmg && !is_additional_dmg {
+            self.dispatch_event("OnAfterAttack", Some(&attacker_id), &mut after_ctx)?;
+            let mut laa_ctx = after_ctx.clone();
+            laa_ctx.param_entity_id = Some(attacker_id.clone());
+            self.dispatch_event("OnListenAfterAttack", None, &mut laa_ctx)?;
+        }
         Ok(())
     }
 

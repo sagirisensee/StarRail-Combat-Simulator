@@ -30,6 +30,7 @@ class BridgeExportStats:
     global_templates_loaded: int = 0
     dynamic_entries_loaded: int = 0
     rank_hashes_loaded: int = 0
+    modifiers_synced: int = 0
 
 
 def _extract_skill_abilities(spec: Any) -> Tuple[str, str, str, str]:
@@ -111,6 +112,7 @@ def export_sim_to_rust(
     *,
     crit_mode: str = "always",
     auto_ult: bool = False,
+    sync_modifiers: bool = True,
 ) -> Tuple[hsr_kernel.TurnSimulator, BridgeExportStats]:
     """Export an initialized Python `TurnSimulator` into a pure-Rust `hsr_kernel.TurnSimulator`."""
     sp_mgr = getattr(py_sim, "sp_manager", None)
@@ -168,6 +170,20 @@ def export_sim_to_rust(
     if loader is not None:
         _load_gmod_dict(getattr(loader, "_global_mod_by_name", None) or {})
         _load_gtpl_dict(getattr(loader, "_global_tpl_by_name", None) or {})
+
+    # Export all abilities referenced by active VMModifierInstances (lightcones, relics, stage/enemy passives)
+    me = getattr(rt, "modifier_engine", None) if rt is not None else None
+    if me is not None and loader is not None:
+        for m in getattr(me, "by_uid", {}).values():
+            if getattr(m, "_destroyed", False):
+                continue
+            ab_name = str(getattr(m, "ability_name", "") or "")
+            if ab_name and ab_name not in loaded_abilities:
+                ab_obj = loader.get_ability(ab_name)
+                if isinstance(ab_obj, Mapping):
+                    rsim.load_ability_json(ab_name, json.dumps(ab_obj, ensure_ascii=False))
+                    loaded_abilities.add(ab_name)
+                    stats.abilities_loaded += 1
 
     # 2. Export all entities with full panel stats, white stats, weaknesses, damage_res, & metadata
     for ent in getattr(py_sim, "entities", ()):
@@ -281,6 +297,82 @@ def export_sim_to_rust(
             invasion_params=inv_params,
         )
 
+    # 5. Sync live VMModifierInstances (post-init techniques, passives, lightcones, relics, stage halos)
+    if sync_modifiers and me is not None:
+        live_mods = sorted(
+            (m for m in getattr(me, "by_uid", {}).values() if not getattr(m, "_destroyed", False)),
+            key=lambda m: int(getattr(m, "_spawn_order", 0) or 0),
+        )
+        for m in live_mods:
+            st_type = ""
+            try:
+                st_type = str(me.get_modifier_status_type(m) or "")
+            except Exception:
+                st_type = str((getattr(m, "config", None) or {}).get("StatusType") or "")
+            dyn_vals = {
+                int(k): float(v)
+                for k, v in (getattr(m, "dynamic_values", None) or {}).items()
+                if isinstance(v, (int, float))
+            }
+            props = {
+                str(k): float(v)
+                for k, v in (getattr(m, "properties", None) or {}).items()
+                if isinstance(v, (int, float))
+            }
+            cprops = {
+                str(k): float(v)
+                for k, v in (getattr(m, "convert_properties", None) or {}).items()
+                if isinstance(v, (int, float))
+            }
+            cstrs = {
+                str(k): str(v)
+                for k, v in (getattr(m, "custom_strings", None) or {}).items()
+                if v is not None
+            }
+            sub_links = [
+                (str(t), str(n), int(u))
+                for (t, n, u) in (getattr(m, "sub_modifier_links", None) or ())
+            ]
+            lt_raw = getattr(m, "life_time", None)
+            rsim.restore_modifier_instance(
+                uid=int(getattr(m, "uid", 0) or 0),
+                spawn_order=int(getattr(m, "_spawn_order", 0) or 0),
+                name=str(getattr(m, "name", "") or ""),
+                caster_id=str(getattr(m, "caster_id", "") or ""),
+                owner_id=str(getattr(m, "owner_id", "") or ""),
+                ability_name=str(getattr(m, "ability_name", "") or ""),
+                layer=int(getattr(m, "layer", 1) or 1),
+                max_layer=int(getattr(m, "max_layer", 1) or 1),
+                life_time=float(lt_raw) if lt_raw is not None else None,
+                life_step_moment=str(getattr(m, "life_step_moment", "TurnEnd") or "TurnEnd"),
+                stacking=str(getattr(m, "stacking", "ReplaceByCaster") or "ReplaceByCaster"),
+                status_type=st_type,
+                behavior_flags=[str(f) for f in (getattr(m, "behavior_flags", None) or ())],
+                dynamic_values=dyn_vals or None,
+                properties=props or None,
+                convert_properties=cprops or None,
+                custom_strings=cstrs or None,
+                sub_modifier_links=sub_links,
+                is_halo=bool(getattr(m, "is_halo", False)),
+                halo_parent_uid=int(m.halo_parent_uid) if getattr(m, "halo_parent_uid", None) is not None else None,
+                shield_value=float(getattr(m, "shield_value", 0.0) or 0.0),
+                shield_max=float(getattr(m, "shield_max", 0.0) or 0.0),
+            )
+            stats.modifiers_synced += 1
+
+    # 6. Sync live runtime entity state (HP, energy, toughness, AV distance, shield)
+    if sync_modifiers:
+        for ent in getattr(py_sim, "entities", ()):
+            rsim.set_entity_runtime_state(
+                name=str(ent.name),
+                current_hp=float(getattr(ent, "current_hp", 0.0) or 0.0),
+                energy=float(getattr(ent, "energy", 0.0) or 0.0),
+                current_toughness=float(getattr(ent, "current_toughness", 0.0) or 0.0),
+                is_broken=bool(getattr(ent, "is_broken", False)),
+                distance_remaining=float(getattr(ent, "distance_remaining", 10000.0) or 10000.0),
+                shield=float(getattr(ent, "shield", 0.0) or 0.0),
+            )
+
     return rsim, stats
 
 
@@ -289,6 +381,7 @@ def build_v2_case_pair(
     *,
     root_dir: Optional[str] = None,
     crit_mode: str = "always",
+    sync_modifiers: bool = True,
 ) -> Tuple[Any, hsr_kernel.TurnSimulator, BridgeExportStats, Any]:
     """Build a matched `(py_sim, rust_sim, export_stats, meta)` pair for any V2 golden log."""
     from simulator.db.character_db import CharacterDB
@@ -330,7 +423,12 @@ def build_v2_case_pair(
         team_leader=meta.team_leader_name,
         initial_energies=meta.v2_pre_tech_initial_energies or None,
     )
-    rust_sim, export_stats = export_sim_to_rust(py_sim, crit_mode=crit_mode, auto_ult=False)
+    rust_sim, export_stats = export_sim_to_rust(
+        py_sim,
+        crit_mode=crit_mode,
+        auto_ult=False,
+        sync_modifiers=sync_modifiers,
+    )
     return py_sim, rust_sim, export_stats, meta
 
 
@@ -356,4 +454,35 @@ def verify_base_stat_parity(py_sim: Any, rust_sim: hsr_kernel.TurnSimulator) -> 
             checked += 1
             if abs(py_val - rs_val) > 1e-6 * max(1.0, abs(py_val)):
                 mismatches.append(f"{ent.name}.{st_name}: py={py_val} vs rs={rs_val}")
+    return {"checked": checked, "mismatches": mismatches}
+
+
+def verify_live_stat_parity(py_sim: Any, rust_sim: hsr_kernel.TurnSimulator) -> Dict[str, Any]:
+    """Compare live post-init dynamic stats (including all active VM Modifiers) between Python and Rust."""
+    from simulator.status import StatType
+
+    mismatches: List[str] = []
+    checked = 0
+    port = py_sim.port
+    stat_pairs = [
+        ("SPEED", StatType.SPEED, lambda e: float(e.speed)),
+        ("ATK_BASE", StatType.ATK_BASE, lambda e: float(e.atk)),
+        ("DEF", StatType.DEF, lambda e: float(e.defense)),
+        ("MAX_HP_PERCENT", StatType.MAX_HP_PERCENT, lambda e: float(port.max_hp(e.name))),
+        ("CRIT_RATE", StatType.CRIT_RATE, lambda e: float(e.crit_rate)),
+        ("CRIT_DMG", StatType.CRIT_DMG, lambda e: float(e.crit_dmg)),
+        ("BREAK_EFFECT", StatType.BREAK_EFFECT, lambda e: float(port.stat(e.name, StatType.BREAK_EFFECT))),
+        ("ERR", StatType.ERR, lambda e: float(port.stat(e.name, StatType.ERR))),
+        ("ELATION", StatType.ELATION, lambda e: float(port.stat(e.name, StatType.ELATION))),
+        ("DMG_BOOST", StatType.DMG_BOOST, lambda e: float(port.stat(e.name, StatType.DMG_BOOST))),
+        ("RES_PEN", StatType.RES_PEN, lambda e: float(port.stat(e.name, StatType.RES_PEN))),
+        ("VULNERABILITY", StatType.VULNERABILITY, lambda e: float(port.stat(e.name, StatType.VULNERABILITY))),
+    ]
+    for ent in getattr(py_sim, "entities", ()):
+        for st_name, _st_enum, py_fn in stat_pairs:
+            py_val = py_fn(ent)
+            rs_val = float(rust_sim.entity_stat(ent.name, st_name))
+            checked += 1
+            if abs(py_val - rs_val) > 1e-5 * max(1.0, abs(py_val)):
+                mismatches.append(f"{ent.name}.{st_name}: py={py_val:.6f} vs rs={rs_val:.6f}")
     return {"checked": checked, "mismatches": mismatches}

@@ -1285,6 +1285,71 @@ impl ModifierEngine {
 
         entries.into_iter().map(|e| e.item).collect()
     }
+
+    /// Directly restore a live `VmModifierInstance` snapshot (e.g. post-init / post-technique state
+    /// exported from Python) without re-triggering `OnCreate` / `OnStack`, while wiring all event
+    /// callback indices and stat caches identically.
+    pub fn restore_modifier_instance(
+        &mut self,
+        bundle: &CompiledAbilityBundle,
+        mut inst: VmModifierInstance,
+    ) -> u64 {
+        let uid = if inst.uid == 0 {
+            let u = self.next_uid;
+            self.next_uid += 1;
+            inst.uid = u;
+            u
+        } else {
+            self.next_uid = self.next_uid.max(inst.uid + 1);
+            inst.uid
+        };
+        if inst.spawn_order == 0 {
+            inst.spawn_order = self.next_order;
+            self.next_order += 1;
+        } else {
+            self.next_order = self.next_order.max(inst.spawn_order + 1);
+        }
+
+        if let Some(def) = bundle.lookup_modifier(&inst.name, &inst.ability_name) {
+            if inst.status_type.is_empty() {
+                inst.status_type = bundle.get_modifier_status_type(def).to_string();
+            }
+            if inst.value_binds.is_empty() {
+                inst.value_binds = def.value_binds.clone();
+            }
+            if inst.dependency_on_remove.is_none() {
+                inst.dependency_on_remove = def.dependency_on_remove.clone();
+            }
+            for ev_name in def.callbacks_by_event.keys() {
+                self.by_event
+                    .entry(ev_name.clone())
+                    .or_default()
+                    .insert(uid);
+                self.by_event_owner
+                    .entry((ev_name.clone(), inst.owner_id.clone()))
+                    .or_default()
+                    .insert(uid);
+            }
+        }
+
+        let owner_id = inst.owner_id.clone();
+        let mod_name = inst.name.clone();
+        self.by_uid.insert(uid, inst);
+        self.by_owner.entry(owner_id.clone()).or_default().push(uid);
+        self.by_owner_name
+            .entry((owner_id.clone(), mod_name))
+            .or_default()
+            .push(uid);
+        self.invalidate_stat_cache(&owner_id);
+        uid
+    }
+
+    pub fn active_count(&self, owner_id: Option<&str>) -> usize {
+        match owner_id {
+            Some(oid) => self.get_owner_modifier_uids(oid, None).len(),
+            None => self.by_uid.values().filter(|m| !m.destroyed).count(),
+        }
+    }
 }
 
 #[cfg(test)]
