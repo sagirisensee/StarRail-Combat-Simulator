@@ -5,7 +5,7 @@
 //! single zero-GIL Rust execution engine.
 
 use crate::damage::{calculate_damage, CritMode, DamageBreakdown, DamageInput};
-use crate::entity::Entity;
+use crate::entity::{Entity, EntityId};
 use crate::expr::{dotnet_hash, eval_compiled_expr};
 use crate::priority_table::DamageType;
 use crate::scheduler::ActionScheduler;
@@ -17,7 +17,7 @@ use crate::vm::ir::{
 use crate::vm::modifier_engine::{
     convert_property_pair, element_penetrate_prop, AddModifierParams, ModifierEngine,
 };
-use crate::vm::predicates::{eval_predicate, normalize_element, str_val, PredicateWorld};
+use crate::vm::predicates::{compare_values, eval_predicate, normalize_element, str_val, PredicateWorld};
 use crate::vm::target_alias::{
     resolve_target_type, ExecutionContext, TargetEntityView, TargetWorld,
 };
@@ -46,6 +46,40 @@ pub struct PendingInsertAbility {
     pub target_ids: Vec<String>,
     pub priority_key: String,
     pub dynamic_values: FxHashMap<i32, f64>,
+}
+
+/// Deferred post-attack payload settled at `DamagePerformFinish` or top-level ability exit.
+#[derive(Debug, Clone)]
+pub struct PendingAfterAttack {
+    pub attacker_id: String,
+    pub ability_name: String,
+    pub target_ids: Vec<String>,
+    pub attack_type: String,
+    pub skill_type: String,
+    pub total_damage: f64,
+    pub base_ddata: FxHashMap<String, f64>,
+}
+
+/// Blueprint for in-combat enemy summoning (`RPG.GameCore.SummonMonster`).
+#[derive(Debug, Clone)]
+pub struct SummonMonsterBlueprint {
+    pub monster_id: i32,
+    pub monster_template_id: i32,
+    pub name: String,
+    pub rank: String,
+    pub level: i32,
+    pub max_hp: f64,
+    pub base_atk: f64,
+    pub base_def: f64,
+    pub base_speed: f64,
+    pub max_toughness: f64,
+    pub initial_distance: f64,
+    pub initial_delay_ratio: f64,
+    pub is_boss: bool,
+    pub weaknesses: Vec<String>,
+    pub damage_res: FxHashMap<String, f64>,
+    pub effect_res: f64,
+    pub ability_list: Vec<String>,
 }
 
 /// Complete mutable battle state host implementing `TargetWorld`, `PredicateWorld`,
@@ -79,6 +113,18 @@ pub struct BattleWorld {
     pub invasion_target_cache: FxHashMap<String, bool>,
     pub active_battle_event_ids: FxHashSet<i32>,
     pub pending_inserts: Vec<PendingInsertAbility>,
+
+    pub attack_scope_depth: u32,
+    pub attack_seq: u64,
+    pub in_after_attack: bool,
+    pub prepare_attack_fired: FxHashSet<(u64, String)>,
+    pub attack_targets_by_attacker: FxHashMap<String, Vec<String>>,
+    pub pending_after_attack: Option<PendingAfterAttack>,
+
+    pub summon_blueprints: FxHashMap<i32, SummonMonsterBlueprint>,
+    pub summon_seq_by_caster: FxHashMap<String, usize>,
+    pub summon_seq_by_name: FxHashMap<String, usize>,
+    next_summon_eid: u32,
 
     pub damage_log: Vec<DamageEventRecord>,
     pub task_count: u64,
@@ -117,6 +163,16 @@ impl BattleWorld {
             invasion_target_cache: FxHashMap::default(),
             active_battle_event_ids: FxHashSet::default(),
             pending_inserts: Vec::new(),
+            attack_scope_depth: 0,
+            attack_seq: 0,
+            in_after_attack: false,
+            prepare_attack_fired: FxHashSet::default(),
+            attack_targets_by_attacker: FxHashMap::default(),
+            pending_after_attack: None,
+            summon_blueprints: FxHashMap::default(),
+            summon_seq_by_caster: FxHashMap::default(),
+            summon_seq_by_name: FxHashMap::default(),
+            next_summon_eid: 100_000,
             damage_log: Vec::new(),
             task_count: 0,
         }
@@ -493,7 +549,68 @@ impl BattleWorld {
         if use_skill_targets && !ctx.skill_target_ids.is_empty() {
             ctx.ability_target_ids = ctx.skill_target_ids.clone();
         }
-        self.execute_tasks(&tasks, &mut ctx)
+        let is_top_level = self.attack_scope_depth == 0;
+        self.attack_scope_depth += 1;
+        if is_top_level {
+            self.attack_seq += 1;
+            self.prepare_attack_fired.clear();
+            self.attack_targets_by_attacker.clear();
+            self.pending_after_attack = None;
+        }
+        let res = self.execute_tasks(&tasks, &mut ctx);
+        self.attack_scope_depth = self.attack_scope_depth.saturating_sub(1);
+        if is_top_level && res.is_ok() {
+            self.settle_attack_boundary()?;
+        }
+        res
+    }
+
+    /// Flush deferred post-attack lifecycle hooks (`OnAfterAttack` / `OnAfterBeingAttacked` / `End`).
+    pub fn settle_attack_boundary(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending_after_attack.take() else {
+            return Ok(());
+        };
+        let prev_in_after = self.in_after_attack;
+        self.in_after_attack = true;
+        let mut after_ctx = ExecutionContext::new(&pending.attacker_id, &pending.ability_name);
+        after_ctx.attack_target_ids = pending.target_ids.clone();
+        after_ctx.ability_target_ids = pending.target_ids.clone();
+        after_ctx.current_attack_type = pending.attack_type.clone();
+        after_ctx.current_skill_type = pending.skill_type.clone();
+        let mut final_dd = pending.base_ddata;
+        final_dd.insert("FinalDamage".to_string(), pending.total_damage);
+        final_dd.insert("Result_FinalDamageBase".to_string(), pending.total_damage);
+        after_ctx.damage_data = Some(final_dd);
+
+        let mut res = self.dispatch_event("OnAfterAttack", Some(&pending.attacker_id), &mut after_ctx);
+        if res.is_ok() {
+            let mut laa_ctx = after_ctx.clone();
+            laa_ctx.param_entity_id = Some(pending.attacker_id.clone());
+            res = self.dispatch_event("OnListenAfterAttack", None, &mut laa_ctx);
+        }
+        for tid in &pending.target_ids {
+            if res.is_err() {
+                break;
+            }
+            let mut aba_ctx = after_ctx.clone();
+            aba_ctx.param_entity_id = Some(pending.attacker_id.clone());
+            res = self.dispatch_event("OnAfterBeingAttacked", Some(tid), &mut aba_ctx);
+        }
+        for tid in &pending.target_ids {
+            if res.is_err() {
+                break;
+            }
+            let mut abae_ctx = after_ctx.clone();
+            abae_ctx.param_entity_id = Some(pending.attacker_id.clone());
+            res = self.dispatch_event("OnAfterBeingAttackedEnd", Some(tid), &mut abae_ctx);
+        }
+        if res.is_ok() {
+            let mut laae_ctx = after_ctx.clone();
+            laae_ctx.param_entity_id = Some(pending.attacker_id.clone());
+            res = self.dispatch_event("OnListenAfterAttackEnd", None, &mut laae_ctx);
+        }
+        self.in_after_attack = prev_in_after;
+        res
     }
 
     /// Dispatch a modifier lifecycle or combat event in exact official priority order.
@@ -614,13 +731,131 @@ impl BattleWorld {
                 }
             }
             "RPG.GameCore.SwitchCaseByDynamicValue" => {
-                let val = self.eval_dynamic_value(map.get("DynamicValue"), ctx, 0.0);
+                let val = if let Some(sw) = map.get("Switch").or_else(|| map.get("DynamicValue")) {
+                    self.eval_dynamic_value(Some(sw), ctx, 0.0)
+                } else if let Some(dk) = map.get("DynamicKey").and_then(parse_hash_from_value) {
+                    self.resolve_hash_value(dk, ctx)
+                } else {
+                    0.0
+                };
+                let cmp_type = map
+                    .get("CompareType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Equal");
                 let mut matched = false;
-                if let Some(Value::Array(cases)) = map.get("Cases") {
+                let cases = map
+                    .get("CaseTaskList")
+                    .or_else(|| map.get("CaseList"))
+                    .or_else(|| map.get("Cases"));
+                if let Some(Value::Array(cases)) = cases {
                     for c in cases {
                         if let Some(cm) = c.as_object() {
-                            let cv = self.eval_dynamic_value(cm.get("Value"), ctx, f64::NAN);
-                            if (val - cv).abs() <= 1e-6 {
+                            let cv = self.eval_dynamic_value(
+                                cm.get("Case").or_else(|| cm.get("Value")),
+                                ctx,
+                                f64::NAN,
+                            );
+                            let case_cmp = cm
+                                .get("CompareType")
+                                .and_then(Value::as_str)
+                                .unwrap_or(cmp_type);
+                            if !cv.is_nan() && compare_values(val, cv, case_cmp)? {
+                                if let Some(Value::Array(tl)) = cm.get("TaskList") {
+                                    self.execute_tasks(tl, ctx)?;
+                                }
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    if let Some(Value::Array(def_tl)) = map.get("DefaultTaskList") {
+                        self.execute_tasks(def_tl, ctx)?;
+                    }
+                }
+            }
+            "RPG.GameCore.SwitchCaseByTeammateCount" => {
+                self.sync_views();
+                let caster_is_enemy = self
+                    .get_entity(&ctx.caster_id)
+                    .is_some_and(|e| e.is_enemy);
+                let count = self
+                    .entities
+                    .iter()
+                    .filter(|e| {
+                        e.is_enemy == caster_is_enemy
+                            && (e.current_hp > 0.0 || e.is_infinite_hp)
+                            && !e.is_stage_controller
+                            && !e.is_battle_event
+                            && !e.is_countdown
+                    })
+                    .count() as f64;
+                let cmp_type = map
+                    .get("CompareType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Equal");
+                let mut matched = false;
+                let cases = map
+                    .get("CaseTaskList")
+                    .or_else(|| map.get("CaseList"))
+                    .or_else(|| map.get("Cases"));
+                if let Some(Value::Array(cases)) = cases {
+                    for c in cases {
+                        if let Some(cm) = c.as_object() {
+                            let cv = self.eval_dynamic_value(
+                                cm.get("Case")
+                                    .or_else(|| cm.get("Count"))
+                                    .or_else(|| cm.get("Value")),
+                                ctx,
+                                f64::NAN,
+                            );
+                            let case_cmp = cm
+                                .get("CompareType")
+                                .and_then(Value::as_str)
+                                .unwrap_or(cmp_type);
+                            if !cv.is_nan() && compare_values(count, cv, case_cmp)? {
+                                if let Some(Value::Array(tl)) = cm.get("TaskList") {
+                                    self.execute_tasks(tl, ctx)?;
+                                }
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !matched {
+                    if let Some(Value::Array(def_tl)) = map.get("DefaultTaskList") {
+                        self.execute_tasks(def_tl, ctx)?;
+                    }
+                }
+            }
+            "RPG.GameCore.SwitchCaseByAttackDamageType" => {
+                let raw_elem = ctx
+                    .damage_meta
+                    .as_ref()
+                    .and_then(|m| m.get("Element"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        self.get_entity(&ctx.caster_id)
+                            .map(|e| e.element.clone())
+                            .unwrap_or_default()
+                    });
+                let norm_cur = normalize_element(&raw_elem);
+                let mut matched = false;
+                let cases = map
+                    .get("CaseTaskList")
+                    .or_else(|| map.get("CaseList"))
+                    .or_else(|| map.get("Cases"));
+                if let Some(Value::Array(cases)) = cases {
+                    for c in cases {
+                        if let Some(cm) = c.as_object() {
+                            let case_dt = cm
+                                .get("DamageType")
+                                .or_else(|| cm.get("Case"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !case_dt.is_empty() && normalize_element(case_dt) == norm_cur {
                                 if let Some(Value::Array(tl)) = cm.get("TaskList") {
                                     self.execute_tasks(tl, ctx)?;
                                 }
@@ -1215,6 +1450,12 @@ impl BattleWorld {
             // ==================== Combat Ops ====================
             "RPG.GameCore.DamageByAttackProperty" => {
                 self.exec_damage_by_attack_property(map, ctx)?;
+            }
+            "RPG.GameCore.DamagePerformFinish" => {
+                self.settle_attack_boundary()?;
+            }
+            "RPG.GameCore.SummonMonster" => {
+                self.exec_summon_monster(map, ctx)?;
             }
             "RPG.GameCore.HealHP" => {
                 self.exec_heal_hp(map, ctx)?;
@@ -2046,17 +2287,34 @@ impl BattleWorld {
         };
 
         // Pre-attack lifecycle hooks (matches combat_ops.py::_prepare_attack_hooks)
-        // Dispatched BEFORE evaluating HitSplitRatio and reading attacker stats.
+        // Dispatched ONCE per (attack_seq, attacker_id) BEFORE evaluating HitSplitRatio
+        // and reading attacker stats; nested sub-attacks inside OnAfterAttack are skipped.
+        let is_primary_attack = !is_true_dmg && !is_dot_dmg && !is_additional_dmg && !self.in_after_attack;
         let mut prep_ctx = ctx.clone();
         prep_ctx.attack_target_ids = targets.clone();
         prep_ctx.current_attack_type = atk_type.clone();
-        if !is_true_dmg && !is_dot_dmg && !is_additional_dmg {
-            self.dispatch_event("OnAttackerPrepareAttackData", Some(&attacker_id), &mut prep_ctx)?;
-            self.dispatch_event("OnBeforeAttack", Some(&attacker_id), &mut prep_ctx)?;
-            let mut lba_ctx = prep_ctx.clone();
-            lba_ctx.param_entity_id = Some(attacker_id.clone());
-            lba_ctx.param_entity2_id = targets.first().cloned();
-            self.dispatch_event("OnListenBeforeAttack", None, &mut lba_ctx)?;
+        if is_primary_attack {
+            let acc_targets = self
+                .attack_targets_by_attacker
+                .entry(attacker_id.clone())
+                .or_default();
+            for tid in &targets {
+                if !acc_targets.contains(tid) {
+                    acc_targets.push(tid.clone());
+                }
+            }
+            let first_hit_in_scope = self.attack_scope_depth == 0
+                || self
+                    .prepare_attack_fired
+                    .insert((self.attack_seq, attacker_id.clone()));
+            if first_hit_in_scope {
+                self.dispatch_event("OnAttackerPrepareAttackData", Some(&attacker_id), &mut prep_ctx)?;
+                self.dispatch_event("OnBeforeAttack", Some(&attacker_id), &mut prep_ctx)?;
+                let mut lba_ctx = prep_ctx.clone();
+                lba_ctx.param_entity_id = Some(attacker_id.clone());
+                lba_ctx.param_entity2_id = targets.first().cloned();
+                self.dispatch_event("OnListenBeforeAttack", None, &mut lba_ctx)?;
+            }
         }
 
         let mut base_ddata: FxHashMap<String, f64> = FxHashMap::default();
@@ -2442,7 +2700,7 @@ impl BattleWorld {
         }
 
         let mut after_ctx = prep_ctx;
-        let mut final_dd = base_ddata;
+        let mut final_dd = base_ddata.clone();
         final_dd.insert("FinalDamage".to_string(), total_captured);
         final_dd.insert("Result_FinalDamageBase".to_string(), total_captured);
         after_ctx.damage_data = Some(final_dd);
@@ -2451,11 +2709,221 @@ impl BattleWorld {
             laha_ctx.param_entity_id = Some(attacker_id.clone());
             self.dispatch_event("OnListenAfterHitAll", None, &mut laha_ctx)?;
         }
-        if !is_true_dmg && !is_dot_dmg && !is_additional_dmg {
-            self.dispatch_event("OnAfterAttack", Some(&attacker_id), &mut after_ctx)?;
-            let mut laa_ctx = after_ctx.clone();
-            laa_ctx.param_entity_id = Some(attacker_id.clone());
-            self.dispatch_event("OnListenAfterAttack", None, &mut laa_ctx)?;
+        if is_primary_attack {
+            let merged_targets = self
+                .attack_targets_by_attacker
+                .get(&attacker_id)
+                .cloned()
+                .unwrap_or_else(|| targets.clone());
+            let same_attacker = self
+                .pending_after_attack
+                .as_ref()
+                .is_some_and(|p| p.attacker_id == attacker_id);
+            if same_attacker {
+                if let Some(p) = self.pending_after_attack.as_mut() {
+                    p.total_damage += total_captured;
+                    for tid in merged_targets {
+                        if !p.target_ids.contains(&tid) {
+                            p.target_ids.push(tid);
+                        }
+                    }
+                }
+            } else {
+                if self.pending_after_attack.is_some() {
+                    self.settle_attack_boundary()?;
+                }
+                self.pending_after_attack = Some(PendingAfterAttack {
+                    attacker_id: attacker_id.clone(),
+                    ability_name: ctx.ability_name.clone(),
+                    target_ids: merged_targets,
+                    attack_type: atk_type,
+                    skill_type: ctx.current_skill_type.clone(),
+                    total_damage: total_captured,
+                    base_ddata,
+                });
+            }
+            if self.attack_scope_depth == 0 {
+                self.settle_attack_boundary()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_summon_monster(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        const MAX_ENEMY_SLOTS: usize = 5;
+        let Some(Value::Array(data_list)) = map.get("SummonMonsterDataList") else {
+            return Ok(());
+        };
+        let delay_ratio_override = map.get("DelayRatio");
+        let caster_id = ctx.caster_id.clone();
+        let mut spawned_entries: Vec<(String, Vec<String>)> = Vec::new();
+
+        for entry in data_list {
+            let Some(em) = entry.as_object() else {
+                continue;
+            };
+            let in_formation_count = self
+                .entities
+                .iter()
+                .filter(|e| {
+                    e.is_enemy
+                        && (e.current_hp > 0.0 || e.is_infinite_hp)
+                        && !e.is_stage_controller
+                        && !e.is_battle_event
+                        && !e.is_countdown
+                })
+                .count();
+            if in_formation_count >= MAX_ENEMY_SLOTS {
+                break;
+            }
+
+            let mut mid = self
+                .eval_dynamic_value(em.get("MonsterID"), ctx, 0.0)
+                .round_ties_even() as i32;
+            if mid <= 0 {
+                if let Some(cv) = em.get("MonsterIDFromCustomValue") {
+                    if let Some(h) = parse_hash_from_value(cv) {
+                        let v = self.resolve_hash_value(h, ctx);
+                        if v > 0.0 {
+                            mid = v.round_ties_even() as i32;
+                        }
+                    }
+                }
+            }
+            if mid <= 0 {
+                continue;
+            }
+
+            let bp_opt = self
+                .summon_blueprints
+                .get(&mid)
+                .or_else(|| {
+                    self.summon_blueprints
+                        .values()
+                        .find(|b| b.monster_template_id == mid)
+                })
+                .cloned();
+            let Some(bp) = bp_opt else {
+                continue;
+            };
+
+            let caster_seq = {
+                let c = self
+                    .summon_seq_by_caster
+                    .entry(caster_id.clone())
+                    .or_insert(0);
+                *c += 1;
+                *c
+            };
+            let mut summon_name = {
+                let s = self
+                    .summon_seq_by_name
+                    .entry(bp.name.clone())
+                    .or_insert(0);
+                *s += 1;
+                format!("{}_{}", bp.name, *s)
+            };
+            while self.entities.iter().any(|e| e.name == summon_name) {
+                let s = self
+                    .summon_seq_by_name
+                    .entry(bp.name.clone())
+                    .or_insert(0);
+                *s += 1;
+                summon_name = format!("{}_{}", bp.name, *s);
+            }
+
+            let init_dist = if let Some(dr_spec) = delay_ratio_override {
+                let dr = self.eval_dynamic_value(Some(dr_spec), ctx, bp.initial_delay_ratio);
+                (10000.0 * dr).max(0.0)
+            } else {
+                bp.initial_distance
+            };
+
+            let eid = EntityId(self.next_summon_eid);
+            self.next_summon_eid += 1;
+            let mut ent = Entity::new(eid, summon_name.clone(), bp.base_speed, bp.max_hp, true);
+            ent.base_atk = bp.base_atk;
+            ent.base_def = bp.base_def;
+            ent.base_effect_res = bp.effect_res;
+            ent.level = bp.level;
+            ent.max_toughness = bp.max_toughness;
+            ent.current_toughness = bp.max_toughness;
+            ent.distance_remaining = init_dist;
+            ent.is_boss = bp.is_boss;
+            ent.weaknesses = bp.weaknesses.clone();
+            ent.damage_res = bp.damage_res.clone();
+            ent.monster_id = bp.monster_id;
+            ent.monster_template_id = bp.monster_template_id;
+            ent.monster_rank = bp.rank.clone();
+            ent.master_name = Some(caster_id.clone());
+
+            let loc_type = em
+                .get("LocationType")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let caster_idx = self
+                .entities
+                .iter()
+                .position(|e| e.name == caster_id)
+                .or_else(|| {
+                    self.entities
+                        .iter()
+                        .position(|e| e.is_enemy && e.is_boss && e.current_hp > 0.0)
+                })
+                .or_else(|| {
+                    self.entities
+                        .iter()
+                        .position(|e| e.is_enemy && e.current_hp > 0.0)
+                })
+                .unwrap_or(self.entities.len());
+            let first_enemy_idx = self
+                .entities
+                .iter()
+                .position(|e| e.is_enemy)
+                .unwrap_or(self.entities.len());
+
+            let insert_idx = match loc_type {
+                "KeepOnEdge" => {
+                    if caster_seq % 2 == 0 {
+                        caster_idx
+                    } else {
+                        (caster_idx + 1).min(self.entities.len())
+                    }
+                }
+                "AroundCaster" => match (caster_seq - 1) % 3 + 1 {
+                    1 => first_enemy_idx,
+                    2 => (caster_idx + 1).min(self.entities.len()),
+                    _ => caster_idx,
+                },
+                "BeforeCaster" => caster_idx,
+                "AfterCaster" => (caster_idx + 1).min(self.entities.len()),
+                "First" | "KeepOnFirst" => first_enemy_idx,
+                "Last" | "KeepOnLast" => self.entities.len(),
+                _ => self.entities.len(),
+            };
+            self.entities.insert(insert_idx, ent);
+            spawned_entries.push((summon_name, bp.ability_list));
+        }
+
+        if !spawned_entries.is_empty() {
+            self.sync_views();
+            let spawned_names: Vec<String> = spawned_entries.iter().map(|(n, _)| n.clone()).collect();
+            self.named_targets_map
+                .insert("LastSummonMonsters".to_string(), spawned_names);
+            for (sname, abilities) in spawned_entries {
+                for ab_name in abilities {
+                    if self.bundle.abilities.contains_key(&ab_name) {
+                        let mut sub = ExecutionContext::new(&sname, &ab_name);
+                        sub.ability_target_ids = vec![sname.clone()];
+                        self.execute_ability(&ab_name, sub, "OnAdd")?;
+                    }
+                }
+            }
+            self.sync_views();
         }
         Ok(())
     }
@@ -2883,5 +3351,180 @@ mod tests {
         uctx.ability_target_ids = vec!["Boss".to_string()];
         world.execute_task(&unlock, &mut uctx).unwrap();
         assert!(world.get_entity("Boss").unwrap().locked_hp_thresholds.is_empty());
+    }
+
+    #[test]
+    fn test_phase3b_switch_case_schema_attack_grouping_and_summon_monster() {
+        let mut world = BattleWorld::new();
+        world.crit_mode = CritMode::Always;
+
+        let mut hero = Entity::new(EntityId(1), "Hero", 134.0, 4000.0, false);
+        hero.base_atk = 1000.0;
+        hero.base_crit_rate = 1.0;
+        hero.base_crit_dmg = 1.0;
+        hero.element = "Ice".to_string();
+        world.add_entity(hero);
+
+        let mut boss = Entity::new(EntityId(2), "Boss", 100.0, 100000.0, true);
+        boss.level = 80;
+        boss.is_boss = true;
+        boss.weaknesses = vec!["Ice".to_string()];
+        world.add_entity(boss);
+
+        // Register a summon blueprint (monster_id=9001)
+        world.summon_blueprints.insert(
+            9001,
+            SummonMonsterBlueprint {
+                monster_id: 9001,
+                monster_template_id: 90010,
+                name: "Minion".to_string(),
+                rank: "Minion".to_string(),
+                level: 80,
+                max_hp: 5000.0,
+                base_atk: 500.0,
+                base_def: 500.0,
+                base_speed: 110.0,
+                max_toughness: 30.0,
+                initial_distance: 10000.0,
+                initial_delay_ratio: 1.0,
+                is_boss: false,
+                weaknesses: vec!["Ice".to_string()],
+                damage_res: FxHashMap::default(),
+                effect_res: 0.1,
+                ability_list: Vec::new(),
+            },
+        );
+
+        let ab_json = r#"{
+            "OnStart": [
+                {
+                    "$type": "RPG.GameCore.AddModifier",
+                    "TargetType": {"Alias": "Caster"},
+                    "ModifierName": "M_Hooks"
+                },
+                {
+                    "$type": "RPG.GameCore.LoopExecuteTaskList",
+                    "MaxLoopCount": {"FixedValue": {"Value": 3}},
+                    "TaskList": [
+                        {
+                            "$type": "RPG.GameCore.DamageByAttackProperty",
+                            "TargetType": {"Alias": "AbilityTargetEntity"},
+                            "AttackProperty": {
+                                "DamageType": "Ice",
+                                "DamageProperty": "Attack",
+                                "DamagePercentage": {"FixedValue": {"Value": 1.0}}
+                            }
+                        }
+                    ]
+                }
+            ],
+            "Modifiers": {
+                "M_Hooks": {
+                    "Stacking": "Unique",
+                    "_CallbackList": [
+                        {
+                            "Event": "OnAttackerPrepareAttackData",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": {"Alias": "Caster"},
+                                    "DynamicKey": {"Hash": 101},
+                                    "AddValue": {"FixedValue": {"Value": 1.0}}
+                                }
+                            ]
+                        },
+                        {
+                            "Event": "OnAfterAttack",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByAddValue",
+                                    "TargetType": {"Alias": "Caster"},
+                                    "DynamicKey": {"Hash": 102},
+                                    "AddValue": {"FixedValue": {"Value": 1.0}}
+                                }
+                            ]
+                        },
+                        {
+                            "Event": "OnListenBeforeHitAll",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByCharacterCount",
+                                    "TargetType": {"Alias": "Caster"},
+                                    "ReadTargetType": {"Alias": "AllDarkTeam"},
+                                    "AliveOnly": true,
+                                    "DynamicKey": {"Hash": 103}
+                                },
+                                {
+                                    "$type": "RPG.GameCore.SwitchCaseByDynamicValue",
+                                    "Switch": {"IsDynamic": true, "DynamicKey": {"Hash": 103}},
+                                    "CompareType": "Equal",
+                                    "CaseTaskList": [
+                                        {
+                                            "Case": {"FixedValue": {"Value": 1}},
+                                            "TaskList": [
+                                                {
+                                                    "$type": "RPG.GameCore.ModifyDamageData",
+                                                    "Attacker_BaseDamageMultiRatio": {"FixedValue": {"Value": 1.5}}
+                                                }
+                                            ]
+                                        },
+                                        {
+                                            "Case": {"FixedValue": {"Value": 3}},
+                                            "TaskList": [
+                                                {
+                                                    "$type": "RPG.GameCore.ModifyDamageData",
+                                                    "Attacker_BaseDamageMultiRatio": {"FixedValue": {"Value": 1.25}}
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        world.bundle_mut().load_ability_json("Ab_3b", ab_json).unwrap();
+        let mut ctx = ExecutionContext::new("Hero", "Ab_3b");
+        ctx.ability_target_ids = vec!["Boss".to_string()];
+        world.execute_ability("Ab_3b", ctx, "OnStart").unwrap();
+
+        // 3 hits fired, but PrepareAttackData & AfterAttack each fired ONCE
+        assert_eq!(world.damage_log.len(), 3);
+        assert!((world.entity_dynamics[&("Hero".to_string(), 101)] - 1.0).abs() < 1e-6);
+        assert!((world.entity_dynamics[&("Hero".to_string(), 102)] - 1.0).abs() < 1e-6);
+        // 1 enemy -> 1.5x BaseDamageMultiRatio -> base_dmg = 1500
+        assert!((world.damage_log[0].breakdown.base_dmg - 1500.0).abs() < 1e-6);
+
+        // Summon 2 minions via KeepOnEdge -> alive enemies become 3 ([Minion_2, Boss, Minion_1])
+        let summon_task = serde_json::json!({
+            "$type": "RPG.GameCore.SummonMonster",
+            "SummonMonsterDataList": [
+                {"MonsterID": {"FixedValue": {"Value": 9001}}, "LocationType": "KeepOnEdge"},
+                {"MonsterID": {"FixedValue": {"Value": 9001}}, "LocationType": "KeepOnEdge"}
+            ]
+        });
+        let mut sctx = ExecutionContext::new("Boss", "Ab_Summon");
+        world.execute_task(&summon_task, &mut sctx).unwrap();
+        let enemy_names: Vec<&str> = world
+            .entities
+            .iter()
+            .filter(|e| e.is_enemy)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(enemy_names, vec!["Minion_2", "Boss", "Minion_1"]);
+        assert_eq!(
+            world.named_targets_map.get("LastSummonMonsters").unwrap(),
+            &vec!["Minion_1".to_string(), "Minion_2".to_string()]
+        );
+
+        // Re-cast Ab_3b with 3 enemies -> 1.25x BaseDamageMultiRatio -> base_dmg = 1250
+        let mut ctx2 = ExecutionContext::new("Hero", "Ab_3b");
+        ctx2.ability_target_ids = vec!["Boss".to_string()];
+        world.execute_ability("Ab_3b", ctx2, "OnStart").unwrap();
+        assert_eq!(world.damage_log.len(), 6);
+        assert!((world.damage_log[3].breakdown.base_dmg - 1250.0).abs() < 1e-6);
     }
 }
