@@ -1,0 +1,61 @@
+# Rust 内核重写架构与分阶段路线图 (`feat/rust-kernel`)
+
+## 1. 实测性能基线（2026-12-09 `cProfile`）
+
+对单场 V2 黄金用例（`1052096` / `battle_20261126_060855.jsonl`，37 回合）热启动剖析：
+
+| 指标 | Python 基线 |
+| :--- | :--- |
+| 单场 `reconcile_log` 热启动耗时 | **3.95s**（纯模拟+VM 约 **~2.0s**） |
+| 单场 Python 函数调用总数 | **14,362,006 次** |
+| `dict.get` / `getattr` / `isinstance` | 2.70M / 985K / 846K |
+| `TaskExecutor.execute_tasks` | 88,431 次（cum 3.16s） |
+| `ModifierEngine.dispatch_event` | 29,298 次（cum 2.69s） |
+| `eval_predicate` | 79,891 次（cum 0.43s） |
+| `StatusManager.calculate_stat` / `eval_compiled_expr` | 28,276 / 22,000 次 |
+
+**核心结论**：瓶颈不在单个数学函数，而在整条战斗循环内的 AST 遍历、事件派发与状态查询。因此必须采用 **整核下沉（`hsr_kernel` 纯 Rust 内核 + `hsr_py` PyO3 薄接口）**，彻底消除单场战斗循环内的 Python↔Rust FFI 跨越，目标将单场模拟压至 **1–5ms** 并支持 `rayon` 多核并行 rollout。
+
+---
+
+## 2. Crate 结构
+
+```
+rust/
+├── Cargo.toml          # Workspace（opt-level=3, lto="thin", codegen-units=1）
+├── hsr_kernel/         # 纯 Rust 微内核与 VM 执行器（零 Python 依赖）
+│   └── src/
+│       ├── expr.rs             # [Phase 1 ✅] .NET 32-bit 哈希 & PostfixExpr 零分配求值器
+│       ├── priority_table.rs   # [Phase 1 ✅] 官方 PriorityConfig.json 全序轴与核心枚举
+│       ├── sp.rs               # [Phase 1 ✅] 战技点池管理
+│       ├── damage.rs           # [Phase 1 ✅] 8 大乘区纯函数伤害计算管线
+│       ├── status.rs           # [Phase 1 下一步] StatusManager 单账本属性管线
+│       ├── scheduler.rs        # [Phase 1 下一步] ActionScheduler 四层队列与三条阶段栅栏
+│       └── vm/                 # [Phase 2] ModifierEngine + TargetAlias + TaskExecutor + Ops + TurnSimulator
+└── hsr_py/             # PyO3 + maturin Python 扩展绑定（产出 `hsr_kernel` 原生模块）
+    ├── Cargo.toml
+    ├── pyproject.toml
+    └── src/lib.rs
+```
+
+---
+
+## 3. 分阶段交付与对齐门禁
+
+- **Phase 0（已完成）**：建立 `feat/rust-kernel` 分支、Cargo Workspace、`maturin` 构建管线与 `.gitignore`。
+- **Phase 1（进行中 — 底层确定性算子与调度内核）**：
+  - [x] `expr.rs`（`dotnet_hash` + `CompiledPostfixExpr` 现代/早期字节码 + 全部 11 个内置数学函数）
+  - [x] `priority_table.rs`（官方全序优先级表 + `GlobalModifyInsertAbilityPriority` 重映射）
+  - [x] `sp.rs`（战技点消耗/恢复/溢出）
+  - [x] `damage.rs`（8 大乘区 + 欢愉笑点乘区 + 真实伤害 + 屏障/疲劳）
+  - [x] `hsr_py` PyO3 绑定 + Python↔Rust 差分一致性测试 (`simulator/test_rust_kernel_parity.py`)
+  - [ ] `status.rs`（`StatusManager` + `StatType`）与 `entity.rs`
+  - [ ] `scheduler.rs`（四层队列 + 亡语/切波栅栏，全量对齐 `test_scheduler_mechanics.py`）
+- **Phase 2（VM 执行器与战斗闭环）**：
+  - [ ] 紧凑扁平 IR 序列化契约（Python `AbilityIRCompiler` -> Rust `CompiledBundle`）
+  - [ ] `ModifierEngine`（叠层/生命周期/Priority 回调/光环/`*Convert` 防自循环）
+  - [ ] `TargetAlias` + `TaskExecutor` + `ops/*`（`predicates`/`combat`/`modifier`/`dynamic`/`turn`/`stage`）
+  - [ ] `ExecutionLifecycle` + `StageRunner` + `MonsterAIExecutor` + `TurnSimulator`
+- **Phase 3（全量归零与 FreeRun 并行化）**：
+  - [ ] 26/26 V2 实机黄金日志差分对齐（每段伤害与总伤偏差 `< 0.0001%`）
+  - [ ] 接入 `simulator/freerun/search.py`，启用 `rayon` 多核并行排轴搜索
