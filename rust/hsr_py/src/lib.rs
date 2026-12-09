@@ -1001,7 +1001,7 @@ impl PyBattleWorld {
 
     fn load_ability_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
         self.inner
-            .bundle
+            .bundle_mut()
             .load_ability_json(name, json_str)
             .map_err(PyValueError::new_err)
     }
@@ -1138,9 +1138,273 @@ impl PyTurnSimulator {
     fn load_ability_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
         self.inner
             .world
-            .bundle
+            .bundle_mut()
             .load_ability_json(name, json_str)
             .map_err(PyValueError::new_err)
+    }
+
+    fn load_global_modifier_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
+        self.inner
+            .world
+            .bundle_mut()
+            .load_global_modifier_json(name, json_str)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn load_global_template_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
+        self.inner
+            .world
+            .bundle_mut()
+            .load_global_template_json(name, json_str)
+            .map_err(PyValueError::new_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        name,
+        avatar_id=0,
+        monster_id=0,
+        monster_template_id=0,
+        monster_rank="",
+        monster_phase=1,
+        max_phase=1,
+        avatar_base_type="",
+        base_def=600.0,
+        base_white_hp=0.0,
+        base_white_speed=0.0,
+        base_white_def=0.0,
+        base_outgoing_healing=0.0,
+        base_effect_res=0.10,
+        base_effect_hit_rate=0.0,
+        base_break_effect=0.0,
+        base_err=1.0,
+        base_dmg_boost=0.0,
+        base_elem_dmg_boost=0.0,
+        base_elation=0.0,
+        toughness_dmg_reduction=0.10,
+        is_boss=false,
+        is_countdown=false,
+        is_battle_event=false,
+        is_unselectable=false,
+        is_memosprite=false,
+        master_name=None,
+        damage_res=None,
+    ))]
+    fn configure_entity_meta(
+        &mut self,
+        name: &str,
+        avatar_id: u32,
+        monster_id: i32,
+        monster_template_id: i32,
+        monster_rank: &str,
+        monster_phase: i32,
+        max_phase: i32,
+        avatar_base_type: &str,
+        base_def: f64,
+        base_white_hp: f64,
+        base_white_speed: f64,
+        base_white_def: f64,
+        base_outgoing_healing: f64,
+        base_effect_res: f64,
+        base_effect_hit_rate: f64,
+        base_break_effect: f64,
+        base_err: f64,
+        base_dmg_boost: f64,
+        base_elem_dmg_boost: f64,
+        base_elation: f64,
+        toughness_dmg_reduction: f64,
+        is_boss: bool,
+        is_countdown: bool,
+        is_battle_event: bool,
+        is_unselectable: bool,
+        is_memosprite: bool,
+        master_name: Option<String>,
+        damage_res: Option<HashMap<String, f64>>,
+    ) -> PyResult<()> {
+        let Some(e) = self.inner.world.get_entity_mut(name) else {
+            return Err(PyKeyError::new_err(format!("Entity not found: {name}")));
+        };
+        e.avatar_id = avatar_id;
+        e.monster_id = monster_id;
+        e.monster_template_id = monster_template_id;
+        e.monster_rank = monster_rank.to_string();
+        e.monster_phase = monster_phase;
+        e.max_phase = max_phase;
+        e.avatar_base_type = avatar_base_type.to_string();
+        e.base_def = base_def;
+        e.base_white_hp = base_white_hp;
+        e.base_white_speed = base_white_speed;
+        e.base_white_def = base_white_def;
+        e.base_outgoing_healing = base_outgoing_healing;
+        e.base_effect_res = base_effect_res;
+        e.base_effect_hit_rate = base_effect_hit_rate;
+        e.base_break_effect = base_break_effect;
+        e.base_err = base_err;
+        e.base_dmg_boost = base_dmg_boost;
+        e.base_elem_dmg_boost = base_elem_dmg_boost;
+        e.base_elation = base_elation;
+        e.toughness_dmg_reduction = toughness_dmg_reduction;
+        e.is_boss = is_boss;
+        e.is_countdown = is_countdown;
+        e.is_battle_event = is_battle_event;
+        e.is_unselectable = is_unselectable;
+        e.is_memosprite = is_memosprite;
+        e.master_name = master_name;
+        if let Some(dres) = damage_res {
+            e.damage_res = dres.into_iter().collect();
+        }
+        self.inner.world.sync_views();
+        Ok(())
+    }
+
+    fn set_entity_dynamics(&mut self, entity_name: &str, dynamics: HashMap<i32, f64>) {
+        for (k, v) in dynamics {
+            self.inner
+                .world
+                .entity_dynamics
+                .insert((entity_name.to_string(), k), v);
+        }
+    }
+
+    fn set_rank_activated(&mut self, entity_name: &str, trigger_hashes: Vec<i32>) {
+        for h in trigger_hashes {
+            self.inner
+                .world
+                .rank_activated
+                .insert((entity_name.to_string(), h));
+        }
+    }
+
+    #[pyo3(signature = (stage_type="", elation_points=0.0, invasion_params=vec![]))]
+    fn set_stage_meta(&mut self, stage_type: &str, elation_points: f64, invasion_params: Vec<f64>) {
+        self.inner.world.stage_type = stage_type.to_string();
+        self.inner.world.elation_points = elation_points;
+        self.inner.world.invasion_monster_params = invasion_params;
+    }
+
+    #[pyo3(signature = (use_techniques=false))]
+    fn start_battle(&mut self, use_techniques: bool) -> PyResult<()> {
+        self.inner
+            .start_battle(use_techniques)
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (ability_name, caster_id, ability_targets=vec![], skill_type="Skill", attack_type="Skill", phase="OnStart"))]
+    fn execute_ability(
+        &mut self,
+        ability_name: &str,
+        caster_id: &str,
+        ability_targets: Vec<String>,
+        skill_type: &str,
+        attack_type: &str,
+        phase: &str,
+    ) -> PyResult<()> {
+        let mut ctx = ExecutionContext::new(caster_id, ability_name);
+        ctx.skill_target_ids = ability_targets.clone();
+        ctx.ability_target_ids = ability_targets;
+        ctx.current_skill_type = skill_type.to_string();
+        ctx.current_attack_type = attack_type.to_string();
+        self.inner
+            .world
+            .execute_ability(ability_name, ctx, phase)
+            .map_err(PyValueError::new_err)?;
+        self.inner
+            .drain_scheduler()
+            .map_err(PyValueError::new_err)?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (action_override=None, target_ids=None))]
+    fn step(
+        &mut self,
+        action_override: Option<&str>,
+        target_ids: Option<Vec<String>>,
+    ) -> PyResult<Option<String>> {
+        let act = match action_override {
+            Some("Basic") | Some("Normal") | Some("A") => Some(ActionKind::Basic),
+            Some("Skill") | Some("BPSkill") | Some("E") => Some(ActionKind::Skill),
+            _ => None,
+        };
+        self.inner
+            .step(act, target_ids)
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (actor_name, target_ids=None))]
+    fn cast_ultimate(
+        &mut self,
+        actor_name: &str,
+        target_ids: Option<Vec<String>>,
+    ) -> PyResult<bool> {
+        self.inner
+            .cast_ultimate(actor_name, target_ids)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn entity_stat(&mut self, name: &str, stat_type: &str) -> PyResult<f64> {
+        let st = StatType::from_str_name(stat_type)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown StatType: {stat_type}")))?;
+        Ok(self
+            .inner
+            .world
+            .calculate_entity_stat(name, st, false, None))
+    }
+
+    fn entity_state(&self, name: &str) -> Option<(f64, f64, f64, f64, bool)> {
+        self.inner.world.get_entity(name).map(|e| {
+            (
+                e.current_hp,
+                e.energy,
+                e.current_toughness,
+                e.distance_remaining,
+                e.is_broken,
+            )
+        })
+    }
+
+    fn damage_log_records(&self) -> Vec<(String, String, String, String, String, f64, f64, bool)> {
+        self.inner
+            .world
+            .damage_log
+            .iter()
+            .map(|r| {
+                (
+                    r.attacker_id.clone(),
+                    r.target_id.clone(),
+                    r.ability_name.clone(),
+                    r.element.clone(),
+                    r.skill_type.clone(),
+                    r.breakdown.final_damage,
+                    r.toughness_damage,
+                    r.breakdown.is_crit,
+                )
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn current_sp(&self) -> i32 {
+        self.inner.world.sp.current_sp
+    }
+
+    #[getter]
+    fn current_av(&self) -> f64 {
+        self.inner.world.current_av
+    }
+
+    #[getter]
+    fn task_count(&self) -> u64 {
+        self.inner.world.task_count
+    }
+
+    #[getter]
+    fn total_damage(&self) -> f64 {
+        self.inner
+            .world
+            .damage_log
+            .iter()
+            .map(|r| r.breakdown.final_damage)
+            .sum()
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -742,6 +742,56 @@ class TestRustKernelParity(unittest.TestCase):
             f"{dt_ms:.2f}ms total ({dt_ms/500:.3f}ms/battle | {500/(dt_ms/1000):.0f} battles/s)"
         )
 
+    def test_v2_golden_case_420564_bridge_stat_parity_and_execution(self) -> None:
+        from simulator.vm.rust_bridge import build_v2_case_pair, verify_base_stat_parity
+
+        py_sim, rust_sim, export_stats, _meta = build_v2_case_pair(
+            "battle_20261124_085116.jsonl",
+            crit_mode="always",
+        )
+        self.assertEqual(export_stats.entities_exported, 7)
+        self.assertGreaterEqual(export_stats.abilities_loaded, 80)
+        self.assertGreaterEqual(export_stats.global_modifiers_loaded, 7000)
+        self.assertGreaterEqual(export_stats.global_templates_loaded, 700)
+        self.assertGreaterEqual(export_stats.dynamic_entries_loaded, 200)
+        self.assertGreater(export_stats.rank_hashes_loaded, 0)
+
+        # 1. Exact 63/63 base/panel stat parity across all 7 exported entities
+        parity = verify_base_stat_parity(py_sim, rust_sim)
+        self.assertEqual(parity["checked"], 63)
+        self.assertEqual(parity["mismatches"], [])
+
+        # 2. Direct real TurnBasedGameData multi-phase ConfigAbility execution (Phase01 -> Phase02)
+        enemy_target = next(e.name for e in py_sim.entities if e.is_enemy and not getattr(e, "is_unselectable", False))
+        cases = [
+            ("风堇", "Avatar_Hyacine_00_Skill01_Phase01", 1),
+            ("缇宝", "Avatar_Tribbie_00_Skill01_Phase01", 1),
+            ("长夜月", "Avatar_Evernight_00_Skill01_Phase01", 1),
+            ("长夜", "Servant_EvernightServant_00_Skill01_Phase01", 6),
+        ]
+        for caster, ability_name, expected_hits in cases:
+            sim_copy = rust_sim.clone_sim()
+            sim_copy.execute_ability(ability_name, caster, [enemy_target])
+            records = sim_copy.damage_log_records()
+            self.assertEqual(len(records), expected_hits, f"{caster} {ability_name} hit count")
+            self.assertGreater(sim_copy.total_damage, 0.0, f"{caster} {ability_name} damage")
+
+        # 3. Real V2 420564 full simulation loop + Arc-shared rollout benchmark
+        run_sim = rust_sim.clone_sim()
+        summary = run_sim.run_until_av(max_av=150.0, max_turns=40)
+        self.assertGreater(summary["total_turns"], 5)
+        self.assertGreater(summary["total_damage"], 0.0)
+
+        rollouts = 200
+        t0 = time.perf_counter()
+        avg_dmg = rust_sim.bench_rollouts(max_av=150.0, max_turns=40, rollouts=rollouts)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertAlmostEqual(avg_dmg, summary["total_damage"], places=6)
+        print(
+            f"\n[Real V2 420564 Bridge {rollouts}x rollouts (150 AV, 7599 gmods Arc-shared)] "
+            f"{dt_ms:.2f}ms total ({dt_ms/rollouts:.3f}ms/battle | {rollouts/(dt_ms/1000):.0f} battles/s)"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
