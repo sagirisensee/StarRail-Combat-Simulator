@@ -466,8 +466,9 @@ impl ModifierDef {
                         let mut dyn_vals = Vec::new();
                         if let Some(Value::Object(dvm)) = sm.get("DynamicValues") {
                             for (dk, dv) in dvm {
+                                let dh = dk.parse::<i32>().unwrap_or_else(|_| dotnet_hash(dk));
                                 dyn_vals.push((
-                                    dotnet_hash(dk),
+                                    dh,
                                     DynamicFloatSpec::from_json(dv, 0.0),
                                 ));
                             }
@@ -656,6 +657,7 @@ pub struct CompiledAbilityBundle {
     pub abilities: FxHashMap<String, AbilityDef>,
     pub global_modifiers: FxHashMap<String, ModifierDef>,
     pub global_templates: FxHashMap<String, Vec<Value>>,
+    pub global_target_aliases: FxHashMap<String, Value>,
     pub modifier_status_types: FxHashMap<String, String>,
     pub modifier_can_dispel: FxHashMap<String, bool>,
 }
@@ -693,6 +695,13 @@ impl CompiledAbilityBundle {
             _ => Vec::new(),
         };
         self.global_templates.insert(name.to_string(), tasks);
+        Ok(())
+    }
+
+    pub fn load_global_target_alias_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
+        let val: Value =
+            serde_json::from_str(json_str).map_err(|e| format!("Invalid target alias JSON: {e}"))?;
+        self.global_target_aliases.insert(name.to_string(), val);
         Ok(())
     }
 

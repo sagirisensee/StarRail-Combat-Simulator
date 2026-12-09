@@ -1159,6 +1159,14 @@ impl PyTurnSimulator {
             .map_err(PyValueError::new_err)
     }
 
+    fn load_global_target_alias_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
+        self.inner
+            .world
+            .bundle_mut()
+            .load_global_target_alias_json(name, json_str)
+            .map_err(PyValueError::new_err)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         name,
@@ -1187,8 +1195,11 @@ impl PyTurnSimulator {
         is_battle_event=false,
         is_unselectable=false,
         is_memosprite=false,
+        is_stage_controller=false,
+        have_action_delay=true,
         master_name=None,
         damage_res=None,
+        reinit_zero_props=None,
     ))]
     fn configure_entity_meta(
         &mut self,
@@ -1218,8 +1229,11 @@ impl PyTurnSimulator {
         is_battle_event: bool,
         is_unselectable: bool,
         is_memosprite: bool,
+        is_stage_controller: bool,
+        have_action_delay: bool,
         master_name: Option<String>,
         damage_res: Option<HashMap<String, f64>>,
+        reinit_zero_props: Option<Vec<String>>,
     ) -> PyResult<()> {
         let Some(e) = self.inner.world.get_entity_mut(name) else {
             return Err(PyKeyError::new_err(format!("Entity not found: {name}")));
@@ -1249,9 +1263,17 @@ impl PyTurnSimulator {
         e.is_battle_event = is_battle_event;
         e.is_unselectable = is_unselectable;
         e.is_memosprite = is_memosprite;
+        e.is_stage_controller = is_stage_controller;
+        e.have_action_delay = have_action_delay;
         e.master_name = master_name;
         if let Some(dres) = damage_res {
             e.damage_res = dres.into_iter().collect();
+        }
+        if let Some(zp) = reinit_zero_props {
+            self.inner
+                .world
+                .modifier_engine
+                .set_reinit_zero_props(name, zp.into_iter().collect());
         }
         self.inner.world.sync_views();
         Ok(())
