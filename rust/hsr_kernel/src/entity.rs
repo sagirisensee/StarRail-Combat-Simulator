@@ -1,0 +1,216 @@
+//! Combat Entity model (`Entity` and `EntityId`).
+//!
+//! 1-to-1 parity with `simulator/entity.py`.
+
+use crate::priority_table::FollowUpPhase;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EntityId(pub u32);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entity {
+    pub id: EntityId,
+    pub name: String,
+    pub avatar_id: u32,
+    pub eidolon: u8,
+    pub level: i32,
+    pub element: String,
+    pub path: String,
+
+    // Static panel & white base stats
+    pub base_speed: f64,
+    pub base_atk: f64,
+    pub base_def: f64,
+    pub base_max_hp: f64,
+    pub base_white_hp: f64,
+    pub base_white_speed: f64,
+    pub base_white_atk: f64,
+    pub base_white_def: f64,
+    pub base_crit_rate: f64,
+    pub base_crit_dmg: f64,
+    pub base_outgoing_healing: f64,
+    pub base_effect_res: f64,
+    pub base_effect_hit_rate: f64,
+    pub base_break_effect: f64,
+    pub base_err: f64,
+    pub base_dmg_boost: f64,
+    pub base_elem_dmg_boost: f64,
+    pub base_elation: f64,
+    pub base_aggro: f64,
+
+    // Live combat resources
+    pub current_hp: f64,
+    pub shield: f64,
+    pub energy: f64,
+    pub max_energy: f64,
+    pub distance_remaining: f64,
+
+    // Toughness & red stance (enemies)
+    pub max_toughness: f64,
+    pub current_toughness: f64,
+    pub weaknesses: Vec<String>,
+    pub is_broken: bool,
+    pub max_red_stance: f64,
+    pub current_red_stance: f64,
+    pub red_stance_count: i32,
+    pub base_red_stance_count: i32,
+    pub red_stance_active: bool,
+
+    // Identity & combat flags
+    pub is_enemy: bool,
+    pub is_memosprite: bool,
+    pub is_countdown: bool,
+    pub is_battle_event: bool,
+    pub is_unselectable: bool,
+    pub is_infinite_hp: bool,
+    pub is_boss: bool,
+    pub is_stage_controller: bool,
+    pub have_action_delay: bool,
+    pub barrier_guarded: bool,
+    pub hp_lock_ratio: f64,
+    pub toughness_dmg_reduction: f64,
+    pub uses_special_sp: bool,
+
+    // Scheduling & deathrattle state
+    pub master_name: Option<String>,
+    pub follow_up_phase: Option<FollowUpPhase>,
+    pub extra_immediate_action: bool,
+    pub custom_reset_distance: Option<f64>,
+    pub in_deathrattle_limbo: bool,
+    pub pending_deathrattle_actions: i32,
+    pub deferred_insert_death_killer: String,
+
+    // Policy
+    pub policy: String,
+    pub policy_index: usize,
+}
+
+impl Entity {
+    pub fn new(id: EntityId, name: impl Into<String>, base_speed: f64, max_hp: f64, is_enemy: bool) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            avatar_id: 0,
+            eidolon: 0,
+            level: 80,
+            element: String::new(),
+            path: String::new(),
+            base_speed,
+            base_atk: 1000.0,
+            base_def: 600.0,
+            base_max_hp: max_hp,
+            base_white_hp: 0.0,
+            base_white_speed: 0.0,
+            base_white_atk: 0.0,
+            base_white_def: 0.0,
+            base_crit_rate: 0.05,
+            base_crit_dmg: 0.50,
+            base_outgoing_healing: 0.0,
+            base_effect_res: 0.10,
+            base_effect_hit_rate: 0.0,
+            base_break_effect: 0.0,
+            base_err: 1.0,
+            base_dmg_boost: 0.0,
+            base_elem_dmg_boost: 0.0,
+            base_elation: 0.0,
+            base_aggro: 100.0,
+            current_hp: max_hp,
+            shield: 0.0,
+            energy: 0.0,
+            max_energy: 120.0,
+            distance_remaining: 10000.0,
+            max_toughness: 0.0,
+            current_toughness: 0.0,
+            weaknesses: Vec::new(),
+            is_broken: false,
+            max_red_stance: 0.0,
+            current_red_stance: 0.0,
+            red_stance_count: 0,
+            base_red_stance_count: 0,
+            red_stance_active: false,
+            is_enemy,
+            is_memosprite: false,
+            is_countdown: false,
+            is_battle_event: false,
+            is_unselectable: false,
+            is_infinite_hp: max_hp.is_infinite(),
+            is_boss: false,
+            is_stage_controller: false,
+            have_action_delay: true,
+            barrier_guarded: false,
+            hp_lock_ratio: 0.0,
+            toughness_dmg_reduction: 0.10,
+            uses_special_sp: false,
+            master_name: None,
+            follow_up_phase: None,
+            extra_immediate_action: false,
+            custom_reset_distance: None,
+            in_deathrattle_limbo: false,
+            pending_deathrattle_actions: 0,
+            deferred_insert_death_killer: String::new(),
+            policy: "E".to_string(),
+            policy_index: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_alive_or_limbo(&self) -> bool {
+        self.current_hp > 0.0 || self.is_infinite_hp || self.in_deathrattle_limbo
+    }
+
+    #[inline]
+    pub fn is_living_selectable_enemy(&self) -> bool {
+        self.is_enemy
+            && !self.is_countdown
+            && !self.is_battle_event
+            && !self.is_unselectable
+            && (self.current_hp > 0.0 || self.is_infinite_hp)
+    }
+
+    #[inline]
+    pub fn effective_hp_cap(&self, max_hp: f64) -> f64 {
+        let cap_limit = if self.is_enemy { 1.0 } else { 0.50 };
+        let lock = self.hp_lock_ratio.clamp(0.0, cap_limit);
+        max_hp * (1.0 - lock)
+    }
+
+    #[inline]
+    pub fn clamp_hp(&mut self, max_hp: f64) {
+        let cap = self.effective_hp_cap(max_hp);
+        if self.current_hp > cap {
+            self.current_hp = cap;
+        }
+    }
+
+    #[inline]
+    pub fn remaining_av(&self, current_speed: f64) -> f64 {
+        if current_speed <= 0.0 {
+            f64::INFINITY
+        } else {
+            self.distance_remaining / current_speed
+        }
+    }
+
+    #[inline]
+    pub fn advance_action(&mut self, percent: f64) {
+        self.distance_remaining = (self.distance_remaining - 10000.0 * percent).max(0.0);
+    }
+
+    #[inline]
+    pub fn delay_action(&mut self, percent: f64) {
+        self.distance_remaining += 10000.0 * percent;
+    }
+
+    #[inline]
+    pub fn reset_distance(&mut self, base_distance: f64) {
+        if self.extra_immediate_action {
+            self.distance_remaining = 0.0;
+            self.extra_immediate_action = false;
+        } else if let Some(custom) = self.custom_reset_distance.take() {
+            self.distance_remaining = custom;
+        } else {
+            self.distance_remaining = base_distance;
+        }
+    }
+}

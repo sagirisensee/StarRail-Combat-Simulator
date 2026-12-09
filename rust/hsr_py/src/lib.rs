@@ -2,8 +2,15 @@
 
 use ::hsr_kernel::damage::{self, CritMode, DamageBreakdown, DamageInput};
 use ::hsr_kernel::expr::{self, CompiledPostfixExpr, HashResolver};
-use ::hsr_kernel::priority_table;
+use ::hsr_kernel::priority_table::{self, ActionKind, ActionScheduleCategory, FollowUpPhase};
+use ::hsr_kernel::scheduler::{
+    ActionScheduler, PopResult, ScheduledActionIntent, SchedulerEntityInfo, SchedulerWorld,
+};
 use ::hsr_kernel::sp::SkillPointManager;
+use ::hsr_kernel::status::{
+    DurationTiming, ModifierOp, StackPolicy, StatModifier, StatType, StatusCategory,
+    StatusInstance, StatusManager, StatusTagMask,
+};
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
@@ -459,6 +466,280 @@ fn calculate_damage(
     }
 }
 
+#[pyclass(name = "StatusManager")]
+struct PyStatusManager {
+    inner: StatusManager,
+}
+
+#[pymethods]
+impl PyStatusManager {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: StatusManager::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        id,
+        source_name,
+        target_name,
+        modifiers,
+        duration=Some(1),
+        timing="TARGET_TURN_END",
+        stacks=1,
+        max_stacks=1,
+        stack_policy="REPLACE",
+        skip_current_clock=false,
+        category="buff",
+        tags=vec![],
+        parent_key=None,
+        parent_target_name=None,
+    ))]
+    fn add_status(
+        &mut self,
+        id: String,
+        source_name: String,
+        target_name: String,
+        modifiers: Vec<(String, String, f64)>,
+        duration: Option<i32>,
+        timing: &str,
+        stacks: i32,
+        max_stacks: i32,
+        stack_policy: &str,
+        skip_current_clock: bool,
+        category: &str,
+        tags: Vec<String>,
+        parent_key: Option<String>,
+        parent_target_name: Option<String>,
+    ) -> PyResult<Option<u64>> {
+        let mut parsed_mods = Vec::with_capacity(modifiers.len());
+        for (stat_s, op_s, val) in modifiers {
+            let stat = StatType::from_str_name(&stat_s)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown StatType: {stat_s}")))?;
+            let op = match op_s.as_str() {
+                "PERCENT" | "percent" => ModifierOp::Percent,
+                _ => ModifierOp::Add,
+            };
+            parsed_mods.push(StatModifier { stat, op, value: val });
+        }
+        let dt = match timing {
+            "TARGET_TURN_START" => DurationTiming::TargetTurnStart,
+            "CASTER_TURN_END" => DurationTiming::CasterTurnEnd,
+            "CASTER_TURN_START" => DurationTiming::CasterTurnStart,
+            _ => DurationTiming::TargetTurnEnd,
+        };
+        let sp = match stack_policy {
+            "REFRESH" => StackPolicy::Refresh,
+            "STACK" => StackPolicy::Stack,
+            "INDEPENDENT" => StackPolicy::Independent,
+            _ => StackPolicy::Replace,
+        };
+        let tag_mask = StatusTagMask::from_tags(tags.iter().map(|s| s.as_str()));
+        let inst = StatusInstance {
+            uid: 0,
+            name: id.clone(),
+            id,
+            source_name,
+            target_name,
+            duration,
+            timing: dt,
+            modifiers: parsed_mods,
+            stacks,
+            max_stacks,
+            stack_policy: sp,
+            skip_current_clock,
+            category: StatusCategory::from_str_lossy(category),
+            tags: tag_mask,
+            parent_key,
+            parent_target_name,
+        };
+        self.inner
+            .add_status(inst)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn has_status(&self, target_name: &str, status_id: &str) -> bool {
+        self.inner.has_status(target_name, status_id)
+    }
+
+    fn remove_status(&mut self, target_name: &str, status_id: &str) -> usize {
+        self.inner.remove_status(target_name, status_id).len()
+    }
+
+    fn tick_on_turn_begin(&mut self, actor_name: &str) -> usize {
+        self.inner.tick_on_turn_begin(actor_name).len()
+    }
+
+    fn tick_on_turn_end(&mut self, actor_name: &str) -> usize {
+        self.inner.tick_on_turn_end(actor_name).len()
+    }
+
+    #[pyo3(signature = (entity_name, base_val, stat_type, white_base=0.0, exclude_tags=vec![], category=None, snap=true))]
+    fn calculate_stat(
+        &self,
+        entity_name: &str,
+        base_val: f64,
+        stat_type: &str,
+        white_base: f64,
+        exclude_tags: Vec<String>,
+        category: Option<&str>,
+        snap: bool,
+    ) -> PyResult<f64> {
+        let st = StatType::from_str_name(stat_type)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown StatType: {stat_type}")))?;
+        let ex = StatusTagMask::from_tags(exclude_tags.iter().map(|s| s.as_str()));
+        let cat = category.map(StatusCategory::from_str_lossy);
+        Ok(self
+            .inner
+            .calculate_stat(entity_name, base_val, st, white_base, ex, cat, snap, (0.0, 0.0)))
+    }
+}
+
+struct VecSchedulerWorld {
+    entities: Vec<SchedulerEntityInfo>,
+    wave_ready: bool,
+}
+
+impl SchedulerWorld for VecSchedulerWorld {
+    fn entities(&self) -> &[SchedulerEntityInfo] {
+        &self.entities
+    }
+    fn is_next_wave_ready_for_transition(&self) -> bool {
+        self.wave_ready
+    }
+}
+
+#[pyclass(name = "ActionScheduler")]
+struct PyActionScheduler {
+    inner: ActionScheduler,
+    world: VecSchedulerWorld,
+}
+
+#[pymethods]
+impl PyActionScheduler {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: ActionScheduler::new(),
+            world: VecSchedulerWorld {
+                entities: Vec::new(),
+                wave_ready: false,
+            },
+        }
+    }
+
+    #[pyo3(signature = (name, is_enemy=false, is_alive=true, in_deathrattle_limbo=false, follow_up_phase=None))]
+    fn add_entity(
+        &mut self,
+        name: String,
+        is_enemy: bool,
+        is_alive: bool,
+        in_deathrattle_limbo: bool,
+        follow_up_phase: Option<&str>,
+    ) {
+        let phase = match follow_up_phase {
+            Some("FAST") => Some(FollowUpPhase::Fast),
+            Some("NORMAL") => Some(FollowUpPhase::Normal),
+            Some("SLOW") => Some(FollowUpPhase::Slow),
+            Some("COUNTER") => Some(FollowUpPhase::Counter),
+            _ => None,
+        };
+        self.world.entities.push(SchedulerEntityInfo {
+            name,
+            avatar_id: 0,
+            is_enemy,
+            is_countdown: false,
+            is_battle_event: false,
+            is_unselectable: false,
+            is_alive,
+            in_deathrattle_limbo,
+            pending_deathrattle_actions: 0,
+            follow_up_phase: phase,
+            master_name: None,
+        });
+    }
+
+    fn set_wave_ready(&mut self, ready: bool) {
+        self.world.wave_ready = ready;
+    }
+
+    fn set_continuous_action_hold(&mut self, held: bool) {
+        self.inner.hold_depth = if held { 1 } else { 0 };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        payload_id,
+        actor_id,
+        category="FOLLOW_UP",
+        phase="NORMAL",
+        priority_key=None,
+        allow_limbo=false,
+        abort_on_wave_clear=false,
+    ))]
+    fn enqueue(
+        &mut self,
+        payload_id: u64,
+        actor_id: String,
+        category: &str,
+        phase: &str,
+        priority_key: Option<String>,
+        allow_limbo: bool,
+        abort_on_wave_clear: bool,
+    ) -> u64 {
+        let cat = match category {
+            "IMMEDIATE_EXTRA_TURN" => ActionScheduleCategory::ImmediateExtraTurn,
+            "ULTIMATE" => ActionScheduleCategory::Ultimate,
+            "AUTO_SKILL" => ActionScheduleCategory::AutoSkill,
+            "ELATION_SKILL" => ActionScheduleCategory::ElationSkill,
+            "RESERVED_EXTRA_TURN" => ActionScheduleCategory::ReservedExtraTurn,
+            "VOYAGE_EXTRA_TURN" => ActionScheduleCategory::VoyageExtraTurn,
+            _ => ActionScheduleCategory::FollowUp,
+        };
+        let ph = match phase {
+            "FAST" => FollowUpPhase::Fast,
+            "SLOW" => FollowUpPhase::Slow,
+            "COUNTER" => FollowUpPhase::Counter,
+            _ => FollowUpPhase::Normal,
+        };
+        self.inner.enqueue(
+            &self.world,
+            ScheduledActionIntent {
+                payload_id,
+                actor_id,
+                name: format!("Intent_{payload_id}"),
+                category: cat,
+                phase: ph,
+                action_kind: ActionKind::FollowUp,
+                skill_id: 0,
+                enqueue_seq: 0,
+                publish_execute_event: true,
+                preempt_follow_up: false,
+                immediate_priority: 10,
+                priority_key,
+                allow_limbo,
+                abort_on_wave_clear,
+                has_dead_abort: false,
+            },
+        )
+    }
+
+    fn commit_staging_wave(&mut self) {
+        self.inner.commit_staging_wave(&self.world);
+    }
+
+    /// Returns `(status, payload_id, actor_id)` where `status` is `"INTENT"`, `"BLOCKED"`, or `"EMPTY"`.
+    fn pop_next_intent(&mut self) -> (String, Option<u64>, Option<String>) {
+        match self.inner.pop_next_intent(&self.world) {
+            PopResult::Intent(it) => ("INTENT".to_string(), Some(it.payload_id), Some(it.actor_id)),
+            PopResult::Blocked => ("BLOCKED".to_string(), None, None),
+            PopResult::Empty => ("EMPTY".to_string(), None, None),
+        }
+    }
+}
+
 #[pymodule]
 fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dotnet_hash, m)?)?;
@@ -471,5 +752,7 @@ fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCompiledPostfixExpr>()?;
     m.add_class::<PySkillPointManager>()?;
     m.add_class::<PyDamageBreakdown>()?;
+    m.add_class::<PyStatusManager>()?;
+    m.add_class::<PyActionScheduler>()?;
     Ok(())
 }

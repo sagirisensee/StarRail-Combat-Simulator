@@ -5,8 +5,14 @@
 //! - [`priority_table`]: Official `PriorityConfig.json` total-order priority axis & enums
 //! - [`sp`]: Skill Point (SP) pool manager
 //! - [`damage`]: Pure 8-multiplier damage calculation pipeline
+//! - [`entity`]: Combat entity state & AV runway arithmetic
+//! - [`status`]: Single-ledger dynamic stat & parent-linked status manager
+//! - [`scheduler`]: 4-tier extra-action / follow-up / extra-turn scheduler with 3 stage fences
 
 pub mod damage;
+pub mod entity;
 pub mod expr;
 pub mod priority_table;
+pub mod scheduler;
 pub mod sp;
+pub mod status;

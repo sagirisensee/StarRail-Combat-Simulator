@@ -43,14 +43,14 @@ rust/
 ## 3. 分阶段交付与对齐门禁
 
 - **Phase 0（已完成）**：建立 `feat/rust-kernel` 分支、Cargo Workspace、`maturin` 构建管线与 `.gitignore`。
-- **Phase 1（进行中 — 底层确定性算子与调度内核）**：
+- **Phase 1（已完成 ✅ — 底层确定性算子与调度内核）**：
   - [x] `expr.rs`（`dotnet_hash` + `CompiledPostfixExpr` 现代/早期字节码 + 全部 11 个内置数学函数）
   - [x] `priority_table.rs`（官方全序优先级表 + `GlobalModifyInsertAbilityPriority` 重映射）
   - [x] `sp.rs`（战技点消耗/恢复/溢出）
   - [x] `damage.rs`（8 大乘区 + 欢愉笑点乘区 + 真实伤害 + 屏障/疲劳）
+  - [x] `entity.rs` + `status.rs`（`Entity` / `StatusManager` 单账本动态属性与父子级联闭包移除）
+  - [x] `scheduler.rs`（`ActionScheduler` 四层队列 + 常规组循环左移 + 三条阶段栅栏）
   - [x] `hsr_py` PyO3 绑定 + Python↔Rust 差分一致性测试 (`simulator/test_rust_kernel_parity.py`)
-  - [ ] `status.rs`（`StatusManager` + `StatType`）与 `entity.rs`
-  - [ ] `scheduler.rs`（四层队列 + 亡语/切波栅栏，全量对齐 `test_scheduler_mechanics.py`）
 - **Phase 2（VM 执行器与战斗闭环）**：
   - [ ] 紧凑扁平 IR 序列化契约（Python `AbilityIRCompiler` -> Rust `CompiledBundle`）
   - [ ] `ModifierEngine`（叠层/生命周期/Priority 回调/光环/`*Convert` 防自循环）
