@@ -1135,6 +1135,25 @@ class TestRustKernelParity(unittest.TestCase):
         self._assert_v2_case_turn_parity("battle_20261130_060208.jsonl", max_turns=14, min_turns_expected=14)
         self._assert_v2_case_turn_parity("battle_20261114_155925.jsonl", max_turns=20, min_turns_expected=20)
 
+    def test_bridge_t0_invariants_across_golden_cases(self) -> None:
+        """Verify bidirectional t=0 bridge invariants (roster, HP/energy/toughness/dist, SP/AV, modifiers, 12 live stats)."""
+        from simulator.vm.rust_bridge import build_v2_case_pair, verify_bridge_invariants
+
+        for log_file in (
+            "battle_20261124_085116.jsonl",
+            "battle_20261122_023749.jsonl",
+            "battle_20261114_155925.jsonl",
+            "battle_20261203_031656.jsonl",
+            "battle_20261128_031017.jsonl",
+        ):
+            py_sim, rs_sim, _, _ = build_v2_case_pair(log_file)
+            res = verify_bridge_invariants(py_sim, rs_sim)
+            self.assertEqual(
+                res["mismatches"],
+                [],
+                f"{log_file} t=0 bridge invariant drift: {res['mismatches'][:5]}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

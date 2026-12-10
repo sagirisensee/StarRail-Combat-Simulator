@@ -21,8 +21,30 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from simulator.events import DamageAppliedEvent, HPLostEvent, HealAppliedEvent
+from simulator.vm.executor import IGNORED_MECHANICAL_TASK_STUBS, IGNORED_OBFUSCATED_TASK_STUBS
+from simulator.vm.loader import PRUNABLE_PRESENTATION_TYPES
 from simulator.vm.reconcile.golden_cases import GOLDEN_CASES, GoldenCase
 from simulator.vm.rust_bridge import build_v2_case_pair, verify_live_stat_parity
+from simulator.vm.stage_prunable_types import is_safe_prunable_type
+
+
+def _semantic_unhandled_tasks(rs_sim: Any) -> Dict[str, int]:
+    if not hasattr(rs_sim, "unhandled_task_counts"):
+        return {}
+    raw = rs_sim.unhandled_task_counts()
+    out: Dict[str, int] = {}
+    for t, cnt in raw.items():
+        if (
+            not t
+            or t in PRUNABLE_PRESENTATION_TYPES
+            or t.endswith("ClientOnly")
+            or t in IGNORED_MECHANICAL_TASK_STUBS
+            or t in IGNORED_OBFUSCATED_TASK_STUBS
+            or is_safe_prunable_type(t)
+        ):
+            continue
+        out[t] = int(cnt)
+    return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def _py_has_living(py_sim: Any, is_enemy: bool) -> bool:
@@ -200,12 +222,18 @@ def run_case_parity(
                         rs_hp, rs_max_hp = rs_st[0], rs_st[1]
                         if abs(e.current_hp - rs_hp) > 1e-4 or abs(e.max_hp - rs_max_hp) > 1e-4:
                             print(f"    {e.name}: py_hp={e.current_hp:.4f}/{e.max_hp:.4f} vs rs_hp={rs_hp:.4f}/{rs_max_hp:.4f}")
+                unhandled = _semantic_unhandled_tasks(rs_sim)
+                if unhandled:
+                    print(f"  --- UNHANDLED SEMANTIC TASKS ({len(unhandled)} types) ---")
+                    for ut, cnt in unhandled.items():
+                        print(f"    {ut}: {cnt}")
             return {
                 "case": case.key,
                 "log_file": case.log_file,
                 "status": "DIFF",
                 "turns": turns_ok,
                 "detail": mismatch,
+                "unhandled_tasks": _semantic_unhandled_tasks(rs_sim),
                 "elapsed": time.perf_counter() - t0,
             }
 
@@ -217,6 +245,7 @@ def run_case_parity(
         "status": "CAP",
         "turns": turns_ok,
         "detail": f"matched up to cap ({turns_ok} turns, AV={py_sim.current_av:.2f})",
+        "unhandled_tasks": _semantic_unhandled_tasks(rs_sim),
         "elapsed": time.perf_counter() - t0,
     }
 
@@ -236,20 +265,34 @@ def main() -> int:
         ]
 
     passed = 0
+    agg_unhandled: Dict[str, int] = {}
+    agg_case_hits: Dict[str, int] = {}
     for idx, case in enumerate(cases, 1):
         if args.verbose:
             print(f"\n[{idx}/{len(cases)}] {case.key} ({case.log_file})")
         res = run_case_parity(case, max_turns=args.max_turns, verbose=args.verbose)
         if res["status"] == "PASS":
             passed += 1
+        uh = res.get("unhandled_tasks") or {}
+        for ut, cnt in uh.items():
+            agg_unhandled[ut] = agg_unhandled.get(ut, 0) + cnt
+            agg_case_hits[ut] = agg_case_hits.get(ut, 0) + 1
+        uh_note = ""
+        if uh:
+            top3 = ", ".join(f"{k.split('.')[-1]}({v})" for k, v in list(uh.items())[:3])
+            uh_note = f" | unhandled={len(uh)} [{top3}]"
         print(
             f"[{idx:02d}/{len(cases):02d}] {res['status']:9s} {res['case']:25s} "
-            f"({res['elapsed']:5.2f}s) | {res['detail']}"
+            f"({res['elapsed']:5.2f}s) | {res['detail']}{uh_note}"
         )
         if args.verbose and res.get("traceback"):
             print(res["traceback"])
 
     print(f"\nSummary: {passed}/{len(cases)} full-battle 0-diff")
+    if agg_unhandled:
+        print(f"\nUnhandled semantic task types across {len(cases)} cases ({len(agg_unhandled)} unique):")
+        for ut, cnt in sorted(agg_unhandled.items(), key=lambda kv: (-agg_case_hits[kv[0]], -kv[1], kv[0])):
+            print(f"  {ut}: {agg_case_hits[ut]} cases, {cnt} calls")
     return 0 if passed == len(cases) else 1
 
 

@@ -2310,6 +2310,23 @@ impl PyTurnSimulator {
         Ok(total / rollouts.max(1) as f64)
     }
 
+    fn set_strict_unknown_tasks(&mut self, strict: bool) {
+        self.inner.world.strict_unknown_tasks = strict;
+    }
+
+    fn unhandled_task_counts(&self) -> HashMap<String, usize> {
+        self.inner
+            .world
+            .unhandled_task_counts
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect()
+    }
+
+    fn clear_unhandled_task_counts(&mut self) {
+        self.inner.world.unhandled_task_counts.clear();
+    }
+
     fn turn_log_actions(&self) -> Vec<(i64, i32, f64, String, String, f64)> {
         self.inner
             .turn_log
