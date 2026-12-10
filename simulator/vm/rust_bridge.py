@@ -153,6 +153,56 @@ def export_sim_to_rust(
     loaded_gmods: Set[str] = set()
     loaded_gtpls: Set[str] = set()
 
+    scanned_gtpls: Set[str] = set()
+    scanned_gmods: Set[str] = set()
+
+    def _collect_ability_refs(node: Any, out_queue: List[str]) -> None:
+        if isinstance(node, Mapping):
+            nt = node.get("$type", "")
+            if nt in (
+                "RPG.GameCore.TriggerAbility",
+                "RPG.GameCore.TurnInsertAbility",
+                "RPG.GameCore.TurnInsertAction",
+                "RPG.GameCore.OwnerEntityAddAbility",
+                "RPG.GameCore.AddStageAbilityByName",
+            ):
+                an = node.get("AbilityName")
+                aval = an.get("Value") if isinstance(an, Mapping) else an
+                if aval and str(aval) not in loaded_abilities:
+                    out_queue.append(str(aval))
+                for item in node.get("AbilityNameList") or ():
+                    iv = item.get("Value") if isinstance(item, Mapping) else item
+                    if iv and str(iv) not in loaded_abilities:
+                        out_queue.append(str(iv))
+            elif nt == "RPG.GameCore.TriggerParallelAbility":
+                for p_ent in node.get("ParallelAbilityList") or ():
+                    if isinstance(p_ent, Mapping):
+                        an = p_ent.get("AbilityName")
+                        aval = an.get("Value") if isinstance(an, Mapping) else an
+                        if aval and str(aval) not in loaded_abilities:
+                            out_queue.append(str(aval))
+            elif nt == "RPG.GameCore.IncludeTaskListTemplate" and loader is not None:
+                tn = node.get("Name")
+                tval = str(tn.get("Value") if isinstance(tn, Mapping) else (tn or ""))
+                if tval and tval not in scanned_gtpls:
+                    scanned_gtpls.add(tval)
+                    gtpl = (getattr(loader, "_global_tpl_by_name", None) or {}).get(tval)
+                    if gtpl is not None:
+                        _collect_ability_refs(gtpl, out_queue)
+            elif nt == "RPG.GameCore.AddModifier" and loader is not None:
+                mn = node.get("ModifierName")
+                mval = str(mn.get("Value") if isinstance(mn, Mapping) else (mn or ""))
+                if mval and mval not in scanned_gmods:
+                    scanned_gmods.add(mval)
+                    gmod = (getattr(loader, "_global_mod_by_name", None) or {}).get(mval)
+                    if gmod is not None:
+                        _collect_ability_refs(gmod, out_queue)
+            for v in node.values():
+                _collect_ability_refs(v, out_queue)
+        elif isinstance(node, list):
+            for item in node:
+                _collect_ability_refs(item, out_queue)
+
     def _load_ability_recursive(start_name: str) -> None:
         if not start_name or start_name in loaded_abilities or loader is None:
             return
@@ -167,41 +217,19 @@ def export_sim_to_rust(
             rsim.load_ability_json(ab_name, json.dumps(ab_obj, ensure_ascii=False))
             loaded_abilities.add(ab_name)
             stats.abilities_loaded += 1
-
-            def _scan_refs(node: Any) -> None:
-                if isinstance(node, Mapping):
-                    nt = node.get("$type", "")
-                    if nt in (
-                        "RPG.GameCore.TriggerAbility",
-                        "RPG.GameCore.TurnInsertAbility",
-                        "RPG.GameCore.TurnInsertAction",
-                    ):
-                        an = node.get("AbilityName")
-                        aval = an.get("Value") if isinstance(an, Mapping) else an
-                        if aval and str(aval) not in loaded_abilities:
-                            queue.append(str(aval))
-                    elif nt == "RPG.GameCore.TriggerParallelAbility":
-                        for p_ent in node.get("ParallelAbilityList") or ():
-                            if isinstance(p_ent, Mapping):
-                                an = p_ent.get("AbilityName")
-                                aval = an.get("Value") if isinstance(an, Mapping) else an
-                                if aval and str(aval) not in loaded_abilities:
-                                    queue.append(str(aval))
-                    for v in node.values():
-                        _scan_refs(v)
-                elif isinstance(node, list):
-                    for item in node:
-                        _scan_refs(item)
-
-            _scan_refs(ab_obj)
+            _collect_ability_refs(ab_obj, queue)
 
     def _load_ability_dict(ab_map: Mapping[str, Any]) -> None:
+        extra_refs: List[str] = []
         for ab_name, ab_obj in ab_map.items():
             if not ab_name or ab_name in loaded_abilities or not isinstance(ab_obj, Mapping):
                 continue
             rsim.load_ability_json(ab_name, json.dumps(ab_obj, ensure_ascii=False))
             loaded_abilities.add(ab_name)
             stats.abilities_loaded += 1
+            _collect_ability_refs(ab_obj, extra_refs)
+        for ref_ab in extra_refs:
+            _load_ability_recursive(ref_ab)
 
     def _ab_has_damage(ab_name: str, seen: Set[str]) -> bool:
         if not ab_name or ab_name in seen or loader is None:
@@ -405,16 +433,18 @@ def export_sim_to_rust(
     # Export all abilities referenced by active VMModifierInstances (lightcones, relics, stage/enemy passives)
     me = getattr(rt, "modifier_engine", None) if rt is not None else None
     if me is not None and loader is not None:
+        mod_extra_refs: List[str] = []
         for m in getattr(me, "by_uid", {}).values():
             if getattr(m, "_destroyed", False):
                 continue
             ab_name = str(getattr(m, "ability_name", "") or "")
-            if ab_name and ab_name not in loaded_abilities:
-                ab_obj = loader.get_ability(ab_name)
-                if isinstance(ab_obj, Mapping):
-                    rsim.load_ability_json(ab_name, json.dumps(ab_obj, ensure_ascii=False))
-                    loaded_abilities.add(ab_name)
-                    stats.abilities_loaded += 1
+            if ab_name:
+                _load_ability_recursive(ab_name)
+            mdef = getattr(m, "modifier_def", None) or loaded_gmod_docs.get(str(getattr(m, "name", "") or ""))
+            if isinstance(mdef, Mapping):
+                _collect_ability_refs(mdef, mod_extra_refs)
+        for ref_ab in mod_extra_refs:
+            _load_ability_recursive(ref_ab)
 
     # 2. Export all entities with full panel stats, white stats, weaknesses, damage_res, & metadata
     for ent in getattr(py_sim, "entities", ()):
@@ -1207,11 +1237,7 @@ def export_sim_to_rust(
                                     ))
 
                 if compiled_be is not None:
-                    for ab_n, ab_obj in (getattr(compiled_be, "abilities", None) or {}).items():
-                        if ab_n and isinstance(ab_obj, Mapping) and ab_n not in loaded_abilities:
-                            rsim.load_ability_json(ab_n, json.dumps(ab_obj, ensure_ascii=False))
-                            loaded_abilities.add(ab_n)
-                            stats.abilities_loaded += 1
+                    _load_ability_dict(getattr(compiled_be, "abilities", None) or {})
                 for ab_n in collect_ab_names:
                     _load_ability_recursive(ab_n)
                     ab_doc = loader.get_ability(ab_n)
