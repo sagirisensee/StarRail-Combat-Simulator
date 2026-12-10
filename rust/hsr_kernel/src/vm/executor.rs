@@ -4000,6 +4000,133 @@ impl BattleWorld {
                 }
             }
 
+            "RPG.GameCore.SetModifierValue" => {
+                self.sync_views();
+                let targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx
+                        .modifier_owner_id
+                        .as_deref()
+                        .unwrap_or(&ctx.caster_id)
+                        .to_string()]
+                };
+                let mname = str_val(map.get("ModifierName"));
+                let mfunc = map
+                    .get("ModifyFunction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Set");
+                let vtype = map
+                    .get("ValueType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Layer");
+                let def_val = if mfunc == "Add" { -1.0 } else { 0.0 };
+                let val = self.eval_dynamic_value(map.get("Value"), ctx, def_val);
+                let mut uids_to_modify: Vec<u64> = Vec::new();
+                if mname == "ParamModifier" {
+                    if let Some(cb_uid) = ctx.callback_modifier_uid {
+                        uids_to_modify.push(cb_uid);
+                    }
+                } else {
+                    for tid in &targets {
+                        if mname.is_empty() {
+                            if let Some(u) = ctx.modifier_uid {
+                                uids_to_modify.push(u);
+                            }
+                        } else {
+                            uids_to_modify.extend(
+                                self.modifier_engine
+                                    .get_owner_modifier_uids(tid, Some(&mname)),
+                            );
+                        }
+                    }
+                }
+                let mut to_destroy: Vec<u64> = Vec::new();
+                for uid in uids_to_modify {
+                    if let Some(m) = self.modifier_engine.by_uid.get_mut(&uid) {
+                        if vtype == "LifeTime" {
+                            match mfunc {
+                                "Add" => m.life_time = Some(m.life_time.unwrap_or(0.0) + val),
+                                "Sub" | "Minus" => {
+                                    m.life_time = Some((m.life_time.unwrap_or(0.0) - val).max(0.0))
+                                }
+                                _ => m.life_time = if val < 0.0 { None } else { Some(val) },
+                            }
+                        } else if vtype == "Layer" {
+                            let new_layer = match mfunc {
+                                "Add" => (m.layer as f64 + val).round().max(0.0) as i32,
+                                "Sub" | "Minus" => (m.layer as f64 - val).round().max(0.0) as i32,
+                                _ => val.round().max(0.0) as i32,
+                            };
+                            m.layer = new_layer;
+                            if mfunc != "Set"
+                                && m.layer <= 0
+                                && !m.behavior_flags.contains("RetainCountZero")
+                            {
+                                to_destroy.push(uid);
+                            }
+                        }
+                    }
+                }
+                for uid in to_destroy {
+                    self.destroy_modifier_with_lifecycle(uid)?;
+                }
+            }
+            "LAJIKDENEOO" => {
+                self.sync_views();
+                let targets = if map.contains_key("HILNFHCPEAD") {
+                    resolve_target_type(self, map.get("HILNFHCPEAD"), ctx)
+                } else {
+                    vec![ctx.caster_id.clone()]
+                };
+                let kname = str_val(map.get("FHLJGDGMMHK"));
+                if !kname.is_empty() {
+                    let kh = dotnet_hash(&kname);
+                    let delta = self.eval_dynamic_value(map.get("AJHHCOHFIFA"), ctx, 0.0);
+                    for tid in targets {
+                        if tid.is_empty() {
+                            continue;
+                        }
+                        let cur = self
+                            .entity_dynamics
+                            .get(&(tid.clone(), kh))
+                            .copied()
+                            .unwrap_or(0.0);
+                        let new_val = (cur + delta).max(0.0);
+                        if (new_val - cur).abs() > 1e-12 {
+                            self.entity_dynamics.insert((tid.clone(), kh), new_val);
+                            self.check_dynamic_value_changes(Some(&tid), None, kh, cur, new_val)?;
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.SetDynamicString" => {
+                let key = str_val(map.get("DynamicKey").or_else(|| map.get("Key")));
+                if !key.is_empty() {
+                    let val = if let Some(Value::Object(vo)) = map.get("Value") {
+                        if vo.get("Custom").and_then(Value::as_bool).unwrap_or(false) {
+                            let ck = str_val(vo.get("Key"));
+                            ctx.custom_strings.get(&ck).cloned().unwrap_or_default()
+                        } else {
+                            str_val(map.get("Value"))
+                        }
+                    } else {
+                        str_val(map.get("Value"))
+                    };
+                    ctx.custom_strings.insert(key.clone(), val.clone());
+                    if let Some(uid) = ctx.modifier_uid {
+                        if let Some(m) = self.modifier_engine.by_uid.get_mut(&uid) {
+                            m.custom_strings.insert(key, val);
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.TriggerSkipDeadHandler" => {
+                let mut finalized_dead: Vec<String> = Vec::new();
+                self.drain_dying_entities(&mut finalized_dead)?;
+            }
+            "GBCBJOBGHNO" => {}
+
             // Unhandled or visual/presentation no-op tasks: always record count, optionally error in strict mode
             other => {
                 if !other.is_empty() {
@@ -7067,7 +7194,7 @@ impl PredicateWorld for BattleWorld {
             .iter()
             .filter(|e| {
                 e.is_enemy
-                    && (e.current_hp > 0.0 || e.in_deathrattle_limbo || e.is_infinite_hp)
+                    && e.current_hp > 0.0
                     && !e.is_stage_controller
                     && !e.is_battle_event
                     && !e.is_countdown
