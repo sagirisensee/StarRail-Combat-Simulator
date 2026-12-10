@@ -1574,3 +1574,55 @@ def verify_live_stat_parity(py_sim: Any, rust_sim: hsr_kernel.TurnSimulator) -> 
             if abs(py_val - rs_val) > 1e-5 * max(1.0, abs(py_val)):
                 mismatches.append(f"{ent.name}.{st_name}: py={py_val:.6f} vs rs={rs_val:.6f}")
     return {"checked": checked, "mismatches": mismatches}
+
+
+def verify_bridge_invariants(py_sim: Any, rust_sim: hsr_kernel.TurnSimulator) -> Dict[str, Any]:
+    """Bidirectional t=0 bridge invariant check: roster, HP/energy/toughness/distance, SP/AV, modifiers, and live stats."""
+    from collections import Counter
+
+    mismatches: List[str] = []
+    py_names = [e.name for e in getattr(py_sim, "entities", ())] 
+    rs_names = list(rust_sim.entity_names())
+    if py_names != rs_names:
+        mismatches.append(f"roster: py={py_names} vs rs={rs_names}")
+
+    py_sp = int(getattr(getattr(py_sim, "sp", None), "current_sp", 0))
+    rs_sp = int(rust_sim.current_sp)
+    if py_sp != rs_sp:
+        mismatches.append(f"world.SP: py={py_sp} vs rs={rs_sp}")
+
+    py_av = float(getattr(py_sim, "current_av", 0.0))
+    rs_av = float(rust_sim.current_av)
+    if abs(py_av - rs_av) > 1e-6:
+        mismatches.append(f"world.AV: py={py_av:.6f} vs rs={rs_av:.6f}")
+
+    me = getattr(getattr(py_sim, "vm_runtime", None), "modifier_engine", None)
+    for ent in getattr(py_sim, "entities", ()):
+        st = rust_sim.entity_state(ent.name)
+        if st is None:
+            mismatches.append(f"{ent.name}: missing in rust_sim")
+            continue
+        rs_hp, rs_en, rs_tgh, rs_dist, rs_brk = st
+        for field, pv, rv in (
+            ("current_hp", float(ent.current_hp), float(rs_hp)),
+            ("energy", float(getattr(ent, "energy", 0.0)), float(rs_en)),
+            ("current_toughness", float(getattr(ent, "current_toughness", 0.0)), float(rs_tgh)),
+            ("distance_remaining", float(getattr(ent, "distance_remaining", 0.0)), float(rs_dist)),
+        ):
+            if abs(pv - rv) > 1e-4 * max(1.0, abs(pv)):
+                mismatches.append(f"{ent.name}.{field}: py={pv:.6f} vs rs={rv:.6f}")
+        if bool(getattr(ent, "is_broken", False)) != bool(rs_brk):
+            mismatches.append(f"{ent.name}.is_broken: py={ent.is_broken} vs rs={rs_brk}")
+        if me is not None:
+            py_mods = Counter(
+                m.name for m in me.get_modifiers(ent.name) if not getattr(m, "_destroyed", False)
+            )
+            rs_mods = Counter(rust_sim.entity_modifiers(ent.name))
+            if py_mods != rs_mods:
+                only_py = dict(py_mods - rs_mods)
+                only_rs = dict(rs_mods - py_mods)
+                mismatches.append(f"{ent.name}.modifiers: only_py={only_py} only_rs={only_rs}")
+
+    stat_res = verify_live_stat_parity(py_sim, rust_sim)
+    mismatches.extend(stat_res.get("mismatches", []))
+    return {"checked_entities": len(py_names), "checked_stats": stat_res.get("checked", 0), "mismatches": mismatches}
