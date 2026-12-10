@@ -231,9 +231,15 @@ def export_sim_to_rust(
 
     def _serialize_enemy_ai_spec(ai_spec: Any, char_cfg: Mapping[str, Any], has_one_more: bool) -> str:
         entry_by_key: Dict[str, str] = {}
+        skill_tinfo_by_key: Dict[str, str] = {}
         for sk_cfg in char_cfg.get("SkillList") or ():
-            if isinstance(sk_cfg, Mapping) and sk_cfg.get("Name") and sk_cfg.get("EntryAbility"):
-                entry_by_key[str(sk_cfg["Name"])] = str(sk_cfg["EntryAbility"])
+            if isinstance(sk_cfg, Mapping) and sk_cfg.get("Name"):
+                sk_n = str(sk_cfg["Name"])
+                if sk_cfg.get("EntryAbility"):
+                    entry_by_key[sk_n] = str(sk_cfg["EntryAbility"])
+                st_t = str(((sk_cfg.get("TargetInfo") or {}).get("TargetType")) or "")
+                if st_t:
+                    skill_tinfo_by_key[sk_n] = st_t
         skills_out: Dict[str, Any] = {}
         for sk_key, sk in (getattr(ai_spec, "skills_by_key", None) or {}).items():
             entry_ab = entry_by_key.get(str(sk_key), "")
@@ -254,8 +260,10 @@ def export_sim_to_rust(
                 "entry_ability": entry_ab,
                 "delay_ratio": float(getattr(sk, "delay_ratio", 1.0) or 1.0),
                 "target_type": tinfo,
+                "skill_target_type": skill_tinfo_by_key.get(str(sk_key), ""),
                 "is_passive": bool(getattr(sk, "is_passive", False)),
                 "has_damage": bool(has_dmg),
+                "sp_hit_base": float(getattr(sk, "sp_hit_base", 0.0) or 0.0),
             }
         decs_out: List[Dict[str, Any]] = []
         for dec in getattr(ai_spec, "decisions", ()) or ():
@@ -357,12 +365,15 @@ def export_sim_to_rust(
                     init_dyns[int(h_str)] = float(eff[idx])
         return char_cfg, passive_starts, init_dyns
 
+    loaded_gmod_docs: Dict[str, Mapping[str, Any]] = {}
+
     def _load_gmod_dict(gm_map: Mapping[str, Any]) -> None:
         for m_name, m_obj in gm_map.items():
             if not m_name or m_name in loaded_gmods or not isinstance(m_obj, Mapping):
                 continue
             rsim.load_global_modifier_json(m_name, json.dumps(m_obj, ensure_ascii=False))
             loaded_gmods.add(m_name)
+            loaded_gmod_docs[m_name] = m_obj
             stats.global_modifiers_loaded += 1
 
     def _load_gtpl_dict(gt_map: Mapping[str, Any]) -> None:
@@ -382,12 +393,11 @@ def export_sim_to_rust(
 
     # Also export global templates/modifiers/target_aliases cached on GameDataLoader
     if loader is not None:
+        if hasattr(loader, "ensure_ability_index"):
+            loader.ensure_ability_index()
         _load_gmod_dict(getattr(loader, "_global_mod_by_name", None) or {})
         _load_gtpl_dict(getattr(loader, "_global_tpl_by_name", None) or {})
         gtas = getattr(loader, "_global_target_aliases", None) or getattr(loader, "_global_target_alias_by_name", None) or {}
-        if not gtas and hasattr(loader, "ensure_ability_index"):
-            loader.ensure_ability_index()
-            gtas = getattr(loader, "_global_target_aliases", None) or getattr(loader, "_global_target_alias_by_name", None) or {}
         for a_name, a_obj in gtas.items():
             if a_name and isinstance(a_obj, Mapping):
                 rsim.load_global_target_alias_json(a_name, json.dumps(a_obj, ensure_ascii=False))
@@ -422,6 +432,70 @@ def export_sim_to_rust(
         raw_weak = getattr(ent, "weaknesses", None) or ()
         weaknesses = [str(w) for w in raw_weak]
 
+        basic_sp_delta = 1
+        skill_sp_delta = -1
+        sp_bases_by_key: Dict[str, float] = {}
+        if not ent.is_enemy and not getattr(ent, "is_memosprite", False) and loader is not None:
+            av_id = getattr(ent, "avatar_id", None)
+            if av_id is not None:
+                if hasattr(loader, "_ensure_avatars"):
+                    loader._ensure_avatars()
+                if hasattr(loader, "_ensure_avatar_skills"):
+                    loader._ensure_avatar_skills()
+                av_row = getattr(loader, "_avatars", {}).get(int(av_id))
+                av_skills = getattr(loader, "_avatar_skills", {})
+                if isinstance(av_row, Mapping):
+                    for sid in av_row.get("SkillList") or ():
+                        sk_row = av_skills.get((int(sid), 1))
+                        if not isinstance(sk_row, Mapping):
+                            continue
+                        sk_key = sk_row.get("SkillTriggerKey")
+                        if sk_key:
+                            sp_base_raw = sk_row.get("SPBase")
+                            if isinstance(sp_base_raw, Mapping) and "Value" in sp_base_raw:
+                                try:
+                                    sp_bases_by_key[str(sk_key)] = float(sp_base_raw["Value"])
+                                except (TypeError, ValueError):
+                                    pass
+                        if sk_key not in ("Skill01", "Skill02"):
+                            continue
+                        bp_need = sk_row.get("BPNeed")
+                        bp_add = sk_row.get("BPAdd")
+                        if isinstance(bp_need, Mapping) and float(bp_need.get("Value", 0.0)) > 0:
+                            sp_cost = int(round(float(bp_need["Value"])))
+                        elif isinstance(bp_add, Mapping) and float(bp_add.get("Value", 0.0)) > 0:
+                            sp_cost = -int(round(float(bp_add["Value"])))
+                        elif isinstance(bp_need, Mapping) and float(bp_need.get("Value", 0.0)) < 0 and not sk_row.get("HideInUI", False):
+                            sp_cost = int(round(float(bp_need["Value"])))
+                        else:
+                            sp_cost = 0
+                        if sk_key == "Skill01":
+                            basic_sp_delta = -sp_cost
+                        elif sk_key == "Skill02":
+                            skill_sp_delta = -sp_cost
+        elif getattr(ent, "is_memosprite", False) and loader is not None:
+            sv_id = getattr(spec, "unit_id", None) if spec is not None else None
+            if sv_id is not None:
+                if hasattr(loader, "_ensure_servants"):
+                    loader._ensure_servants()
+                if hasattr(loader, "_ensure_servant_skills"):
+                    loader._ensure_servant_skills()
+                sv_row = getattr(loader, "_servants", {}).get(int(sv_id))
+                sv_skills = getattr(loader, "_servant_skills", {})
+                if isinstance(sv_row, Mapping):
+                    for sid in sv_row.get("SkillIDList") or ():
+                        sk_row = sv_skills.get((int(sid), 1))
+                        if not isinstance(sk_row, Mapping):
+                            continue
+                        sk_key = sk_row.get("SkillTriggerKey")
+                        if sk_key:
+                            sp_base_raw = sk_row.get("SPBase")
+                            if isinstance(sp_base_raw, Mapping) and "Value" in sp_base_raw:
+                                try:
+                                    sp_bases_by_key[str(sk_key)] = float(sp_base_raw["Value"])
+                                except (TypeError, ValueError):
+                                    pass
+
         rsim.add_entity(
             name=name,
             base_speed=float(getattr(ent, "base_speed", 100.0)),
@@ -443,7 +517,11 @@ def export_sim_to_rust(
             ult_ability=ult_ab,
             talent_ability=talent_ab,
             enemy_skills=enemy_skills,
+            basic_sp_delta=basic_sp_delta,
+            skill_sp_delta=skill_sp_delta,
         )
+        if sp_bases_by_key:
+            rsim.set_skill_sp_bases(name, sp_bases_by_key)
         if spec is not None:
             cfg = getattr(spec, "config", None)
             if isinstance(cfg, Mapping):
@@ -479,6 +557,23 @@ def export_sim_to_rust(
                 ):
                     reinit_zero_props.append(str(bk))
 
+        avatar_base_type = ""
+        if (
+            loader is not None
+            and spec is not None
+            and not getattr(spec, "is_servant", False)
+            and getattr(spec, "unit_id", 0)
+        ):
+            av_cfg = loader.get_avatar_config(
+                int(spec.unit_id), enhanced=bool(getattr(spec, "enhanced", False))
+            )
+            if isinstance(av_cfg, Mapping) and av_cfg.get("AvatarBaseType"):
+                avatar_base_type = str(av_cfg["AvatarBaseType"])
+        if not avatar_base_type:
+            avatar_base_type = str(
+                getattr(ent, "avatar_base_type", "") or getattr(ent, "path", "") or ""
+            )
+
         rsim.configure_entity_meta(
             name=name,
             avatar_id=int(getattr(ent, "avatar_id", 0) or 0),
@@ -487,7 +582,7 @@ def export_sim_to_rust(
             monster_rank=str(getattr(ent, "monster_rank", "") or ""),
             monster_phase=int(getattr(ent, "monster_phase", 1) or 1),
             max_phase=int(getattr(ent, "max_phase", 1) or 1),
-            avatar_base_type=str(getattr(ent, "avatar_base_type", "") or getattr(ent, "path", "") or ""),
+            avatar_base_type=avatar_base_type,
             base_def=float(getattr(ent, "base_def", 600.0)),
             base_white_hp=float(getattr(ent, "base_white_hp", 0.0)),
             base_white_speed=float(getattr(ent, "base_white_speed", 0.0)),
@@ -508,7 +603,8 @@ def export_sim_to_rust(
             is_memosprite=bool(getattr(ent, "is_memosprite", False)),
             is_stage_controller=bool(getattr(ent, "_is_stage_controller", False)),
             have_action_delay=bool(getattr(ent, "have_action_delay", True)),
-            master_name=getattr(ent, "master_name", None),
+            uses_special_sp=bool(getattr(ent, "uses_special_sp", False)),
+            master_name=getattr(ent, "master_name", None) or getattr(ent, "summoner_name", None),
             damage_res=dres or None,
             reinit_zero_props=reinit_zero_props or None,
             custom_value_tag_hashes=[int(h) for h in (getattr(ent, "custom_value_tag_hashes", None) or ())] or None,
@@ -717,6 +813,351 @@ def export_sim_to_rust(
                     ai_json=ai_json_bp,
                 )
 
+    # 4b. Export BattleEventBlueprints (from built_stage, wave monsters, and CreateBattleEvent scan)
+    if loader is not None:
+        from .stage_factory import normalize_element as _norm_elem
+
+        def _collect_create_be_ids(obj: Any, out_ids: set[int]) -> None:
+            if isinstance(obj, Mapping):
+                if obj.get("$type") == "RPG.GameCore.CreateBattleEvent":
+                    ev_spec = obj.get("EventID")
+                    if isinstance(ev_spec, Mapping):
+                        fv = ev_spec.get("FixedValue")
+                        val = fv.get("Value") if isinstance(fv, Mapping) else fv
+                        if isinstance(val, (int, float)) and int(round(val)) > 0:
+                            out_ids.add(int(round(val)))
+                    elif isinstance(ev_spec, (int, float)) and int(round(ev_spec)) > 0:
+                        out_ids.add(int(round(ev_spec)))
+                for v in obj.values():
+                    _collect_create_be_ids(v, out_ids)
+            elif isinstance(obj, list):
+                for item in obj:
+                    _collect_create_be_ids(item, out_ids)
+
+        be_ids_to_export: set[int] = set()
+        compiled_be_by_id: dict[int, Any] = {}
+        src_spec = None
+        if runner is not None and getattr(runner, "built_stage", None) is not None:
+            built_stage = runner.built_stage
+            src_spec = getattr(built_stage, "source_spec", None)
+            for be in getattr(built_stage, "battle_events", ()) or ():
+                be_id = int(getattr(be, "battle_event_id", 0) or 0)
+                if be_id > 0:
+                    be_ids_to_export.add(be_id)
+                    compiled_be_by_id.setdefault(be_id, be)
+            if src_spec is not None:
+                for be in getattr(src_spec, "battle_events", ()) or ():
+                    be_id = int(getattr(be, "battle_event_id", 0) or 0)
+                    if be_id > 0:
+                        be_ids_to_export.add(be_id)
+                        compiled_be_by_id.setdefault(be_id, be)
+                for w in getattr(src_spec, "waves", ()) or ():
+                    for m in getattr(w, "monsters", ()) or ():
+                        for be in getattr(m, "battle_events", ()) or ():
+                            be_id = int(getattr(be, "battle_event_id", 0) or 0)
+                            if be_id > 0:
+                                be_ids_to_export.add(be_id)
+                                compiled_be_by_id.setdefault(be_id, be)
+
+        # Scan loaded abilities and global modifiers for CreateBattleEvent IDs
+        loader.ensure_ability_index()
+        for ab_n in list(loaded_abilities):
+            ab_doc = loader.get_ability(ab_n)
+            if isinstance(ab_doc, Mapping):
+                _collect_create_be_ids(ab_doc, be_ids_to_export)
+        for m_doc in list(loaded_gmod_docs.values()):
+            _collect_create_be_ids(m_doc, be_ids_to_export)
+
+        if be_ids_to_export:
+            bec_by_id: dict[int, dict[str, Any]] = {}
+            bed_by_id: dict[int, dict[str, Any]] = {}
+            be_skills_rows: list[dict[str, Any]] = []
+            try:
+                for row in loader._read_excel("BattleEventConfig.json"):
+                    bid = int(row.get("BattleEventID", 0) or 0)
+                    if bid in be_ids_to_export:
+                        bec_by_id[bid] = row
+            except Exception:
+                pass
+            try:
+                for row in loader._read_excel("BattleEventData.json"):
+                    bid = int(row.get("BattleEventID", 0) or 0)
+                    if bid in be_ids_to_export:
+                        bed_by_id[bid] = row
+            except Exception:
+                pass
+            try:
+                be_skills_rows = list(loader._read_excel("BattleEventSkillConfig.json"))
+            except Exception:
+                be_skills_rows = []
+
+            curve = getattr(src_spec, "hard_level_curve", None) if src_spec is not None else None
+            stage_level = int(getattr(src_spec, "level", 80) or 80) if src_spec is not None else 80
+
+            for be_id in sorted(be_ids_to_export):
+                compiled_be = compiled_be_by_id.get(be_id)
+                bec_row = bec_by_id.get(be_id, {})
+                bed_row = bed_by_id.get(be_id, {})
+                event_sub_type = str(
+                    (getattr(compiled_be, "event_sub_type", "") if compiled_be is not None else "")
+                    or bec_row.get("EventSubType", "")
+                )
+                ab_names: list[str] = []
+                param_list: list[float] = []
+                if compiled_be is not None:
+                    ab_names = [str(a) for a in (getattr(compiled_be, "ability_names", None) or getattr(compiled_be, "ability_list", ()) or ()) if a]
+                    param_list = [float(p) for p in (getattr(compiled_be, "param_list", ()) or ())]
+                if not ab_names and bec_row:
+                    ab_names = [str(a) for a in bec_row.get("AbilityList", []) if a]
+                if not param_list and bec_row:
+                    for p in bec_row.get("ParamList", []):
+                        val = p.get("Value", 0.0) if isinstance(p, Mapping) else p
+                        param_list.append(float(val or 0.0))
+
+                char_cfg: dict[str, Any] = {}
+                cfg_path = str(bed_row.get("Config", "") or "")
+                if cfg_path:
+                    try:
+                        char_cfg = loader._read_json(cfg_path) or {}
+                    except Exception:
+                        char_cfg = {}
+
+                skill_id_list = [int(s) for s in bed_row.get("SkillIDList", []) if isinstance(s, int)]
+                skill_params: dict[str, list[float]] = {}
+                skill_meta_by_key: dict[str, dict[str, Any]] = {}
+                for row in be_skills_rows:
+                    sid = int(row.get("SkillID", 0) or 0)
+                    if (skill_id_list and sid in skill_id_list) or (not skill_id_list and sid // 100 == be_id):
+                        tkey = str(row.get("SkillTriggerKey", "") or "")
+                        if not tkey:
+                            continue
+                        plist = [
+                            float(p.get("Value", 0.0) if isinstance(p, Mapping) else (p or 0.0))
+                            for p in row.get("ParamList", [])
+                        ]
+                        skill_params.setdefault(tkey, plist)
+                        if tkey not in skill_meta_by_key:
+                            skill_meta_by_key[tkey] = {
+                                "skill_id": sid,
+                                "attack_type": str(row.get("AttackType") or "Normal"),
+                            }
+
+                init_dyn: dict[int, float] = {}
+                for h_str, entry in (char_cfg.get("DynamicValues") or {}).get("Floats", {}).items():
+                    if not isinstance(entry, Mapping):
+                        continue
+                    ri = entry.get("ReadInfo") or {}
+                    rtype = ri.get("Type")
+                    idx = int(ri.get("Index", 0) or 0)
+                    if rtype == "SkillParam":
+                        tkey = str(ri.get("TriggerKey", "") or "")
+                        plist = skill_params.get(tkey, [])
+                        if 0 <= idx < len(plist):
+                            init_dyn[int(h_str)] = float(plist[idx])
+                    elif rtype == "BattleEvent":
+                        if 0 <= idx < len(param_list):
+                            init_dyn[int(h_str)] = float(param_list[idx])
+
+                overrides: dict[str, float] = {}
+                for ov in bec_row.get("OverrideProperty") or ():
+                    if isinstance(ov, Mapping) and ov.get("PropertyType"):
+                        ov_v = ov.get("Value", 0.0)
+                        overrides[str(ov["PropertyType"])] = float(
+                            ov_v.get("Value", 0.0) if isinstance(ov_v, Mapping) else (ov_v or 0.0)
+                        )
+                raw_spd = bec_row.get("Speed")
+                top_spd = float(raw_spd.get("Value", 0.0) if isinstance(raw_spd, Mapping) else (raw_spd or 0.0))
+                is_dummy = event_sub_type in ("DummyCharacter", "Elation", "SelectAvatar")
+                base_hp = overrides.get("BaseHP", 1000.0) if is_dummy else 1000.0
+                base_atk = overrides.get("BaseAttack", 100.0) if is_dummy else 100.0
+                if compiled_be is not None and float(getattr(compiled_be, "effective_speed", 0.0) or 0.0) > 0.0 and not is_dummy:
+                    eff_spd = float(compiled_be.effective_speed)
+                    eff_hp, eff_atk = base_hp, base_atk
+                else:
+                    base_spd = overrides.get("BaseSpeed", top_spd if top_spd > 0.0 else 140.0)
+                    if bool(bec_row.get("HardLevel", False)) and curve is not None:
+                        eff_hp = base_hp * float(curve.hp_ratio) if is_dummy else base_hp
+                        eff_atk = base_atk * float(curve.atk_ratio) if is_dummy else base_atk
+                        eff_spd = base_spd * float(curve.speed_ratio)
+                    else:
+                        eff_hp, eff_atk, eff_spd = base_hp, base_atk, base_spd
+
+                eff_level = stage_level if is_dummy else (
+                    int(curve.level) if (bool(bec_row.get("HardLevel", False)) and curve is not None) else 80
+                )
+                have_action_delay = bool(char_cfg.get("HaveActionDelay", True)) if char_cfg else True
+                max_sp_val = float(char_cfg.get("MaxSP", 0.0) or overrides.get("MaxSP", 0.0) or 0.0) if char_cfg else float(overrides.get("MaxSP", 0.0) or 0.0)
+                elem = (_norm_elem(str(char_cfg.get("DamageType", ""))) or "Quantum") if is_dummy else ""
+
+                passive_entries: list[str] = []
+                collect_ab_names: list[str] = list(ab_names)
+                skills_export: dict[str, tuple[int, str, str, str, bool]] = {}
+                default_skill_key = "Skill01"
+                if char_cfg:
+                    for a in char_cfg.get("AbilityList", []):
+                        if isinstance(a, str) and a:
+                            collect_ab_names.append(a)
+                    for sa in char_cfg.get("SkillAbilityList", []):
+                        if isinstance(sa, Mapping):
+                            for a in sa.get("AbilityList", []):
+                                if isinstance(a, str) and a:
+                                    collect_ab_names.append(a)
+                    for sk_entry in char_cfg.get("SkillList", []):
+                        if not isinstance(sk_entry, Mapping):
+                            continue
+                        sk_name = str(sk_entry.get("Name", "") or "")
+                        entry_ab = str(sk_entry.get("EntryAbility", "") or "")
+                        sk_type = str(sk_entry.get("SkillType", "") or "")
+                        if entry_ab:
+                            collect_ab_names.append(entry_ab)
+                            if entry_ab.endswith("_Phase01"):
+                                collect_ab_names.append(entry_ab.replace("_Phase01", "_Phase02"))
+                            if (sk_type == "Passive" or sk_name.startswith(("SkillP", "Passive"))) and entry_ab not in passive_entries:
+                                passive_entries.append(entry_ab)
+                            if sk_name:
+                                meta = skill_meta_by_key.get(sk_name, {})
+                                skills_export[sk_name] = (
+                                    int(meta.get("skill_id", 0) or 0),
+                                    entry_ab,
+                                    sk_type,
+                                    str(meta.get("attack_type", "Normal") or "Normal"),
+                                    bool(sk_entry.get("AlwaysAutoLock", False)),
+                                )
+                                if default_skill_key == "Skill01" and sk_name != "Skill01" and sk_type != "Passive" and "Skill01" not in skills_export:
+                                    default_skill_key = sk_name
+
+                if compiled_be is not None:
+                    for ab_n, ab_obj in (getattr(compiled_be, "abilities", None) or {}).items():
+                        if ab_n and isinstance(ab_obj, Mapping) and ab_n not in loaded_abilities:
+                            rsim.load_ability_json(ab_n, json.dumps(ab_obj, ensure_ascii=False))
+                            loaded_abilities.add(ab_n)
+                            stats.abilities_loaded += 1
+                for ab_n in collect_ab_names:
+                    _load_ability_recursive(ab_n)
+                    ab_doc = loader.get_ability(ab_n)
+                    if isinstance(ab_doc, Mapping):
+                        floats = (ab_doc.get("DynamicValues") or {}).get("Floats") or {}
+                        if isinstance(floats, Mapping):
+                            for h_str, entry in floats.items():
+                                if isinstance(entry, Mapping):
+                                    ri = entry.get("ReadInfo") or {}
+                                    if ri.get("Type") == "BattleEvent":
+                                        idx = int(ri.get("Index", 0) or 0)
+                                        if 0 <= idx < len(param_list):
+                                            init_dyn[int(h_str)] = float(param_list[idx])
+
+                rsim.register_battle_event_blueprint(
+                    event_id=be_id,
+                    event_sub_type=event_sub_type,
+                    team=str(
+                        (getattr(compiled_be, "team", "") if compiled_be is not None else "")
+                        or bec_row.get("Team", "TeamNeutral")
+                        or "TeamNeutral"
+                    ),
+                    level=eff_level,
+                    base_speed=eff_spd,
+                    base_atk=eff_atk,
+                    max_hp=eff_hp,
+                    max_sp=max_sp_val,
+                    element=elem,
+                    have_action_delay=have_action_delay,
+                    ability_list=ab_names,
+                    passive_start_abilities=passive_entries,
+                    initial_dynamics=init_dyn or None,
+                    skills=skills_export or None,
+                    default_skill_key=default_skill_key,
+                )
+
+    # 4c. Export ServantBlueprints for allies with servant_id
+    if loader is not None:
+        from ..golden.models import SERVANT_NAMES
+        seen_servants: set[int] = set()
+        for ent in getattr(py_sim, "entities", ()):
+            if getattr(ent, "is_enemy", False) or getattr(ent, "is_memosprite", False):
+                continue
+            spec = entity_specs.get(str(ent.name))
+            sv_id = getattr(spec, "servant_id", None) if spec is not None else None
+            if not sv_id:
+                av_id = getattr(ent, "avatar_id", None)
+                if av_id:
+                    cand_sv = 10000 + int(av_id)
+                    loader._ensure_servants()
+                    if cand_sv in getattr(loader, "_servants", {}):
+                        sv_id = cand_sv
+            if not sv_id or int(sv_id) in seen_servants:
+                continue
+            sv_id_int = int(sv_id)
+            seen_servants.add(sv_id_int)
+            eidolon = int(getattr(ent, "eidolon", 0) or (getattr(spec, "eidolon", 0) if spec is not None else 0) or 0)
+            owner_aid = int(getattr(ent, "avatar_id", 0) or (sv_id_int - 10000))
+            sv_spec = loader.load_servant(sv_id_int, owner_avatar_id=owner_aid, eidolon=eidolon)
+            inh = loader.get_servant_base_inheritance(sv_id_int, eidolon=eidolon)
+            _load_ability_dict(getattr(sv_spec, "abilities", None) or {})
+            sv_cfg = getattr(sv_spec, "config", None) or {}
+            sv_ab_list = [str(a) for a in (sv_cfg.get("AbilityList") or ()) if a]
+            sv_passive_starts: List[str] = []
+            sv_by_key: Dict[str, str] = {}
+            for sk in sv_cfg.get("SkillList") or ():
+                if not isinstance(sk, Mapping):
+                    continue
+                sk_name = str(sk.get("Name") or "")
+                sk_entry = str(sk.get("EntryAbility") or "")
+                if sk_entry:
+                    _load_ability_recursive(sk_entry)
+                    if sk_name:
+                        sv_by_key[sk_name] = sk_entry
+                    if sk.get("SkillType") == "Passive" or sk.get("UseType") == "Passive" or sk_name.startswith("PassiveSkill"):
+                        if sk_entry not in sv_passive_starts:
+                            sv_passive_starts.append(sk_entry)
+            for sb in sv_cfg.get("SkillAbilityList") or ():
+                if isinstance(sb, Mapping):
+                    for ab in sb.get("AbilityList") or ():
+                        if ab:
+                            _load_ability_recursive(str(ab))
+            sv_basic_ab = sv_by_key.get("Skill01", "") or sv_by_key.get("Skill02", "")
+            sv_skill_ab = sv_by_key.get("Skill02", "") or sv_basic_ab
+            sv_dyns = {
+                int(k): float(v)
+                for k, v in (getattr(sv_spec, "dynamic_floats", None) or {}).items()
+                if isinstance(v, (int, float))
+            }
+            sv_sp_bases: Dict[str, float] = {}
+            if hasattr(loader, "_ensure_servants"):
+                loader._ensure_servants()
+            if hasattr(loader, "_ensure_servant_skills"):
+                loader._ensure_servant_skills()
+            sv_row = getattr(loader, "_servants", {}).get(sv_id_int)
+            sv_skills = getattr(loader, "_servant_skills", {})
+            if isinstance(sv_row, Mapping):
+                for sid in sv_row.get("SkillIDList") or ():
+                    sk_row = sv_skills.get((int(sid), 1))
+                    if not isinstance(sk_row, Mapping):
+                        continue
+                    sk_key = sk_row.get("SkillTriggerKey")
+                    if sk_key:
+                        sp_base_raw = sk_row.get("SPBase")
+                        if isinstance(sp_base_raw, Mapping) and "Value" in sp_base_raw:
+                            try:
+                                sv_sp_bases[str(sk_key)] = float(sp_base_raw["Value"])
+                            except (TypeError, ValueError):
+                                pass
+            sv_name = SERVANT_NAMES.get(sv_id_int, f"Servant_{sv_id_int}")
+            rsim.register_servant_blueprint(
+                servant_id=sv_id_int,
+                name=sv_name,
+                hp_base=float(inh.get("hp_base", 0.0)),
+                hp_inherit=float(inh.get("hp_inherit", 0.5)),
+                speed_base=float(inh.get("speed_base", 0.0)),
+                speed_inherit=float(inh.get("speed_inherit", 1.0)),
+                ability_list=sv_ab_list,
+                passive_start_abilities=sv_passive_starts,
+                initial_dynamics=sv_dyns or None,
+                basic_ability=sv_basic_ab,
+                skill_ability=sv_skill_ab,
+                skill_abilities_by_key=sv_by_key or None,
+                skill_sp_bases=sv_sp_bases or None,
+            )
+
     # 5. Sync live VMModifierInstances (post-init techniques, passives, lightcones, relics, stage halos)
     if sync_modifiers and me is not None:
         live_mods = sorted(
@@ -802,6 +1243,9 @@ def export_sim_to_rust(
         natural_due = [str(n) for n in (getattr(py_sim, "_natural_due_names", None) or ())]
         rsim.sync_ready_queue(ready_q, natural_due)
         rsim.seed_property_watches()
+        hp_shared = getattr(getattr(py_sim, "vm_runtime", None), "hp_shared_groups", None)
+        if hp_shared:
+            rsim.set_hp_shared_groups({str(k): str(v) for k, v in hp_shared.items()})
         sched = getattr(py_sim, "scheduler", None)
         if sched is not None:
             for intent in getattr(sched, "_staging_intents", None) or ():
@@ -809,6 +1253,7 @@ def export_sim_to_rust(
                 ab = str(getattr(intent, "name", "") or getattr(intent, "ability_name", "") or "")
                 prio = str(getattr(intent, "priority_key", "") or getattr(intent, "priority", "Normal") or "Normal")
                 if caster and ab:
+                    _load_ability_recursive(ab)
                     rsim.schedule_insert_ability(caster, ab, target_ids=[], priority_key=prio)
 
     return rsim, stats
@@ -861,6 +1306,7 @@ def build_v2_case_pair(
         team_leader=meta.team_leader_name,
         initial_energies=meta.v2_pre_tech_initial_energies or None,
     )
+    py_sim.crit_mode = crit_mode
     rust_sim, export_stats = export_sim_to_rust(
         py_sim,
         crit_mode=crit_mode,

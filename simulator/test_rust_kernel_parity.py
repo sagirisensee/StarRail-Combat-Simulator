@@ -934,7 +934,7 @@ class TestRustKernelParity(unittest.TestCase):
                 f"Evernight Servant 1-enemy hit #{idx}: py={py_d:.6f} vs rs={rs_d:.6f} (rel={rel_err:.8%})",
             )
 
-        # Case B: 3-enemy post-SummonMonster state (Evernight E1 shifts 1.5x -> 1.25x)
+        # Case B: 5-enemy post-SummonMonster state (Evernight E1 shifts 1.5x -> 1.20x)
         py_b, rs_b, _, _ = build_v2_case_pair(
             "battle_20261124_085116.jsonl",
             crit_mode="always",
@@ -943,7 +943,6 @@ class TestRustKernelParity(unittest.TestCase):
         py_b.auto_ult = False
         for ent in py_b.entities:
             ent.energy = 0.0
-        _clear_py_scheduler(py_b)
 
         be_name = next(e.name for e in py_b.entities if getattr(e, "is_battle_event", False))
         py_b.vm_runtime.trigger_ability(
@@ -972,8 +971,8 @@ class TestRustKernelParity(unittest.TestCase):
 
         self.assertEqual(len(py_dmgs_b), 6, f"Case B expected 6 hits in Python, got {py_dmgs_b}")
         self.assertEqual(len(rs_dmgs_b), 6, f"Case B expected 6 hits in Rust, got {rs_dmgs_b}")
-        # Verify E1 ratio shifted 1.5x -> 1.25x (5/6 = 0.833333...)
-        self.assertAlmostEqual(rs_dmgs_b[0] / rs_dmgs_a[0], 1.25 / 1.50, places=9)
+        # Verify E1 ratio shifted 1.5x -> 1.20x (5 enemies total: 1.20 / 1.50 = 0.80)
+        self.assertAlmostEqual(rs_dmgs_b[0] / rs_dmgs_a[0], 1.20 / 1.50, places=9)
         for idx, (py_d, rs_d) in enumerate(zip(py_dmgs_b, rs_dmgs_b), start=1):
             rel_err = abs(rs_d - py_d) / max(abs(py_d), 1e-12)
             self.assertLess(
@@ -1035,6 +1034,106 @@ class TestRustKernelParity(unittest.TestCase):
                     1e-6,
                     f"Turn {turn} ({py_actor}) damage sum mismatch: py={py_sum:.6f} vs rs={rs_sum:.6f} (rel={rel_err:.8%})",
                 )
+
+    def _assert_v2_case_turn_parity(
+        self,
+        log_file: str,
+        max_turns: int,
+        min_turns_expected: int,
+    ) -> int:
+        from simulator.events import DamageAppliedEvent
+        from simulator.vm.rust_bridge import build_v2_case_pair
+
+        py_sim, rs_sim, _, _ = build_v2_case_pair(
+            log_file,
+            crit_mode="always",
+            sync_modifiers=True,
+        )
+        py_sim.auto_ult = False
+        rs_sim.set_auto_ult(False)
+
+        py_dmgs: list[float] = []
+        py_sim.event_bus.subscribe(
+            DamageAppliedEvent,
+            lambda ev: py_dmgs.append(float(ev.damage)),
+        )
+
+        def _py_has_living(is_enemy: bool) -> bool:
+            return any(
+                e.is_enemy == is_enemy
+                and not getattr(e, "is_countdown", False)
+                and not getattr(e, "_is_stage_controller", False)
+                and (e.current_hp > 0 or getattr(e, "is_infinite_hp", False))
+                for e in py_sim.entities
+            )
+
+        turns_verified = 0
+        for turn in range(1, max_turns + 1):
+            if not _py_has_living(True) or not _py_has_living(False):
+                break
+            py_before = len(py_dmgs)
+            rs_before = len(rs_sim.damage_log_records())
+            py_ent = py_sim.step()
+            rs_actor = rs_sim.step()
+            if py_ent is None and rs_actor is None:
+                break
+            turns_verified = turn
+            py_actor = py_ent.name if hasattr(py_ent, "name") else str(py_ent)
+
+            self.assertEqual(rs_actor, py_actor, f"{log_file} T{turn} actor mismatch")
+            self.assertLess(
+                abs(rs_sim.current_av - py_sim.current_av),
+                1e-4,
+                f"{log_file} T{turn} AV mismatch: py={py_sim.current_av:.6f} vs rs={rs_sim.current_av:.6f}",
+            )
+            self.assertEqual(
+                rs_sim.current_sp,
+                py_sim.sp.current_sp,
+                f"{log_file} T{turn} SP mismatch",
+            )
+
+            py_turn = py_dmgs[py_before:]
+            rs_turn = [rec[5] for rec in rs_sim.damage_log_records()[rs_before:]]
+            self.assertEqual(
+                len(rs_turn),
+                len(py_turn),
+                f"{log_file} T{turn} ({py_actor}) hit count mismatch: py={len(py_turn)} vs rs={len(rs_turn)}",
+            )
+            py_sum = sum(py_turn)
+            rs_sum = sum(rs_turn)
+            if py_sum > 0.0 or rs_sum > 0.0:
+                rel_err = abs(rs_sum - py_sum) / max(abs(py_sum), 1e-12)
+                self.assertLess(
+                    rel_err,
+                    1e-6,
+                    f"{log_file} T{turn} ({py_actor}) damage sum mismatch: py={py_sum:.6f} vs rs={rs_sum:.6f} (rel={rel_err:.8%})",
+                )
+
+        self.assertGreaterEqual(
+            turns_verified,
+            min_turns_expected,
+            f"{log_file} verified only {turns_verified} turns (< {min_turns_expected})",
+        )
+        return turns_verified
+
+    def test_v2_golden_case_420564_full_battle_parity(self) -> None:
+        """Verify 100% exact full-battle parity on 420564 (all 41 turns until defeat at AV 328.2828)."""
+        verified = self._assert_v2_case_turn_parity(
+            "battle_20261124_085116.jsonl",
+            max_turns=120,
+            min_turns_expected=41,
+        )
+        self.assertEqual(verified, 41)
+
+    def test_v2_golden_multi_case_step_parity(self) -> None:
+        """Verify multi-case exact turn-by-turn parity across 30510021, 30326041, 30126122, and 30126123."""
+        self._assert_v2_case_turn_parity("battle_20261025_131019.jsonl", max_turns=25, min_turns_expected=25)
+        self._assert_v2_case_turn_parity("battle_20261026_062503.jsonl", max_turns=25, min_turns_expected=25)
+        self._assert_v2_case_turn_parity("battle_20261101_171232.jsonl", max_turns=26, min_turns_expected=26)
+        self._assert_v2_case_turn_parity("battle_20261122_023749.jsonl", max_turns=45, min_turns_expected=45)
+        self._assert_v2_case_turn_parity("battle_20261122_193501.jsonl", max_turns=45, min_turns_expected=45)
+        self._assert_v2_case_turn_parity("battle_20261130_060208.jsonl", max_turns=14, min_turns_expected=14)
+        self._assert_v2_case_turn_parity("battle_20261114_155925.jsonl", max_turns=20, min_turns_expected=20)
 
 
 if __name__ == "__main__":

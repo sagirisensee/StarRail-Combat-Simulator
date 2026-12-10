@@ -149,6 +149,7 @@ impl StatType {
                 | Self::Err
                 | Self::Elation
                 | Self::ElationExtra
+                | Self::Fatigue
         )
     }
 }

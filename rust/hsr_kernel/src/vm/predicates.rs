@@ -91,6 +91,9 @@ pub trait PredicateWorld: TargetWorld {
     fn current_wave(&self) -> i32 {
         1
     }
+    fn check_skill_usage_limit(&self, _actor_id: &str, _skill_key: &str, _delay_req: i64) -> bool {
+        true
+    }
     fn in_elation_time(&self) -> bool {
         false
     }
@@ -109,6 +112,9 @@ pub trait PredicateWorld: TargetWorld {
     }
     fn check_invasion_target(&self, _entity_id: &str) -> bool {
         false
+    }
+    fn current_skill_name(&self) -> &str {
+        ""
     }
 }
 
@@ -613,6 +619,19 @@ fn eval_predicate_raw(
                 .iter()
                 .any(|tid| world.get_entity(tid).is_some_and(|e| e.is_unselectable)))
         }
+        "RPG.GameCore.ByIsEnableNegativeHP" => {
+            let targets = if pred.contains_key("TargetType") {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                vec![ctx
+                    .modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())]
+            };
+            Ok(targets
+                .iter()
+                .any(|tid| world.get_entity(tid).is_some_and(|e| e.negative_hp_enabled)))
+        }
 
         "RPG.GameCore.ByIsTurnOwnerEntity" | "RPG.GameCore.ByIsTurnActionEntity" => {
             let Some(cur) = world.current_turn_entity() else {
@@ -969,6 +988,158 @@ fn eval_predicate_raw(
             let cur = world.stage_type();
             Ok(!want.is_empty() && !cur.is_empty() && want == cur)
         }
+        "RPG.GameCore.ByCompareTurnActionEntityTeamType" => {
+            let is_dark = world
+                .current_turn_entity()
+                .and_then(|id| world.get_entity(id))
+                .is_some_and(|e| e.is_enemy);
+            let want_dark = str_val(pred.get("Team")) == "TeamDark";
+            Ok(is_dark == want_dark)
+        }
+        "RPG.GameCore.ByCompareMonsterUniqueID" => {
+            let targets = if pred.contains_key("TargetType") {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                vec![ctx
+                    .modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())]
+            };
+            let want = eval_num("TargetMonsterUniqueID", 0.0).round_ties_even() as i32;
+            Ok(want > 0
+                && targets
+                    .iter()
+                    .any(|tid| world.get_entity(tid).is_some_and(|e| e.monster_id == want)))
+        }
+        "RPG.GameCore.ByCurrentSkillName" => {
+            let mut wants: Vec<String> = Vec::new();
+            if let Some(v) = pred.get("SkillName") {
+                let w = str_val(Some(v));
+                if !w.is_empty() {
+                    wants.push(w);
+                }
+            }
+            if let Some(Value::Array(arr)) = pred.get("SkillNameList") {
+                for item in arr {
+                    let w = str_val(Some(item));
+                    if !w.is_empty() {
+                        wants.push(w);
+                    }
+                }
+            }
+            let cur_skill = world.current_skill_name();
+            let check = if !cur_skill.is_empty() {
+                cur_skill
+            } else {
+                ctx.ability_name.as_str()
+            };
+            Ok(wants
+                .iter()
+                .any(|w| check == w.as_str() || check.contains(w.as_str())))
+        }
+        "RPG.GameCore.ByIsTeamLocationIndexType" => {
+            let targets = if pred.contains_key("TargetType") {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            let team_type = pred
+                .get("TeamType")
+                .and_then(Value::as_str)
+                .unwrap_or("TeamLight");
+            let loc_type = pred.get("Type").and_then(Value::as_str).unwrap_or("Min");
+            let is_dark = matches!(team_type, "TeamDark" | "Dark");
+            let pool: Vec<&str> = world
+                .entities()
+                .iter()
+                .filter(|e| {
+                    e.is_enemy == is_dark
+                        && e.current_hp > 0.0
+                        && !e.is_memosprite
+                        && !e.is_countdown
+                })
+                .map(|e| e.name.as_str())
+                .collect();
+            let Some(first) = targets.first() else {
+                return Ok(false);
+            };
+            let Some(idx) = pool.iter().position(|&n| n == first.as_str()) else {
+                return Ok(false);
+            };
+            let n = pool.len();
+            let matched = match loc_type {
+                "Min" => idx == 0,
+                "Max" => idx + 1 == n,
+                "Left" => idx * 2 <= n - 1,
+                "Right" => idx * 2 >= n - 1,
+                "Medium" => idx > 0 && idx + 1 < n,
+                s if s.starts_with("Pos") => s[3..]
+                    .parse::<usize>()
+                    .is_ok_and(|p| p >= 1 && idx == p - 1),
+                _ => false,
+            };
+            Ok(matched)
+        }
+        "AGAGMFCPBED" | "RPG.GameCore.AGAGMFCPBED" => {
+            let targets = resolve_target_type(
+                world,
+                pred.get("HILNFHCPEAD").or_else(|| pred.get("TargetType")),
+                ctx,
+            );
+            let key_str = str_val(pred.get("FHLJGDGMMHK").or_else(|| pred.get("Key")));
+            if targets.is_empty() || key_str.is_empty() {
+                return Ok(false);
+            }
+            let kh = dotnet_hash(&key_str);
+            let expected = pred
+                .get("EKFIEAALOFF")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let val = targets
+                .iter()
+                .any(|tid| world.get_dynamic_value(tid, kh, ctx).abs() > COMPARE_EPS);
+            Ok(val == expected)
+        }
+        "RPG.GameCore.ByCurrentAudioLanguage" => {
+            Ok(str_val(pred.get("Language")).eq_ignore_ascii_case("cn"))
+        }
+        "RPG.GameCore.ByCompareChallengeLeft" => {
+            let rhs = eval_num("CompareValue", 0.0);
+            compare_values(99.0, rhs, cmp_type)
+        }
+        "RPG.GameCore.ByCurrentTurnState" => {
+            let has_ultra = pred
+                .get("TurnStates")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str() == Some("InsertUltraSkillExecuting"))
+                });
+            Ok(has_ultra && ctx.current_skill_type == "Ultra")
+        }
+        "RPG.GameCore.ByCasterAliveOrLimbo" => {
+            let cid = ctx.caster_id.as_str();
+            Ok(!cid.is_empty()
+                && world
+                    .get_entity(cid)
+                    .is_some_and(|e| e.is_alive() || e.in_deathrattle_limbo))
+        }
+        "RPG.GameCore.ByCompareSkillUsageLimit" => {
+            let sk_key = str_val(
+                pred.get("IDFromTriggerKey")
+                    .or_else(|| pred.get("SkillName")),
+            );
+            let delay_req = eval_num("ActionDelay", 1.0).round_ties_even() as i64;
+            Ok(world.check_skill_usage_limit(&ctx.caster_id, &sk_key, delay_req))
+        }
+        "RPG.GameCore.ByBattleHasCertainResult"
+        | "RPG.GameCore.ByCompareSomatoType"
+        | "NDFKINKPKHF"
+        | "RPG.GameCore.ByCompareDamageTag"
+        | "RPG.GameCore.ByCompareDamageCustomName"
+        | "RPG.GameCore.ByInfiniteMonsterWaveLeft"
+        | "RPG.GameCore.ByIsHitAllCallBackStack"
+        | "RPG.GameCore.ByTargetRelationGroupMemberType" => Ok(false),
 
         "RPG.GameCore.ByDieAnimFinished"
         | "RPG.GameCore.ByInTurnBasedGameModeState"
