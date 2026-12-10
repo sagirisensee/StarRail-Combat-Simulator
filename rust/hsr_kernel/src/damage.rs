@@ -161,6 +161,11 @@ pub fn elation_basic_level_damage(level: i32) -> f64 {
     }
 }
 
+#[inline]
+pub fn avatar_break_base_damage(level: i32) -> f64 {
+    elation_basic_level_damage(level) * 0.5
+}
+
 pub fn calculate_damage(inp: &DamageInput) -> DamageBreakdown {
     let base_dmg = inp.base_stat * inp.skill_multiplier + inp.flat_damage;
 
