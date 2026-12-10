@@ -728,6 +728,13 @@ def export_sim_to_rust(
             damaging_control_skills=damaging_control_skills or None,
         )
         stats.entities_exported += 1
+        if getattr(ent, "is_memosprite", False):
+            _is_pc = bool(
+                getattr(getattr(ent, "kit", None), "is_player_controlled", False)
+                or ((getattr(spec, "config", None) or {}) if spec is not None else {}).get("IsPlayerControlled", False)
+            )
+            if _is_pc:
+                rsim.set_entity_player_controlled(name, True)
 
         # 3. Export entity dynamics & unlocked rank hashes
         dyns = _collect_entity_dynamics(rt, name, spec)
@@ -1365,6 +1372,7 @@ def export_sim_to_rust(
                 skill_ability=sv_skill_ab,
                 skill_abilities_by_key=sv_by_key or None,
                 skill_sp_bases=sv_sp_bases or None,
+                is_player_controlled=bool(sv_cfg.get("IsPlayerControlled", False)),
             )
 
     # 5. Sync live VMModifierInstances (post-init techniques, passives, lightcones, relics, stage halos)

@@ -195,6 +195,7 @@ pub struct ServantBlueprint {
     pub skill_ability: String,
     pub skill_abilities_by_key: FxHashMap<String, String>,
     pub skill_sp_bases: FxHashMap<String, f64>,
+    pub is_player_controlled: bool,
 }
 
 /// Complete mutable battle state host implementing `TargetWorld`, `PredicateWorld`,
@@ -213,6 +214,7 @@ pub struct BattleWorld {
     pub equip_dynamics: FxHashMap<(String, String, i32), f64>,
     pub control_skill_mapping: FxHashMap<(String, String), String>,
     pub turn_control_skill_snapshot: FxHashMap<String, String>,
+    pub pending_use_skill_one_more: FxHashMap<String, Vec<String>>,
     pub named_targets_map: FxHashMap<String, Vec<String>>,
     pub rank_activated: FxHashSet<(String, i32)>,
 
@@ -263,6 +265,7 @@ pub struct BattleWorld {
     pub prepare_attack_fired: FxHashSet<(u64, String)>,
     pub attack_targets_by_attacker: FxHashMap<String, Vec<String>>,
     pub pending_after_attack: Option<PendingAfterAttack>,
+    pub merged_attack_scope_active: bool,
 
     pub summon_blueprints: FxHashMap<i32, SummonMonsterBlueprint>,
     pub summon_seq_by_caster: FxHashMap<String, usize>,
@@ -314,6 +317,7 @@ impl BattleWorld {
             equip_dynamics: FxHashMap::default(),
             control_skill_mapping: FxHashMap::default(),
             turn_control_skill_snapshot: FxHashMap::default(),
+            pending_use_skill_one_more: FxHashMap::default(),
             named_targets_map: FxHashMap::default(),
             rank_activated: FxHashSet::default(),
             ready_queue: Vec::new(),
@@ -360,6 +364,7 @@ impl BattleWorld {
             prepare_attack_fired: FxHashSet::default(),
             attack_targets_by_attacker: FxHashMap::default(),
             pending_after_attack: None,
+            merged_attack_scope_active: false,
             summon_blueprints: FxHashMap::default(),
             summon_seq_by_caster: FxHashMap::default(),
             summon_seq_by_name: FxHashMap::default(),
@@ -919,7 +924,7 @@ impl BattleWorld {
         }
         let is_top_level = self.attack_scope_depth == 0;
         self.attack_scope_depth += 1;
-        if is_top_level {
+        if is_top_level && !self.merged_attack_scope_active {
             self.attack_seq += 1;
             self.prepare_attack_fired.clear();
             self.attack_targets_by_attacker.clear();
@@ -945,7 +950,7 @@ impl BattleWorld {
             }
         };
         self.attack_scope_depth = self.attack_scope_depth.saturating_sub(1);
-        if is_top_level && res.is_ok() {
+        if is_top_level && res.is_ok() && !self.merged_attack_scope_active {
             self.settle_attack_boundary()?;
         }
         res
@@ -3177,6 +3182,42 @@ impl BattleWorld {
                     }
                 }
             }
+            "RPG.GameCore.UseSkillOneMore" => {
+                self.sync_views();
+                let targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else if !ctx.caster_id.is_empty() {
+                    vec![ctx.caster_id.clone()]
+                } else {
+                    Vec::new()
+                };
+                let ctrl_type = map
+                    .get("SkillType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ControlSkill01")
+                    .to_string();
+                for tid in targets {
+                    if tid.is_empty() || tid == "__LEVEL__" {
+                        continue;
+                    }
+                    if self.attack_scope_depth > 0
+                        && self
+                            .pending_after_attack
+                            .as_ref()
+                            .is_some_and(|p| p.attacker_id == tid)
+                    {
+                        self.merged_attack_scope_active = true;
+                    }
+                    self.pending_use_skill_one_more
+                        .entry(tid)
+                        .or_default()
+                        .push(ctrl_type.clone());
+                    if !self.scheduler.continuous_action_hold() {
+                        self.scheduler.acquire_continuous_action_hold();
+                    }
+                }
+            }
+
             "RPG.GameCore.TurnInsertAbility" | "RPG.GameCore.TurnInsertAction" => {
                 self.sync_views();
                 let ab_name = str_val(map.get("AbilityName"));
@@ -6588,6 +6629,7 @@ impl BattleWorld {
             ent.eidolon = master.eidolon;
             ent.is_enemy = false;
             ent.is_memosprite = true;
+            ent.is_player_controlled = bp.is_player_controlled;
             ent.master_name = Some(ctx.caster_id.clone());
             ent.have_action_delay = sv_speed > 0.0;
             ent.base_speed = eff_speed;
@@ -6626,6 +6668,7 @@ impl BattleWorld {
             ent.path = master.path.clone();
             ent.eidolon = master.eidolon;
             ent.is_memosprite = true;
+            ent.is_player_controlled = bp.is_player_controlled;
             ent.master_name = Some(ctx.caster_id.clone());
             ent.have_action_delay = sv_speed > 0.0;
             ent.base_white_speed = sv_white_speed;
@@ -7959,6 +8002,7 @@ mod tests {
                 skill_ability: String::new(),
                 skill_abilities_by_key: FxHashMap::default(),
                 skill_sp_bases: FxHashMap::default(),
+                is_player_controlled: false,
             },
         );
 
