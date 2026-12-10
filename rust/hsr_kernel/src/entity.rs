@@ -48,6 +48,8 @@ pub struct Entity {
 
     // Live combat resources
     pub current_hp: f64,
+    pub negative_hp_enabled: bool,
+    pub negative_hp: f64,
     pub shield: f64,
     pub energy: f64,
     pub max_energy: f64,
@@ -70,7 +72,15 @@ pub struct Entity {
     pub is_memosprite: bool,
     pub is_countdown: bool,
     pub is_battle_event: bool,
+    pub battle_event_sub_type: String,
+    pub is_dummy: bool,
     pub is_unselectable: bool,
+    pub static_unselectable: bool,
+    pub unselectable_by_teams: FxHashSet<String>,
+    pub static_unselectable_by_teams: FxHashSet<String>,
+    pub is_departed: bool,
+    pub static_departed: bool,
+    pub saved_distance_before_departed: Option<f64>,
     pub is_infinite_hp: bool,
     pub is_boss: bool,
     pub is_stage_controller: bool,
@@ -91,6 +101,8 @@ pub struct Entity {
     pub in_deathrattle_limbo: bool,
     pub pending_deathrattle_actions: i32,
     pub deferred_insert_death_killer: String,
+    pub action_state_false_keys: FxHashSet<String>,
+    pub saved_distance_before_action_state_false: Option<f64>,
 
     // Policy
     pub policy: String,
@@ -133,6 +145,8 @@ impl Entity {
             base_elation: 0.0,
             base_aggro: 100.0,
             current_hp: max_hp,
+            negative_hp_enabled: false,
+            negative_hp: 0.0,
             shield: 0.0,
             energy: 0.0,
             max_energy: 120.0,
@@ -151,7 +165,15 @@ impl Entity {
             is_memosprite: false,
             is_countdown: false,
             is_battle_event: false,
+            battle_event_sub_type: String::new(),
+            is_dummy: false,
             is_unselectable: false,
+            static_unselectable: false,
+            unselectable_by_teams: FxHashSet::default(),
+            static_unselectable_by_teams: FxHashSet::default(),
+            is_departed: false,
+            static_departed: false,
+            saved_distance_before_departed: None,
             is_infinite_hp: max_hp.is_infinite(),
             is_boss: false,
             is_stage_controller: false,
@@ -170,6 +192,8 @@ impl Entity {
             in_deathrattle_limbo: false,
             pending_deathrattle_actions: 0,
             deferred_insert_death_killer: String::new(),
+            action_state_false_keys: FxHashSet::default(),
+            saved_distance_before_action_state_false: None,
             policy: "E".to_string(),
             policy_index: 0,
         }
@@ -184,6 +208,11 @@ impl Entity {
     }
 
     #[inline]
+    pub fn is_action_bar_frozen(&self) -> bool {
+        self.is_departed || !self.action_state_false_keys.is_empty()
+    }
+
+    #[inline]
     pub fn is_alive_or_limbo(&self) -> bool {
         self.current_hp > 0.0 || self.is_infinite_hp || self.in_deathrattle_limbo
     }
@@ -194,6 +223,7 @@ impl Entity {
             && !self.is_countdown
             && !self.is_battle_event
             && !self.is_unselectable
+            && !self.is_departed
             && (self.current_hp > 0.0 || self.is_infinite_hp)
     }
 

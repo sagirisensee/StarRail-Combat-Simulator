@@ -13,7 +13,10 @@ use ::hsr_kernel::status::{
 };
 use ::hsr_kernel::entity::{Entity, EntityId};
 use ::hsr_kernel::simulator::{ActorSkillSet, TurnSimulator, WaveSpec};
-use ::hsr_kernel::vm::executor::{BattleWorld, SummonMonsterBlueprint};
+use ::hsr_kernel::vm::executor::{
+    BattleEventBlueprint, BattleEventSkillMeta, BattleWorld, ServantBlueprint,
+    SummonMonsterBlueprint,
+};
 use ::hsr_kernel::vm::ir::{CompiledAbilityBundle, StackingType};
 use ::hsr_kernel::vm::modifier_engine::{AddModifierParams, ModifierEngine, VmModifierInstance};
 use ::hsr_kernel::vm::predicates::eval_predicate;
@@ -1197,6 +1200,7 @@ impl PyTurnSimulator {
         is_memosprite=false,
         is_stage_controller=false,
         have_action_delay=true,
+        uses_special_sp=false,
         master_name=None,
         damage_res=None,
         reinit_zero_props=None,
@@ -1232,6 +1236,7 @@ impl PyTurnSimulator {
         is_memosprite: bool,
         is_stage_controller: bool,
         have_action_delay: bool,
+        uses_special_sp: bool,
         master_name: Option<String>,
         damage_res: Option<HashMap<String, f64>>,
         reinit_zero_props: Option<Vec<String>>,
@@ -1267,6 +1272,7 @@ impl PyTurnSimulator {
         e.is_memosprite = is_memosprite;
         e.is_stage_controller = is_stage_controller;
         e.have_action_delay = have_action_delay;
+        e.uses_special_sp = uses_special_sp;
         e.master_name = master_name;
         if let Some(dres) = damage_res {
             e.damage_res = dres.into_iter().collect();
@@ -1331,8 +1337,27 @@ impl PyTurnSimulator {
         }
     }
 
+    fn set_skill_sp_bases(
+        &mut self,
+        entity_name: &str,
+        mapping: HashMap<String, f64>,
+    ) {
+        if let Some(ss) = self.inner.skill_sets.get_mut(entity_name) {
+            for (k, v) in mapping {
+                ss.skill_sp_bases.insert(k, v);
+            }
+        }
+    }
+
     fn seed_property_watches(&mut self) {
         self.inner.world.seed_property_watches();
+    }
+
+    fn set_hp_shared_groups(&mut self, groups: HashMap<String, String>) {
+        self.inner.world.hp_shared_groups.clear();
+        for (sub_id, main_id) in groups {
+            self.inner.world.hp_shared_groups.insert(sub_id, main_id);
+        }
     }
 
     fn set_rank_activated(&mut self, entity_name: &str, trigger_hashes: Vec<i32>) {
@@ -1426,6 +1451,137 @@ impl PyTurnSimulator {
                     .into_iter()
                     .collect(),
                 ai_spec_json: ai_json,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        event_id,
+        event_sub_type="",
+        team="TeamNeutral",
+        level=80,
+        base_speed=100.0,
+        base_atk=100.0,
+        max_hp=1000.0,
+        max_sp=0.0,
+        element="",
+        have_action_delay=true,
+        ability_list=vec![],
+        passive_start_abilities=vec![],
+        initial_dynamics=None,
+        skills=None,
+        default_skill_key="Skill01",
+    ))]
+    fn register_battle_event_blueprint(
+        &mut self,
+        event_id: i32,
+        event_sub_type: &str,
+        team: &str,
+        level: i32,
+        base_speed: f64,
+        base_atk: f64,
+        max_hp: f64,
+        max_sp: f64,
+        element: &str,
+        have_action_delay: bool,
+        ability_list: Vec<String>,
+        passive_start_abilities: Vec<String>,
+        initial_dynamics: Option<HashMap<i32, f64>>,
+        skills: Option<HashMap<String, (i32, String, String, String, bool)>>,
+        default_skill_key: &str,
+    ) {
+        let mut skill_map: FxHashMap<String, BattleEventSkillMeta> = FxHashMap::default();
+        if let Some(sk) = skills {
+            for (k, (sid, entry, stype, atype, always_auto)) in sk {
+                skill_map.insert(
+                    k,
+                    BattleEventSkillMeta {
+                        skill_id: sid,
+                        entry_ability: entry,
+                        skill_type: stype,
+                        attack_type: atype,
+                        always_auto_lock: always_auto,
+                    },
+                );
+            }
+        }
+        self.inner.world.battle_event_blueprints.insert(
+            event_id,
+            BattleEventBlueprint {
+                event_id,
+                event_sub_type: event_sub_type.to_string(),
+                team: team.to_string(),
+                level,
+                base_speed,
+                base_atk,
+                max_hp,
+                max_sp,
+                element: element.to_string(),
+                have_action_delay,
+                ability_list,
+                passive_start_abilities,
+                initial_dynamics: initial_dynamics.unwrap_or_default().into_iter().collect(),
+                skills: skill_map,
+                default_skill_key: default_skill_key.to_string(),
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        servant_id,
+        name,
+        hp_base=0.0,
+        hp_inherit=0.5,
+        speed_base=0.0,
+        speed_inherit=1.0,
+        ability_list=vec![],
+        passive_start_abilities=vec![],
+        initial_dynamics=None,
+        basic_ability="",
+        skill_ability="",
+        skill_abilities_by_key=None,
+        skill_sp_bases=None,
+    ))]
+    fn register_servant_blueprint(
+        &mut self,
+        servant_id: i32,
+        name: String,
+        hp_base: f64,
+        hp_inherit: f64,
+        speed_base: f64,
+        speed_inherit: f64,
+        ability_list: Vec<String>,
+        passive_start_abilities: Vec<String>,
+        initial_dynamics: Option<HashMap<i32, f64>>,
+        basic_ability: &str,
+        skill_ability: &str,
+        skill_abilities_by_key: Option<HashMap<String, String>>,
+        skill_sp_bases: Option<HashMap<String, f64>>,
+    ) {
+        self.inner.world.servant_blueprints.insert(
+            servant_id,
+            ServantBlueprint {
+                servant_id,
+                name,
+                hp_base,
+                hp_inherit,
+                speed_base,
+                speed_inherit,
+                ability_list,
+                passive_start_abilities,
+                initial_dynamics: initial_dynamics.unwrap_or_default().into_iter().collect(),
+                basic_ability: basic_ability.to_string(),
+                skill_ability: skill_ability.to_string(),
+                skill_abilities_by_key: skill_abilities_by_key
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+                skill_sp_bases: skill_sp_bases
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
             },
         );
     }
@@ -1553,6 +1709,13 @@ impl PyTurnSimulator {
             range_states: FxHashMap::default(),
             shield_value,
             shield_max,
+            attached_departed: false,
+            attached_departed_targets: FxHashSet::default(),
+            attached_unselectable: false,
+            attached_unselectable_targets: FxHashSet::default(),
+            attached_unselectable_team_entries: Vec::new(),
+            enabled_negative_hp: false,
+            enabled_negative_hp_targets: FxHashSet::default(),
             destroyed: false,
             stats_detached: false,
         };
@@ -1679,6 +1842,31 @@ impl PyTurnSimulator {
             .has_modifier(owner, name, None)
     }
 
+    fn entity_dynamic(&self, owner: &str, key: &str) -> Option<f64> {
+        let kh = expr::dotnet_hash(key);
+        self.inner
+            .world
+            .entity_dynamics
+            .get(&(owner.to_string(), kh))
+            .copied()
+    }
+
+    fn entity_modifiers(&self, owner: &str) -> Vec<String> {
+        self.inner
+            .world
+            .modifier_engine
+            .get_owner_modifier_uids(owner, None)
+            .into_iter()
+            .filter_map(|uid| {
+                self.inner
+                    .world
+                    .modifier_engine
+                    .get_modifier(uid)
+                    .map(|m| m.name.clone())
+            })
+            .collect()
+    }
+
     fn damage_log_records(&self) -> Vec<(String, String, String, String, String, f64, f64, bool)> {
         self.inner
             .world
@@ -1764,6 +1952,8 @@ impl PyTurnSimulator {
         ult_ability="",
         talent_ability="",
         enemy_skills=vec![],
+        basic_sp_delta=1,
+        skill_sp_delta=-1,
     ))]
     fn add_entity(
         &mut self,
@@ -1787,6 +1977,8 @@ impl PyTurnSimulator {
         ult_ability: &str,
         talent_ability: &str,
         enemy_skills: Vec<String>,
+        basic_sp_delta: i32,
+        skill_sp_delta: i32,
     ) {
         let eid = EntityId(self.next_eid);
         self.next_eid += 1;
@@ -1806,7 +1998,10 @@ impl PyTurnSimulator {
         let mut ss = if is_enemy {
             ActorSkillSet::enemy(enemy_skills)
         } else {
-            ActorSkillSet::ally(basic_ability, skill_ability, ult_ability)
+            let mut s = ActorSkillSet::ally(basic_ability, skill_ability, ult_ability);
+            s.basic_sp_delta = basic_sp_delta;
+            s.skill_sp_delta = skill_sp_delta;
+            s
         };
         ss.talent_ability = talent_ability.to_string();
         self.inner.add_entity(e, ss);
