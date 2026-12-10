@@ -396,6 +396,47 @@ impl ModifierEngine {
         total
     }
 
+    pub fn get_modifier_property_sum(&self, entity_id: &str, prop: &str) -> f64 {
+        if entity_id.is_empty() || entity_id == "__LEVEL__" || entity_id == "__LIGHT_TEAM__" {
+            return 0.0;
+        }
+        let mut total = 0.0;
+        if let Some(uids) = self.by_owner.get(entity_id) {
+            for &uid in uids {
+                if let Some(m) = self.by_uid.get(&uid) {
+                    if !m.destroyed {
+                        if let Some(&v) = m.properties.get(prop) {
+                            total += v;
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    pub fn get_modifier_property_max(&self, entity_id: &str, prop: &str) -> Option<f64> {
+        if entity_id.is_empty() || entity_id == "__LEVEL__" || entity_id == "__LIGHT_TEAM__" {
+            return None;
+        }
+        let mut best: Option<f64> = None;
+        if let Some(uids) = self.by_owner.get(entity_id) {
+            for &uid in uids {
+                if let Some(m) = self.by_uid.get(&uid) {
+                    if !m.destroyed {
+                        if let Some(&v) = m.properties.get(prop) {
+                            best = Some(match best {
+                                Some(cur) => cur.max(v),
+                                None => v,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// Add / stack / refresh / replace a Modifier following official `StackingType` rules.
     pub fn add_modifier<F>(
         &mut self,
