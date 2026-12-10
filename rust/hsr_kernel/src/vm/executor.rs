@@ -5016,13 +5016,28 @@ impl BattleWorld {
                 .and_then(|p| p.get("IsTrueDamage"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+        let is_break_dmg = formula_type == "ByBreakDamage";
+        let ignore_weakness = atk_prop
+            .and_then(|p| p.get("IgnoreWeakness"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let is_additional_dmg = atk_type == "Pursued" || atk_type == "ElementDamage";
         let is_dot_dmg = atk_type == "DOT";
-        let attacker_id = ctx.caster_id.clone();
+        let attacker_id = if let Some(ov_spec) = map.get("OverrideAttacker") {
+            resolve_target_type(self, Some(ov_spec), ctx)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| ctx.caster_id.clone())
+        } else {
+            ctx.caster_id.clone()
+        };
         let raw_elem = match atk_prop.and_then(|p| p.get("DamageType")) {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Object(dm)) => {
-                if dm.get("SourceType").and_then(Value::as_str) == Some("ReadTargetType") {
+                if matches!(
+                    dm.get("SourceType").and_then(Value::as_str),
+                    Some("ReadTargetType" | "ReadTargetTypeNew")
+                ) {
                     resolve_target_type(self, dm.get("ReadTargetType"), ctx)
                         .first()
                         .and_then(|tid| self.get_entity(tid))
@@ -5048,7 +5063,7 @@ impl BattleWorld {
         // Pre-attack lifecycle hooks (matches combat_ops.py::_prepare_attack_hooks)
         // Dispatched ONCE per (attack_seq, attacker_id) BEFORE evaluating HitSplitRatio
         // and reading attacker stats; nested sub-attacks inside OnAfterAttack are skipped.
-        let is_primary_attack = !is_true_dmg && !is_dot_dmg && !is_additional_dmg && !self.in_after_attack;
+        let is_primary_attack = !is_true_dmg && !is_dot_dmg && !is_additional_dmg && !is_break_dmg && !self.in_after_attack;
         let mut prep_ctx = ctx.clone();
         prep_ctx.attack_target_ids = targets.clone();
         prep_ctx.current_attack_type = atk_type.clone();
@@ -5089,7 +5104,9 @@ impl BattleWorld {
             ctx,
             1.0,
         );
-        let raw_pct = if is_elation && atk_prop.is_some_and(|p| p.contains_key("ElationDamagePercentage")) {
+        let raw_pct = if is_break_dmg && atk_prop.is_some_and(|p| p.contains_key("BreakDamagePercentage")) {
+            self.eval_dynamic_value(atk_prop.and_then(|p| p.get("BreakDamagePercentage")), ctx, 0.0)
+        } else if is_elation && atk_prop.is_some_and(|p| p.contains_key("ElationDamagePercentage")) {
             self.eval_dynamic_value(atk_prop.and_then(|p| p.get("ElationDamagePercentage")), ctx, 0.0)
         } else {
             self.eval_dynamic_value(
@@ -5365,7 +5382,11 @@ impl BattleWorld {
 
             let mut hit_ctx = ctx.clone_with_param(Some(tid.clone()));
             hit_ctx.attack_target_ids = targets.clone();
-            hit_ctx.current_attack_type = atk_type.clone();
+            hit_ctx.current_attack_type = if is_break_dmg && is_dot_dmg {
+                "Dot".to_string()
+            } else {
+                atk_type.clone()
+            };
             hit_ctx.damage_data = Some(ddata);
             hit_ctx.damage_meta = Some(dmeta);
 
@@ -5385,7 +5406,7 @@ impl BattleWorld {
                 if bbha_ctx.damage_data.is_some() {
                     hit_ctx.damage_data = bbha_ctx.damage_data;
                 }
-                if !is_dot_dmg {
+                if !is_dot_dmg && !is_break_dmg {
                     self.dispatch_event("OnBeforeHit", Some(&attacker_id), &mut hit_ctx)?;
                     let mut lbh_ctx = hit_ctx.clone();
                     lbh_ctx.param_entity_id = Some(attacker_id.clone());
@@ -5463,18 +5484,58 @@ impl BattleWorld {
             let dd = hit_ctx.damage_data.as_ref().unwrap();
             let dget = |k: &str| dd.get(k).copied().unwrap_or(0.0);
             let base_mult_ratio = dget("Attacker_BaseDamageMultiRatio");
-            let added_pct = dget("AttackData_DamagePercentage");
-            let added_flat = dget("AttackData_DamageValue");
-            let mut eff_mult = dget("DamagePercentage") + added_pct * hit_split;
-            let mut eff_flat = dget("DamageValue") + added_flat * hit_split;
-            if base_mult_ratio > 0.0 {
-                eff_mult *= base_mult_ratio;
-                eff_flat *= base_mult_ratio;
-            }
-            if (perm_base_mult - 1.0).abs() > 1e-12 {
-                eff_mult *= perm_base_mult;
-                eff_flat *= perm_base_mult;
-            }
+            let (eff_mult, eff_flat) = if is_break_dmg {
+                let base_break = crate::damage::avatar_break_base_damage(attacker_level);
+                let mut be = self.calculate_entity_stat(&attacker_id, StatType::BreakEffect, false, None);
+                if let Some(master_name) = self
+                    .get_entity(&attacker_id)
+                    .filter(|e| e.is_memosprite)
+                    .and_then(|e| e.master_name.clone())
+                {
+                    let master_be = self.calculate_entity_stat(&master_name, StatType::BreakEffect, false, None);
+                    be = be.max(master_be);
+                }
+                let tgt_max_hp =
+                    self.calculate_entity_stat(tid, StatType::MaxHpPercent, false, None);
+                let (tgt_max_tough, tgt_is_boss) = self
+                    .get_entity(tid)
+                    .map(|e| (e.max_toughness, e.is_boss))
+                    .unwrap_or((0.0, false));
+                let pct_eff = raw_pct * hit_split;
+                let base_val = if elem == "Quantum" && atk_type == "Pursued" {
+                    let tough_mult = 0.5 + (tgt_max_tough / 120.0);
+                    base_break * pct_eff * tough_mult * (1.0 + be)
+                } else if elem == "Physical" && atk_type == "DOT" {
+                    let tough_mult = 0.5 + (tgt_max_tough / 120.0);
+                    let hp_ratio = if tgt_is_boss { 0.07 } else { 0.16 };
+                    (tgt_max_hp * hp_ratio).min(2.0 * base_break * tough_mult) * (1.0 + be)
+                } else {
+                    base_break * pct_eff * (1.0 + be)
+                };
+                let extra_break_boost = dget("Attacker_BreakDamageExtraAddedRatio")
+                    + self
+                        .modifier_engine
+                        .get_modifier_property_sum(&attacker_id, "BreakDamageExtraAddedRatio");
+                let mut flat_v = base_val * (1.0 + extra_break_boost.max(-0.99));
+                if base_mult_ratio > 0.0 {
+                    flat_v *= base_mult_ratio;
+                }
+                (0.0, flat_v)
+            } else {
+                let added_pct = dget("AttackData_DamagePercentage");
+                let added_flat = dget("AttackData_DamageValue");
+                let mut em = dget("DamagePercentage") + added_pct * hit_split;
+                let mut ef = dget("DamageValue") + added_flat * hit_split;
+                if base_mult_ratio > 0.0 {
+                    em *= base_mult_ratio;
+                    ef *= base_mult_ratio;
+                }
+                if (perm_base_mult - 1.0).abs() > 1e-12 {
+                    em *= perm_base_mult;
+                    ef *= perm_base_mult;
+                }
+                (em, ef)
+            };
 
             let bonus_cr = dget("Attacker_CriticalChanceBase")
                 + dget("Attacker_CriticalChance")
@@ -5596,7 +5657,7 @@ impl BattleWorld {
                 in_deathrattle_bypass: false,
                 crit_rate: eff_crit_rate,
                 crit_dmg: base_crit_dmg + bonus_cd,
-                force_crit,
+                force_crit: if is_break_dmg { Some(false) } else { force_crit },
                 crit_mode: self.crit_mode,
                 crit_roll: 0.99,
                 dmg_boost: base_dmg_boost + bonus_dmg,
@@ -5605,8 +5666,16 @@ impl BattleWorld {
                 res_pen: base_res_pen + bonus_rp,
                 vuln: tgt_vuln,
                 is_true_damage: is_true_dmg,
-                ignore_dmg_boost: false,
-                damage_type: DamageType::Direct,
+                ignore_dmg_boost: is_break_dmg,
+                damage_type: if is_break_dmg {
+                    if is_dot_dmg {
+                        DamageType::DoT
+                    } else {
+                        DamageType::Break
+                    }
+                } else {
+                    DamageType::Direct
+                },
                 is_elation_dmg: is_elation,
                 elation_val: base_elation + extra_elation,
                 elation_extra_val: base_elation_extra + extra_elation_extra,
@@ -5620,13 +5689,30 @@ impl BattleWorld {
             let bd = calculate_damage(&dmg_input);
             total_captured += bd.final_damage;
 
-            // Apply HP & toughness damage (enforcing locked HP thresholds)
-            let eff_toughness_dmg = if tgt_is_enemy && has_weak && stance_val > 0.0 {
+            // Compute effective toughness damage (including ForceStanceDamage / IgnoreWeakness / already-broken)
+            let (eff_toughness_dmg, can_reduce_stance) = if tgt_is_enemy && !is_break_dmg && stance_val > 0.0 {
                 let break_eff =
                     self.calculate_entity_stat(&attacker_id, StatType::BreakEfficiency, false, None);
-                stance_val * (1.0 + break_eff)
+                let mut eff_amt = stance_val * (1.0 + break_eff);
+                let elem_match = ignore_weakness || tgt_is_broken || has_weak;
+                let mut can_red = elem_match && eff_amt > 0.0;
+                if !elem_match
+                    && eff_amt > 0.0
+                    && self
+                        .modifier_engine
+                        .has_behavior_flag(&attacker_id, "ForceStanceDamage", None)
+                {
+                    let force_ratio = self
+                        .modifier_engine
+                        .get_modifier_property_max(&attacker_id, "ForceStanceBreakRatio")
+                        .filter(|&v| v > 0.0)
+                        .unwrap_or(1.0);
+                    eff_amt *= force_ratio;
+                    can_red = eff_amt > 0.0;
+                }
+                if can_red { (eff_amt, true) } else { (0.0, false) }
             } else {
-                0.0
+                (0.0, false)
             };
             let mut actual_hp_loss = 0.0;
             let mut neg_hp_event_dmg = 0.0;
@@ -5670,12 +5756,6 @@ impl BattleWorld {
                         if before_hp > 0.0 && te.current_hp <= 0.0 {
                             became_dead = true;
                         }
-                    }
-                }
-                if eff_toughness_dmg > 0.0 && te.current_toughness > 0.0 {
-                    te.current_toughness = (te.current_toughness - eff_toughness_dmg).max(0.0);
-                    if te.current_toughness <= 0.0 {
-                        te.is_broken = true;
                     }
                 }
             }
@@ -5747,10 +5827,35 @@ impl BattleWorld {
                     ability_name: ctx.ability_name.clone(),
                     element: elem.clone(),
                     skill_type: ctx.current_skill_type.clone(),
-                    attack_type: atk_type.clone(),
+                    attack_type: if is_break_dmg && !is_dot_dmg {
+                        "Break".to_string()
+                    } else {
+                        atk_type.clone()
+                    },
                     toughness_damage: eff_toughness_dmg,
                     breakdown: bd,
                 });
+            }
+
+            // Apply toughness reduction & dispatch OnBeforeBeingStanceDamage (Super Break, etc.)
+            if can_reduce_stance && eff_toughness_dmg > 0.0 {
+                let planned_bar = self
+                    .get_entity(tid)
+                    .map(|e| if e.is_broken { 0.0 } else { e.current_toughness })
+                    .unwrap_or(0.0);
+                let mut st_ctx = ExecutionContext::new(tid, &ctx.ability_name);
+                st_ctx.param_entity_id = Some(attacker_id.clone());
+                st_ctx.change_value = planned_bar.min(eff_toughness_dmg);
+                st_ctx.change_value2 = eff_toughness_dmg;
+                self.dispatch_event("OnBeforeBeingStanceDamage", Some(tid), &mut st_ctx)?;
+                if let Some(te) = self.get_entity_mut(tid) {
+                    if te.current_toughness > 0.0 {
+                        te.current_toughness = (te.current_toughness - eff_toughness_dmg).max(0.0);
+                        if te.current_toughness <= 0.0 {
+                            te.is_broken = true;
+                        }
+                    }
+                }
             }
 
             if let Some(dmap) = hit_ctx.damage_data.as_mut() {
@@ -5758,7 +5863,7 @@ impl BattleWorld {
                 dmap.insert("FinalDamage".to_string(), bd.final_damage);
                 dmap.insert("Result_FinalDamageBase".to_string(), bd.final_damage);
             }
-            if !is_true_dmg && !is_dot_dmg {
+            if !is_true_dmg && !is_dot_dmg && !is_break_dmg {
                 self.dispatch_event("OnAfterHit", Some(&attacker_id), &mut hit_ctx)?;
                 let mut lah_ctx = hit_ctx.clone();
                 lah_ctx.param_entity_id = Some(attacker_id.clone());
@@ -7082,6 +7187,12 @@ impl PredicateWorld for BattleWorld {
         flag: &str,
         caster_filter: Option<&FxHashSet<String>>,
     ) -> bool {
+        if flag == "Break"
+            && caster_filter.is_none()
+            && self.get_entity(owner_id).is_some_and(|e| e.is_broken)
+        {
+            return true;
+        }
         self.modifier_engine
             .has_behavior_flag(owner_id, flag, caster_filter)
     }

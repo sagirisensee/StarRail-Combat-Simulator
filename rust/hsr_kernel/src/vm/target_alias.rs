@@ -1260,32 +1260,54 @@ pub fn resolve_target_type(
                                     .get("HighestFirst")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false);
-                                let pos_map: FxHashMap<&str, usize> = world
-                                    .entities()
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, e)| (e.name.as_str(), i))
-                                    .collect();
-                                cur.sort_by(|a, b| {
-                                    let pa = pos_map.get(a.as_str()).copied().unwrap_or(9999);
-                                    let pb = pos_map.get(b.as_str()).copied().unwrap_or(9999);
-                                    let fa = world.get_entity(a).and_then(|e| e.formation_index);
-                                    let fb = world.get_entity(b).and_then(|e| e.formation_index);
-                                    let ka = (
-                                        if fa.is_some() { 0 } else { 1 },
-                                        fa.unwrap_or(pa as f64),
-                                        pa,
-                                    );
-                                    let kb = (
-                                        if fb.is_some() { 0 } else { 1 },
-                                        fb.unwrap_or(pb as f64),
-                                        pb,
-                                    );
-                                    ka.0.cmp(&kb.0)
-                                        .then_with(|| ka.1.total_cmp(&kb.1))
-                                        .then_with(|| ka.2.cmp(&kb.2))
-                                });
-                                if highest {
+                                let all_light = !cur.is_empty()
+                                    && cur.iter().all(|tid| {
+                                        !world.get_entity(tid).is_some_and(|e| e.is_enemy)
+                                    });
+                                if all_light {
+                                    let av_idx: FxHashMap<&str, usize> = world
+                                        .entities()
+                                        .iter()
+                                        .filter(|e| {
+                                            !e.is_enemy
+                                                && !e.is_memosprite
+                                                && !e.is_battle_event_entity()
+                                        })
+                                        .enumerate()
+                                        .map(|(i, e)| (e.name.as_str(), i))
+                                        .collect();
+                                    let n_av = av_idx.len();
+                                    let light_key = |tid: &str| -> f64 {
+                                        let Some(e) = world.get_entity(tid) else {
+                                            return 0.0;
+                                        };
+                                        if let Some(&idx) = av_idx.get(tid) {
+                                            return idx as f64;
+                                        }
+                                        if e.is_memosprite {
+                                            let m_idx = e
+                                                .master_name
+                                                .as_deref()
+                                                .and_then(|m| av_idx.get(m).copied())
+                                                .unwrap_or_else(|| n_av.saturating_sub(1));
+                                            if (m_idx as f64) < (n_av as f64) / 2.0 {
+                                                return -1.0 - (n_av.saturating_sub(m_idx) as f64) * 0.01;
+                                            }
+                                            return (n_av as f64) + (m_idx as f64) * 0.01;
+                                        }
+                                        (n_av as f64) + 1.0
+                                    };
+                                    let reverse = !highest;
+                                    cur.sort_by(|a, b| {
+                                        let ka = light_key(a);
+                                        let kb = light_key(b);
+                                        if reverse {
+                                            kb.total_cmp(&ka)
+                                        } else {
+                                            ka.total_cmp(&kb)
+                                        }
+                                    });
+                                } else if highest {
                                     cur.reverse();
                                 }
                             }
