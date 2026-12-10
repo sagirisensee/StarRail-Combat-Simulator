@@ -75,3 +75,22 @@ rust/
       - **实机验证成果（2026-12-11）**：`cargo test --manifest-path rust/Cargo.toml` **24 passed / 0 failed**，`pytest simulator/test_rust_kernel_parity.py -v` **18 passed**；V2 实机黄金日志维持 **6/26 全场 0 差异通过**（`30510021` ×3：`25`/`25`/`26` 回合、`30126123` ×2：`45`/`45` 回合、`420564`：`41` 回合），另有 `30126122`（`20` 回合）、`30326041`（`14` 回合）等已固化进回归套件。
       - **击破伤害管线地基（2026-12-11）**：`damage.rs` 新增 `avatar_break_base_damage`（= `elation_basic_level_damage × 0.5`，lv80 = `3767.5535`，即官方 `AvatarBreakDamage.json` lv80 `BreakBaseDamage`）；`vm/executor.rs` 按 `FormulaType == "ByBreakDamage"` 独立结算击破伤害，支持 `IgnoreWeakness`、`ForceStanceDamage`/`ForceStanceBreakRatio`、`OverrideAttacker`/`ReadTargetTypeNew`、削韧前 `OnBeforeBeingStanceDamage` 钩子、量子纠缠（`0.5 + max_tough/120`）与物理裂伤（`min(max_hp × 0.07|0.16, 2 × base_break × tough_mult)`）系数、`BreakDamageExtraAddedRatio` 增伤与 `Attacker_BaseDamageMultiRatio`；`TargetSortByFormation` 补上我方阵营排序（忆灵按主人站位插值），与 Python `executor.py` 的 `_light_form_key` 口径一致；`ByHasBehaviorFlag(Break)` 语义对齐为 `is_broken`。该分支仅在出现 `ByBreakDamage` 伤害事件时生效，本轮 26 例矩阵未新增通过用例（仍为 6/26），待击破队用例接入后验证。
   - [ ] **Part 4 — FreeRun 并行化**：接入 `simulator/freerun/search.py`，启用 `rayon` 多核并行排轴搜索。
+
+---
+
+## 4. 已知欠账与下一步优先级（2026-12-11 审计）
+
+> 口径：`RPG.GameCore.*` 语义节点按**字面名**做 Python↔Rust diff，Rust 侧大量以混淆名（`FBCGHKLKHJN`/`MDCEMPKNOKN` 等）分支的等价实现未计入，因此缺口数是**上界**。已完成项只保留一行结论，细节见 §3。
+
+| # | 项 | 现状（已做部分从简） | 待办 |
+| :--- | :--- | :--- | :--- |
+| 1 | 语义算子缺口 | Python `362` / Rust 字面 `235` / 缺口 `153`（上界）。高频零命中：`DamageStance`、`StackShield`/`RemoveShield`、`DestroyBattleCharacter`、`GoNextTargetInList`（`SetModifierValue` 已于 `executor.rs:4003` 实现，不在缺口内） | **`DamageStance` 最危险**：削韧当前内联在伤害路径（`can_reduce_stance` 分支），走显式削韧节点的技能会**静默少削韧**；先补该节点，再补护盾族与 `GoNextTargetInList` |
+| 2 | 未知节点静默 no-op | 已有 `strict_unknown_tasks`（默认 `false`）+ `unhandled_task_counts`；`hsr_py` 暴露 `set_strict_unknown_tasks` / `unhandled_task_counts` / `clear_unhandled_task_counts`；`scripts/rust_parity_matrix.py` 逐案打印 `unhandled=N` 并汇总类型表 | 把非零 `unhandled` 升级为**门禁**：矩阵与单测遇到未知语义节点即告警/失败，默认输出「本场触发了 N 个未实现节点」清单 |
+| 3 | 桥接层字段漂移 | `simulator/vm/rust_bridge.py`（1654 行纯胶水）；turn 6–7 已修 4 例漏字段（`OverrideElationPoint`、`entity_skill_tags`、`named_targets`、`set_entity_runtime_state` 无 HP 同步），均属桥漏而非内核算错 | 导出字段转**声明式 schema** + **双向字段不变量测试**，让漏字段在测试期暴露，而不是靠数值对账反查 |
+| 4 | 单文件膨胀 | `vm/executor.rs` 7983 行、`simulator.rs` 3445 行（回合循环 + 敌方 AI + 关卡导演混在一处，边界已糊） | `executor.rs` 按 Python `ops/` 六模块（`combat`/`modifier`/`turn`/`stage`/`dynamic`/`predicates`）拆分；`simulator.rs` 恢复 `stage_director`/`enemy_kit`/`stage_runner` 三层边界 |
+| 5 | 基线锚点 | 差分基线是 Python 微内核，而非 GT 日志，Python 自身偏差会被 Rust「精确复制」 | 定期用 `battle_logs/` 真值锚一次 Python 侧，防止「精确地对齐到错误」 |
+| 6 | 提交卫生 | 已闭：本轮改动以 `4abb905` 提交并推送 `origin/feat/rust-kernel`，工作区干净 | 保持小步提交，避免长时段未提交 |
+
+**建议顺序**：先做 unhandled 门禁（第 2 项）与桥 schema（第 3 项）——两者做完后每个用例的排查成本都会降一个量级；再补 `DamageStance`/护盾族（第 1 项）止血；`executor.rs` 拆分（第 4 项）与 GT 锚定（第 5 项）作为长期并行项。
+
+**完成度主观评估（评估口径，非实测）**：内核骨架迁移 ~75%、行为覆盖 ~55–60%（6/26 PASS 的样本偏难，存在抽样偏差；`DamageStance`/护盾族属「随便一个角色就会踩到」级别）、工程化 ~50%（测试与诊断工具是强项，桥字段漂移、单文件膨胀、静默 no-op 是明确欠账）。
