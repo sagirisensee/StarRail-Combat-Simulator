@@ -290,6 +290,8 @@ pub struct BattleWorld {
 
     pub damage_log: Vec<DamageEventRecord>,
     pub task_count: u64,
+    pub strict_unknown_tasks: bool,
+    pub unhandled_task_counts: std::collections::BTreeMap<String, usize>,
 }
 
 impl Default for BattleWorld {
@@ -381,6 +383,8 @@ impl BattleWorld {
             hp_shared_groups: FxHashMap::default(),
             damage_log: Vec::new(),
             task_count: 0,
+            strict_unknown_tasks: false,
+            unhandled_task_counts: std::collections::BTreeMap::new(),
         }
     }
 
@@ -3996,8 +4000,18 @@ impl BattleWorld {
                 }
             }
 
-            // Visual / presentation / audio / camera no-op tasks
-            _ => {}
+            // Unhandled or visual/presentation no-op tasks: always record count, optionally error in strict mode
+            other => {
+                if !other.is_empty() {
+                    *self
+                        .unhandled_task_counts
+                        .entry(other.to_string())
+                        .or_insert(0) += 1;
+                    if self.strict_unknown_tasks {
+                        return Err(format!("Unimplemented Task type: {other}"));
+                    }
+                }
+            }
         }
 
         Ok(())
