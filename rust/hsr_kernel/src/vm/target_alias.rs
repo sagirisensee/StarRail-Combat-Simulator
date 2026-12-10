@@ -78,6 +78,7 @@ pub struct TargetEntityView {
     pub monster_phase: i32,
     pub max_phase: i32,
     pub avatar_base_type: String,
+    pub damaging_control_skills: FxHashSet<String>,
     pub is_enemy: bool,
     pub is_memosprite: bool,
     pub is_countdown: bool,
@@ -159,6 +160,13 @@ pub trait TargetWorld {
     fn modifier_caster_id(&self, mod_uid: u64) -> Option<&str> {
         let _ = mod_uid;
         None
+    }
+    fn elation_time_units(&self) -> &[String] {
+        &[]
+    }
+    fn entity_elation_priority(&self, entity_id: &str) -> i32 {
+        let _ = entity_id;
+        9999
     }
     fn entity_property(&self, entity_id: &str, prop_name: &str) -> f64 {
         let Some(e) = self.get_entity(entity_id) else {
@@ -1074,6 +1082,9 @@ pub fn resolve_target_type(
                 }
                 return dedup_preserve(acc);
             }
+            if t == "RPG.GameCore.TargetFetchElationTimeAllTargets" {
+                return world.elation_time_units().to_vec();
+            }
             if t == "RPG.GameCore.TargetFetchCaster" || t == "RPG.GameCore.TargetFetchCurrentInsertTurnSource" {
                 return if ctx.caster_id.is_empty() {
                     Vec::new()
@@ -1277,6 +1288,9 @@ pub fn resolve_target_type(
                                 if highest {
                                     cur.reverse();
                                 }
+                            }
+                            "RPG.GameCore.TargetSortByElationPriority" => {
+                                cur.sort_by_key(|tid| world.entity_elation_priority(tid));
                             }
                             "RPG.GameCore.TargetSortMonsterRank" => {
                                 let highest = sm.get("HighestFirst").and_then(Value::as_bool).unwrap_or(true);

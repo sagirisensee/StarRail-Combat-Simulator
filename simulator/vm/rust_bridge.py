@@ -526,14 +526,81 @@ def export_sim_to_rust(
             cfg = getattr(spec, "config", None)
             if isinstance(cfg, Mapping):
                 by_key: Dict[str, str] = {}
+                target_infos: Dict[str, str] = {}
                 for sk in cfg.get("SkillList") or []:
                     if isinstance(sk, Mapping):
                         sk_name = str(sk.get("Name") or "")
                         sk_entry = str(sk.get("EntryAbility") or "")
                         if sk_name and sk_entry:
                             by_key[sk_name] = sk_entry
+                        t_info = sk.get("TargetInfo")
+                        if sk_name and isinstance(t_info, Mapping) and t_info:
+                            target_infos[sk_name] = json.dumps(t_info)
                 if by_key:
                     rsim.set_skill_abilities_by_key(name, by_key)
+                if target_infos:
+                    rsim.set_skill_target_infos(name, target_infos)
+                elation_skills = []
+                for sk in cfg.get("SkillList") or []:
+                    if isinstance(sk, Mapping) and str(sk.get("SkillType") or "") == "Elation":
+                        sk_name = str(sk.get("Name") or "")
+                        sk_entry = str(sk.get("EntryAbility") or "")
+                        if not sk_entry:
+                            continue
+                        sk_id = 0
+                        sp_base = float(sp_bases_by_key.get(sk_name, 0.0))
+                        raw_atk_type = ""
+                        if rt is not None and hasattr(rt, "executor"):
+                            sk_id, sp_base_res, raw_atk_type = rt.executor._resolve_insert_skill_full_meta(name, sk_entry)
+                            if sp_base <= 0.0:
+                                sp_base = float(sp_base_res)
+                        eff_atk = raw_atk_type or ("Unknown" if getattr(ent, "is_battle_event", False) else "ElationDamage")
+                        prio_val = loader.get_elation_skill_priority(sk_id) if (loader is not None and sk_id > 0) else 9999
+                        t_type = str((sk.get("TargetInfo") or {}).get("TargetType") or "")
+                        has_stat_8_1 = any(
+                            isinstance(tg, Mapping) and int(tg.get("EnumIndex", 0) or 0) == 8 and int(tg.get("Value", 0) or 0) == 1
+                            for tg in (sk.get("Tags") or ())
+                        )
+                        elation_skills.append((
+                            sk_name,
+                            sk_entry,
+                            int(sk_id),
+                            float(sp_base),
+                            eff_atk,
+                            int(prio_val),
+                            t_type,
+                            bool(has_stat_8_1),
+                        ))
+                if elation_skills:
+                    rsim.set_elation_skills(name, elation_skills)
+                ordered_skill_list = [
+                    (str(sk.get("EntryAbility") or ""), str(sk.get("SkillType") or ""))
+                    if isinstance(sk, Mapping)
+                    else ("", "")
+                    for sk in (cfg.get("SkillList") or [])
+                ]
+                if ordered_skill_list:
+                    rsim.set_skill_list(name, ordered_skill_list)
+                skill_tags_map: Dict[str, List[Tuple[int, int]]] = {}
+                for sk in cfg.get("SkillList") or []:
+                    if not isinstance(sk, Mapping):
+                        continue
+                    sk_n = str(sk.get("Name") or sk.get("Skill") or sk.get("SkillTriggerKey") or "")
+                    for tg in sk.get("Tags") or ():
+                        if isinstance(tg, Mapping):
+                            pair = (int(tg.get("EnumIndex", 0) or 0), int(tg.get("Value", 0) or 0))
+                            lst = skill_tags_map.setdefault(sk_n, [])
+                            if pair not in lst:
+                                lst.append(pair)
+                dyn_skill_tags = (getattr(rt, "entity_skill_tags", None) or {}).get(name) or {}
+                for sk_n, tset in dyn_skill_tags.items():
+                    lst = skill_tags_map.setdefault(str(sk_n), [])
+                    for pair in tset:
+                        p = (int(pair[0]), int(pair[1]))
+                        if p not in lst:
+                            lst.append(p)
+                if skill_tags_map:
+                    rsim.set_skill_tags(name, skill_tags_map)
 
         # Configure extended metadata & full secondary stats
         raw_res = getattr(ent, "damage_res", None) or {}
@@ -558,6 +625,7 @@ def export_sim_to_rust(
                     reinit_zero_props.append(str(bk))
 
         avatar_base_type = ""
+        damaging_control_skills: List[str] = []
         if (
             loader is not None
             and spec is not None
@@ -569,6 +637,25 @@ def export_sim_to_rust(
             )
             if isinstance(av_cfg, Mapping) and av_cfg.get("AvatarBaseType"):
                 avatar_base_type = str(av_cfg["AvatarBaseType"])
+            if isinstance(av_cfg, Mapping):
+                loader._ensure_avatar_skills()
+                rev_atk = {
+                    "Normal": "ControlSkill01",
+                    "BPSkill": "ControlSkill02",
+                    "Ultra": "ControlSkill03",
+                }
+                damaging_effects = {"SingleAttack", "Blast", "AoEAttack", "Bounce"}
+                seen_ctrl: set[str] = set()
+                for sid in av_cfg.get("SkillList") or ():
+                    row = loader._avatar_skills.get((int(sid), 1), {})
+                    atk_t = str(
+                        row.get("AttackType")
+                        or ("Normal" if row.get("SkillTriggerKey") == "Skill01" else "")
+                    )
+                    ctrl_k = rev_atk.get(atk_t)
+                    if ctrl_k and str(row.get("SkillEffect") or "") in damaging_effects:
+                        seen_ctrl.add(ctrl_k)
+                damaging_control_skills = sorted(seen_ctrl)
         if not avatar_base_type:
             avatar_base_type = str(
                 getattr(ent, "avatar_base_type", "") or getattr(ent, "path", "") or ""
@@ -608,6 +695,7 @@ def export_sim_to_rust(
             damage_res=dres or None,
             reinit_zero_props=reinit_zero_props or None,
             custom_value_tag_hashes=[int(h) for h in (getattr(ent, "custom_value_tag_hashes", None) or ())] or None,
+            damaging_control_skills=damaging_control_skills or None,
         )
         stats.entities_exported += 1
 
@@ -812,6 +900,68 @@ def export_sim_to_rust(
                     custom_value_tag_hashes=bp_tag_hashes or None,
                     ai_json=ai_json_bp,
                 )
+            src_spec_inf = getattr(built_stage, "source_spec", None)
+            if getattr(src_spec_inf, "stage_infinite_group_id", None) is not None:
+                st_inf = getattr(runner, "state", None)
+                src_w_inf = src_waves[wave_idx] if 0 <= wave_idx < len(src_waves) else None
+                max_field_inf = int(getattr(src_w_inf, "max_teammate_count", 5) or 5)
+                rsim.configure_infinite_wave(
+                    True,
+                    int(getattr(st_inf, "infinite_wave_cursor", 0) or 0),
+                    int(getattr(st_inf, "infinite_wave_max_count", len(waves[wave_idx].enemies)) or 0),
+                    max_field_inf,
+                )
+                for bp in getattr(waves[wave_idx], "enemies", ()) or ():
+                    mid_inf = int(getattr(bp, "monster_id", 0) or 0)
+                    ab_list_inf = [str(a) for a in (getattr(bp, "ability_list", None) or ())]
+                    char_cfg_inf, passive_starts_inf, init_dyns_inf = _collect_monster_blueprint_extras(bp, stage_loader)
+                    bp_tag_hashes_inf = [
+                        int(hsr_kernel.dotnet_hash(str(t)))
+                        for t in (getattr(bp, "custom_value_tags", None) or ())
+                        if t
+                    ]
+                    ai_json_inf: Optional[str] = None
+                    bp_ai_inf = getattr(bp, "ai_spec", None)
+                    if bp_ai_inf is None and ai_loader is not None and stage_loader is not None and mid_inf > 0:
+                        try:
+                            c_spec_inf = stage_loader.compile_monster(mid_inf, int(getattr(bp, "level", 80)))
+                            bp_ai_inf = ai_loader.compile_monster_ai(c_spec_inf)
+                        except Exception:
+                            bp_ai_inf = None
+                    if bp_ai_inf is not None:
+                        bp_rank_inf = str(getattr(bp, "rank", "") or "")
+                        has_om_inf = bp_rank_inf in ("Elite", "Boss", "BigBoss")
+                        ai_json_inf = _serialize_enemy_ai_spec(bp_ai_inf, char_cfg_inf, has_om_inf)
+                    phase_hps_inf = getattr(bp, "phase_max_hps", None) or ()
+                    hp_val_inf = float(phase_hps_inf[0]) if phase_hps_inf else float(getattr(bp, "base_hp", 10000.0))
+                    dres_inf = {
+                        str(k): float(v)
+                        for k, v in (getattr(bp, "damage_res", None) or {}).items()
+                    }
+                    rsim.add_infinite_wave_enemy(
+                        monster_id=mid_inf,
+                        monster_template_id=int(getattr(bp, "monster_template_id", 0) or 0),
+                        elite_group=int(getattr(bp, "elite_group", 0) or 0),
+                        name=str(getattr(bp, "name", f"Monster_{mid_inf}")),
+                        rank=str(getattr(bp, "rank", "") or ""),
+                        level=int(getattr(bp, "level", 80)),
+                        max_hp=hp_val_inf,
+                        base_atk=float(getattr(bp, "base_atk", 500.0)),
+                        base_def=float(getattr(bp, "base_def", 500.0)),
+                        base_speed=float(getattr(bp, "base_speed", 100.0)),
+                        max_toughness=float(getattr(bp, "max_toughness", 30.0)),
+                        initial_distance=float(getattr(bp, "initial_distance", 10000.0)),
+                        initial_delay_ratio=float(getattr(bp, "initial_delay_ratio", 1.0)),
+                        is_boss=bool(getattr(bp, "is_boss", False)),
+                        weaknesses=[str(w) for w in (getattr(bp, "weaknesses", None) or ())],
+                        damage_res=dres_inf or None,
+                        effect_res=float(getattr(bp, "effect_res", 0.10)),
+                        ability_list=ab_list_inf,
+                        passive_start_abilities=passive_starts_inf,
+                        initial_dynamics=init_dyns_inf or None,
+                        custom_value_tag_hashes=bp_tag_hashes_inf or None,
+                        ai_json=ai_json_inf,
+                    )
 
     # 4b. Export BattleEventBlueprints (from built_stage, wave monsters, and CreateBattleEvent scan)
     if loader is not None:
@@ -992,6 +1142,9 @@ def export_sim_to_rust(
                 passive_entries: list[str] = []
                 collect_ab_names: list[str] = list(ab_names)
                 skills_export: dict[str, tuple[int, str, str, str, bool]] = {}
+                be_elation_skills: list[tuple[str, str, int, float, str, int, str, bool]] = []
+                be_skill_list: list[tuple[str, str]] = []
+                be_skill_tags: dict[str, list[tuple[int, int]]] = {}
                 default_skill_key = "Skill01"
                 if char_cfg:
                     for a in char_cfg.get("AbilityList", []):
@@ -1004,10 +1157,18 @@ def export_sim_to_rust(
                                     collect_ab_names.append(a)
                     for sk_entry in char_cfg.get("SkillList", []):
                         if not isinstance(sk_entry, Mapping):
+                            be_skill_list.append(("", ""))
                             continue
                         sk_name = str(sk_entry.get("Name", "") or "")
                         entry_ab = str(sk_entry.get("EntryAbility", "") or "")
                         sk_type = str(sk_entry.get("SkillType", "") or "")
+                        be_skill_list.append((entry_ab, sk_type))
+                        for tg in sk_entry.get("Tags") or ():
+                            if isinstance(tg, Mapping):
+                                pair = (int(tg.get("EnumIndex", 0) or 0), int(tg.get("Value", 0) or 0))
+                                lst = be_skill_tags.setdefault(sk_name, [])
+                                if pair not in lst:
+                                    lst.append(pair)
                         if entry_ab:
                             collect_ab_names.append(entry_ab)
                             if entry_ab.endswith("_Phase01"):
@@ -1025,6 +1186,25 @@ def export_sim_to_rust(
                                 )
                                 if default_skill_key == "Skill01" and sk_name != "Skill01" and sk_type != "Passive" and "Skill01" not in skills_export:
                                     default_skill_key = sk_name
+                                if sk_type == "Elation":
+                                    be_sk_id = int(meta.get("skill_id", 0) or 0)
+                                    be_atk = str(meta.get("attack_type") or "") or "Unknown"
+                                    be_prio = loader.get_elation_skill_priority(be_sk_id) if (loader is not None and be_sk_id > 0) else 9999
+                                    be_t_type = str((sk_entry.get("TargetInfo") or {}).get("TargetType") or "")
+                                    be_stat_8_1 = any(
+                                        isinstance(tg, Mapping) and int(tg.get("EnumIndex", 0) or 0) == 8 and int(tg.get("Value", 0) or 0) == 1
+                                        for tg in (sk_entry.get("Tags") or ())
+                                    )
+                                    be_elation_skills.append((
+                                        sk_name,
+                                        entry_ab,
+                                        be_sk_id,
+                                        0.0,
+                                        be_atk,
+                                        int(be_prio),
+                                        be_t_type,
+                                        bool(be_stat_8_1),
+                                    ))
 
                 if compiled_be is not None:
                     for ab_n, ab_obj in (getattr(compiled_be, "abilities", None) or {}).items():
@@ -1066,6 +1246,9 @@ def export_sim_to_rust(
                     initial_dynamics=init_dyn or None,
                     skills=skills_export or None,
                     default_skill_key=default_skill_key,
+                    elation_skills=be_elation_skills or None,
+                    skill_list=be_skill_list or None,
+                    skill_tags=be_skill_tags or None,
                 )
 
     # 4c. Export ServantBlueprints for allies with servant_id
@@ -1229,6 +1412,12 @@ def export_sim_to_rust(
             raw_tg = getattr(ent, "current_toughness", 0.0)
             raw_dist = getattr(ent, "distance_remaining", 10000.0)
             raw_sh = getattr(ent, "shield", 0.0)
+            raw_locks = getattr(ent, "_locked_hp_thresholds", None)
+            locks_arg = (
+                {str(k): float(v) for k, v in raw_locks.items()}
+                if isinstance(raw_locks, dict) and raw_locks
+                else None
+            )
             rsim.set_entity_runtime_state(
                 name=str(ent.name),
                 current_hp=0.0 if raw_hp is None else float(raw_hp),
@@ -1237,6 +1426,7 @@ def export_sim_to_rust(
                 is_broken=bool(getattr(ent, "is_broken", False)),
                 distance_remaining=10000.0 if raw_dist is None else float(raw_dist),
                 shield=0.0 if raw_sh is None else float(raw_sh),
+                locked_hp_thresholds=locks_arg,
             )
         rsim.set_battle_started(bool(getattr(py_sim, "battle_started", False)))
         ready_q = [str(n) for n in (getattr(py_sim, "_ready_queue", None) or ())]
@@ -1246,6 +1436,9 @@ def export_sim_to_rust(
         hp_shared = getattr(getattr(py_sim, "vm_runtime", None), "hp_shared_groups", None)
         if hp_shared:
             rsim.set_hp_shared_groups({str(k): str(v) for k, v in hp_shared.items()})
+        named_tgts = getattr(getattr(py_sim, "vm_runtime", None), "named_targets", None)
+        if named_tgts:
+            rsim.set_named_targets({str(k): [str(x) for x in v] for k, v in named_tgts.items() if v})
         sched = getattr(py_sim, "scheduler", None)
         if sched is not None:
             for intent in getattr(sched, "_staging_intents", None) or ():
@@ -1254,7 +1447,18 @@ def export_sim_to_rust(
                 prio = str(getattr(intent, "priority_key", "") or getattr(intent, "priority", "Normal") or "Normal")
                 if caster and ab:
                     _load_ability_recursive(ab)
-                    rsim.schedule_insert_ability(caster, ab, target_ids=[], priority_key=prio)
+                    sk_t = str(getattr(intent, "skill_type", "") or "FollowUp")
+                    atk_t = str(getattr(intent, "skill_type", "") or "Insert")
+                    rsim.schedule_insert_ability(
+                        caster,
+                        ab,
+                        target_ids=[],
+                        priority_key=prio,
+                        dynamic_values=getattr(intent, "dynamic_values", None),
+                        custom_strings=getattr(intent, "custom_strings", None),
+                        skill_type=sk_t,
+                        attack_type=atk_t,
+                    )
 
     return rsim, stats
 

@@ -1,7 +1,7 @@
 """星穹铁道战斗动作抽象与请求模型 (Action Definitions & Context)."""
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Callable, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 
 class ActionKind(Enum):
@@ -211,3 +211,6 @@ class ScheduledActionIntent:
     on_dead_abort: Optional[Callable[[], None]] = None
     owner_turn_id: Optional[int] = None
     owner_turn_actor_id: Optional[str] = None
+    dynamic_values: Optional[Dict[int, float]] = None
+    custom_strings: Optional[Dict[str, str]] = None
+    skill_type: str = ""

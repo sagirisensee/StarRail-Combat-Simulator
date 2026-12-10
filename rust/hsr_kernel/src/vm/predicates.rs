@@ -116,6 +116,18 @@ pub trait PredicateWorld: TargetWorld {
     fn current_skill_name(&self) -> &str {
         ""
     }
+    fn has_infinite_monster_wave_left(&self) -> bool {
+        false
+    }
+    fn elation_points_for_query(&self, _owner_id: &str, _query_type: Option<&str>) -> f64 {
+        0.0
+    }
+    fn has_target_lock_hp(&self, _entity_id: &str, _lock_key: &str) -> bool {
+        false
+    }
+    fn min_locked_hp_floor(&self, _entity_id: &str) -> f64 {
+        0.0
+    }
 }
 
 /// Evaluate a ConfigAbility Predicate JSON node with `Inverse` support.
@@ -911,6 +923,21 @@ fn eval_predicate_raw(
                 })
             }))
         }
+        "RPG.GameCore.ByCompareControlSkillEffectIsDamaging" => {
+            let default_target = serde_json::json!({"Alias": "ModifierOwnerEntity"});
+            let tspec = pred.get("TargetType").unwrap_or(&default_target);
+            let targets = resolve_target_type(world, Some(tspec), ctx);
+            let ctrl_type = pred
+                .get("ControlSkillType")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ControlSkill01");
+            Ok(targets.iter().any(|tid| {
+                world.get_entity(tid).is_some_and(|e| {
+                    !e.is_memosprite && e.damaging_control_skills.contains(ctrl_type)
+                })
+            }))
+        }
         "RPG.GameCore.ByHasSummonRelation" => {
             let summoners: FxHashSet<String> =
                 resolve_target_type(world, pred.get("SummonerType"), ctx)
@@ -1124,6 +1151,53 @@ fn eval_predicate_raw(
                     .get_entity(cid)
                     .is_some_and(|e| e.is_alive() || e.in_deathrattle_limbo))
         }
+        "MDCEMPKNOKN" => {
+            let owner_id = ctx
+                .modifier_owner_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.caster_id);
+            let query_type = pred.get("PICEOEEKCIN").and_then(Value::as_str);
+            let lhs = world.elation_points_for_query(owner_id, query_type);
+            let rhs = eval_num("DPICNGBHFAC", 0.0);
+            let cmp = pred
+                .get("EHCHAPPGJDJ")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Equal");
+            compare_values(lhs, rhs, cmp)
+        }
+        "RPG.GameCore.ByTargetLockHP" => {
+            let mut targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            if targets.is_empty() {
+                targets.push(
+                    ctx.modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone()),
+                );
+            }
+            let lock_key = pred.get("LockKey").and_then(Value::as_str).unwrap_or("");
+            Ok(targets
+                .iter()
+                .any(|tid| world.has_target_lock_hp(tid, lock_key)))
+        }
+        "RPG.GameCore.ByCheckTargetHPCanBeDamage" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            for tid in &targets {
+                let Some(e) = world.get_entity(tid) else {
+                    continue;
+                };
+                if !e.is_alive() || e.in_deathrattle_limbo {
+                    continue;
+                }
+                let max_floor = world.min_locked_hp_floor(tid);
+                if max_floor > 0.0 && e.current_hp <= max_floor + 1e-6 {
+                    continue;
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        }
         "RPG.GameCore.ByCompareSkillUsageLimit" => {
             let sk_key = str_val(
                 pred.get("IDFromTriggerKey")
@@ -1132,12 +1206,17 @@ fn eval_predicate_raw(
             let delay_req = eval_num("ActionDelay", 1.0).round_ties_even() as i64;
             Ok(world.check_skill_usage_limit(&ctx.caster_id, &sk_key, delay_req))
         }
+        "RPG.GameCore.ByInfiniteMonsterWaveLeft" => Ok(world.has_infinite_monster_wave_left()),
         "RPG.GameCore.ByBattleHasCertainResult"
         | "RPG.GameCore.ByCompareSomatoType"
         | "NDFKINKPKHF"
+        | "LKAKGGLAHGA"
+        | "RPG.GameCore.LKAKGGLAHGA"
+        | "RPG.GameCore.ByCheckInsertAction"
+        | "DCGNLKPJHKF"
+        | "RPG.GameCore.DCGNLKPJHKF"
         | "RPG.GameCore.ByCompareDamageTag"
         | "RPG.GameCore.ByCompareDamageCustomName"
-        | "RPG.GameCore.ByInfiniteMonsterWaveLeft"
         | "RPG.GameCore.ByIsHitAllCallBackStack"
         | "RPG.GameCore.ByTargetRelationGroupMemberType" => Ok(false),
 

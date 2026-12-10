@@ -389,6 +389,7 @@ class TurnOpsMixin:
                     priority_key=prio,
                     allow_limbo=allow_limbo,
                     on_dead_abort=_dead_abort_cb,
+                    dynamic_values=insert_dyn or None,
                 )
                 if (
                     prio == "MonsterChangePhase"
@@ -473,6 +474,9 @@ class TurnOpsMixin:
                     publish_execute_event=False,
                     priority_key=prio,
                     allow_limbo=allow_limbo,
+                    dynamic_values=insert_dyn or None,
+                    custom_strings=insert_strs or None,
+                    skill_type=sk_type,
                 )
             elif getattr(ent, "is_memosprite", False):
                 kit = getattr(ent, "kit", None)
