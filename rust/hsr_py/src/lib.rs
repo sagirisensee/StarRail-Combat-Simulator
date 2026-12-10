@@ -14,7 +14,7 @@ use ::hsr_kernel::status::{
 use ::hsr_kernel::entity::{Entity, EntityId};
 use ::hsr_kernel::simulator::{ActorSkillSet, TurnSimulator, WaveSpec};
 use ::hsr_kernel::vm::executor::{
-    BattleEventBlueprint, BattleEventSkillMeta, BattleWorld, ServantBlueprint,
+    BattleEventBlueprint, BattleEventSkillMeta, BattleWorld, ElationSkillSpec, ServantBlueprint,
     SummonMonsterBlueprint,
 };
 use ::hsr_kernel::vm::ir::{CompiledAbilityBundle, StackingType};
@@ -1205,6 +1205,7 @@ impl PyTurnSimulator {
         damage_res=None,
         reinit_zero_props=None,
         custom_value_tag_hashes=None,
+        damaging_control_skills=None,
     ))]
     fn configure_entity_meta(
         &mut self,
@@ -1241,6 +1242,7 @@ impl PyTurnSimulator {
         damage_res: Option<HashMap<String, f64>>,
         reinit_zero_props: Option<Vec<String>>,
         custom_value_tag_hashes: Option<Vec<i32>>,
+        damaging_control_skills: Option<Vec<String>>,
     ) -> PyResult<()> {
         let Some(e) = self.inner.world.get_entity_mut(name) else {
             return Err(PyKeyError::new_err(format!("Entity not found: {name}")));
@@ -1279,6 +1281,9 @@ impl PyTurnSimulator {
         }
         if let Some(cvth) = custom_value_tag_hashes {
             e.custom_value_tag_hashes = cvth.into_iter().collect();
+        }
+        if let Some(dcs) = damaging_control_skills {
+            e.damaging_control_skills = dcs.into_iter().collect();
         }
         if let Some(zp) = reinit_zero_props {
             self.inner
@@ -1349,6 +1354,73 @@ impl PyTurnSimulator {
         }
     }
 
+    fn set_skill_target_infos(
+        &mut self,
+        entity_name: &str,
+        mapping: HashMap<String, String>,
+    ) -> PyResult<()> {
+        if let Some(ss) = self.inner.skill_sets.get_mut(entity_name) {
+            for (k, v) in mapping {
+                let parsed: serde_json::Value = serde_json::from_str(&v)
+                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+                ss.skill_target_infos.insert(k, parsed);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_elation_skills(
+        &mut self,
+        entity_name: &str,
+        skills: Vec<(String, String, i32, f64, String, i32, String, bool)>,
+    ) {
+        let specs: Vec<ElationSkillSpec> = skills
+            .into_iter()
+            .map(
+                |(sk_name, entry_ability, skill_id, sp_base, attack_type, priority, target_type, has_static_8_1)| {
+                    ElationSkillSpec {
+                        sk_name,
+                        entry_ability,
+                        skill_id,
+                        sp_base,
+                        attack_type,
+                        priority,
+                        target_type,
+                        has_static_8_1,
+                    }
+                },
+            )
+            .collect();
+        self.inner
+            .world
+            .entity_elation_skills
+            .insert(entity_name.to_string(), specs);
+    }
+
+    fn set_skill_list(&mut self, entity_name: &str, skill_list: Vec<(String, String)>) {
+        self.inner
+            .world
+            .entity_skill_lists
+            .insert(entity_name.to_string(), skill_list);
+    }
+
+    fn set_skill_tags(&mut self, entity_name: &str, skill_tags: HashMap<String, Vec<(i32, i32)>>) {
+        if let Some(ent) = self.inner.world.get_entity_mut(entity_name) {
+            for (sk_k, tags) in skill_tags {
+                let entry = ent.skill_tags.entry(sk_k).or_default();
+                for tg in tags {
+                    if !entry.contains(&tg) {
+                        entry.push(tg);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_record_sp_history(&mut self, enabled: bool) {
+        self.inner.world.sp.record_history = enabled;
+    }
+
     fn seed_property_watches(&mut self) {
         self.inner.world.seed_property_watches();
     }
@@ -1357,6 +1429,12 @@ impl PyTurnSimulator {
         self.inner.world.hp_shared_groups.clear();
         for (sub_id, main_id) in groups {
             self.inner.world.hp_shared_groups.insert(sub_id, main_id);
+        }
+    }
+
+    fn set_named_targets(&mut self, named_targets: HashMap<String, Vec<String>>) {
+        for (k, v) in named_targets {
+            self.inner.world.named_targets_map.insert(k, v);
         }
     }
 
@@ -1455,6 +1533,101 @@ impl PyTurnSimulator {
         );
     }
 
+    #[pyo3(signature = (is_infinite, cursor, max_count, max_field=5))]
+    fn configure_infinite_wave(
+        &mut self,
+        is_infinite: bool,
+        cursor: usize,
+        max_count: usize,
+        max_field: usize,
+    ) {
+        self.inner.world.is_infinite_wave = is_infinite;
+        self.inner.world.infinite_wave_cursor = cursor;
+        self.inner.world.infinite_wave_max_count = max_count;
+        self.inner.world.infinite_wave_max_field = max_field.max(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        monster_id,
+        monster_template_id,
+        elite_group,
+        name,
+        rank,
+        level,
+        max_hp,
+        base_atk,
+        base_def,
+        base_speed,
+        max_toughness,
+        initial_distance,
+        initial_delay_ratio,
+        is_boss,
+        weaknesses,
+        damage_res=None,
+        effect_res=0.0,
+        ability_list=Vec::new(),
+        passive_start_abilities=Vec::new(),
+        initial_dynamics=None,
+        custom_value_tag_hashes=None,
+        ai_json=None
+    ))]
+    fn add_infinite_wave_enemy(
+        &mut self,
+        monster_id: i32,
+        monster_template_id: i32,
+        elite_group: i32,
+        name: String,
+        rank: &str,
+        level: i32,
+        max_hp: f64,
+        base_atk: f64,
+        base_def: f64,
+        base_speed: f64,
+        max_toughness: f64,
+        initial_distance: f64,
+        initial_delay_ratio: f64,
+        is_boss: bool,
+        weaknesses: Vec<String>,
+        damage_res: Option<HashMap<String, f64>>,
+        effect_res: f64,
+        ability_list: Vec<String>,
+        passive_start_abilities: Vec<String>,
+        initial_dynamics: Option<HashMap<i32, f64>>,
+        custom_value_tag_hashes: Option<Vec<i32>>,
+        ai_json: Option<String>,
+    ) {
+        self.inner.world.infinite_wave_pool.push((
+            SummonMonsterBlueprint {
+                monster_id,
+                monster_template_id,
+                name,
+                rank: rank.to_string(),
+                level,
+                max_hp,
+                base_atk,
+                base_def,
+                base_speed,
+                max_toughness,
+                initial_distance,
+                initial_delay_ratio,
+                is_boss,
+                weaknesses,
+                damage_res: damage_res.unwrap_or_default().into_iter().collect(),
+                effect_res,
+                ability_list,
+                passive_start_abilities,
+                initial_dynamics: initial_dynamics.unwrap_or_default().into_iter().collect(),
+                custom_value_tag_hashes: custom_value_tag_hashes
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+                ai_spec_json: ai_json,
+            },
+            elite_group,
+        ));
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         event_id,
@@ -1472,6 +1645,9 @@ impl PyTurnSimulator {
         initial_dynamics=None,
         skills=None,
         default_skill_key="Skill01",
+        elation_skills=None,
+        skill_list=None,
+        skill_tags=None,
     ))]
     fn register_battle_event_blueprint(
         &mut self,
@@ -1490,6 +1666,9 @@ impl PyTurnSimulator {
         initial_dynamics: Option<HashMap<i32, f64>>,
         skills: Option<HashMap<String, (i32, String, String, String, bool)>>,
         default_skill_key: &str,
+        elation_skills: Option<Vec<(String, String, i32, f64, String, i32, String, bool)>>,
+        skill_list: Option<Vec<(String, String)>>,
+        skill_tags: Option<HashMap<String, Vec<(i32, i32)>>>,
     ) {
         let mut skill_map: FxHashMap<String, BattleEventSkillMeta> = FxHashMap::default();
         if let Some(sk) = skills {
@@ -1506,6 +1685,24 @@ impl PyTurnSimulator {
                 );
             }
         }
+        let elation_specs: Vec<ElationSkillSpec> = elation_skills
+            .unwrap_or_default()
+            .into_iter()
+            .map(
+                |(sk_name, entry_ability, skill_id, sp_base, attack_type, priority, target_type, has_static_8_1)| {
+                    ElationSkillSpec {
+                        sk_name,
+                        entry_ability,
+                        skill_id,
+                        sp_base,
+                        attack_type,
+                        priority,
+                        target_type,
+                        has_static_8_1,
+                    }
+                },
+            )
+            .collect();
         self.inner.world.battle_event_blueprints.insert(
             event_id,
             BattleEventBlueprint {
@@ -1523,6 +1720,9 @@ impl PyTurnSimulator {
                 passive_start_abilities,
                 initial_dynamics: initial_dynamics.unwrap_or_default().into_iter().collect(),
                 skills: skill_map,
+                skill_list: skill_list.unwrap_or_default(),
+                skill_tags: skill_tags.unwrap_or_default().into_iter().collect(),
+                elation_skills: elation_specs,
                 default_skill_key: default_skill_key.to_string(),
             },
         );
@@ -1609,22 +1809,50 @@ impl PyTurnSimulator {
         self.inner.sync_ready_queue(ready, natural_due);
     }
 
-    #[pyo3(signature = (actor_id, ability_name, target_ids=vec![], priority_key="Character_ChainSkill"))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (actor_id, ability_name, target_ids=vec![], priority_key="Character_ChainSkill", dynamic_values=None, custom_strings=None, skill_type="FollowUp", attack_type="Insert"))]
     fn schedule_insert_ability(
         &mut self,
         actor_id: &str,
         ability_name: &str,
         target_ids: Vec<String>,
         priority_key: &str,
-    ) -> u64 {
-        self.inner.schedule_followup_ability(
+        dynamic_values: Option<&Bound<'_, PyDict>>,
+        custom_strings: Option<&Bound<'_, PyDict>>,
+        skill_type: &str,
+        attack_type: &str,
+    ) -> PyResult<u64> {
+        let mut dyn_map = FxHashMap::default();
+        if let Some(d) = dynamic_values {
+            for (k, v) in d.iter() {
+                let val: f64 = v.extract()?;
+                let key_hash: i32 = if let Ok(h) = k.extract::<i32>() {
+                    h
+                } else {
+                    let ks: String = k.extract()?;
+                    expr::dotnet_hash(&ks)
+                };
+                dyn_map.insert(key_hash, val);
+            }
+        }
+        let mut str_map = FxHashMap::default();
+        if let Some(s) = custom_strings {
+            for (k, v) in s.iter() {
+                str_map.insert(k.extract::<String>()?, v.extract::<String>()?);
+            }
+        }
+        Ok(self.inner.schedule_followup_ability_with_context(
             actor_id,
             ability_name,
             target_ids,
             ActionScheduleCategory::FollowUp,
             FollowUpPhase::Normal,
             Some(priority_key.to_string()),
-        )
+            skill_type,
+            attack_type,
+            dyn_map,
+            str_map,
+        ))
     }
 
     fn drain_scheduler(&mut self) -> PyResult<usize> {
@@ -1726,7 +1954,7 @@ impl PyTurnSimulator {
             .restore_modifier_instance(&bundle, inst)
     }
 
-    #[pyo3(signature = (name, current_hp, energy, current_toughness, is_broken=false, distance_remaining=10000.0, shield=0.0))]
+    #[pyo3(signature = (name, current_hp, energy, current_toughness, is_broken=false, distance_remaining=10000.0, shield=0.0, locked_hp_thresholds=None))]
     fn set_entity_runtime_state(
         &mut self,
         name: &str,
@@ -1736,6 +1964,7 @@ impl PyTurnSimulator {
         is_broken: bool,
         distance_remaining: f64,
         shield: f64,
+        locked_hp_thresholds: Option<HashMap<String, f64>>,
     ) -> PyResult<()> {
         let Some(e) = self.inner.world.get_entity_mut(name) else {
             return Err(PyKeyError::new_err(format!("Entity not found: {name}")));
@@ -1746,6 +1975,9 @@ impl PyTurnSimulator {
         e.is_broken = is_broken;
         e.distance_remaining = distance_remaining;
         e.shield = shield;
+        if let Some(locks) = locked_hp_thresholds {
+            e.locked_hp_thresholds = locks.into_iter().collect();
+        }
         self.inner.world.sync_views();
         Ok(())
     }
@@ -2090,6 +2322,25 @@ impl PyTurnSimulator {
                     r.actor_name.clone(),
                     r.action_kind.clone(),
                     r.damage_dealt,
+                )
+            })
+            .collect()
+    }
+
+    fn sp_history(&self) -> Vec<(f64, String, i32, String, i32, i32)> {
+        self.inner
+            .world
+            .sp
+            .history
+            .iter()
+            .map(|r| {
+                (
+                    r.av,
+                    r.actor.clone(),
+                    r.change,
+                    r.action.clone(),
+                    r.current,
+                    r.max_sp,
                 )
             })
             .collect()
