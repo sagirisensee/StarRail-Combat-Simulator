@@ -384,6 +384,9 @@ class ActionScheduler:
         allow_limbo: bool = False,
         abort_on_wave_clear: bool = False,
         on_dead_abort: Optional[Callable[[], None]] = None,
+        dynamic_values: Optional[Dict[int, float]] = None,
+        custom_strings: Optional[Dict[str, str]] = None,
+        skill_type: str = "",
     ) -> ScheduledActionIntent:
         """将一个派生动作意图挂入当前介入波次的暂存列表 (`_staging_intents`)。"""
         ent = self.sim.get_entity(actor_id)
@@ -442,6 +445,9 @@ class ActionScheduler:
             on_dead_abort=on_dead_abort,
             owner_turn_id=owner_turn_id,
             owner_turn_actor_id=owner_turn_actor,
+            dynamic_values=dynamic_values,
+            custom_strings=custom_strings,
+            skill_type=skill_type,
         )
         self._staging_intents.append(intent)
         return intent

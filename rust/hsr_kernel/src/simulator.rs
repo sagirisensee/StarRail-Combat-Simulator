@@ -19,7 +19,7 @@ use crate::scheduler::{
     MAX_SCHEDULED_ACTIONS_PER_DRAIN,
 };
 use crate::status::StatType;
-use crate::vm::executor::BattleWorld;
+use crate::vm::executor::{BattleWorld, PendingElationUnit, PendingInsertAction};
 use crate::vm::predicates::eval_predicate;
 use crate::vm::target_alias::{resolve_target_type, ExecutionContext};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -186,6 +186,7 @@ pub struct ActorSkillSet {
     pub enemy_skills: Vec<String>,
     pub skill_abilities_by_key: FxHashMap<String, String>,
     pub skill_sp_bases: FxHashMap<String, f64>,
+    pub skill_target_infos: FxHashMap<String, Value>,
 }
 
 impl ActorSkillSet {
@@ -205,6 +206,7 @@ impl ActorSkillSet {
             enemy_skills: Vec::new(),
             skill_abilities_by_key: FxHashMap::default(),
             skill_sp_bases: FxHashMap::default(),
+            skill_target_infos: FxHashMap::default(),
         }
     }
 
@@ -265,6 +267,17 @@ enum ScheduledPayload {
         skill_type: String,
         attack_type: String,
         dynamic_values: FxHashMap<i32, f64>,
+        custom_strings: FxHashMap<String, String>,
+    },
+    ElationUnit {
+        unit: PendingElationUnit,
+    },
+    EndElationTime {
+        be_id: String,
+        p_strs: Vec<String>,
+    },
+    InsertAction {
+        action: PendingInsertAction,
     },
 }
 
@@ -306,6 +319,10 @@ pub struct TurnSimulator {
     next_payload_id: u64,
     scheduled_payloads: FxHashMap<u64, ScheduledPayload>,
     pending_ult_actors: FxHashSet<String>,
+    elation_time_be_id: String,
+    elation_time_p_strs: Vec<String>,
+    elation_time_remaining: usize,
+    elation_time_wait_end_fired: bool,
 
     pub turn_log: Vec<TurnEventRecord>,
 }
@@ -335,6 +352,10 @@ impl TurnSimulator {
             next_payload_id: 1,
             scheduled_payloads: FxHashMap::default(),
             pending_ult_actors: FxHashSet::default(),
+            elation_time_be_id: String::new(),
+            elation_time_p_strs: Vec::new(),
+            elation_time_remaining: 0,
+            elation_time_wait_end_fired: false,
             turn_log: Vec::new(),
         }
     }
@@ -881,6 +902,126 @@ impl TurnSimulator {
         candidates.into_iter().map(|e| e.name.clone()).collect()
     }
 
+    fn resolve_skill_targets(
+        &self,
+        actor_name: &str,
+        sk_key: &str,
+        ability_name: &str,
+        actor_is_enemy: bool,
+        dummy_prefer_minion: bool,
+    ) -> Vec<String> {
+        let t_info = self
+            .skill_sets
+            .get(actor_name)
+            .and_then(|s| s.skill_target_infos.get(sk_key));
+        let t_type = t_info
+            .and_then(|v| v.get("TargetType"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match t_type {
+            "FriendSelect" if !actor_is_enemy => {
+                let t_info = t_info.unwrap();
+                let avoid_self = t_info
+                    .get("AvoidSelf")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let forbid_sv = t_info
+                    .get("AllowFriendServant")
+                    .and_then(Value::as_str)
+                    == Some("Forbidden");
+                let mut picked: Vec<String> = Vec::new();
+                if let Some(t_filter) = t_info.get("TargetFilter").filter(|v| v.is_object()) {
+                    let mut ctx = ExecutionContext::new(actor_name.to_string(), ability_name.to_string());
+                    ctx.ability_target_ids = vec![actor_name.to_string()];
+                    for tid in resolve_target_type(&self.world, Some(t_filter), &ctx) {
+                        if let Some(e) = self.world.get_entity(&tid) {
+                            if !e.is_countdown
+                                && !e.is_battle_event
+                                && (e.current_hp > 0.0 || e.is_infinite_hp)
+                                && (!avoid_self || e.name != actor_name)
+                                && (!forbid_sv || !e.is_memosprite)
+                            {
+                                picked.push(e.name.clone());
+                            }
+                        }
+                    }
+                }
+                if picked.is_empty() {
+                    for e in &self.world.entities {
+                        if !e.is_enemy
+                            && !e.is_countdown
+                            && !e.is_battle_event
+                            && (e.current_hp > 0.0 || e.is_infinite_hp)
+                            && (!avoid_self || e.name != actor_name)
+                            && (!forbid_sv || !e.is_memosprite)
+                        {
+                            picked.push(e.name.clone());
+                        }
+                    }
+                }
+                if let Some(first) = picked.into_iter().next() {
+                    vec![first]
+                } else if !avoid_self {
+                    vec![actor_name.to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+            "AllEnemy" if !actor_is_enemy => self
+                .world
+                .entities
+                .iter()
+                .filter(|e| {
+                    e.is_enemy
+                        && !e.is_countdown
+                        && !e.is_battle_event
+                        && !e.is_unselectable
+                        && (e.current_hp > 0.0 || e.is_infinite_hp)
+                })
+                .map(|e| e.name.clone())
+                .collect(),
+            "AllTeamMember" if !actor_is_enemy => self
+                .world
+                .entities
+                .iter()
+                .filter(|e| {
+                    !e.is_enemy
+                        && !e.is_countdown
+                        && !e.is_battle_event
+                        && !e.is_unselectable
+                        && (e.current_hp > 0.0 || e.is_infinite_hp)
+                })
+                .map(|e| e.name.clone())
+                .collect(),
+            "Caster" => vec![actor_name.to_string()],
+            _ => {
+                if dummy_prefer_minion && !actor_is_enemy {
+                    let living: Vec<&Entity> = self
+                        .world
+                        .entities
+                        .iter()
+                        .filter(|e| {
+                            e.is_enemy
+                                && (e.current_hp > 0.0 || e.is_infinite_hp)
+                                && !e.is_countdown
+                                && !e.is_battle_event
+                                && !e.is_unselectable
+                        })
+                        .collect();
+                    if let Some(m) = living.iter().find(|e| !e.is_boss) {
+                        vec![m.name.clone()]
+                    } else if let Some(first) = living.first() {
+                        vec![first.name.clone()]
+                    } else {
+                        vec![actor_name.to_string()]
+                    }
+                } else {
+                    self.default_targets_for(actor_name, actor_is_enemy)
+                }
+            }
+        }
+    }
+
     fn build_scheduler_world(&self) -> SimSchedulerWorld {
         let entities = self
             .world
@@ -975,6 +1116,34 @@ impl TurnSimulator {
         phase: FollowUpPhase,
         priority_key: Option<String>,
     ) -> u64 {
+        self.schedule_followup_ability_with_context(
+            actor_name,
+            ability_name,
+            target_ids,
+            category,
+            phase,
+            priority_key,
+            "FollowUp",
+            "Insert",
+            FxHashMap::default(),
+            FxHashMap::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_followup_ability_with_context(
+        &mut self,
+        actor_name: &str,
+        ability_name: &str,
+        target_ids: Vec<String>,
+        category: ActionScheduleCategory,
+        phase: FollowUpPhase,
+        priority_key: Option<String>,
+        skill_type: &str,
+        attack_type: &str,
+        dynamic_values: FxHashMap<i32, f64>,
+        custom_strings: FxHashMap<String, String>,
+    ) -> u64 {
         let pid = self.next_payload_id;
         self.next_payload_id += 1;
         self.scheduled_payloads.insert(
@@ -983,9 +1152,10 @@ impl TurnSimulator {
                 actor_name: actor_name.to_string(),
                 ability_name: ability_name.to_string(),
                 target_ids,
-                skill_type: "FollowUp".to_string(),
-                attack_type: "Insert".to_string(),
-                dynamic_values: FxHashMap::default(),
+                skill_type: skill_type.to_string(),
+                attack_type: attack_type.to_string(),
+                dynamic_values,
+                custom_strings,
             },
         );
         let sw = self.build_scheduler_world();
@@ -1011,56 +1181,179 @@ impl TurnSimulator {
         )
     }
 
+    fn trigger_elation_wait_end(&mut self) -> Result<(), String> {
+        if self.elation_time_wait_end_fired {
+            return Ok(());
+        }
+        self.elation_time_wait_end_fired = true;
+        let be_id = self.elation_time_be_id.clone();
+        let p_strs = self.elation_time_p_strs.clone();
+        let mut ev_ctx = ExecutionContext::new(be_id.clone(), String::new());
+        ev_ctx.param_entity_id = Some(be_id.clone());
+        ev_ctx.param_strings = p_strs.clone();
+        self.world
+            .dispatch_event("OnListenElationTimeWaitEnd", None, &mut ev_ctx)?;
+        let pid = self.next_payload_id;
+        self.next_payload_id += 1;
+        self.scheduled_payloads.insert(
+            pid,
+            ScheduledPayload::EndElationTime {
+                be_id: be_id.clone(),
+                p_strs,
+            },
+        );
+        let sw = self.build_scheduler_world();
+        self.world.scheduler.enqueue(
+            &sw,
+            ScheduledActionIntent {
+                payload_id: pid,
+                actor_id: be_id,
+                name: "EndElationTime".to_string(),
+                category: ActionScheduleCategory::ImmediateExtraTurn,
+                phase: FollowUpPhase::Normal,
+                action_kind: ActionKind::Talent,
+                skill_id: 0,
+                enqueue_seq: 0,
+                publish_execute_event: false,
+                preempt_follow_up: false,
+                immediate_priority: 10,
+                priority_key: Some("LevelPerformAvatarInsert".to_string()),
+                allow_limbo: true,
+                abort_on_wave_clear: false,
+                has_dead_abort: false,
+            },
+        );
+        Ok(())
+    }
+
     /// Flush any `TurnInsertAbility` / `TurnInsertAction` emitted by `BattleWorld` into `ActionScheduler`.
     pub fn flush_pending_inserts(&mut self) {
-        if self.world.pending_inserts.is_empty() {
-            return;
+        if !self.world.pending_elation_starts.is_empty() {
+            let starts = std::mem::take(&mut self.world.pending_elation_starts);
+            for st in starts {
+                self.elation_time_be_id = st.be_id;
+                self.elation_time_p_strs = st.param_strings;
+                self.elation_time_remaining = st.units.len();
+                self.elation_time_wait_end_fired = false;
+                if st.units.is_empty() {
+                    let _ = self.trigger_elation_wait_end();
+                } else {
+                    for u in st.units {
+                        let pid = self.next_payload_id;
+                        self.next_payload_id += 1;
+                        let tid = u.tid.clone();
+                        let entry_ab = u.entry_ab.clone();
+                        let skill_id = u.skill_id;
+                        self.scheduled_payloads
+                            .insert(pid, ScheduledPayload::ElationUnit { unit: u });
+                        let sw = self.build_scheduler_world();
+                        self.world.scheduler.enqueue(
+                            &sw,
+                            ScheduledActionIntent {
+                                payload_id: pid,
+                                actor_id: tid,
+                                name: entry_ab,
+                                category: ActionScheduleCategory::ImmediateExtraTurn,
+                                phase: FollowUpPhase::Normal,
+                                action_kind: ActionKind::Talent,
+                                skill_id: skill_id.max(0) as u32,
+                                enqueue_seq: 0,
+                                publish_execute_event: false,
+                                preempt_follow_up: false,
+                                immediate_priority: 10,
+                                priority_key: Some("UseElationSkill".to_string()),
+                                allow_limbo: true,
+                                abort_on_wave_clear: false,
+                                has_dead_abort: false,
+                            },
+                        );
+                    }
+                }
+            }
         }
-        let inserts = std::mem::take(&mut self.world.pending_inserts);
-        for ins in inserts {
-            let pid = self.next_payload_id;
-            self.next_payload_id += 1;
-            let targets = if ins.target_ids.is_empty() {
-                let is_en = self
-                    .world
-                    .get_entity(&ins.actor_id)
-                    .is_some_and(|e| e.is_enemy);
-                self.default_targets_for(&ins.actor_id, is_en)
-            } else {
-                ins.target_ids
-            };
-            self.scheduled_payloads.insert(
-                pid,
-                ScheduledPayload::Ability {
-                    actor_name: ins.actor_id.clone(),
-                    ability_name: ins.ability_name.clone(),
-                    target_ids: targets,
-                    skill_type: "FollowUp".to_string(),
-                    attack_type: "Insert".to_string(),
-                    dynamic_values: ins.dynamic_values,
-                },
-            );
-            let sw = self.build_scheduler_world();
-            self.world.scheduler.enqueue(
-                &sw,
-                ScheduledActionIntent {
-                    payload_id: pid,
-                    actor_id: ins.actor_id.clone(),
-                    name: format!("{}:{}", ins.actor_id, ins.ability_name),
-                    category: ActionScheduleCategory::FollowUp,
-                    phase: FollowUpPhase::Normal,
-                    action_kind: ActionKind::FollowUp,
-                    skill_id: 0,
-                    enqueue_seq: 0,
-                    publish_execute_event: false,
-                    preempt_follow_up: false,
-                    immediate_priority: 10,
-                    priority_key: Some(ins.priority_key),
-                    allow_limbo: false,
-                    abort_on_wave_clear: false,
-                    has_dead_abort: false,
-                },
-            );
+        if !self.world.pending_inserts.is_empty() {
+            let inserts = std::mem::take(&mut self.world.pending_inserts);
+            for ins in inserts {
+                let pid = self.next_payload_id;
+                self.next_payload_id += 1;
+                let targets = if ins.target_ids.is_empty() {
+                    let is_en = self
+                        .world
+                        .get_entity(&ins.actor_id)
+                        .is_some_and(|e| e.is_enemy);
+                    self.default_targets_for(&ins.actor_id, is_en)
+                } else {
+                    ins.target_ids
+                };
+                self.scheduled_payloads.insert(
+                    pid,
+                    ScheduledPayload::Ability {
+                        actor_name: ins.actor_id.clone(),
+                        ability_name: ins.ability_name.clone(),
+                        target_ids: targets,
+                        skill_type: ins.skill_type,
+                        attack_type: ins.attack_type,
+                        dynamic_values: ins.dynamic_values,
+                        custom_strings: ins.custom_strings,
+                    },
+                );
+                let sw = self.build_scheduler_world();
+                self.world.scheduler.enqueue(
+                    &sw,
+                    ScheduledActionIntent {
+                        payload_id: pid,
+                        actor_id: ins.actor_id.clone(),
+                        name: format!("{}:{}", ins.actor_id, ins.ability_name),
+                        category: ActionScheduleCategory::FollowUp,
+                        phase: FollowUpPhase::Normal,
+                        action_kind: ActionKind::FollowUp,
+                        skill_id: 0,
+                        enqueue_seq: 0,
+                        publish_execute_event: false,
+                        preempt_follow_up: false,
+                        immediate_priority: 10,
+                        priority_key: Some(ins.priority_key),
+                        allow_limbo: false,
+                        abort_on_wave_clear: false,
+                        has_dead_abort: false,
+                    },
+                );
+            }
+        }
+        if !self.world.pending_insert_actions.is_empty() {
+            let actions = std::mem::take(&mut self.world.pending_insert_actions);
+            for act in actions {
+                let pid = self.next_payload_id;
+                self.next_payload_id += 1;
+                let actor_id = act.actor_id.clone();
+                let name = act.name.clone();
+                let category = act.category;
+                let action_kind = act.action_kind;
+                let abort_on_wave_clear = act.abort_on_wave_clear;
+                self.scheduled_payloads
+                    .insert(pid, ScheduledPayload::InsertAction { action: act });
+                let sw = self.build_scheduler_world();
+                self.world.scheduler.enqueue(
+                    &sw,
+                    ScheduledActionIntent {
+                        payload_id: pid,
+                        actor_id,
+                        name,
+                        category,
+                        phase: FollowUpPhase::Normal,
+                        action_kind,
+                        skill_id: 0,
+                        enqueue_seq: 0,
+                        publish_execute_event: false,
+                        preempt_follow_up: false,
+                        immediate_priority: 10,
+                        priority_key: None,
+                        allow_limbo: false,
+                        abort_on_wave_clear,
+                        has_dead_abort: false,
+                    },
+                );
+            }
         }
     }
 
@@ -1109,6 +1402,7 @@ impl TurnSimulator {
                             skill_type,
                             attack_type,
                             dynamic_values,
+                            custom_strings,
                         } => {
                             self.action_seq += 1;
                             self.av_batch_seq += 1;
@@ -1120,6 +1414,7 @@ impl TurnSimulator {
                             ctx.current_skill_type = skill_type.clone();
                             ctx.current_attack_type = attack_type;
                             ctx.local_dynamics = dynamic_values;
+                            ctx.custom_strings = custom_strings;
                             self.world.execute_ability(&ability_name, ctx, "OnStart")?;
                             self.sync_newly_summoned_enemies();
                             self.sync_newly_summoned_servants();
@@ -1151,6 +1446,271 @@ impl TurnSimulator {
                                 damage_dealt: dmg_dealt,
                             });
                             executed += 1;
+                        }
+                        ScheduledPayload::ElationUnit { unit } => {
+                            let alive = self
+                                .world
+                                .get_entity(&unit.tid)
+                                .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+                            if alive {
+                                let eff_tgts: Vec<String> = match unit.target_type.as_str() {
+                                    "Caster" | "Self" => vec![unit.tid.clone()],
+                                    "AllTeamMember" | "AllLightTeam" | "AllLightMember" => self
+                                        .world
+                                        .entities
+                                        .iter()
+                                        .filter(|e| {
+                                            !e.is_enemy
+                                                && !e.is_countdown
+                                                && !e.is_battle_event
+                                                && !e.is_unselectable
+                                                && e.current_hp > 0.0
+                                        })
+                                        .map(|e| e.name.clone())
+                                        .collect(),
+                                    _ => {
+                                        let mut enemies: Vec<(usize, String)> = self
+                                            .world
+                                            .entities
+                                            .iter()
+                                            .filter(|e| {
+                                                e.is_enemy
+                                                    && !e.is_countdown
+                                                    && !e.is_unselectable
+                                                    && e.current_hp > 0.0
+                                            })
+                                            .map(|e| {
+                                                (
+                                                    self.spawn_seq.get(&e.name).copied().unwrap_or(0),
+                                                    e.name.clone(),
+                                                )
+                                            })
+                                            .collect();
+                                        enemies.sort_by_key(|(seq, _)| *seq);
+                                        enemies.into_iter().map(|(_, n)| n).collect()
+                                    }
+                                };
+                                let should_run = match unit.target_type.as_str() {
+                                    "Caster" | "Self" | "AllTeamMember" | "AllLightTeam" | "AllLightMember" => true,
+                                    _ => !eff_tgts.is_empty(),
+                                };
+                                if should_run {
+                                    self.action_seq += 1;
+                                    self.av_batch_seq += 1;
+                                    let dmg_before = self.world.damage_log.len();
+                                    let prev_sp_base = self.world.active_skill_sp_base;
+                                    if unit.sp_base > 0.0 {
+                                        self.world.active_skill_sp_base = Some(unit.sp_base);
+                                        self.world.skill_sp_ratio_granted = false;
+                                        self.world.skill_sp_explicit_modify_granted = false;
+                                    }
+                                    let res = self.execute_skill_frame(
+                                        &unit.tid,
+                                        &unit.entry_ab,
+                                        &unit.sk_name,
+                                        eff_tgts,
+                                        "Elation",
+                                        &unit.attack_type,
+                                        false,
+                                    );
+                                    if unit.sp_base > 0.0 {
+                                        self.world.active_skill_sp_base = prev_sp_base;
+                                    }
+                                    res?;
+                                    let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
+                                        .iter()
+                                        .map(|r| r.breakdown.final_damage)
+                                        .sum();
+                                    self.turn_log.push(TurnEventRecord {
+                                        turn_id: self.world.current_turn_id,
+                                        action_seq: self.action_seq,
+                                        wave: self.world.current_wave,
+                                        av: self.world.current_av,
+                                        cycle: self.current_cycle(),
+                                        actor_name: unit.tid,
+                                        action_kind: "Elation".to_string(),
+                                        ability_name: unit.entry_ab,
+                                        sp_after: self.world.sp.current_sp,
+                                        damage_dealt: dmg_dealt,
+                                    });
+                                    executed += 1;
+                                }
+                            }
+                            self.elation_time_remaining =
+                                self.elation_time_remaining.saturating_sub(1);
+                            if self.elation_time_remaining == 0 {
+                                self.trigger_elation_wait_end()?;
+                            }
+                        }
+                        ScheduledPayload::EndElationTime { be_id, p_strs } => {
+                            let mut ev_ctx = ExecutionContext::new(be_id.clone(), String::new());
+                            ev_ctx.param_entity_id = Some(be_id);
+                            ev_ctx.param_strings = p_strs;
+                            self.world
+                                .dispatch_event("OnListenElationTimeEnd", None, &mut ev_ctx)?;
+                            self.world.in_elation_time = false;
+                            self.world.elation_time_override_points = 0.0;
+                            self.world.elation_time_custom_tag.clear();
+                            self.world.elation_time_units.clear();
+                        }
+                        ScheduledPayload::InsertAction { action } => {
+                            let run_abort = |world: &mut BattleWorld, on_abort: &Option<Value>, pred_ctx: &ExecutionContext, actor_id: &str| -> Result<(), String> {
+                                if let Some(Value::Array(arr)) = on_abort {
+                                    let mut actx = pred_ctx.clone();
+                                    actx.caster_id = actor_id.to_string();
+                                    world.execute_tasks(arr, &mut actx)?;
+                                }
+                                Ok(())
+                            };
+                            self.world.sync_views();
+                            if let Some(ref pred) = action.active_predicate {
+                                if !eval_predicate(&self.world, Some(pred), &action.pred_ctx)
+                                    .unwrap_or(false)
+                                {
+                                    run_abort(&mut self.world, &action.on_insert_abort, &action.pred_ctx, &action.actor_id)?;
+                                    continue;
+                                }
+                            }
+                            let Some((alive, is_enemy)) = self
+                                .world
+                                .get_entity(&action.actor_id)
+                                .map(|e| (e.current_hp > 0.0 || e.is_infinite_hp, e.is_enemy))
+                            else {
+                                continue;
+                            };
+                            if !alive {
+                                continue;
+                            }
+                            if action.emit_insert_events {
+                                let has_sel_enemy = self.world.entities.iter().any(|e| {
+                                    e.is_enemy
+                                        && !e.is_unselectable
+                                        && !e.is_countdown
+                                        && !e.is_battle_event
+                                        && e.current_hp > 0.0
+                                });
+                                if !is_enemy && !has_sel_enemy {
+                                    run_abort(&mut self.world, &action.on_insert_abort, &action.pred_ctx, &action.actor_id)?;
+                                    continue;
+                                }
+                                if self.world.modifier_engine.has_behavior_flag(&action.actor_id, "DisableAction", None)
+                                    || self.world.modifier_engine.has_behavior_flag(&action.actor_id, "STAT_CTRL", None)
+                                {
+                                    run_abort(&mut self.world, &action.on_insert_abort, &action.pred_ctx, &action.actor_id)?;
+                                    continue;
+                                }
+                                let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
+                                ev_ctx.param_entity_id = Some(action.actor_id.clone());
+                                ev_ctx.param_strings = action.custom_tags.clone();
+                                self.world.dispatch_event("OnBeforeInsertActionPrepare", Some(&action.actor_id), &mut ev_ctx)?;
+                                self.world.dispatch_event("OnInsertActionStart", Some(&action.actor_id), &mut ev_ctx)?;
+                                self.world.dispatch_event("OnListenInsertActionStart", None, &mut ev_ctx)?;
+                            }
+                            let prev_ins = self.world.in_insert_action;
+                            if action.emit_insert_events {
+                                self.world.in_insert_action = true;
+                            }
+                            let exec_res: Result<(), String> = if action.action_kind == ActionKind::Ultimate {
+                                let tgts = if action.target_ids.is_empty() {
+                                    None
+                                } else {
+                                    Some(action.target_ids.clone())
+                                };
+                                self.execute_ultimate_now(&action.actor_id, tgts).map(|ok| {
+                                    if ok {
+                                        executed += 1;
+                                    }
+                                })
+                            } else {
+                                self.action_seq += 1;
+                                self.av_batch_seq += 1;
+                                let ss = self
+                                    .skill_sets
+                                    .get(&action.actor_id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let use_skill = action.action_kind == ActionKind::Skill;
+                                let (action_kind_str, ability_name, skill_type_str, cur_sk_key) = if use_skill {
+                                    let mapped = self
+                                        .world
+                                        .control_skill_mapping
+                                        .get(&(action.actor_id.clone(), "ControlSkill02".to_string()))
+                                        .cloned();
+                                    let ab = mapped
+                                        .as_deref()
+                                        .and_then(|k| ss.skill_abilities_by_key.get(k))
+                                        .filter(|a| !a.is_empty())
+                                        .cloned()
+                                        .unwrap_or_else(|| ss.skill_ability.clone());
+                                    if ss.skill_sp_delta < 0 {
+                                        self.world.sp.consume(-ss.skill_sp_delta, &action.actor_id, "Skill", self.world.current_av);
+                                    } else if ss.skill_sp_delta > 0 {
+                                        self.world.sp.generate(ss.skill_sp_delta, &action.actor_id, "Skill", self.world.current_av);
+                                    }
+                                    ("Skill".to_string(), ab, "BPSkill".to_string(), mapped.unwrap_or_else(|| "Skill02".to_string()))
+                                } else {
+                                    let mapped = self
+                                        .world
+                                        .control_skill_mapping
+                                        .get(&(action.actor_id.clone(), "ControlSkill01".to_string()))
+                                        .or_else(|| self.world.turn_control_skill_snapshot.get(&action.actor_id))
+                                        .cloned();
+                                    let ab = mapped
+                                        .as_deref()
+                                        .and_then(|k| ss.skill_abilities_by_key.get(k))
+                                        .filter(|a| !a.is_empty())
+                                        .cloned()
+                                        .unwrap_or_else(|| ss.basic_ability.clone());
+                                    if ss.basic_sp_delta > 0 {
+                                        self.world.sp.generate(ss.basic_sp_delta, &action.actor_id, "Basic", self.world.current_av);
+                                    } else if ss.basic_sp_delta < 0 {
+                                        self.world.sp.consume(-ss.basic_sp_delta, &action.actor_id, "Basic", self.world.current_av);
+                                    }
+                                    ("Basic".to_string(), ab, "Normal".to_string(), mapped.unwrap_or_else(|| "Skill01".to_string()))
+                                };
+                                let targets = if !action.target_ids.is_empty() {
+                                    action.target_ids.clone()
+                                } else {
+                                    self.resolve_skill_targets(&action.actor_id, &cur_sk_key, &ability_name, is_enemy, false)
+                                };
+                                let dmg_before = self.world.damage_log.len();
+                                let r = self.execute_skill_frame(
+                                    &action.actor_id,
+                                    &ability_name,
+                                    &cur_sk_key,
+                                    targets,
+                                    &skill_type_str,
+                                    &skill_type_str,
+                                    false,
+                                );
+                                let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
+                                    .iter()
+                                    .map(|rec| rec.breakdown.final_damage)
+                                    .sum();
+                                self.turn_log.push(TurnEventRecord {
+                                    turn_id: self.world.current_turn_id,
+                                    action_seq: self.action_seq,
+                                    wave: self.world.current_wave,
+                                    av: self.world.current_av,
+                                    cycle: self.current_cycle(),
+                                    actor_name: action.actor_id.clone(),
+                                    action_kind: action_kind_str,
+                                    ability_name,
+                                    sp_after: self.world.sp.current_sp,
+                                    damage_dealt: dmg_dealt,
+                                });
+                                executed += 1;
+                                r
+                            };
+                            self.world.in_insert_action = prev_ins;
+                            exec_res?;
+                            if action.emit_insert_events {
+                                let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
+                                ev_ctx.param_entity_id = Some(action.actor_id.clone());
+                                ev_ctx.param_strings = action.custom_tags;
+                                self.world.dispatch_event("OnInsertActionFinish", Some(&action.actor_id), &mut ev_ctx)?;
+                                self.world.dispatch_event("OnListenInsertActionFinish", None, &mut ev_ctx)?;
+                            }
                         }
                     }
                 }
@@ -2203,9 +2763,17 @@ impl TurnSimulator {
         }
         self.action_seq += 1;
         self.av_batch_seq += 1;
-        let targets = target_ids.unwrap_or_else(|| self.default_targets_for(actor_name, false));
+        let ult_sk_key = self
+            .world
+            .control_skill_mapping
+            .get(&(actor_name.to_string(), "ControlSkill03".to_string()))
+            .cloned()
+            .unwrap_or_else(|| "Skill03".to_string());
+        let targets = target_ids.unwrap_or_else(|| {
+            self.resolve_skill_targets(actor_name, &ult_sk_key, &ult_ab, false, false)
+        });
         let dmg_before = self.world.damage_log.len();
-        self.execute_skill_frame(actor_name, &ult_ab, "Skill03", targets, "Ultra", "Ultra", true)?;
+        self.execute_skill_frame(actor_name, &ult_ab, &ult_sk_key, targets, "Ultra", "Ultra", true)?;
         let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
             .iter()
             .map(|r| r.breakdown.final_damage)
@@ -2486,33 +3054,6 @@ impl TurnSimulator {
                 }
             };
 
-            let targets = target_ids.unwrap_or_else(|| {
-                if dummy_prefer_minion && !is_enemy {
-                    let living: Vec<&Entity> = self
-                        .world
-                        .entities
-                        .iter()
-                        .filter(|e| {
-                            e.is_enemy
-                                && (e.current_hp > 0.0 || e.is_infinite_hp)
-                                && !e.is_countdown
-                                && !e.is_battle_event
-                                && !e.is_unselectable
-                        })
-                        .collect();
-                    if let Some(m) = living.iter().find(|e| !e.is_boss) {
-                        vec![m.name.clone()]
-                    } else if let Some(first) = living.first() {
-                        vec![first.name.clone()]
-                    } else {
-                        vec![actor_name.clone()]
-                    }
-                } else {
-                    self.default_targets_for(&actor_name, is_enemy)
-                }
-            });
-            let attack_type_str = attack_type_override.as_deref().unwrap_or(&skill_type_str);
-            let dmg_before = self.world.damage_log.len();
             let cur_sk_key_owned: String = match skill_type_str.as_str() {
                 "Normal" => self
                     .world
@@ -2550,6 +3091,17 @@ impl TurnSimulator {
                 _ => ability_name.clone(),
             };
             let cur_sk_key = cur_sk_key_owned.as_str();
+            let targets = target_ids.unwrap_or_else(|| {
+                self.resolve_skill_targets(
+                    &actor_name,
+                    cur_sk_key,
+                    &ability_name,
+                    is_enemy,
+                    dummy_prefer_minion,
+                )
+            });
+            let attack_type_str = attack_type_override.as_deref().unwrap_or(&skill_type_str);
+            let dmg_before = self.world.damage_log.len();
             self.execute_skill_frame(
                 &actor_name,
                 &ability_name,
