@@ -2849,6 +2849,7 @@ impl TurnSimulator {
 
             let mut dummy_prefer_minion = false;
             let mut attack_type_override: Option<String> = None;
+            let mut servant_sk_key_override: Option<String> = None;
             let (action_kind_str, ability_name, skill_type_str) = if is_enemy {
                 let skills = self
                     .skill_sets
@@ -2933,36 +2934,78 @@ impl TurnSimulator {
                             })
                     })
                     .unwrap_or_default();
-                let mapped_key = self
-                    .world
-                    .control_skill_mapping
-                    .get(&(actor_name.clone(), "ControlSkill01".to_string()))
-                    .or_else(|| {
-                        self.world
-                            .control_skill_mapping
-                            .get(&(actor_name.clone(), "ControlSkill02".to_string()))
-                    })
-                    .or_else(|| self.world.turn_control_skill_snapshot.get(&actor_name))
-                    .cloned();
-                let mapped_ab = mapped_key
-                    .as_deref()
-                    .and_then(|k| ss.skill_abilities_by_key.get(k))
-                    .cloned()
-                    .unwrap_or_default();
-                let ab = if !mapped_ab.is_empty() {
-                    mapped_ab
-                } else if !ss.basic_ability.is_empty() {
-                    ss.basic_ability
+                let intent_char = if policy.is_empty() {
+                    'E'
                 } else {
-                    ss.skill_ability
+                    policy
+                        .as_bytes()
+                        .get(policy_idx % policy.len())
+                        .copied()
+                        .unwrap_or(b'E') as char
                 };
-                let eff_sk_key = mapped_key.as_deref().unwrap_or("Skill01");
+                let want_skill = match action_override {
+                    Some(ActionKind::Skill) => true,
+                    Some(ActionKind::Basic) => false,
+                    _ => intent_char == 'E' || intent_char == 'e',
+                };
+                let is_player_controlled = self
+                    .world
+                    .get_entity(&actor_name)
+                    .is_some_and(|e| e.is_player_controlled);
+                let has_skill02 = !ss.skill_ability.is_empty()
+                    || ss.skill_abilities_by_key.contains_key("Skill02")
+                    || self
+                        .world
+                        .control_skill_mapping
+                        .contains_key(&(actor_name.clone(), "ControlSkill02".to_string()));
+                let (eff_sk_key_owned, ab) = if is_player_controlled && want_skill && has_skill02 {
+                    let sk_key = self
+                        .world
+                        .control_skill_mapping
+                        .get(&(actor_name.clone(), "ControlSkill02".to_string()))
+                        .cloned()
+                        .unwrap_or_else(|| "Skill02".to_string());
+                    let mapped_ab = ss
+                        .skill_abilities_by_key
+                        .get(&sk_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    let ab = if !mapped_ab.is_empty() {
+                        mapped_ab
+                    } else if !ss.skill_ability.is_empty() {
+                        ss.skill_ability
+                    } else {
+                        ss.basic_ability
+                    };
+                    (sk_key, ab)
+                } else {
+                    let sk_key = self
+                        .world
+                        .control_skill_mapping
+                        .get(&(actor_name.clone(), "ControlSkill01".to_string()))
+                        .or_else(|| self.world.turn_control_skill_snapshot.get(&actor_name))
+                        .cloned()
+                        .unwrap_or_else(|| "Skill01".to_string());
+                    let mapped_ab = ss
+                        .skill_abilities_by_key
+                        .get(&sk_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    let ab = if !mapped_ab.is_empty() {
+                        mapped_ab
+                    } else if !ss.basic_ability.is_empty() {
+                        ss.basic_ability
+                    } else {
+                        ss.skill_ability
+                    };
+                    (sk_key, ab)
+                };
                 let sv_avatar_id = self
                     .world
                     .get_entity(&actor_name)
                     .map(|e| e.avatar_id)
                     .unwrap_or(0);
-                if sv_avatar_id == 11512 && eff_sk_key == "Skill01" {
+                if sv_avatar_id == 11512 && eff_sk_key_owned == "Skill01" {
                     self.world.sp.generate(
                         1,
                         &actor_name,
@@ -2970,6 +3013,7 @@ impl TurnSimulator {
                         self.world.current_av,
                     );
                 }
+                servant_sk_key_override = Some(eff_sk_key_owned);
                 ("Servant".to_string(), ab, "Servant".to_string())
             } else {
                 let intent_char = if policy.is_empty() {
@@ -3068,17 +3112,20 @@ impl TurnSimulator {
                     .get(&(actor_name.clone(), "ControlSkill02".to_string()))
                     .cloned()
                     .unwrap_or_else(|| "Skill02".to_string()),
-                "Servant" => self
-                    .world
-                    .control_skill_mapping
-                    .get(&(actor_name.clone(), "ControlSkill01".to_string()))
+                "Servant" => servant_sk_key_override
+                    .or_else(|| {
+                        self.world
+                            .control_skill_mapping
+                            .get(&(actor_name.clone(), "ControlSkill01".to_string()))
+                            .cloned()
+                    })
                     .or_else(|| {
                         self.world
                             .control_skill_mapping
                             .get(&(actor_name.clone(), "ControlSkill02".to_string()))
+                            .cloned()
                     })
-                    .or_else(|| self.world.turn_control_skill_snapshot.get(&actor_name))
-                    .cloned()
+                    .or_else(|| self.world.turn_control_skill_snapshot.get(&actor_name).cloned())
                     .or_else(|| {
                         self.skill_sets.get(&actor_name).and_then(|ss| {
                             ss.skill_abilities_by_key
@@ -3111,6 +3158,118 @@ impl TurnSimulator {
                 attack_type_str,
                 false,
             )?;
+            // Drain UseSkillOneMore chained sub-actions (e.g. Pollux multi-breath / Archer chain)
+            let mut one_more_steps = 0usize;
+            while self
+                .world
+                .pending_use_skill_one_more
+                .get(&actor_name)
+                .is_some_and(|q| !q.is_empty())
+            {
+                let alive = self
+                    .world
+                    .get_entity(&actor_name)
+                    .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+                if !alive || one_more_steps >= 16 {
+                    if let Some(q) = self.world.pending_use_skill_one_more.get_mut(&actor_name) {
+                        q.clear();
+                    }
+                    break;
+                }
+                one_more_steps += 1;
+                let ctrl_type = self
+                    .world
+                    .pending_use_skill_one_more
+                    .get_mut(&actor_name)
+                    .map(|q| q.remove(0))
+                    .unwrap_or_else(|| "ControlSkill01".to_string());
+                let (def_key, sub_sk_type) = match ctrl_type.as_str() {
+                    "ControlSkill02" => ("Skill02", if is_memosprite { "Servant" } else { "BPSkill" }),
+                    "ControlSkill03" => ("Skill03", if is_memosprite { "Servant" } else { "Ultra" }),
+                    _ => ("Skill01", if is_memosprite { "Servant" } else { "Normal" }),
+                };
+                let sub_sk_key = self
+                    .world
+                    .control_skill_mapping
+                    .get(&(actor_name.clone(), ctrl_type.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| def_key.to_string());
+                let sub_ss = self
+                    .skill_sets
+                    .get(&actor_name)
+                    .cloned()
+                    .or_else(|| {
+                        if !is_memosprite {
+                            return None;
+                        }
+                        let avatar_id = self
+                            .world
+                            .get_entity(&actor_name)
+                            .map(|e| e.avatar_id as i32)
+                            .unwrap_or(0);
+                        self.world
+                            .servant_blueprints
+                            .get(&avatar_id)
+                            .or_else(|| {
+                                self.world
+                                    .servant_blueprints
+                                    .values()
+                                    .find(|bp| bp.name == actor_name)
+                            })
+                            .map(|bp| ActorSkillSet {
+                                basic_ability: bp.basic_ability.clone(),
+                                skill_ability: bp.skill_ability.clone(),
+                                skill_abilities_by_key: bp.skill_abilities_by_key.clone(),
+                                skill_sp_bases: bp.skill_sp_bases.clone(),
+                                ..ActorSkillSet::default()
+                            })
+                    })
+                    .unwrap_or_default();
+                let sub_ab = sub_ss
+                    .skill_abilities_by_key
+                    .get(&sub_sk_key)
+                    .filter(|a| !a.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| match ctrl_type.as_str() {
+                        "ControlSkill02" => sub_ss.skill_ability.clone(),
+                        "ControlSkill03" => sub_ss.ult_ability.clone(),
+                        _ => sub_ss.basic_ability.clone(),
+                    });
+                if sub_ab.is_empty() {
+                    continue;
+                }
+                let sub_targets = self.resolve_skill_targets(
+                    &actor_name,
+                    &sub_sk_key,
+                    &sub_ab,
+                    is_enemy,
+                    false,
+                );
+                self.execute_skill_frame(
+                    &actor_name,
+                    &sub_ab,
+                    &sub_sk_key,
+                    sub_targets,
+                    sub_sk_type,
+                    sub_sk_type,
+                    false,
+                )?;
+            }
+            if one_more_steps > 0
+                && !self
+                    .world
+                    .pending_use_skill_one_more
+                    .get(&actor_name)
+                    .is_some_and(|q| !q.is_empty())
+            {
+                while self.world.scheduler.continuous_action_hold() {
+                    self.world.scheduler.release_continuous_action_hold();
+                }
+            }
+            if self.world.merged_attack_scope_active {
+                self.world.merged_attack_scope_active = false;
+                self.world.settle_attack_boundary()?;
+            }
             let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
                 .iter()
                 .map(|r| r.breakdown.final_damage)

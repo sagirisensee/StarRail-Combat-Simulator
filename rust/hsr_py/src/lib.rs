@@ -1743,6 +1743,7 @@ impl PyTurnSimulator {
         skill_ability="",
         skill_abilities_by_key=None,
         skill_sp_bases=None,
+        is_player_controlled=false,
     ))]
     fn register_servant_blueprint(
         &mut self,
@@ -1759,6 +1760,7 @@ impl PyTurnSimulator {
         skill_ability: &str,
         skill_abilities_by_key: Option<HashMap<String, String>>,
         skill_sp_bases: Option<HashMap<String, f64>>,
+        is_player_controlled: bool,
     ) {
         self.inner.world.servant_blueprints.insert(
             servant_id,
@@ -1782,8 +1784,15 @@ impl PyTurnSimulator {
                     .unwrap_or_default()
                     .into_iter()
                     .collect(),
+                is_player_controlled,
             },
         );
+    }
+
+    fn set_entity_player_controlled(&mut self, entity_name: &str, value: bool) {
+        if let Some(ent) = self.inner.world.get_entity_mut(entity_name) {
+            ent.is_player_controlled = value;
+        }
     }
 
     fn set_enemy_ai_json(&mut self, entity_name: &str, ai_json: &str) -> PyResult<()> {
