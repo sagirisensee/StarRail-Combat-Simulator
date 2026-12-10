@@ -84,6 +84,7 @@ pub struct TargetEntityView {
     pub is_battle_event: bool,
     pub is_unselectable: bool,
     pub is_departed: bool,
+    pub negative_hp_enabled: bool,
     pub is_proxy: bool,
     pub is_dummy: bool,
     pub is_backup: bool,
@@ -360,29 +361,11 @@ fn adjoin_of(world: &dyn TargetWorld, ctx: &ExecutionContext, anchor_id: &str, d
     let Some(anchor) = world.get_entity(anchor_id) else {
         return Vec::new();
     };
-    let mut pool = if anchor.is_enemy {
+    let pool = if anchor.is_enemy {
         alive_enemies(world, ctx, false, false, true)
     } else {
         alive_allies(world, ctx, false, false)
     };
-    if !pool.iter().any(|n| n == &anchor.name) {
-        let pool_set: FxHashSet<&str> = pool.iter().map(String::as_str).collect();
-        let mut rel_idx = 0usize;
-        let mut found = false;
-        for e in world.entities() {
-            if e.name == anchor.name {
-                found = true;
-                break;
-            }
-            if pool_set.contains(e.name.as_str()) {
-                rel_idx += 1;
-            }
-        }
-        if !found {
-            return Vec::new();
-        }
-        pool.insert(rel_idx, anchor.name.clone());
-    }
     let Some(idx) = pool.iter().position(|n| n == &anchor.name) else {
         return Vec::new();
     };
@@ -453,6 +436,45 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
         }
         "CasterServant" => {
             if ctx.caster_id.is_empty() { Vec::new() } else { servants_of(world, &ctx.caster_id) }
+        }
+        "CasterSummonedMinions" | "CasterSummonMonster" => {
+            if ctx.caster_id.is_empty() {
+                Vec::new()
+            } else {
+                let mut minions: Vec<(usize, &TargetEntityView)> = world
+                    .entities()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.is_enemy
+                            && (e.summoner_name.as_deref() == Some(ctx.caster_id.as_str())
+                                || e.master_name.as_deref() == Some(ctx.caster_id.as_str()))
+                            && e.is_alive()
+                    })
+                    .collect();
+                minions.sort_by_key(|(idx, e)| (e.spawn_seq, *idx));
+                minions.into_iter().map(|(_, e)| e.name.clone()).collect()
+            }
+        }
+        "ModifierOwnerSummonedMinions" => {
+            let own_id = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+            if own_id.is_empty() {
+                Vec::new()
+            } else {
+                let mut minions: Vec<(usize, &TargetEntityView)> = world
+                    .entities()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.is_enemy
+                            && (e.summoner_name.as_deref() == Some(own_id)
+                                || e.master_name.as_deref() == Some(own_id))
+                            && e.is_alive()
+                    })
+                    .collect();
+                minions.sort_by_key(|(idx, e)| (e.spawn_seq, *idx));
+                minions.into_iter().map(|(_, e)| e.name.clone()).collect()
+            }
         }
         "ParamEntity" => ctx.param_entity_id.clone().into_iter().collect(),
         "ProjectileHitEntity" => {
@@ -1221,6 +1243,40 @@ pub fn resolve_target_type(
                                         va.total_cmp(&vb)
                                     }
                                 });
+                            }
+                            "RPG.GameCore.TargetSortByFormation" => {
+                                let highest = sm
+                                    .get("HighestFirst")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let pos_map: FxHashMap<&str, usize> = world
+                                    .entities()
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, e)| (e.name.as_str(), i))
+                                    .collect();
+                                cur.sort_by(|a, b| {
+                                    let pa = pos_map.get(a.as_str()).copied().unwrap_or(9999);
+                                    let pb = pos_map.get(b.as_str()).copied().unwrap_or(9999);
+                                    let fa = world.get_entity(a).and_then(|e| e.formation_index);
+                                    let fb = world.get_entity(b).and_then(|e| e.formation_index);
+                                    let ka = (
+                                        if fa.is_some() { 0 } else { 1 },
+                                        fa.unwrap_or(pa as f64),
+                                        pa,
+                                    );
+                                    let kb = (
+                                        if fb.is_some() { 0 } else { 1 },
+                                        fb.unwrap_or(pb as f64),
+                                        pb,
+                                    );
+                                    ka.0.cmp(&kb.0)
+                                        .then_with(|| ka.1.total_cmp(&kb.1))
+                                        .then_with(|| ka.2.cmp(&kb.2))
+                                });
+                                if highest {
+                                    cur.reverse();
+                                }
                             }
                             "RPG.GameCore.TargetSortMonsterRank" => {
                                 let highest = sm.get("HighestFirst").and_then(Value::as_bool).unwrap_or(true);

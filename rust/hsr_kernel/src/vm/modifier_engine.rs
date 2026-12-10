@@ -145,6 +145,13 @@ pub struct VmModifierInstance {
     pub range_states: FxHashMap<(String, usize, usize), bool>,
     pub shield_value: f64,
     pub shield_max: f64,
+    pub attached_departed: bool,
+    pub attached_departed_targets: FxHashSet<String>,
+    pub attached_unselectable: bool,
+    pub attached_unselectable_targets: FxHashSet<String>,
+    pub attached_unselectable_team_entries: Vec<(String, String)>,
+    pub enabled_negative_hp: bool,
+    pub enabled_negative_hp_targets: FxHashSet<String>,
     pub destroyed: bool,
     pub stats_detached: bool,
 }
@@ -276,7 +283,13 @@ impl ModifierEngine {
         child_uid: u64,
     ) {
         if let Some(m) = self.by_uid.get_mut(&parent_uid) {
-            m.sub_modifier_links.push((target_id, sub_name, child_uid));
+            if !m
+                .sub_modifier_links
+                .iter()
+                .any(|(t, n, u)| t == &target_id && n == &sub_name && *u == child_uid)
+            {
+                m.sub_modifier_links.push((target_id, sub_name, child_uid));
+            }
         }
     }
 
@@ -695,6 +708,13 @@ impl ModifierEngine {
                 range_states: FxHashMap::default(),
                 shield_value: 0.0,
                 shield_max: 0.0,
+                attached_departed: false,
+                attached_departed_targets: FxHashSet::default(),
+                attached_unselectable: false,
+                attached_unselectable_targets: FxHashSet::default(),
+                attached_unselectable_team_entries: Vec::new(),
+                enabled_negative_hp: false,
+                enabled_negative_hp_targets: FxHashSet::default(),
                 destroyed: false,
                 stats_detached: false,
             };
@@ -1219,10 +1239,10 @@ impl ModifierEngine {
         }
     }
 
-    /// Decay `life_time` for matching `LifeStepMoment` on `actor_id` (returns expired UIDs).
-    pub fn tick_life_step(
+    /// Decay `life_time` for matching `LifeStepMoment` on `actor_id` and return expired UIDs
+    /// without destroying them yet (so `BattleWorld` can run full removal lifecycle).
+    pub fn collect_expired_life_step(
         &mut self,
-        bundle: &CompiledAbilityBundle,
         moment: &str,
         actor_id: &str,
         current_turn_id: i64,
@@ -1260,8 +1280,24 @@ impl ModifierEngine {
                 new_lt <= 0.0
             };
             if should_destroy {
-                expired.extend(self.destroy_modifier(bundle, uid));
+                expired.push(uid);
             }
+        }
+        expired
+    }
+
+    /// Decay `life_time` for matching `LifeStepMoment` on `actor_id` (returns expired UIDs).
+    pub fn tick_life_step(
+        &mut self,
+        bundle: &CompiledAbilityBundle,
+        moment: &str,
+        actor_id: &str,
+        current_turn_id: i64,
+    ) -> Vec<u64> {
+        let to_destroy = self.collect_expired_life_step(moment, actor_id, current_turn_id);
+        let mut expired = Vec::new();
+        for uid in to_destroy {
+            expired.extend(self.destroy_modifier(bundle, uid));
         }
         expired
     }

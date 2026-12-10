@@ -15,7 +15,8 @@ use crate::vm::ir::{
     parse_hash_from_value, parse_postfix_expr, CompiledAbilityBundle, DynamicFloatSpec,
 };
 use crate::vm::modifier_engine::{
-    convert_property_pair, element_penetrate_prop, AddModifierParams, ModifierEngine,
+    convert_property_pair, element_penetrate_prop, is_max_hp_affecting_prop, AddModifierParams,
+    ModifierEngine,
 };
 use crate::vm::predicates::{compare_values, eval_predicate, normalize_element, str_val, PredicateWorld};
 use crate::vm::target_alias::{
@@ -86,6 +87,54 @@ pub struct SummonMonsterBlueprint {
     pub ai_spec_json: Option<String>,
 }
 
+/// Skill metadata for a `DummyCharacter` / `BattleEvent` entity.
+#[derive(Debug, Clone)]
+pub struct BattleEventSkillMeta {
+    pub skill_id: i32,
+    pub entry_ability: String,
+    pub skill_type: String,
+    pub attack_type: String,
+    pub always_auto_lock: bool,
+}
+
+/// Blueprint for dynamic in-combat BattleEvent creation (`RPG.GameCore.CreateBattleEvent`).
+#[derive(Debug, Clone)]
+pub struct BattleEventBlueprint {
+    pub event_id: i32,
+    pub event_sub_type: String,
+    pub team: String,
+    pub level: i32,
+    pub base_speed: f64,
+    pub base_atk: f64,
+    pub max_hp: f64,
+    pub max_sp: f64,
+    pub element: String,
+    pub have_action_delay: bool,
+    pub ability_list: Vec<String>,
+    pub passive_start_abilities: Vec<String>,
+    pub initial_dynamics: FxHashMap<i32, f64>,
+    pub skills: FxHashMap<String, BattleEventSkillMeta>,
+    pub default_skill_key: String,
+}
+
+/// Blueprint for dynamic in-combat Memosprite/Servant creation (`RPG.GameCore.CreateServant`).
+#[derive(Debug, Clone)]
+pub struct ServantBlueprint {
+    pub servant_id: i32,
+    pub name: String,
+    pub hp_base: f64,
+    pub hp_inherit: f64,
+    pub speed_base: f64,
+    pub speed_inherit: f64,
+    pub ability_list: Vec<String>,
+    pub passive_start_abilities: Vec<String>,
+    pub initial_dynamics: FxHashMap<i32, f64>,
+    pub basic_ability: String,
+    pub skill_ability: String,
+    pub skill_abilities_by_key: FxHashMap<String, String>,
+    pub skill_sp_bases: FxHashMap<String, f64>,
+}
+
 /// Complete mutable battle state host implementing `TargetWorld`, `PredicateWorld`,
 /// and ConfigAbility `TaskExecutor`.
 #[derive(Debug, Clone)]
@@ -117,6 +166,14 @@ pub struct BattleWorld {
     pub current_av: f64,
     pub current_turn_entity: Option<String>,
     pub current_turn_id: i64,
+    pub current_skill_name: String,
+    pub active_skill_sp_base: Option<f64>,
+    pub skill_sp_ratio_granted: bool,
+    pub skill_sp_explicit_modify_granted: bool,
+    pub current_enemy_sp_hit_base: f64,
+    pub skill_usage_turn: FxHashMap<(String, String), i64>,
+    pub global_skill_usage_turn: FxHashMap<(i32, String), i64>,
+    pub skill_meta_for_cooldown: FxHashMap<(String, String), (i32, i32)>,
     pub stage_type: String,
     pub in_turn_phase1_end: bool,
     pub in_elation_time: bool,
@@ -141,6 +198,16 @@ pub struct BattleWorld {
     pub summon_seq_by_name: FxHashMap<String, usize>,
     pub newly_summoned_enemies: Vec<(String, Option<String>)>,
     next_summon_eid: u32,
+
+    pub battle_event_blueprints: FxHashMap<i32, BattleEventBlueprint>,
+    pub battle_event_skills: FxHashMap<String, FxHashMap<String, BattleEventSkillMeta>>,
+    pub battle_event_default_skill: FxHashMap<String, String>,
+    pub servant_blueprints: FxHashMap<i32, ServantBlueprint>,
+    pub newly_summoned_servants: Vec<(String, ServantBlueprint)>,
+    pub added_abilities: FxHashSet<(String, String)>,
+    pub pending_dying_entities: Vec<(String, String)>,
+    pub deferred_hp_sync_uids: FxHashSet<u64>,
+    pub hp_shared_groups: FxHashMap<String, String>,
 
     pub damage_log: Vec<DamageEventRecord>,
     pub task_count: u64,
@@ -179,6 +246,14 @@ impl BattleWorld {
             current_av: 0.0,
             current_turn_entity: None,
             current_turn_id: 0,
+            current_skill_name: String::new(),
+            active_skill_sp_base: None,
+            skill_sp_ratio_granted: false,
+            skill_sp_explicit_modify_granted: false,
+            current_enemy_sp_hit_base: 0.0,
+            skill_usage_turn: FxHashMap::default(),
+            global_skill_usage_turn: FxHashMap::default(),
+            skill_meta_for_cooldown: FxHashMap::default(),
             stage_type: String::new(),
             in_turn_phase1_end: false,
             in_elation_time: false,
@@ -200,6 +275,15 @@ impl BattleWorld {
             summon_seq_by_name: FxHashMap::default(),
             newly_summoned_enemies: Vec::new(),
             next_summon_eid: 100_000,
+            battle_event_blueprints: FxHashMap::default(),
+            battle_event_skills: FxHashMap::default(),
+            battle_event_default_skill: FxHashMap::default(),
+            servant_blueprints: FxHashMap::default(),
+            newly_summoned_servants: Vec::new(),
+            added_abilities: FxHashSet::default(),
+            pending_dying_entities: Vec::new(),
+            deferred_hp_sync_uids: FxHashSet::default(),
+            hp_shared_groups: FxHashMap::default(),
             damage_log: Vec::new(),
             task_count: 0,
         }
@@ -243,6 +327,75 @@ impl BattleWorld {
 
     pub fn get_entity_mut(&mut self, name: &str) -> Option<&mut Entity> {
         self.entities.iter_mut().find(|e| e.name == name)
+    }
+
+    pub fn sync_hp_shared_subtargets(&mut self, main_id: &str) {
+        let sub_ids: Vec<String> = self
+            .hp_shared_groups
+            .iter()
+            .filter_map(|(sid, mid)| (mid == main_id).then(|| sid.clone()))
+            .collect();
+        if sub_ids.is_empty() {
+            return;
+        }
+        let main_max = self.calculate_entity_stat(main_id, StatType::MaxHpPercent, false, None);
+        if main_max <= 0.0 {
+            return;
+        }
+        let main_cur = self.get_entity(main_id).map(|e| e.current_hp).unwrap_or(0.0);
+        let hp_ratio = (main_cur / main_max).max(0.0);
+        for sid in sub_ids {
+            if sid == main_id {
+                continue;
+            }
+            let sub_max = self.calculate_entity_stat(&sid, StatType::MaxHpPercent, false, None);
+            if sub_max <= 0.0 {
+                continue;
+            }
+            if let Some(sub_ent) = self.get_entity_mut(&sid) {
+                let mut new_hp = (sub_max * hp_ratio).max(0.0);
+                let locked = sub_ent.min_locked_hp_floor();
+                if locked > 0.0 {
+                    new_hp = new_hp.max(locked);
+                }
+                sub_ent.current_hp = new_hp;
+            }
+        }
+    }
+
+    pub fn propagate_hp_shared_group(&mut self, target_id: &str, loss: f64, attacker_id: &str) {
+        if loss <= 0.0 {
+            return;
+        }
+        let Some(main_id) = self.hp_shared_groups.get(target_id).cloned() else {
+            return;
+        };
+        if main_id == target_id {
+            return;
+        }
+        let mut became_dead = false;
+        if let Some(main_ent) = self.get_entity_mut(&main_id) {
+            if main_ent.current_hp <= 0.0 {
+                return;
+            }
+            let was_alive = main_ent.current_hp > 0.0;
+            let floor = main_ent.min_locked_hp_floor().max(0.0);
+            main_ent.current_hp = (main_ent.current_hp - loss).max(floor);
+            if was_alive && main_ent.current_hp <= 0.0 && !main_ent.is_infinite_hp {
+                became_dead = true;
+            }
+        }
+        self.sync_hp_shared_subtargets(&main_id);
+        if became_dead {
+            if self.modifier_engine.has_behavior_flag(&main_id, "Deathrattle", None) {
+                if let Some(me) = self.get_entity_mut(&main_id) {
+                    me.in_deathrattle_limbo = true;
+                }
+            }
+            if !self.pending_dying_entities.iter().any(|(d, _)| d == &main_id) {
+                self.pending_dying_entities.push((main_id, attacker_id.to_string()));
+            }
+        }
     }
 
     /// Synchronize lightweight `TargetEntityView` snapshots used by `TargetWorld` & `PredicateWorld`.
@@ -337,9 +490,10 @@ impl BattleWorld {
                 is_countdown: e.is_countdown,
                 is_battle_event: e.is_battle_event,
                 is_unselectable: e.is_unselectable,
-                is_departed: false,
+                is_departed: e.is_departed,
+                negative_hp_enabled: e.negative_hp_enabled,
                 is_proxy: false,
-                is_dummy: false,
+                is_dummy: e.is_dummy,
                 is_backup: false,
                 is_infinite_hp: e.is_infinite_hp,
                 is_boss: e.is_boss,
@@ -364,7 +518,7 @@ impl BattleWorld {
                 custom_value_tag_hashes: e.custom_value_tag_hashes.clone(),
                 skill_tags: e.skill_tags.clone(),
                 unique_name: e.name.clone(),
-                unselectable_by_teams: Vec::new(),
+                unselectable_by_teams: e.unselectable_by_teams.iter().cloned().collect(),
             });
         }
         self.entity_views = views;
@@ -442,6 +596,7 @@ impl BattleWorld {
         };
         match prop_name {
             "CurrentHP" => self.entities[idx].current_hp,
+            "NegativeHP" => self.entities[idx].negative_hp,
             "MaxHP" => self.calculate_entity_stat(entity_name, StatType::MaxHpPercent, false, None),
             "BaseHP" => {
                 let e = &self.entities[idx];
@@ -501,6 +656,14 @@ impl BattleWorld {
                 let spd = self.calculate_entity_stat(entity_name, StatType::Speed, false, None);
                 self.entities[idx].remaining_av(spd) / 10.0
             }
+            "RallyHP" => self
+                .modifier_engine
+                .get_owner_modifier_uids(entity_name, None)
+                .into_iter()
+                .filter_map(|uid| self.modifier_engine.get_modifier(uid))
+                .filter(|m| !m.stats_detached)
+                .map(|m| m.properties.get("RallyHP").copied().unwrap_or(0.0))
+                .sum(),
             _ => {
                 if let Some(base_prop) = convert_property_pair(prop_name) {
                     self.modifier_engine
@@ -641,16 +804,15 @@ impl BattleWorld {
         phase: &str,
     ) -> Result<(), String> {
         ctx.ability_name = ability_name.to_string();
-        let (tasks, use_skill_targets) = {
+        let (on_add_tasks, on_start_tasks, use_skill_targets) = {
             let Some(ab) = self.bundle.abilities.get(ability_name) else {
                 return Ok(());
             };
-            let t = if phase == "OnAdd" {
-                ab.on_add.clone()
-            } else {
-                ab.on_start.clone()
-            };
-            (t, ab.target_info_type == "SkillTargetEntityList")
+            (
+                ab.on_add.clone(),
+                ab.on_start.clone(),
+                ab.target_info_type == "SkillTargetEntityList",
+            )
         };
         if use_skill_targets && !ctx.skill_target_ids.is_empty() {
             ctx.ability_target_ids = ctx.skill_target_ids.clone();
@@ -663,7 +825,25 @@ impl BattleWorld {
             self.attack_targets_by_attacker.clear();
             self.pending_after_attack = None;
         }
-        let res = self.execute_tasks(&tasks, &mut ctx);
+        let add_key = (ctx.caster_id.clone(), ability_name.to_string());
+        let res = if phase == "OnAdd" {
+            if !on_add_tasks.is_empty() && self.added_abilities.insert(add_key) {
+                self.execute_tasks(&on_add_tasks, &mut ctx)
+            } else {
+                Ok(())
+            }
+        } else {
+            let r1 = if !on_add_tasks.is_empty() && self.added_abilities.insert(add_key) {
+                self.execute_tasks(&on_add_tasks, &mut ctx)
+            } else {
+                Ok(())
+            };
+            if r1.is_ok() && !on_start_tasks.is_empty() {
+                self.execute_tasks(&on_start_tasks, &mut ctx)
+            } else {
+                r1
+            }
+        };
         self.attack_scope_depth = self.attack_scope_depth.saturating_sub(1);
         if is_top_level && res.is_ok() {
             self.settle_attack_boundary()?;
@@ -702,6 +882,10 @@ impl BattleWorld {
             aba_ctx.param_entity_id = Some(pending.attacker_id.clone());
             res = self.dispatch_event("OnAfterBeingAttacked", Some(tid), &mut aba_ctx);
         }
+        let mut finalized_dead: Vec<String> = Vec::new();
+        if res.is_ok() {
+            res = self.drain_dying_entities(&mut finalized_dead);
+        }
         for tid in &pending.target_ids {
             if res.is_err() {
                 break;
@@ -715,8 +899,76 @@ impl BattleWorld {
             laae_ctx.param_entity_id = Some(pending.attacker_id.clone());
             res = self.dispatch_event("OnListenAfterAttackEnd", None, &mut laae_ctx);
         }
+        if res.is_ok() {
+            res = self.drain_dying_entities(&mut finalized_dead);
+        }
+        if res.is_ok() {
+            for dead_tid in finalized_dead {
+                let still_dead = self
+                    .get_entity(&dead_tid)
+                    .is_some_and(|e| e.current_hp <= 0.0 && !e.is_infinite_hp && !e.in_deathrattle_limbo);
+                if still_dead {
+                    self.destroy_all_modifiers_with_lifecycle(&dead_tid)?;
+                }
+            }
+        }
         self.in_after_attack = prev_in_after;
         res
+    }
+
+    fn drain_dying_entities(&mut self, finalized_dead: &mut Vec<String>) -> Result<(), String> {
+        while !self.pending_dying_entities.is_empty() {
+            let batch = std::mem::take(&mut self.pending_dying_entities);
+            let mut die_events: Vec<(String, String)> = Vec::new();
+            for (dead_tid, killer_id) in batch {
+                let is_dead = self
+                    .get_entity(&dead_tid)
+                    .is_some_and(|e| e.current_hp <= 0.0 && !e.is_infinite_hp);
+                if !is_dead {
+                    continue;
+                }
+                let mut obd_ctx = ExecutionContext::new(&dead_tid, "");
+                obd_ctx.param_entity_id = Some(killer_id.clone());
+                self.dispatch_event("OnBeforeDying", Some(&dead_tid), &mut obd_ctx)?;
+                self.dispatch_event("OnBeingLimbo", Some(&dead_tid), &mut obd_ctx)?;
+                let is_limbo = self
+                    .get_entity(&dead_tid)
+                    .is_some_and(|e| e.in_deathrattle_limbo);
+                if is_limbo {
+                    self.dispatch_event("OnDeathrattle", Some(&dead_tid), &mut obd_ctx)?;
+                    let has_pending_insert = self
+                        .pending_inserts
+                        .iter()
+                        .any(|ins| ins.actor_id == dead_tid);
+                    if !has_pending_insert {
+                        if let Some(e) = self.get_entity_mut(&dead_tid) {
+                            e.in_deathrattle_limbo = false;
+                        }
+                    }
+                }
+                let dead_info = self
+                    .get_entity(&dead_tid)
+                    .filter(|e| e.current_hp <= 0.0 && !e.is_infinite_hp)
+                    .map(|e| e.is_enemy);
+                if let Some(is_enemy) = dead_info {
+                    self.ready_queue.retain(|n| n != &dead_tid);
+                    self.natural_due_names.remove(&dead_tid);
+                    if is_enemy {
+                        die_events.push((dead_tid.clone(), killer_id));
+                    }
+                    if !finalized_dead.contains(&dead_tid) {
+                        finalized_dead.push(dead_tid);
+                    }
+                }
+            }
+            for (dead_tid, killer_id) in die_events {
+                let mut die_ctx = ExecutionContext::new(&dead_tid, "");
+                die_ctx.param_entity_id = Some(dead_tid);
+                die_ctx.param_entity2_id = Some(killer_id);
+                self.dispatch_event("OnListenCharacterDie", None, &mut die_ctx)?;
+            }
+        }
+        Ok(())
     }
 
     /// Dispatch a modifier lifecycle or combat event in exact official priority order.
@@ -839,9 +1091,54 @@ impl BattleWorld {
 
         match t {
             // ==================== Control Flow ====================
-            "RPG.GameCore.SequenceConfig" => {
+            "RPG.GameCore.SequenceConfig" | "RPG.GameCore.ApplyOperation" => {
                 if let Some(Value::Array(list)) = map.get("TaskList") {
                     self.execute_tasks(list, ctx)?;
+                }
+            }
+            "RPG.GameCore.PerformDelayExecute" => {
+                let tlist = map
+                    .get("PerformTaskList")
+                    .or_else(|| map.get("TaskList"))
+                    .and_then(Value::as_array)
+                    .cloned();
+                if let Some(list) = tlist {
+                    if map.contains_key("TargetType") {
+                        self.sync_views();
+                        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                        for tid in targets {
+                            let mut sub = ctx.clone_with_param(Some(tid.clone()));
+                            sub.ability_target_ids = vec![tid];
+                            self.execute_tasks(&list, &mut sub)?;
+                        }
+                    } else {
+                        self.execute_tasks(&list, ctx)?;
+                    }
+                }
+            }
+            "RPG.GameCore.RandomConfig" => {
+                if let Some(Value::Array(tlist)) = map.get("TaskList") {
+                    if !tlist.is_empty() {
+                        let mut best_idx = 0usize;
+                        if let Some(Value::Array(odds)) = map.get("OddsList") {
+                            let n = odds.len().min(tlist.len());
+                            let mut best_w = 0.0_f64;
+                            let mut any_pos = false;
+                            for i in 0..n {
+                                let w = self.eval_dynamic_value(Some(&odds[i]), ctx, 0.0);
+                                if w > 0.0 && (!any_pos || w > best_w) {
+                                    any_pos = true;
+                                    best_w = w;
+                                    best_idx = i;
+                                }
+                            }
+                        }
+                        match &tlist[best_idx] {
+                            Value::Object(_) => self.execute_task(&tlist[best_idx], ctx)?,
+                            Value::Array(arr) => self.execute_tasks(arr, ctx)?,
+                            _ => {}
+                        }
+                    }
                 }
             }
             "RPG.GameCore.PredicateTaskList" => {
@@ -1174,23 +1471,36 @@ impl BattleWorld {
                 }
             }
             "RPG.GameCore.TriggerAbility" | "RPG.GameCore.TriggerParallelAbility" => {
-                let ab_name = str_val(map.get("AbilityName"));
-                if !ab_name.is_empty()
-                    && !ab_name.ends_with("_Camera")
-                    && !ab_name.contains("_Camera_")
-                {
+                let mut entries: Vec<&serde_json::Map<String, Value>> = Vec::new();
+                if let Some(Value::Array(plist)) = map.get("ParallelAbilityList") {
+                    for item in plist {
+                        if let Some(im) = item.as_object() {
+                            entries.push(im);
+                        }
+                    }
+                } else {
+                    entries.push(map);
+                }
+                for entry in entries {
+                    let ab_name = str_val(entry.get("AbilityName"));
+                    if ab_name.is_empty()
+                        || ab_name.ends_with("_Camera")
+                        || ab_name.contains("_Camera_")
+                    {
+                        continue;
+                    }
                     self.sync_views();
-                    let targets = if map.contains_key("TargetType") {
-                        resolve_target_type(self, map.get("TargetType"), ctx)
+                    let targets = if entry.contains_key("TargetType") {
+                        resolve_target_type(self, entry.get("TargetType"), ctx)
                     } else {
                         vec![ctx.caster_id.clone()]
                     };
-                    let inherent = if map.contains_key("AbilityInherentTargetType") {
-                        resolve_target_type(self, map.get("AbilityInherentTargetType"), ctx)
+                    let inherent = if entry.contains_key("AbilityInherentTargetType") {
+                        resolve_target_type(self, entry.get("AbilityInherentTargetType"), ctx)
                     } else {
                         Vec::new()
                     };
-                    let is_skill_perform = map
+                    let is_skill_perform = entry
                         .get("IsSkillPerform")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
@@ -1313,22 +1623,29 @@ impl BattleWorld {
                     }
                 }
             }
-            "RPG.GameCore.SetDynamicValueByProperty" => {
+            "RPG.GameCore.SetDynamicValueByProperty" | "RPG.GameCore.SetDynamicValueByHPRatio" => {
                 self.sync_views();
                 let kh = map
                     .get("DynamicKey")
                     .or_else(|| map.get("Key"))
                     .and_then(parse_hash_from_value)
                     .unwrap_or(0);
-                let prop = map
-                    .get("Property")
-                    .or_else(|| map.get("Value"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let read_tid = resolve_target_type(self, map.get("ReadTargetType"), ctx)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| ctx.caster_id.clone());
+                let prop = if t == "RPG.GameCore.SetDynamicValueByHPRatio" {
+                    "HPRatio"
+                } else {
+                    map.get("Property")
+                        .or_else(|| map.get("Value"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                };
+                let read_tid = if map.contains_key("ReadTargetType") {
+                    resolve_target_type(self, map.get("ReadTargetType"), ctx)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| ctx.modifier_owner_id.clone().unwrap_or_else(|| ctx.caster_id.clone()))
+                } else {
+                    ctx.modifier_owner_id.clone().unwrap_or_else(|| ctx.caster_id.clone())
+                };
                 let val = self.read_property_mut(&read_tid, prop);
                 self.write_dynamic_scoped(map, ctx, kh, val)?;
             }
@@ -1400,6 +1717,17 @@ impl BattleWorld {
 
                 let inherit = map.get("InheritCaster").and_then(Value::as_str).unwrap_or("");
                 let alive_only = map.get("AliveOnly").and_then(Value::as_bool).unwrap_or(true);
+                let chance_val = map
+                    .get("Chance")
+                    .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0));
+                let has_success_tasks = map
+                    .get("SuccessTaskList")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                let has_fail_tasks = map
+                    .get("FailTaskList")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
                 for tid in targets {
                     if alive_only && tid != "__LEVEL__" && tid != "__LIGHT_TEAM__" {
                         let alive = self
@@ -1417,20 +1745,99 @@ impl BattleWorld {
                             add_ctx.caster_id = oid.clone();
                         }
                     }
-                    self.add_modifier_with_lifecycle(
-                        &tid,
-                        &mod_name,
-                        &ref_name,
-                        life_time,
-                        count,
-                        max_layer,
-                        is_layer_add,
-                        None,
-                        false,
-                        resolved_dyn.clone(),
-                        custom_strings.clone(),
-                        &add_ctx,
-                    )?;
+                    let mut hit_ok = true;
+                    if let Some(c) = chance_val {
+                        if c <= 0.0 {
+                            hit_ok = false;
+                        } else {
+                            let caster_is_enemy = self.get_entity(&add_ctx.caster_id).map(|e| e.is_enemy);
+                            let tgt_is_enemy = self.get_entity(&tid).map(|e| e.is_enemy);
+                            if let (Some(c_enemy), Some(t_enemy)) = (caster_is_enemy, tgt_is_enemy) {
+                                if c_enemy && !t_enemy {
+                                    let eff_res = self.calculate_entity_stat(&tid, StatType::EffectRes, false, None);
+                                    let atk_ehr = self
+                                        .get_entity(&add_ctx.caster_id)
+                                        .map(|e| e.base_effect_hit_rate)
+                                        .unwrap_or(0.0);
+                                    if c * (1.0 + atk_ehr) * (1.0 - eff_res).max(0.0) < 0.5 {
+                                        hit_ok = false;
+                                    }
+                                } else if t_enemy {
+                                    let atk_ehr = self.calculate_entity_stat(&add_ctx.caster_id, StatType::Ehr, false, None);
+                                    let eff_res = self.calculate_entity_stat(&tid, StatType::EffectRes, false, None);
+                                    let eff_prob = c * (1.0 + atk_ehr) * (1.0 - eff_res).max(0.0);
+                                    if eff_prob <= 1e-9 {
+                                        hit_ok = false;
+                                    } else if eff_prob < 1.0 - 1e-9 && (has_success_tasks || has_fail_tasks) {
+                                        hit_ok = eff_prob >= 0.5;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let succeeded = if hit_ok {
+                        self.add_modifier_with_lifecycle(
+                            &tid,
+                            &mod_name,
+                            &ref_name,
+                            life_time,
+                            count,
+                            max_layer,
+                            is_layer_add,
+                            None,
+                            false,
+                            resolved_dyn.clone(),
+                            custom_strings.clone(),
+                            &add_ctx,
+                        )?
+                        .is_some()
+                    } else {
+                        false
+                    };
+                    if succeeded {
+                        if let Some(Value::Array(st)) = map.get("SuccessTaskList") {
+                            let mut s_ctx = ctx.clone();
+                            s_ctx.param_entity_id = Some(tid.clone());
+                            self.execute_tasks(st, &mut s_ctx)?;
+                        }
+                    } else if let Some(Value::Array(ft)) = map.get("FailTaskList") {
+                        let mut f_ctx = ctx.clone();
+                        f_ctx.param_entity_id = Some(tid.clone());
+                        self.execute_tasks(ft, &mut f_ctx)?;
+                    }
+                }
+            }
+            "RPG.GameCore.DefineHPSharedGroup" => {
+                self.sync_views();
+                let mains = resolve_target_type(self, map.get("MainTarget"), ctx);
+                let subs = resolve_target_type(self, map.get("SubTargets"), ctx);
+                if let Some(main_id) = mains.first().cloned() {
+                    let valid_subs: Vec<String> = subs
+                        .into_iter()
+                        .filter(|sid| !sid.is_empty() && sid != &main_id)
+                        .collect();
+                    for sid in &valid_subs {
+                        self.hp_shared_groups.insert(sid.clone(), main_id.clone());
+                    }
+                    for sid in &valid_subs {
+                        let mut s_ctx = ExecutionContext::new(sid.clone(), "");
+                        s_ctx.param_entity_id = Some(main_id.clone());
+                        self.dispatch_event("OnRelationGroupMemberChange", Some(sid), &mut s_ctx)?;
+                    }
+                    for sid in &valid_subs {
+                        let mut m_ctx = ExecutionContext::new(main_id.clone(), "");
+                        m_ctx.param_entity_id = Some(sid.clone());
+                        self.dispatch_event("OnRelationGroupMemberChange", Some(&main_id), &mut m_ctx)?;
+                    }
+                    self.sync_hp_shared_subtargets(&main_id);
+                }
+            }
+            "RPG.GameCore.ClearHPSharedGroup" => {
+                self.sync_views();
+                let mains = resolve_target_type(self, map.get("MainTarget"), ctx);
+                if !mains.is_empty() {
+                    self.hp_shared_groups
+                        .retain(|sid, mid| !mains.contains(mid) && !mains.contains(sid));
                 }
             }
             "RPG.GameCore.RemoveModifier" => {
@@ -1475,14 +1882,27 @@ impl BattleWorld {
                     || t == "RPG.GameCore.ModifyProperty";
                 let is_convert = prop_name.ends_with("Convert");
                 if let Some(uid) = ctx.modifier_uid {
+                    let is_deferred = self.deferred_hp_sync_uids.contains(&uid);
                     let owner_opt = self
                         .modifier_engine
                         .get_modifier(uid)
                         .map(|m| m.owner_id.clone());
+                    let old_max = if !is_deferred && is_max_hp_affecting_prop(prop_name) {
+                        owner_opt
+                            .as_deref()
+                            .map(|oid| self.calculate_entity_stat(oid, StatType::MaxHpPercent, false, None))
+                    } else {
+                        None
+                    };
                     self.modifier_engine
                         .stack_property(uid, prop_name, val, is_convert, is_refresh);
-                    if let Some(oid) = owner_opt {
-                        self.check_property_changes(Some(&oid))?;
+                    if !is_deferred {
+                        if let Some(oid) = owner_opt {
+                            if let Some(om) = old_max {
+                                self.sync_entity_hp_after_max_hp_change(&oid, om, false);
+                            }
+                            self.check_property_changes(Some(&oid))?;
+                        }
                     }
                 }
             }
@@ -1581,13 +2001,37 @@ impl BattleWorld {
                 }
             }
             "RPG.GameCore.ModifyHealData" => {
-                let field = map
-                    .get("Property")
-                    .and_then(Value::as_str)
-                    .unwrap_or("HealRatio");
-                let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
-                if let Some(hd) = ctx.heal_data.as_mut() {
-                    *hd.entry(field.to_string()).or_insert(0.0) += val;
+                if let Some(field) = map.get("Property").and_then(Value::as_str) {
+                    let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
+                    let target_key = if field == "Healer_HealRatio" {
+                        "HealRatioAdded"
+                    } else {
+                        field
+                    };
+                    if let Some(hd) = ctx.heal_data.as_mut() {
+                        *hd.entry(target_key.to_string()).or_insert(0.0) += val;
+                    }
+                } else {
+                    let mut updates: Vec<(String, f64)> = Vec::new();
+                    for (k, v) in map {
+                        if k == "$type" || k == "TargetType" {
+                            continue;
+                        }
+                        if v.is_number() || v.is_boolean() || v.is_object() {
+                            let val = self.eval_dynamic_value(Some(v), ctx, 0.0);
+                            let target_key = if k == "Healer_HealRatio" {
+                                "HealRatioAdded".to_string()
+                            } else {
+                                k.clone()
+                            };
+                            updates.push((target_key, val));
+                        }
+                    }
+                    if let Some(hd) = ctx.heal_data.as_mut() {
+                        for (k, val) in updates {
+                            *hd.entry(k).or_insert(0.0) += val;
+                        }
+                    }
                 }
             }
 
@@ -1603,6 +2047,12 @@ impl BattleWorld {
                     0.0,
                 );
                 for tid in targets {
+                    if self
+                        .get_entity(&tid)
+                        .is_some_and(|e| !e.action_state_false_keys.is_empty())
+                    {
+                        continue;
+                    }
                     if self.current_turn_entity.as_deref() == Some(tid.as_str()) {
                         if delta <= -1.0 + 1e-6 {
                             self.pending_turn_reset_distance = Some(0.0);
@@ -1610,18 +2060,24 @@ impl BattleWorld {
                         }
                         continue;
                     }
-                    let became_ready = if let Some(e) = self.get_entity_mut(&tid) {
+                    let (became_ready, pushed_back) = if let Some(e) = self.get_entity_mut(&tid) {
                         if delta < 0.0 {
                             e.advance_action(-delta);
                         } else if delta > 0.0 {
                             e.delay_action(delta);
                         }
-                        e.distance_remaining <= 1e-6 && delta < 0.0
+                        (
+                            e.distance_remaining <= 1e-6 && delta < 0.0,
+                            e.distance_remaining > 1e-6 && delta > 0.0,
+                        )
                     } else {
-                        false
+                        (false, false)
                     };
                     if became_ready {
                         self.notify_entity_ready(&tid, true);
+                    } else if pushed_back {
+                        self.ready_queue.retain(|n| n != &tid);
+                        self.natural_due_names.remove(&tid);
                     }
                 }
             }
@@ -1633,8 +2089,16 @@ impl BattleWorld {
                     ctx,
                     0.0,
                 );
+                let mfunc = map
+                    .get("ModifyFunction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Add");
                 let base = self.pending_turn_reset_distance.unwrap_or(10000.0);
-                let next_dist = (base + ratio * 10000.0).max(0.0);
+                let next_dist = match mfunc {
+                    "Set" => (ratio * 10000.0).max(0.0),
+                    "Mul" => (base * ratio).max(0.0),
+                    _ => (base + ratio * 10000.0).max(0.0),
+                };
                 self.pending_turn_reset_distance = Some(next_dist);
                 if next_dist <= 1e-6 {
                     self.pending_turn_immediate_jump = true;
@@ -1719,27 +2183,164 @@ impl BattleWorld {
                     }
                 }
             }
-            "RPG.GameCore.ModifySP" | "RPG.GameCore.ModifySPNew" | "RPG.GameCore.ModifySpecialSP" => {
+            "RPG.GameCore.ModifySP" => {
                 self.sync_views();
-                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
-                let raw = self.eval_dynamic_value(
-                    map.get("AddValue").or_else(|| map.get("Value")),
+                let targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx
+                        .modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone())]
+                };
+                let mfunc = map
+                    .get("ModifyFunction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Add");
+                let val = self.eval_dynamic_value(
+                    if map.contains_key("ModifyValue") {
+                        map.get("ModifyValue")
+                    } else {
+                        map.get("Value")
+                    },
                     ctx,
                     0.0,
                 );
-                let ignore_err = map
-                    .get("IgnoreSPRatio")
+                let ignore_block = map
+                    .get("IgnoreBlock")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                for tid in targets {
+                    if tid.is_empty() || tid == "__LEVEL__" {
+                        continue;
+                    }
+                    let ep_tid = match self.get_entity(&tid) {
+                        Some(e) if e.is_memosprite && e.max_energy <= 0.0 => {
+                            match e.master_name.clone() {
+                                Some(mn) => mn,
+                                None => continue,
+                            }
+                        }
+                        Some(_) => tid.clone(),
+                        None => continue,
+                    };
+                    let uses_special = self
+                        .get_entity(&ep_tid)
+                        .is_some_and(|e| e.uses_special_sp);
+                    if !ignore_block && uses_special && !(mfunc == "Set" && ep_tid == ctx.caster_id) {
+                        continue;
+                    }
+                    if let Some(e) = self.get_entity_mut(&ep_tid) {
+                        let max_ep = e.max_energy;
+                        match mfunc {
+                            "Set" => {
+                                e.energy = if max_ep > 0.0 {
+                                    val.clamp(0.0, max_ep)
+                                } else {
+                                    val.max(0.0)
+                                };
+                            }
+                            "Sub" | "Minus" => {
+                                e.energy = (e.energy - val).max(0.0);
+                            }
+                            _ => {
+                                e.energy = if max_ep > 0.0 {
+                                    (e.energy + val).clamp(0.0, max_ep)
+                                } else {
+                                    (e.energy + val).max(0.0)
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.ModifySPNew" | "RPG.GameCore.ModifySpecialSP" => {
+                self.sync_views();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let sp_base = self.active_skill_sp_base.unwrap_or(0.0);
+                let is_special = t == "RPG.GameCore.ModifySpecialSP";
+                let ignore_block = map
+                    .get("IgnoreBlock")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
-                    || t == "RPG.GameCore.ModifySpecialSP";
+                    || is_special;
                 for tid in targets {
-                    let err = if ignore_err || raw <= 0.0 {
-                        1.0
-                    } else {
-                        self.calculate_entity_stat(&tid, StatType::Err, false, None)
+                    if tid.is_empty() || tid == "__LEVEL__" {
+                        continue;
+                    }
+                    let ep_tid = match self.get_entity(&tid) {
+                        Some(e) if e.is_memosprite && e.max_energy <= 0.0 => {
+                            match e.master_name.clone() {
+                                Some(mn) => mn,
+                                None => continue,
+                            }
+                        }
+                        Some(_) => tid.clone(),
+                        None => continue,
                     };
-                    if let Some(e) = self.get_entity_mut(&tid) {
-                        e.energy = (e.energy + raw * err).clamp(0.0, e.max_energy);
+                    let uses_special = self
+                        .get_entity(&ep_tid)
+                        .is_some_and(|e| e.uses_special_sp);
+                    if !ignore_block && uses_special {
+                        continue;
+                    }
+                    let err = self.calculate_entity_stat(&ep_tid, StatType::Err, false, None);
+                    let max_ep = self
+                        .get_entity(&ep_tid)
+                        .map(|e| e.max_energy)
+                        .unwrap_or(0.0);
+                    if let Some(sv) = map.get("SetValue") {
+                        let cur_e = self.get_entity(&ep_tid).map(|e| e.energy).unwrap_or(0.0);
+                        let v = self.eval_dynamic_value(Some(sv), ctx, cur_e);
+                        if let Some(e) = self.get_entity_mut(&ep_tid) {
+                            e.energy = if max_ep > 0.0 {
+                                v.clamp(0.0, max_ep)
+                            } else {
+                                v.max(0.0)
+                            };
+                        }
+                        continue;
+                    }
+                    if let Some(sr) = map.get("SetMaxSPRatio") {
+                        let r = self.eval_dynamic_value(Some(sr), ctx, 0.0);
+                        if max_ep > 0.0 {
+                            if let Some(e) = self.get_entity_mut(&ep_tid) {
+                                e.energy = (max_ep * r).clamp(0.0, max_ep);
+                            }
+                        }
+                        continue;
+                    }
+                    let mut total_gain = 0.0;
+                    if let Some(v) = map.get("AddValue") {
+                        total_gain += self.eval_dynamic_value(Some(v), ctx, 0.0) * err;
+                    }
+                    if let Some(v) = map.get("AddMaxSPRatio") {
+                        total_gain += max_ep * self.eval_dynamic_value(Some(v), ctx, 0.0) * err;
+                    }
+                    if let Some(v) = map.get("AddRatio") {
+                        self.skill_sp_ratio_granted = true;
+                        self.skill_sp_explicit_modify_granted = true;
+                        total_gain += sp_base * self.eval_dynamic_value(Some(v), ctx, 0.0) * err;
+                    }
+                    if let Some(v) = map.get("FixedAddValue") {
+                        total_gain += self.eval_dynamic_value(Some(v), ctx, 0.0);
+                    }
+                    if let Some(v) = map.get("FixedAddMaxSPRatio") {
+                        total_gain += max_ep * self.eval_dynamic_value(Some(v), ctx, 0.0);
+                    }
+                    if let Some(v) = map.get("FixedAddRatio") {
+                        self.skill_sp_ratio_granted = true;
+                        self.skill_sp_explicit_modify_granted = true;
+                        total_gain += sp_base * self.eval_dynamic_value(Some(v), ctx, 0.0);
+                    }
+                    if total_gain != 0.0 {
+                        if let Some(e) = self.get_entity_mut(&ep_tid) {
+                            e.energy = if max_ep > 0.0 {
+                                (e.energy + total_gain).clamp(0.0, max_ep)
+                            } else {
+                                (e.energy + total_gain).max(0.0)
+                            };
+                        }
                     }
                 }
             }
@@ -1791,6 +2392,12 @@ impl BattleWorld {
             "RPG.GameCore.SummonMonster" => {
                 self.exec_summon_monster(map, ctx)?;
             }
+            "RPG.GameCore.CreateBattleEvent" => {
+                self.exec_create_battle_event(map, ctx)?;
+            }
+            "RPG.GameCore.CreateServant" => {
+                self.exec_create_servant(map, ctx)?;
+            }
             "RPG.GameCore.HealHP" => {
                 self.exec_heal_hp(map, ctx)?;
             }
@@ -1826,9 +2433,16 @@ impl BattleWorld {
                 for tid in targets {
                     let max_hp =
                         self.calculate_entity_stat(&tid, StatType::MaxHpPercent, false, None);
-                    let Some((cur_hp, is_enemy, is_inf)) = self
+                    let Some((cur_hp, is_enemy, is_inf, neg_enabled)) = self
                         .get_entity(&tid)
-                        .map(|e| (e.current_hp, e.is_enemy, e.is_infinite_hp))
+                        .map(|e| {
+                            (
+                                e.current_hp,
+                                e.is_enemy,
+                                e.is_infinite_hp,
+                                e.negative_hp_enabled,
+                            )
+                        })
                     else {
                         continue;
                     };
@@ -1848,11 +2462,18 @@ impl BattleWorld {
                     if raw_loss <= 0.0 {
                         continue;
                     }
+                    let _ = can_kill;
                     let eff_floor = if let Some(fl) = explicit_floor {
                         fl
                     } else if is_enemy {
                         0.0
-                    } else if can_kill || (ratio_type == "CurrentHP" && ratio_or_val >= 1.0 - 1e-6) {
+                    } else if neg_enabled {
+                        1.0
+                    } else if has_ratio
+                        && !has_dmg_val
+                        && ratio_type == "CurrentHP"
+                        && ratio_or_val >= 1.0 - 1e-6
+                    {
                         0.0
                     } else {
                         1.0
@@ -1878,6 +2499,7 @@ impl BattleWorld {
                                 actual_loss / max_hp,
                             );
                         }
+                        self.sync_hp_shared_subtargets(&tid);
                         self.emit_hp_change(&tid, -actual_loss, None, "", false)?;
                     }
                 }
@@ -2049,6 +2671,20 @@ impl BattleWorld {
                     .unwrap_or("");
                 if scope == "ContextAbility" || scope == "ContextTaskTemplate" {
                     ctx.local_dynamics.insert(to_kh, val);
+                } else if scope == "ContextModifier" || scope == "Modifier" {
+                    if let Some(uid) = ctx.modifier_uid {
+                        let old_val = self.read_modifier_dynamic(uid, to_kh);
+                        if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                            m.dynamic_values.insert(to_kh, val);
+                        }
+                        self.check_dynamic_value_changes(None, Some(uid), to_kh, old_val, val)?;
+                    } else {
+                        let tid = ctx
+                            .modifier_owner_id
+                            .clone()
+                            .unwrap_or_else(|| ctx.caster_id.clone());
+                        self.set_entity_dynamic_and_notify(&tid, to_kh, val)?;
+                    }
                 } else {
                     let to_targets = if map.contains_key("ToTargetType") {
                         resolve_target_type(self, map.get("ToTargetType"), ctx)
@@ -2059,7 +2695,7 @@ impl BattleWorld {
                             .unwrap_or_else(|| ctx.caster_id.clone())]
                     };
                     for tid in to_targets {
-                        self.entity_dynamics.insert((tid, to_kh), val);
+                        self.set_entity_dynamic_and_notify(&tid, to_kh, val)?;
                     }
                 }
             }
@@ -2181,6 +2817,28 @@ impl BattleWorld {
                     }
                 }
             }
+            "RPG.GameCore.EnableNegativeHP" => {
+                self.sync_views();
+                let targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx
+                        .modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone())]
+                };
+                for tid in targets {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.negative_hp_enabled = true;
+                    }
+                    if let Some(uid) = ctx.modifier_uid {
+                        if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                            m.enabled_negative_hp = true;
+                            m.enabled_negative_hp_targets.insert(tid);
+                        }
+                    }
+                }
+            }
             "FBCGHKLKHJN" | "RPG.GameCore.FBCGHKLKHJN" => {
                 if map.get("MEPFOEEGBEA").and_then(Value::as_str) == Some("Disable") {
                     self.sync_views();
@@ -2192,18 +2850,122 @@ impl BattleWorld {
                     }
                 }
             }
-            "RPG.GameCore.SetDieImmediately" | "RPG.GameCore.ForceKill" => {
+            "RPG.GameCore.SetDieImmediately" => {
+                self.sync_views();
+                let targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx
+                        .modifier_owner_id
+                        .as_deref()
+                        .unwrap_or(&ctx.caster_id)
+                        .to_string()]
+                };
+                let enable = map.get("Enable").and_then(Value::as_bool).unwrap_or(true);
+                if enable {
+                    for tid in targets {
+                        let in_limbo = self.get_entity(&tid).is_some_and(|e| e.in_deathrattle_limbo);
+                        if in_limbo {
+                            let mut obd_ctx = ExecutionContext::new(&tid, "");
+                            obd_ctx.param_entity_id = Some(ctx.caster_id.clone());
+                            self.dispatch_event("OnBeforeDying", Some(&tid), &mut obd_ctx)?;
+                            if let Some(e) = self.get_entity_mut(&tid) {
+                                e.current_hp = 0.0;
+                                e.in_deathrattle_limbo = false;
+                                e.locked_hp_thresholds.clear();
+                            }
+                            self.destroy_all_modifiers_with_lifecycle(&tid)?;
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.ForceKill" => {
                 self.sync_views();
                 let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let mute_death = map
+                    .get("MuteAllTriggerDeath")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mute_hp_change = map
+                    .get("MuteHpChange")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 for tid in targets {
+                    let Some((is_enemy, is_memosprite, is_battle_event, is_countdown, master_name, prev_hp)) =
+                        self.get_entity(&tid).map(|e| {
+                            (
+                                e.is_enemy,
+                                e.is_memosprite,
+                                e.is_battle_event,
+                                e.is_countdown,
+                                e.master_name.clone(),
+                                e.current_hp,
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    if is_memosprite {
+                        let mut dr_ctx = ExecutionContext::new(&tid, "");
+                        dr_ctx.param_entity_id = Some(tid.clone());
+                        self.dispatch_event("OnDeathrattle", Some(&tid), &mut dr_ctx)?;
+                        if let Some(mname) = master_name.as_deref() {
+                            let mut tdr_ctx = ExecutionContext::new(mname, "");
+                            tdr_ctx.param_entity_id = Some(tid.clone());
+                            self.dispatch_event("OnTriggerDeathrattle", Some(mname), &mut tdr_ctx)?;
+                        }
+                        if !mute_death {
+                            let griffin_mod = "MMonster_W4_Griffin_00_Debuff_Avatar_Status";
+                            let mut has_griffin = self
+                                .modifier_engine
+                                .has_modifier(&tid, griffin_mod, None);
+                            if !has_griffin {
+                                if let Some(mname) = master_name.as_deref() {
+                                    has_griffin = self
+                                        .modifier_engine
+                                        .has_modifier(mname, griffin_mod, None);
+                                }
+                            }
+                            if has_griffin {
+                                let mut td_ctx = ExecutionContext::new(&tid, "");
+                                td_ctx.param_entity_id = Some(tid.clone());
+                                self.dispatch_event("OnTriggerDeath", Some(&tid), &mut td_ctx)?;
+                            }
+                        }
+                    }
+                    if !mute_death && (prev_hp > 0.0 || is_memosprite) {
+                        let mut obd_ctx = ExecutionContext::new(&tid, "");
+                        obd_ctx.param_entity_id = Some(ctx.caster_id.clone());
+                        self.dispatch_event("OnBeforeDying", Some(&tid), &mut obd_ctx)?;
+                    }
                     if let Some(e) = self.get_entity_mut(&tid) {
                         e.current_hp = 0.0;
                         e.in_deathrattle_limbo = false;
                         e.locked_hp_thresholds.clear();
                     }
-                    let uids = self.modifier_engine.get_owner_modifier_uids(&tid, None);
-                    for uid in uids {
-                        self.modifier_engine.destroy_modifier(&self.bundle, uid);
+                    if !mute_hp_change && !is_enemy && prev_hp > 0.0 {
+                        self.emit_hp_change(&tid, -prev_hp, None, "ForceKill", false)?;
+                    }
+                    self.ready_queue.retain(|n| n != &tid);
+                    self.natural_due_names.remove(&tid);
+                    if is_battle_event || is_countdown {
+                        if let Some(be_list) = self.named_targets_map.get_mut("BattleEventEntityList") {
+                            be_list.retain(|n| n != &tid);
+                        }
+                    }
+                    self.destroy_all_modifiers_with_lifecycle(&tid)?;
+                    if is_battle_event || is_countdown || is_memosprite {
+                        if self.current_turn_entity.as_deref() == Some(tid.as_str()) {
+                            self.current_turn_entity = None;
+                        }
+                    }
+                    if !is_enemy && !mute_death && (prev_hp > 0.0 || is_memosprite) {
+                        let mut die_ctx = ExecutionContext::new(&tid, "");
+                        die_ctx.param_entity_id = Some(tid.clone());
+                        self.dispatch_event("OnListenCharacterDie", None, &mut die_ctx)?;
+                    }
+                    if is_battle_event || is_countdown {
+                        self.entities.retain(|e| e.name != tid);
                     }
                 }
             }
@@ -2276,6 +3038,150 @@ impl BattleWorld {
                     }
                 }
             }
+            "RPG.GameCore.SetEntityActionState" => {
+                self.sync_views();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let active = map
+                    .get("ActionState")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let uname = map
+                    .get("UniqueName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("__default__")
+                    .to_string();
+                let cur_turn = self.current_turn_entity.clone();
+                for tid in targets {
+                    let is_cur_turn = cur_turn.as_deref() == Some(tid.as_str());
+                    let mut remove_from_ready = false;
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        if !active {
+                            if e.action_state_false_keys.is_empty()
+                                && !is_cur_turn
+                                && e.distance_remaining < 1e11
+                            {
+                                e.saved_distance_before_action_state_false =
+                                    Some(e.distance_remaining);
+                            }
+                            e.action_state_false_keys.insert(uname.clone());
+                            e.distance_remaining = 1e12;
+                            if !is_cur_turn {
+                                remove_from_ready = true;
+                            }
+                        } else {
+                            e.action_state_false_keys.remove(&uname);
+                            if e.action_state_false_keys.is_empty()
+                                && e.distance_remaining >= 1e11
+                            {
+                                e.distance_remaining = e
+                                    .saved_distance_before_action_state_false
+                                    .take()
+                                    .unwrap_or(10000.0);
+                            }
+                        }
+                    }
+                    if remove_from_ready {
+                        self.ready_queue.retain(|n| n != &tid);
+                        self.natural_due_names.remove(&tid);
+                    }
+                }
+            }
+            "RPG.GameCore.AttachEntityDeparted" => {
+                self.sync_views();
+                let targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx
+                        .modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone())]
+                };
+                for tid in targets {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        if !e.is_departed && e.distance_remaining < 1e11 {
+                            e.saved_distance_before_departed = Some(e.distance_remaining);
+                        }
+                        e.is_departed = true;
+                    }
+                    self.ready_queue.retain(|n| n != &tid);
+                    self.natural_due_names.remove(&tid);
+                    if let Some(uid) = ctx.modifier_uid {
+                        if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                            m.attached_departed = true;
+                            m.attached_departed_targets.insert(tid);
+                        }
+                    } else if let Some(e) = self.get_entity_mut(&tid) {
+                        e.static_departed = true;
+                    }
+                }
+            }
+            "RPG.GameCore.AttachEntityUnselectable" => {
+                self.sync_views();
+                let targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx
+                        .modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone())]
+                };
+                for tid in targets {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.is_unselectable = true;
+                    }
+                    if let Some(uid) = ctx.modifier_uid {
+                        if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                            m.attached_unselectable = true;
+                            m.attached_unselectable_targets.insert(tid);
+                        }
+                    } else if let Some(e) = self.get_entity_mut(&tid) {
+                        e.static_unselectable = true;
+                    }
+                }
+            }
+            "RPG.GameCore.StackCustomUnselectable" => {
+                self.sync_views();
+                let targets = if map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx
+                        .modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone())]
+                };
+                let team = map
+                    .get("Team")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                for tid in targets {
+                    if team.is_empty() {
+                        if let Some(e) = self.get_entity_mut(&tid) {
+                            e.is_unselectable = true;
+                        }
+                        if let Some(uid) = ctx.modifier_uid {
+                            if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                                m.attached_unselectable = true;
+                                m.attached_unselectable_targets.insert(tid);
+                            }
+                        } else if let Some(e) = self.get_entity_mut(&tid) {
+                            e.static_unselectable = true;
+                        }
+                    } else {
+                        if let Some(e) = self.get_entity_mut(&tid) {
+                            e.unselectable_by_teams.insert(team.clone());
+                        }
+                        if let Some(uid) = ctx.modifier_uid {
+                            if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                                m.attached_unselectable_team_entries.push((tid, team.clone()));
+                            }
+                        } else if let Some(e) = self.get_entity_mut(&tid) {
+                            e.static_unselectable_by_teams.insert(team.clone());
+                        }
+                    }
+                }
+            }
             "RPG.GameCore.SetActionDelay" => {
                 self.sync_views();
                 let targets = resolve_target_type(self, map.get("TargetType"), ctx);
@@ -2305,6 +3211,9 @@ impl BattleWorld {
                         }
                         if dist <= 1e-6 {
                             self.notify_entity_ready(&tid, true);
+                        } else {
+                            self.ready_queue.retain(|n| n != &tid);
+                            self.natural_due_names.remove(&tid);
                         }
                     }
                 }
@@ -2535,7 +3444,10 @@ impl BattleWorld {
         }
         if let Some(Value::Object(seqs)) = map.get("TemplateParamSequences") {
             for (pk, pv) in seqs {
-                if let Some(arr) = pv.as_array() {
+                if let Some(arr) = pv
+                    .as_array()
+                    .or_else(|| pv.get("TaskList").and_then(Value::as_array))
+                {
                     sub.template_param_sequences
                         .insert(pk.clone(), arr.clone());
                 }
@@ -2623,6 +3535,7 @@ impl BattleWorld {
                 hash_cache.entry(*k).or_insert(v);
             }
         }
+        let old_max = self.calculate_entity_stat(owner_id, StatType::MaxHpPercent, false, None);
         let outcome = self.modifier_engine.add_modifier(
             &self.bundle,
             AddModifierParams {
@@ -2652,18 +3565,29 @@ impl BattleWorld {
         let mut cb_ctx = ctx.clone();
         cb_ctx.modifier_owner_id = Some(owner_id.to_string());
         cb_ctx.modifier_uid = Some(out.uid);
-        if out.is_new {
-            self.dispatch_single_modifier_event(out.uid, "OnCreate", &mut cb_ctx)?;
-            self.dispatch_single_modifier_event(out.uid, "OnAdded", &mut cb_ctx)?;
-        } else {
-            self.dispatch_single_modifier_event(out.uid, "OnRefresh", &mut cb_ctx)?;
+        let inserted_defer = self.deferred_hp_sync_uids.insert(out.uid);
+        let stack_res = (|| -> Result<(), String> {
+            if out.is_new {
+                self.dispatch_single_modifier_event(out.uid, "OnCreate", &mut cb_ctx)?;
+                self.dispatch_single_modifier_event(out.uid, "OnAdded", &mut cb_ctx)?;
+            } else {
+                self.dispatch_single_modifier_event(out.uid, "OnRefresh", &mut cb_ctx)?;
+            }
+            self.modifier_engine.reset_properties_for_on_stack(
+                &self.bundle,
+                out.uid,
+                |h| hash_cache.get(&h).copied().unwrap_or(0.0),
+            );
+            self.dispatch_single_modifier_event(out.uid, "OnStack", &mut cb_ctx)
+        })();
+        if inserted_defer {
+            self.deferred_hp_sync_uids.remove(&out.uid);
         }
-        self.modifier_engine.reset_properties_for_on_stack(
-            &self.bundle,
-            out.uid,
-            |h| hash_cache.get(&h).copied().unwrap_or(0.0),
-        );
-        self.dispatch_single_modifier_event(out.uid, "OnStack", &mut cb_ctx)?;
+        stack_res?;
+        self.sync_entity_hp_after_max_hp_change(owner_id, old_max, false);
+        if out.is_new {
+            self.init_dynamic_value_ranges(out.uid)?;
+        }
         if let Some((m_name, m_flags, m_status, m_caster)) = self
             .modifier_engine
             .get_modifier(out.uid)
@@ -2693,35 +3617,149 @@ impl BattleWorld {
                 self.dispatch_event_ex("OnAddModifierSuc", Some(&m_caster), Some(out.uid), &mut lc_ctx)?;
             }
         }
-        if out.is_new || out.replaced_existing {
-            self.attach_sub_modifiers(out.uid, mod_name, ref_name, &cb_ctx)?;
-        }
+        self.attach_sub_modifiers(out.uid, mod_name, ref_name, &cb_ctx)?;
         self.check_property_changes(Some(owner_id))?;
         Ok(Some(out.uid))
     }
 
     fn destroy_modifier_with_lifecycle(&mut self, uid: u64) -> Result<(), String> {
-        let Some((owner_id, caster_id, mod_name, ab_name, flags, status_type)) = self
-            .modifier_engine
-            .get_modifier(uid)
-            .map(|m| {
-                (
-                    m.owner_id.clone(),
-                    m.caster_id.clone(),
-                    m.name.clone(),
-                    m.ability_name.clone(),
-                    m.behavior_flags.iter().cloned().collect::<Vec<_>>(),
-                    m.status_type.clone(),
-                )
-            })
+        let Some((
+            owner_id,
+            caster_id,
+            mod_name,
+            ab_name,
+            flags,
+            status_type,
+            child_uids,
+            attached_departed,
+            attached_departed_targets,
+            attached_unselectable,
+            attached_unselectable_targets,
+            attached_unselectable_team_entries,
+            enabled_negative_hp,
+            enabled_negative_hp_targets,
+        )) = self.modifier_engine.get_modifier(uid).map(|m| {
+            (
+                m.owner_id.clone(),
+                m.caster_id.clone(),
+                m.name.clone(),
+                m.ability_name.clone(),
+                m.behavior_flags.iter().cloned().collect::<Vec<_>>(),
+                m.status_type.clone(),
+                m.sub_modifier_links
+                    .iter()
+                    .map(|(_, _, cuid)| *cuid)
+                    .collect::<Vec<_>>(),
+                m.attached_departed,
+                m.attached_departed_targets.iter().cloned().collect::<Vec<_>>(),
+                m.attached_unselectable,
+                m.attached_unselectable_targets
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                m.attached_unselectable_team_entries.clone(),
+                m.enabled_negative_hp,
+                m.enabled_negative_hp_targets.iter().cloned().collect::<Vec<_>>(),
+            )
+        })
         else {
             return Ok(());
         };
-        let mut d_ctx = ExecutionContext::new(&caster_id, &ab_name);
-        d_ctx.modifier_owner_id = Some(owner_id.clone());
-        d_ctx.modifier_uid = Some(uid);
-        self.dispatch_single_modifier_event(uid, "OnDestroy", &mut d_ctx)?;
+        let on_destroy_tasks: Vec<Vec<Value>> = self
+            .bundle
+            .lookup_modifier(&mod_name, &ab_name)
+            .and_then(|def| def.callbacks_by_event.get("OnDestroy"))
+            .map(|cbs| cbs.iter().map(|c| c.tasks.clone()).collect())
+            .unwrap_or_default();
+        for child_uid in child_uids {
+            if child_uid != uid {
+                self.destroy_modifier_with_lifecycle(child_uid)?;
+            }
+        }
+        let old_max = self.calculate_entity_stat(&owner_id, StatType::MaxHpPercent, false, None);
         self.modifier_engine.destroy_modifier(&self.bundle, uid);
+        if attached_departed && !attached_departed_targets.is_empty() {
+            let live_uids = self.modifier_engine.all_active_uids();
+            for tid in attached_departed_targets {
+                let still_held = live_uids.iter().any(|&luid| {
+                    self.modifier_engine.get_modifier(luid).is_some_and(|m| {
+                        m.attached_departed && m.attached_departed_targets.contains(&tid)
+                    })
+                });
+                if !still_held {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        if !e.static_departed {
+                            e.is_departed = false;
+                            if e.distance_remaining >= 1e11 {
+                                if let Some(saved) = e.saved_distance_before_departed.take() {
+                                    e.distance_remaining = saved;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if attached_unselectable && !attached_unselectable_targets.is_empty() {
+            let live_uids = self.modifier_engine.all_active_uids();
+            for tid in attached_unselectable_targets {
+                let still_held = live_uids.iter().any(|&luid| {
+                    self.modifier_engine.get_modifier(luid).is_some_and(|m| {
+                        m.attached_unselectable && m.attached_unselectable_targets.contains(&tid)
+                    })
+                });
+                if !still_held {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        if !e.static_unselectable {
+                            e.is_unselectable = false;
+                        }
+                    }
+                }
+            }
+        }
+        if !attached_unselectable_team_entries.is_empty() {
+            let live_uids = self.modifier_engine.all_active_uids();
+            for (tid, team) in attached_unselectable_team_entries {
+                let still_held = live_uids.iter().any(|&luid| {
+                    self.modifier_engine.get_modifier(luid).is_some_and(|m| {
+                        m.attached_unselectable_team_entries
+                            .iter()
+                            .any(|(mtid, mteam)| mtid == &tid && mteam == &team)
+                    })
+                });
+                if !still_held {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        if !e.static_unselectable_by_teams.contains(&team) {
+                            e.unselectable_by_teams.remove(&team);
+                        }
+                    }
+                }
+            }
+        }
+        if enabled_negative_hp && !enabled_negative_hp_targets.is_empty() {
+            let live_uids = self.modifier_engine.all_active_uids();
+            for tid in enabled_negative_hp_targets {
+                let still_held = live_uids.iter().any(|&luid| {
+                    self.modifier_engine.get_modifier(luid).is_some_and(|m| {
+                        m.enabled_negative_hp && m.enabled_negative_hp_targets.contains(&tid)
+                    })
+                });
+                if !still_held {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.negative_hp_enabled = false;
+                    }
+                }
+            }
+        }
+        self.sync_entity_hp_after_max_hp_change(&owner_id, old_max, true);
+        if !on_destroy_tasks.is_empty() {
+            let mut d_ctx = ExecutionContext::new(&caster_id, &ab_name);
+            d_ctx.modifier_owner_id = Some(owner_id.clone());
+            d_ctx.modifier_uid = Some(uid);
+            for tasks in on_destroy_tasks {
+                self.execute_tasks(&tasks, &mut d_ctx)?;
+            }
+        }
         let mut rem_ctx = ExecutionContext::new(&caster_id, &ab_name);
         rem_ctx.param_entity_id = Some(owner_id.clone());
         rem_ctx.param_entity2_id = Some(caster_id);
@@ -2732,6 +3770,238 @@ impl BattleWorld {
         self.dispatch_event_ex("OnModifierRemove", Some(&owner_id), None, &mut rem_ctx)?;
         self.dispatch_event_ex("OnListenModifierRemove", None, None, &mut rem_ctx)?;
         self.check_property_changes(Some(&owner_id))?;
+        Ok(())
+    }
+
+    pub fn tick_life_step_with_lifecycle(
+        &mut self,
+        moment: &str,
+        actor_id: &str,
+    ) -> Result<(), String> {
+        let expired = self.modifier_engine.collect_expired_life_step(
+            moment,
+            actor_id,
+            self.current_turn_id,
+        );
+        for uid in expired {
+            self.destroy_modifier_with_lifecycle(uid)?;
+        }
+        Ok(())
+    }
+
+    fn destroy_all_modifiers_with_lifecycle(&mut self, owner_id: &str) -> Result<(), String> {
+        let own_uids = self.modifier_engine.get_owner_modifier_uids(owner_id, None);
+        for uid in own_uids {
+            self.destroy_modifier_with_lifecycle(uid)?;
+        }
+        let caster_bound: Vec<u64> = self
+            .modifier_engine
+            .all_active_uids()
+            .into_iter()
+            .filter(|&uid| {
+                self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                    m.caster_id == owner_id && m.behavior_flags.contains("RemoveWhenCasterDead")
+                })
+            })
+            .collect();
+        for uid in caster_bound {
+            self.destroy_modifier_with_lifecycle(uid)?;
+        }
+        self.added_abilities.retain(|(owner, _)| owner != owner_id);
+        Ok(())
+    }
+
+    /// Proportionally scale `current_hp` when an entity's `MaxHP` changes due to
+    /// modifier add/remove or `StackProperty`/`ModifyProperty` (matches `simulator/status.py`).
+    fn sync_entity_hp_after_max_hp_change(
+        &mut self,
+        entity_id: &str,
+        old_max: f64,
+        is_removal: bool,
+    ) {
+        if old_max <= 0.0 || !old_max.is_finite() {
+            return;
+        }
+        let new_max = self.calculate_entity_stat(entity_id, StatType::MaxHpPercent, false, None);
+        if !new_max.is_finite() || (new_max - old_max).abs() < 1e-9 {
+            return;
+        }
+        let Some(e) = self.get_entity_mut(entity_id) else {
+            return;
+        };
+        if !is_removal {
+            if new_max > old_max && e.current_hp > 0.0 {
+                e.current_hp = (e.current_hp * (new_max / old_max)).min(new_max);
+            } else if new_max < old_max {
+                if !e.is_countdown && e.current_hp > 0.0 {
+                    e.current_hp = (e.current_hp * (new_max / old_max)).min(new_max).max(1.0);
+                } else {
+                    e.current_hp = e.current_hp.min(new_max);
+                }
+            }
+        } else if !e.is_countdown && new_max > 0.0 && new_max < old_max && e.current_hp > 1.0 {
+            e.current_hp = (e.current_hp * (new_max / old_max)).min(new_max).max(1.0);
+        } else if new_max > 0.0 && e.current_hp > new_max {
+            e.current_hp = new_max;
+        }
+    }
+
+    /// Initialize `OnDynamicValueChange` range states for a newly created modifier
+    /// and fire `OnEnterRange` if its current value is already in range.
+    fn init_dynamic_value_ranges(&mut self, uid: u64) -> Result<(), String> {
+        let Some((owner_id, caster_id, mod_name, ability_name)) = self
+            .modifier_engine
+            .get_modifier(uid)
+            .map(|m| {
+                (
+                    m.owner_id.clone(),
+                    m.caster_id.clone(),
+                    m.name.clone(),
+                    m.ability_name.clone(),
+                )
+            })
+        else {
+            return Ok(());
+        };
+        let dvc_list = self
+            .bundle
+            .lookup_modifier(&mod_name, &ability_name)
+            .map(|d| d.on_dynamic_value_change.clone())
+            .unwrap_or_default();
+        if dvc_list.is_empty() {
+            return Ok(());
+        }
+        for (w_idx, watch) in dvc_list.iter().enumerate() {
+            let cur_val = if watch.scope_is_caster {
+                self.entity_dynamics
+                    .get(&(caster_id.clone(), watch.key_hash))
+                    .copied()
+                    .unwrap_or(0.0)
+            } else {
+                self.modifier_engine
+                    .get_modifier(uid)
+                    .and_then(|m| {
+                        m.resolve_bound_value(watch.key_hash)
+                            .or_else(|| m.dynamic_values.get(&watch.key_hash).copied())
+                    })
+                    .or_else(|| {
+                        self.entity_dynamics
+                            .get(&(owner_id.clone(), watch.key_hash))
+                            .copied()
+                    })
+                    .unwrap_or(0.0)
+            };
+            for (r_idx, rng) in watch.ranges.iter().enumerate() {
+                let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
+                cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                cb_ctx.modifier_uid = Some(uid);
+                cb_ctx.param_entity_id = Some(owner_id.clone());
+                let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
+                let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
+                let in_range = cur_val >= lo - 1e-9 && cur_val <= hi + 1e-9;
+                if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                    m.range_states
+                        .insert(("dvc".to_string(), w_idx, r_idx), in_range);
+                }
+                if in_range && !rng.on_enter.is_empty() {
+                    self.execute_tasks(&rng.on_enter, &mut cb_ctx)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach all active `IsHaloStatus` sub-modifiers whose target selector matches
+    /// `new_entity_id` (matches `modifier_engine.py:attach_halos_to_new_entity`).
+    fn attach_halos_to_new_entity(&mut self, new_entity_id: &str) -> Result<(), String> {
+        let mut holders: Vec<(u8, u64, u64, String, String, String, String)> = self
+            .modifier_engine
+            .all_active_uids()
+            .into_iter()
+            .filter_map(|uid| {
+                let m = self.modifier_engine.get_modifier(uid)?;
+                let bucket = if m.owner_id == "__LEVEL__" { 0 } else { 1 };
+                Some((
+                    bucket,
+                    m.spawn_order,
+                    uid,
+                    m.owner_id.clone(),
+                    m.caster_id.clone(),
+                    m.name.clone(),
+                    m.ability_name.clone(),
+                ))
+            })
+            .collect();
+        holders.sort_by_key(|h| (h.0, h.1));
+
+        for (_, _, parent_uid, owner_id, caster_id, mod_name, ability_name) in holders {
+            let halo_subs: Vec<_> = match self.bundle.lookup_modifier(&mod_name, &ability_name) {
+                Some(def) => def
+                    .sub_modifiers
+                    .iter()
+                    .filter(|s| s.is_halo)
+                    .cloned()
+                    .collect(),
+                None => continue,
+            };
+            if halo_subs.is_empty() {
+                continue;
+            }
+            let mut parent_ctx = ExecutionContext::new(&caster_id, &ability_name);
+            parent_ctx.modifier_owner_id = Some(owner_id.clone());
+            parent_ctx.modifier_uid = Some(parent_uid);
+            for sub in halo_subs {
+                self.sync_views();
+                if let Some(pred) = &sub.predicate {
+                    if !eval_predicate(self, Some(pred), &parent_ctx)? {
+                        continue;
+                    }
+                }
+                let sub_targets =
+                    resolve_target_type(self, sub.target_type.as_ref(), &parent_ctx);
+                if !sub_targets.iter().any(|t| t == new_entity_id) {
+                    continue;
+                }
+                let eff_sub_name = if !sub.name.is_empty() {
+                    sub.name.as_str()
+                } else {
+                    sub.reference_mod_name.as_str()
+                };
+                if self.modifier_engine.has_modifier(
+                    new_entity_id,
+                    eff_sub_name,
+                    Some(&caster_id),
+                ) {
+                    continue;
+                }
+                let mut sub_dyn = FxHashMap::default();
+                for (dh, spec) in &sub.dynamic_values {
+                    let v = spec.eval(|h| self.resolve_hash_value(h, &parent_ctx), 0.0);
+                    sub_dyn.insert(*dh, v);
+                }
+                if let Some(child_uid) = self.add_modifier_with_lifecycle(
+                    new_entity_id,
+                    &sub.name,
+                    &sub.reference_mod_name,
+                    None,
+                    None,
+                    None,
+                    false,
+                    Some(parent_uid),
+                    true,
+                    sub_dyn,
+                    FxHashMap::default(),
+                    &parent_ctx,
+                )? {
+                    self.modifier_engine.record_sub_modifier_link(
+                        parent_uid,
+                        new_entity_id.to_string(),
+                        sub.name.clone(),
+                        child_uid,
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2853,6 +4123,10 @@ impl BattleWorld {
             .and_then(|p| p.get("FormulaType"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let final_formula = atk_prop
+            .and_then(|p| p.get("FinalFormulaType"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let is_elation = formula_type == "ByElationDamage"
             || atk_prop.is_some_and(|p| p.contains_key("ElationDamagePercentage"))
             || atk_prop
@@ -2970,13 +4244,25 @@ impl BattleWorld {
             ctx,
             0.0,
         );
-        let stance_val = self.eval_dynamic_value(
-            atk_prop
-                .and_then(|p| p.get("StanceValue"))
-                .or_else(|| map.get("StanceValue")),
-            ctx,
-            0.0,
-        ) * hit_split;
+        let stance_spec = atk_prop
+            .and_then(|p| p.get("StanceValue"))
+            .or_else(|| map.get("StanceValue"));
+        let mut raw_stance = self.eval_dynamic_value(stance_spec, ctx, 0.0);
+        if raw_stance <= 0.0 && stance_spec.is_some_and(|v| !v.is_null()) {
+            let ab_l = &ctx.ability_name;
+            if ab_l.contains("Skill01") || atk_type == "Normal" || atk_type == "Servant" {
+                raw_stance = 30.0;
+            } else if ab_l.contains("Skill03")
+                || atk_type == "Ultra"
+                || ab_l.contains("Skill02")
+                || atk_type == "BPSkill"
+            {
+                raw_stance = 60.0;
+            } else if atk_type == "Insert" || atk_type == "Pursued" {
+                raw_stance = 15.0;
+            }
+        }
+        let stance_val = raw_stance * hit_split;
         let sp_hit_ratio = self.eval_dynamic_value(
             atk_prop
                 .and_then(|p| p.get("SPHitRatio"))
@@ -2985,11 +4271,191 @@ impl BattleWorld {
             0.0,
         );
 
+        let attacker_is_enemy = self.get_entity(&attacker_id).is_some_and(|e| e.is_enemy);
+        let by_base_fastpath = final_formula == "ByBaseDamage"
+            && ((raw_pct == 0.0
+                && attacker_is_enemy
+                && targets
+                    .iter()
+                    .all(|t| self.get_entity(t).is_some_and(|e| !e.is_enemy)))
+                || (attacker_id == "__LEVEL__" && is_true_dmg)
+                || (attacker_is_enemy
+                    && targets
+                        .iter()
+                        .all(|t| self.get_entity(t).is_some_and(|e| e.is_enemy))));
+        if by_base_fastpath {
+            let raw_dmg = (raw_val * hit_split).max(0.0);
+            let mut total_captured = 0.0;
+            for tid in &targets {
+                let (target_was_alive, tgt_is_enemy) = self
+                    .get_entity(tid)
+                    .map(|e| (e.current_hp > 0.0 || e.is_infinite_hp, e.is_enemy))
+                    .unwrap_or((false, false));
+                let mut actual_hp_loss = 0.0;
+                let mut neg_hp_event_dmg = 0.0;
+                let mut became_dead = false;
+                if let Some(te) = self.get_entity_mut(tid) {
+                    if !te.is_infinite_hp && raw_dmg > 0.0 {
+                        let mut rem = raw_dmg;
+                        if !is_true_dmg && te.shield > 0.0 {
+                            let absorbed = te.shield.min(rem);
+                            te.shield -= absorbed;
+                            rem -= absorbed;
+                        }
+                        let hp_floor = te.min_locked_hp_floor();
+                        let before_hp = te.current_hp;
+                        if !te.is_enemy
+                            && te.negative_hp_enabled
+                            && rem > 0.0
+                            && before_hp > 0.0
+                            && before_hp - rem < before_hp.min(1.0)
+                        {
+                            let neg_floor = before_hp.min(1.0).max(hp_floor);
+                            te.current_hp = neg_floor;
+                            actual_hp_loss = (before_hp - neg_floor).max(0.0);
+                            let overflow = (rem - actual_hp_loss).max(0.0);
+                            if overflow > 0.0 {
+                                te.negative_hp += overflow;
+                            }
+                            if actual_hp_loss == 0.0 {
+                                neg_hp_event_dmg = rem;
+                            }
+                        } else {
+                            te.current_hp = (te.current_hp - rem).max(hp_floor);
+                            actual_hp_loss = (before_hp - te.current_hp).max(0.0);
+                            if before_hp > 0.0 && te.current_hp <= 0.0 {
+                                became_dead = true;
+                            }
+                        }
+                    }
+                }
+                if actual_hp_loss > 0.0 {
+                    if self.hp_shared_groups.contains_key(tid) {
+                        self.propagate_hp_shared_group(tid, actual_hp_loss, &attacker_id);
+                    } else {
+                        self.sync_hp_shared_subtargets(tid);
+                    }
+                }
+                if became_dead {
+                    if self
+                        .modifier_engine
+                        .has_behavior_flag(tid, "Deathrattle", None)
+                    {
+                        if let Some(te) = self.get_entity_mut(tid) {
+                            te.in_deathrattle_limbo = true;
+                        }
+                    }
+                    if !self.pending_dying_entities.iter().any(|(d, _)| d == tid) {
+                        self.pending_dying_entities
+                            .push((tid.clone(), attacker_id.clone()));
+                    }
+                }
+                if actual_hp_loss > 0.0 {
+                    self.emit_hp_change(
+                        tid,
+                        -actual_hp_loss,
+                        Some(&attacker_id),
+                        &atk_type,
+                        true,
+                    )?;
+                } else if neg_hp_event_dmg > 0.0 {
+                    self.emit_hp_change(
+                        tid,
+                        -neg_hp_event_dmg,
+                        Some(&attacker_id),
+                        &atk_type,
+                        true,
+                    )?;
+                }
+                if attacker_is_enemy
+                    && !tgt_is_enemy
+                    && !is_true_dmg
+                    && !is_dot_dmg
+                    && target_was_alive
+                    && sp_hit_ratio > 0.0
+                {
+                    let sp_hit = self.current_enemy_sp_hit_base * sp_hit_ratio * hit_split;
+                    if sp_hit > 0.0 {
+                        let energy_tid = self
+                            .get_entity(tid)
+                            .and_then(|e| {
+                                if e.is_memosprite {
+                                    e.master_name.clone()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| tid.clone());
+                        let can_gain = self
+                            .get_entity(&energy_tid)
+                            .is_some_and(|e| !e.uses_special_sp);
+                        if can_gain {
+                            let tgt_err = self.calculate_entity_stat(&energy_tid, StatType::Err, false, None);
+                            if let Some(te) = self.get_entity_mut(&energy_tid) {
+                                te.energy = (te.energy + sp_hit * tgt_err).clamp(0.0, te.max_energy);
+                            }
+                        }
+                    }
+                }
+                total_captured += raw_dmg;
+                if raw_dmg > 0.0 {
+                    let bd = DamageBreakdown {
+                        base_dmg: raw_dmg,
+                        crit_mult: 1.0,
+                        is_crit: false,
+                        dmg_boost_mult: 1.0,
+                        def_mult: 1.0,
+                        res_mult: 1.0,
+                        vuln_mult: 1.0,
+                        reduction_mult: 1.0,
+                        barrier_mult: 1.0,
+                        fatigue_mult: 1.0,
+                        final_damage: raw_dmg,
+                        dmg_boost: 0.0,
+                        def_shred: 0.0,
+                        eff_res: 0.0,
+                        elation_point_num: 0.0,
+                        punchline_mult: 1.0,
+                    };
+                    self.damage_log.push(DamageEventRecord {
+                        attacker_id: attacker_id.clone(),
+                        target_id: tid.clone(),
+                        ability_name: ctx.ability_name.clone(),
+                        element: elem.clone(),
+                        skill_type: ctx.current_skill_type.clone(),
+                        attack_type: atk_type.clone(),
+                        toughness_damage: 0.0,
+                        breakdown: bd,
+                    });
+                }
+                let mut abha_ctx = ctx.clone_with_param(Some(attacker_id.clone()));
+                abha_ctx.attack_target_ids = targets.clone();
+                abha_ctx.current_attack_type = atk_type.clone();
+                let mut dmap = base_ddata.clone();
+                dmap.insert("FinalDamage".to_string(), raw_dmg);
+                dmap.insert("Result_FinalDamageBase".to_string(), raw_dmg);
+                abha_ctx.damage_data = Some(dmap);
+                self.dispatch_event("OnAfterBeingHitAll", Some(tid), &mut abha_ctx)?;
+            }
+            if !is_true_dmg {
+                let mut laha_ctx = prep_ctx;
+                let mut final_dd = base_ddata;
+                final_dd.insert("FinalDamage".to_string(), total_captured);
+                final_dd.insert("Result_FinalDamageBase".to_string(), total_captured);
+                laha_ctx.damage_data = Some(final_dd);
+                laha_ctx.param_entity_id = Some(attacker_id.clone());
+                self.dispatch_event("OnListenAfterHitAll", None, &mut laha_ctx)?;
+            }
+            return Ok(());
+        }
+
         let elem_pen_key = element_penetrate_prop(&elem).map(|p| format!("Attacker_{p}"));
         let mut total_captured = 0.0;
+        let mut any_alive_target_hit = false;
+        let mut last_attacker_is_enemy = attacker_is_enemy;
 
         for tid in &targets {
-            let Some((tgt_level, tgt_is_enemy, tgt_is_broken, tgt_tdr, tgt_barrier, has_weak)) =
+            let Some((tgt_level, tgt_is_enemy, tgt_is_broken, tgt_tdr, tgt_barrier, has_weak, target_was_alive)) =
                 self.get_entity(tid).map(|e| {
                     let hw = !elem.is_empty()
                         && e.weaknesses.iter().any(|w| normalize_element(w) == elem);
@@ -3000,11 +4466,15 @@ impl BattleWorld {
                         e.toughness_dmg_reduction,
                         e.barrier_guarded,
                         hw,
+                        e.current_hp > 0.0 || e.is_infinite_hp,
                     )
                 })
             else {
                 continue;
             };
+            if target_was_alive {
+                any_alive_target_hit = true;
+            }
 
             let mut ddata = base_ddata.clone();
             ddata.insert("DamagePercentage".to_string(), raw_pct * hit_split);
@@ -3239,7 +4709,7 @@ impl BattleWorld {
                 elation_point_num: self.elation_points,
                 barrier_guarded: tgt_barrier,
                 target_damage_reduction: combined_dmg_red,
-                fatigue: 0.0,
+                fatigue: self.calculate_entity_stat(&attacker_id, StatType::Fatigue, false, None),
                 min_fatigue_ratio: 0.2,
             };
 
@@ -3255,6 +4725,8 @@ impl BattleWorld {
                 0.0
             };
             let mut actual_hp_loss = 0.0;
+            let mut neg_hp_event_dmg = 0.0;
+            let mut became_dead = false;
             if let Some(te) = self.get_entity_mut(tid) {
                 if !te.is_infinite_hp {
                     let mut rem = bd.final_damage;
@@ -3265,8 +4737,29 @@ impl BattleWorld {
                     }
                     let hp_floor = te.min_locked_hp_floor();
                     let before_hp = te.current_hp;
-                    te.current_hp = (te.current_hp - rem).max(hp_floor);
-                    actual_hp_loss = (before_hp - te.current_hp).max(0.0);
+                    if !te.is_enemy
+                        && te.negative_hp_enabled
+                        && rem > 0.0
+                        && before_hp > 0.0
+                        && before_hp - rem < before_hp.min(1.0)
+                    {
+                        let neg_floor = before_hp.min(1.0).max(hp_floor);
+                        te.current_hp = neg_floor;
+                        actual_hp_loss = (before_hp - neg_floor).max(0.0);
+                        let overflow = (rem - actual_hp_loss).max(0.0);
+                        if overflow > 0.0 {
+                            te.negative_hp += overflow;
+                        }
+                        if actual_hp_loss == 0.0 {
+                            neg_hp_event_dmg = rem;
+                        }
+                    } else {
+                        te.current_hp = (te.current_hp - rem).max(hp_floor);
+                        actual_hp_loss = (before_hp - te.current_hp).max(0.0);
+                        if before_hp > 0.0 && te.current_hp <= 0.0 {
+                            became_dead = true;
+                        }
+                    }
                 }
                 if eff_toughness_dmg > 0.0 && te.current_toughness > 0.0 {
                     te.current_toughness = (te.current_toughness - eff_toughness_dmg).max(0.0);
@@ -3276,27 +4769,73 @@ impl BattleWorld {
                 }
             }
             if actual_hp_loss > 0.0 {
+                if self.hp_shared_groups.contains_key(tid) {
+                    self.propagate_hp_shared_group(tid, actual_hp_loss, &attacker_id);
+                } else {
+                    self.sync_hp_shared_subtargets(tid);
+                }
+            }
+            if became_dead {
+                if self.modifier_engine.has_behavior_flag(tid, "Deathrattle", None) {
+                    if let Some(te) = self.get_entity_mut(tid) {
+                        te.in_deathrattle_limbo = true;
+                    }
+                }
+                if !self.pending_dying_entities.iter().any(|(d, _)| d == tid) {
+                    self.pending_dying_entities.push((tid.clone(), attacker_id.clone()));
+                }
+            }
+            if actual_hp_loss > 0.0 {
                 self.emit_hp_change(tid, -actual_hp_loss, Some(&attacker_id), &atk_type, true)?;
+            } else if neg_hp_event_dmg > 0.0 {
+                self.emit_hp_change(tid, -neg_hp_event_dmg, Some(&attacker_id), &atk_type, true)?;
             }
 
-            // Optional energy gain from SPHitRatio
-            if sp_hit_ratio > 0.0 {
-                let err = self.calculate_entity_stat(&attacker_id, StatType::Err, false, None);
-                if let Some(ae) = self.get_entity_mut(&attacker_id) {
-                    ae.energy = (ae.energy + sp_hit_ratio * err).clamp(0.0, ae.max_energy);
+            last_attacker_is_enemy = attacker_is_enemy;
+            // Enemy hit energy gain for ally targets
+            if attacker_is_enemy
+                && !tgt_is_enemy
+                && !is_true_dmg
+                && !is_dot_dmg
+                && target_was_alive
+                && sp_hit_ratio > 0.0
+            {
+                let sp_hit = self.current_enemy_sp_hit_base * sp_hit_ratio * hit_split;
+                if sp_hit > 0.0 {
+                    let energy_tid = self
+                        .get_entity(tid)
+                        .and_then(|e| {
+                            if e.is_memosprite {
+                                e.master_name.clone()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| tid.clone());
+                    let can_gain = self
+                        .get_entity(&energy_tid)
+                        .is_some_and(|e| !e.uses_special_sp);
+                    if can_gain {
+                        let tgt_err = self.calculate_entity_stat(&energy_tid, StatType::Err, false, None);
+                        if let Some(te) = self.get_entity_mut(&energy_tid) {
+                            te.energy = (te.energy + sp_hit * tgt_err).clamp(0.0, te.max_energy);
+                        }
+                    }
                 }
             }
 
-            self.damage_log.push(DamageEventRecord {
-                attacker_id: attacker_id.clone(),
-                target_id: tid.clone(),
-                ability_name: ctx.ability_name.clone(),
-                element: elem.clone(),
-                skill_type: ctx.current_skill_type.clone(),
-                attack_type: atk_type.clone(),
-                toughness_damage: eff_toughness_dmg,
-                breakdown: bd,
-            });
+            if bd.final_damage > 0.0 {
+                self.damage_log.push(DamageEventRecord {
+                    attacker_id: attacker_id.clone(),
+                    target_id: tid.clone(),
+                    ability_name: ctx.ability_name.clone(),
+                    element: elem.clone(),
+                    skill_type: ctx.current_skill_type.clone(),
+                    attack_type: atk_type.clone(),
+                    toughness_damage: eff_toughness_dmg,
+                    breakdown: bd,
+                });
+            }
 
             if let Some(dmap) = hit_ctx.damage_data.as_mut() {
                 dmap.insert("IsCrit".to_string(), if bd.is_crit { 1.0 } else { 0.0 });
@@ -3324,6 +4863,48 @@ impl BattleWorld {
             self.dispatch_event("OnAfterBeingHitAll", Some(tid), &mut abha_ctx)?;
             if !is_true_dmg {
                 self.dispatch_event("OnAfterHitAll", Some(&attacker_id), &mut hit_ctx)?;
+            }
+        }
+
+        // Ally primary hit energy gain (once per DamageByAttackProperty)
+        if any_alive_target_hit
+            && !is_true_dmg
+            && !is_dot_dmg
+            && !is_additional_dmg
+            && !self.in_after_attack
+            && !last_attacker_is_enemy
+            && !self.skill_sp_explicit_modify_granted
+            && sp_hit_ratio > 0.0
+        {
+            let ep_tid = self
+                .get_entity(&attacker_id)
+                .and_then(|ae| {
+                    if ae.is_memosprite && ae.max_energy <= 0.0 {
+                        ae.master_name.clone()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| attacker_id.clone());
+            let can_gain = self
+                .get_entity(&ep_tid)
+                .is_some_and(|e| !e.uses_special_sp);
+            if can_gain {
+                let err = self.calculate_entity_stat(&ep_tid, StatType::Err, false, None);
+                if let Some(act_sp_base) = self.active_skill_sp_base {
+                    if act_sp_base > 0.0 {
+                        let gain = act_sp_base * sp_hit_ratio * hit_split * err;
+                        if let Some(ae) = self.get_entity_mut(&ep_tid) {
+                            ae.energy = (ae.energy + gain).clamp(0.0, ae.max_energy);
+                        }
+                        self.skill_sp_ratio_granted = true;
+                    }
+                } else {
+                    let gain = sp_hit_ratio * err;
+                    if let Some(ae) = self.get_entity_mut(&ep_tid) {
+                        ae.energy = (ae.energy + gain).clamp(0.0, ae.max_energy);
+                    }
+                }
             }
         }
 
@@ -3497,22 +5078,34 @@ impl BattleWorld {
             let caster_idx = self
                 .entities
                 .iter()
-                .position(|e| e.name == caster_id)
-                .or_else(|| {
-                    self.entities
-                        .iter()
-                        .position(|e| e.is_enemy && e.is_boss && e.current_hp > 0.0)
+                .position(|e| {
+                    e.name == caster_id
+                        && e.is_enemy
+                        && !e.is_battle_event
+                        && !e.is_countdown
                 })
                 .or_else(|| {
-                    self.entities
-                        .iter()
-                        .position(|e| e.is_enemy && e.current_hp > 0.0)
+                    self.entities.iter().position(|e| {
+                        e.is_enemy
+                            && e.is_boss
+                            && e.current_hp > 0.0
+                            && !e.is_battle_event
+                            && !e.is_countdown
+                    })
+                })
+                .or_else(|| {
+                    self.entities.iter().position(|e| {
+                        e.is_enemy
+                            && e.current_hp > 0.0
+                            && !e.is_battle_event
+                            && !e.is_countdown
+                    })
                 })
                 .unwrap_or(self.entities.len());
             let first_enemy_idx = self
                 .entities
                 .iter()
-                .position(|e| e.is_enemy)
+                .position(|e| e.is_enemy && !e.is_battle_event && !e.is_countdown)
                 .unwrap_or(self.entities.len());
 
             let insert_idx = match loc_type {
@@ -3549,12 +5142,13 @@ impl BattleWorld {
             self.named_targets_map
                 .insert("LastSummonMonsters".to_string(), spawned_names);
             for (sname, bp) in spawned_entries {
-                // Dispatch OnListenCharacterCreate for newly summoned monster
+                // Dispatch OnListenCharacterCreate and attach existing halos for newly summoned monster
                 let mut create_ctx = ExecutionContext::new(&sname, "");
                 create_ctx.param_entity_id = Some(sname.clone());
                 self.dispatch_event("OnListenCharacterCreate", None, &mut create_ctx)?;
+                self.attach_halos_to_new_entity(&sname)?;
 
-                // Align full HP to buffed MaxHP after OnListenCharacterCreate
+                // Align full HP to buffed MaxHP after OnListenCharacterCreate and halos
                 let new_max_hp = self.calculate_entity_stat(&sname, StatType::MaxHpPercent, false, None);
                 if let Some(e) = self.get_entity_mut(&sname) {
                     if new_max_hp > e.current_hp {
@@ -3652,6 +5246,325 @@ impl BattleWorld {
         Ok(())
     }
 
+    fn exec_create_battle_event(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let event_id = self
+            .eval_dynamic_value(map.get("EventID"), ctx, 0.0)
+            .round_ties_even() as i32;
+        if event_id <= 0 {
+            return Ok(());
+        }
+        let mut init_dyn: FxHashMap<i32, f64> = FxHashMap::default();
+        if let Some(Value::Object(dmap)) = map.get("DynamicValues") {
+            for (dk, dv) in dmap {
+                let dh = dk.parse::<i32>().unwrap_or_else(|_| dotnet_hash(dk));
+                init_dyn.insert(dh, self.eval_dynamic_value(Some(dv), ctx, 0.0));
+            }
+        }
+
+        let be_name = format!("BattleEvent_{event_id}");
+        let Some(bp) = self.battle_event_blueprints.get(&event_id).cloned() else {
+            self.active_battle_event_ids.insert(event_id);
+            return Ok(());
+        };
+
+        let robin_spd = init_dyn
+            .get(&dotnet_hash("BattleEvent_RobinS_00_BaseSpeed"))
+            .copied()
+            .unwrap_or(0.0);
+        let dv_be_spd = init_dyn
+            .get(&dotnet_hash("DV_BE_BaseSpeed"))
+            .copied()
+            .unwrap_or(0.0);
+        let spd = if robin_spd > 0.0 {
+            robin_spd
+        } else if dv_be_spd > 0.0 {
+            dv_be_spd
+        } else {
+            bp.base_speed
+        }
+        .max(1.0);
+
+        let team_str = map
+            .get("Team")
+            .and_then(Value::as_str)
+            .unwrap_or(&bp.team);
+        let is_enemy_team = team_str == "TeamDark";
+        let prop_from = if map.contains_key("PropertyFromTarget") {
+            resolve_target_type(self, map.get("PropertyFromTarget"), ctx)
+        } else {
+            Vec::new()
+        };
+        let eff_level = if prop_from.as_slice() == ["__LEVEL__"] {
+            0
+        } else {
+            bp.level
+        };
+        let is_dummy = bp.event_sub_type == "DummyCharacter";
+        let init_dist = if bp.have_action_delay { 10000.0 } else { 1e12 };
+
+        if let Some(ent) = self.get_entity_mut(&be_name) {
+            ent.level = eff_level;
+            ent.is_enemy = is_enemy_team;
+            ent.base_speed = spd;
+            ent.base_atk = bp.base_atk;
+            ent.base_max_hp = bp.max_hp;
+            ent.current_hp = bp.max_hp;
+            ent.max_energy = bp.max_sp;
+            ent.element = bp.element.clone();
+            ent.have_action_delay = bp.have_action_delay;
+            ent.distance_remaining = init_dist;
+            ent.master_name = Some(ctx.caster_id.clone());
+            ent.is_battle_event = true;
+            ent.is_countdown = true;
+            ent.battle_event_sub_type = bp.event_sub_type.clone();
+            ent.is_dummy = is_dummy;
+        } else {
+            let eid = EntityId(self.next_summon_eid);
+            self.next_summon_eid += 1;
+            let mut ent = Entity::new(eid, be_name.clone(), spd, bp.max_hp, is_enemy_team);
+            ent.avatar_id = event_id as u32;
+            ent.level = eff_level;
+            ent.base_atk = bp.base_atk;
+            ent.base_crit_rate = 0.0;
+            ent.base_crit_dmg = 0.5;
+            ent.max_energy = bp.max_sp;
+            ent.element = bp.element.clone();
+            ent.have_action_delay = bp.have_action_delay;
+            ent.distance_remaining = init_dist;
+            ent.master_name = Some(ctx.caster_id.clone());
+            ent.is_battle_event = true;
+            ent.is_countdown = true;
+            ent.battle_event_sub_type = bp.event_sub_type.clone();
+            ent.is_dummy = is_dummy;
+            self.entities.push(ent);
+        }
+
+        for (&dk, &dv) in &bp.initial_dynamics {
+            self.entity_dynamics.insert((be_name.clone(), dk), dv);
+        }
+        for (&dk, &dv) in &init_dyn {
+            self.entity_dynamics.insert((be_name.clone(), dk), dv);
+        }
+        self.active_battle_event_ids.insert(event_id);
+        if !bp.skills.is_empty() {
+            self.battle_event_skills
+                .insert(be_name.clone(), bp.skills.clone());
+            self.battle_event_default_skill
+                .insert(be_name.clone(), bp.default_skill_key.clone());
+        }
+        self.named_targets_map
+            .insert("BattleEventCaster".to_string(), vec![ctx.caster_id.clone()]);
+        let be_list = self
+            .named_targets_map
+            .entry("BattleEventEntityList".to_string())
+            .or_default();
+        if !be_list.contains(&be_name) {
+            be_list.push(be_name.clone());
+        }
+        self.sync_views();
+
+        let mut triggered: FxHashSet<String> = FxHashSet::default();
+        for ab_name in bp.passive_start_abilities.iter().chain(bp.ability_list.iter()) {
+            if ab_name.is_empty()
+                || !triggered.insert(ab_name.clone())
+                || !self.bundle.abilities.contains_key(ab_name)
+            {
+                continue;
+            }
+            let mut sub = ExecutionContext::new(&be_name, ab_name);
+            sub.ability_target_ids = vec![be_name.clone()];
+            sub.modifier_owner_id = Some(be_name.clone());
+            self.execute_ability(ab_name, sub, "OnStart")?;
+        }
+        if let Some(Value::Array(on_create)) = map.get("OnBattleEventCreate") {
+            if !on_create.is_empty() {
+                let mut create_ctx = ctx.clone_with_param(Some(be_name.clone()));
+                self.execute_tasks(on_create, &mut create_ctx)?;
+            }
+        }
+        let mut listen_ctx = ExecutionContext::new(&ctx.caster_id, "");
+        listen_ctx.param_entity_id = Some(be_name);
+        self.dispatch_event("OnListenBattleEventCreate", None, &mut listen_ctx)?;
+        self.sync_views();
+        Ok(())
+    }
+
+    fn exec_create_servant(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let sv_id = self
+            .eval_dynamic_value(map.get("ServantID"), ctx, 0.0)
+            .round_ties_even() as i32;
+        if sv_id <= 0 {
+            return Ok(());
+        }
+        let already_alive = self.entities.iter().any(|e| {
+            e.is_memosprite
+                && e.master_name.as_deref() == Some(ctx.caster_id.as_str())
+                && e.current_hp > 0.0
+        });
+        if already_alive {
+            return Ok(());
+        }
+        let Some(bp) = self.servant_blueprints.get(&sv_id).cloned() else {
+            return Ok(());
+        };
+        let Some(master) = self.get_entity(&ctx.caster_id).cloned() else {
+            return Ok(());
+        };
+
+        let master_white_hp = if master.base_white_hp > 0.0 {
+            master.base_white_hp
+        } else {
+            master.base_max_hp
+        };
+        let sv_max_hp = master.base_max_hp * bp.hp_inherit + bp.hp_base;
+        let sv_white_hp = master_white_hp * bp.hp_inherit;
+        let sv_speed = master.base_speed * bp.speed_inherit + bp.speed_base;
+        let sv_white_speed = master.base_white_speed * bp.speed_inherit + bp.speed_base;
+        let eff_speed = if sv_speed > 0.0 { sv_speed.max(1.0) } else { 1.0 };
+        let init_dist = if sv_speed <= 0.0 { 1e12 } else { 10000.0 };
+
+        if let Some(ent) = self.get_entity_mut(&bp.name) {
+            ent.avatar_id = sv_id as u32;
+            ent.level = master.level;
+            ent.element = master.element.clone();
+            ent.path = master.path.clone();
+            ent.eidolon = master.eidolon;
+            ent.is_enemy = false;
+            ent.is_memosprite = true;
+            ent.master_name = Some(ctx.caster_id.clone());
+            ent.have_action_delay = sv_speed > 0.0;
+            ent.base_speed = eff_speed;
+            ent.base_white_speed = sv_white_speed;
+            ent.base_max_hp = sv_max_hp;
+            ent.base_white_hp = sv_white_hp;
+            ent.current_hp = sv_max_hp;
+            ent.shield = 0.0;
+            ent.max_energy = 0.0;
+            ent.energy = 0.0;
+            ent.distance_remaining = init_dist;
+            ent.base_atk = master.base_atk;
+            ent.base_white_atk = master.base_white_atk;
+            ent.base_def = master.base_def;
+            ent.base_white_def = master.base_white_def;
+            ent.base_crit_rate = master.base_crit_rate;
+            ent.base_crit_dmg = master.base_crit_dmg;
+            ent.base_outgoing_healing = master.base_outgoing_healing;
+            ent.base_effect_res = master.base_effect_res;
+            ent.base_effect_hit_rate = master.base_effect_hit_rate;
+            ent.base_break_effect = master.base_break_effect;
+            ent.base_err = master.base_err;
+            ent.base_dmg_boost = master.base_dmg_boost;
+            ent.base_elem_dmg_boost = master.base_elem_dmg_boost;
+            ent.base_elation = master.base_elation;
+            ent.base_aggro = master.base_aggro;
+            ent.in_deathrattle_limbo = false;
+            ent.locked_hp_thresholds.clear();
+        } else {
+            let eid = EntityId(self.next_summon_eid);
+            self.next_summon_eid += 1;
+            let mut ent = Entity::new(eid, bp.name.clone(), eff_speed, sv_max_hp, false);
+            ent.avatar_id = sv_id as u32;
+            ent.level = master.level;
+            ent.element = master.element.clone();
+            ent.path = master.path.clone();
+            ent.eidolon = master.eidolon;
+            ent.is_memosprite = true;
+            ent.master_name = Some(ctx.caster_id.clone());
+            ent.have_action_delay = sv_speed > 0.0;
+            ent.base_white_speed = sv_white_speed;
+            ent.base_white_hp = sv_white_hp;
+            ent.max_energy = 0.0;
+            ent.energy = 0.0;
+            ent.distance_remaining = init_dist;
+            ent.base_atk = master.base_atk;
+            ent.base_white_atk = master.base_white_atk;
+            ent.base_def = master.base_def;
+            ent.base_white_def = master.base_white_def;
+            ent.base_crit_rate = master.base_crit_rate;
+            ent.base_crit_dmg = master.base_crit_dmg;
+            ent.base_outgoing_healing = master.base_outgoing_healing;
+            ent.base_effect_res = master.base_effect_res;
+            ent.base_effect_hit_rate = master.base_effect_hit_rate;
+            ent.base_break_effect = master.base_break_effect;
+            ent.base_err = master.base_err;
+            ent.base_dmg_boost = master.base_dmg_boost;
+            ent.base_elem_dmg_boost = master.base_elem_dmg_boost;
+            ent.base_elation = master.base_elation;
+            ent.base_aggro = master.base_aggro;
+            self.entities.push(ent);
+        }
+
+        for (&dk, &dv) in &bp.initial_dynamics {
+            self.entity_dynamics.insert((bp.name.clone(), dk), dv);
+        }
+        if let Some(Value::Object(dmap)) = map.get("DynamicValues") {
+            for (dk, dv) in dmap {
+                let dh = dk.parse::<i32>().unwrap_or_else(|_| dotnet_hash(dk));
+                let val = self.eval_dynamic_value(Some(dv), ctx, 0.0);
+                self.entity_dynamics.insert((bp.name.clone(), dh), val);
+            }
+        }
+        self.control_skill_mapping
+            .retain(|(oid, _), _| oid != &bp.name);
+        self.turn_control_skill_snapshot.remove(&bp.name);
+        self.sync_views();
+
+        let mut triggered: FxHashSet<String> = FxHashSet::default();
+        for ab_name in bp
+            .ability_list
+            .iter()
+            .filter(|a| a.contains("PassiveSkill"))
+            .chain(bp.passive_start_abilities.iter())
+        {
+            if ab_name.is_empty()
+                || !triggered.insert(ab_name.clone())
+                || !self.bundle.abilities.contains_key(ab_name)
+            {
+                continue;
+            }
+            let mut sub = ExecutionContext::new(&bp.name, ab_name);
+            sub.ability_target_ids = vec![bp.name.clone()];
+            sub.modifier_owner_id = Some(bp.name.clone());
+            self.execute_ability(ab_name, sub, "OnStart")?;
+        }
+        if sv_speed <= 0.0 {
+            if let Some(e) = self.get_entity_mut(&bp.name) {
+                e.distance_remaining = 1e12;
+            }
+        }
+
+        let mut listen_ctx = ExecutionContext::new(&bp.name, "");
+        listen_ctx.param_entity_id = Some(bp.name.clone());
+        self.dispatch_event("OnListenCharacterCreate", None, &mut listen_ctx)?;
+        self.attach_halos_to_new_entity(&bp.name)?;
+
+        let full_hp = self.calculate_entity_stat(&bp.name, StatType::MaxHpPercent, false, None);
+        if full_hp > 0.0 {
+            if let Some(e) = self.get_entity_mut(&bp.name) {
+                e.current_hp = full_hp;
+            }
+        }
+        self.newly_summoned_servants
+            .push((bp.name.clone(), bp.clone()));
+
+        if let Some(Value::Array(on_create)) = map.get("OnServantCreate") {
+            if !on_create.is_empty() {
+                let mut create_ctx = ctx.clone_with_param(Some(bp.name.clone()));
+                self.execute_tasks(on_create, &mut create_ctx)?;
+            }
+        }
+        self.sync_views();
+        Ok(())
+    }
+
     fn exec_heal_hp(
         &mut self,
         map: &serde_json::Map<String, Value>,
@@ -3659,29 +5572,138 @@ impl BattleWorld {
     ) -> Result<(), String> {
         self.sync_views();
         let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let formula_type_opt = map.get("FormulaType").and_then(Value::as_str);
+        let formula_type = formula_type_opt.unwrap_or("HealByHealerMaxHP");
         let pct = self.eval_dynamic_value(map.get("HealPercentage"), ctx, 0.0);
-        let flat = self.eval_dynamic_value(map.get("HealValue"), ctx, 0.0);
-        let prop = map.get("HealProperty").and_then(Value::as_str).unwrap_or("MaxHP");
+        let flat = self.eval_dynamic_value(
+            map.get("ModifyValue").or_else(|| map.get("HealValue")),
+            ctx,
+            0.0,
+        );
         let caster_id = ctx.caster_id.clone();
-        let ohb = self.calculate_entity_stat(&caster_id, StatType::OutgoingHealing, false, None);
-        let base_stat = match prop {
-            "Attack" => self.calculate_entity_stat(&caster_id, StatType::AtkBase, false, None),
-            "Defence" => self.calculate_entity_stat(&caster_id, StatType::Def, false, None),
-            _ => self.calculate_entity_stat(&caster_id, StatType::MaxHpPercent, false, None),
-        };
+        let snap_healer_max_hp =
+            self.calculate_entity_stat(&caster_id, StatType::MaxHpPercent, false, None);
+        let snap_healer_def = self.calculate_entity_stat(&caster_id, StatType::Def, false, None);
+        let snap_healer_atk =
+            self.calculate_entity_stat(&caster_id, StatType::AtkBase, false, None);
+        let legacy_prop = map.get("HealProperty").and_then(Value::as_str);
+
         for tid in targets {
+            let cur_hp = match self.get_entity(&tid) {
+                Some(e) if e.current_hp > 0.0 => e.current_hp,
+                _ => continue,
+            };
+            if self
+                .modifier_engine
+                .has_behavior_flag(&tid, "DisableHealHP", None)
+            {
+                continue;
+            }
+            let base_heal = if formula_type_opt.is_none() && legacy_prop.is_some() {
+                let base_stat = match legacy_prop.unwrap_or("MaxHP") {
+                    "Attack" => snap_healer_atk,
+                    "Defence" => snap_healer_def,
+                    _ => snap_healer_max_hp,
+                };
+                base_stat * pct + flat
+            } else {
+                match formula_type {
+                    "HealByHealerMaxHP" => snap_healer_max_hp * pct + flat,
+                    "HealByTargetMaxHP" => {
+                        let tgt_max = self.calculate_entity_stat(
+                            &tid,
+                            StatType::MaxHpPercent,
+                            false,
+                            None,
+                        );
+                        tgt_max * pct + flat
+                    }
+                    "HealByTargetLostHP" => {
+                        let tgt_max = self.calculate_entity_stat(
+                            &tid,
+                            StatType::MaxHpPercent,
+                            false,
+                            None,
+                        );
+                        (tgt_max - cur_hp).max(0.0) * pct + flat
+                    }
+                    "HealByBaseValue" => flat,
+                    "HealByHealerDefence" => snap_healer_def * pct + flat,
+                    "HealByHealerAttack" => snap_healer_atk * pct + flat,
+                    _ => snap_healer_max_hp * pct + flat,
+                }
+            };
+
+            let mut heal_data: FxHashMap<String, f64> = FxHashMap::default();
+            heal_data.insert("HealRatioAdded".to_string(), 0.0);
+            heal_data.insert("BaseHeal".to_string(), base_heal);
+            heal_data.insert("HealValue".to_string(), 0.0);
+            heal_data.insert("ActualHealValue".to_string(), 0.0);
+            heal_data.insert("OverflowHealValue".to_string(), 0.0);
+
+            let mut pre_deal_ctx = ExecutionContext::new(&caster_id, &ctx.ability_name);
+            pre_deal_ctx.current_skill_type = ctx.current_skill_type.clone();
+            pre_deal_ctx.current_attack_type = ctx.current_attack_type.clone();
+            pre_deal_ctx.param_entity_id = Some(tid.clone());
+            pre_deal_ctx.heal_data = Some(heal_data);
+            self.dispatch_event("OnBeforeDealHeal", Some(&caster_id), &mut pre_deal_ctx)?;
+            let heal_data = pre_deal_ctx.heal_data.unwrap_or_default();
+
+            let mut pre_recv_ctx = ExecutionContext::new(&caster_id, &ctx.ability_name);
+            pre_recv_ctx.current_skill_type = ctx.current_skill_type.clone();
+            pre_recv_ctx.current_attack_type = ctx.current_attack_type.clone();
+            pre_recv_ctx.param_entity_id = Some(caster_id.clone());
+            pre_recv_ctx.heal_data = Some(heal_data);
+            self.dispatch_event("OnBeforeBeingHeal", Some(&tid), &mut pre_recv_ctx)?;
+            let mut heal_data = pre_recv_ctx.heal_data.unwrap_or_default();
+
+            let final_heal = if formula_type == "HealByBaseValue" {
+                base_heal.max(0.0)
+            } else {
+                let cur_ohb =
+                    self.calculate_entity_stat(&caster_id, StatType::OutgoingHealing, false, None);
+                let heal_ratio_added = heal_data.get("HealRatioAdded").copied().unwrap_or(0.0);
+                (base_heal * (1.0 + cur_ohb + heal_ratio_added)).max(0.0)
+            };
+
             let max_hp = self.calculate_entity_stat(&tid, StatType::MaxHpPercent, false, None);
-            let heal_amt = (base_stat * pct + flat) * (1.0 + ohb);
             let mut actual_heal = 0.0;
             if let Some(e) = self.get_entity_mut(&tid) {
                 let before_hp = e.current_hp;
-                e.current_hp += heal_amt;
+                let neg_cleared = e.negative_hp.min(final_heal);
+                e.negative_hp -= neg_cleared;
+                let rem_heal = (final_heal - neg_cleared).max(0.0);
+                e.current_hp += rem_heal;
                 e.clamp_hp(max_hp);
-                actual_heal = (e.current_hp - before_hp).max(0.0);
+                actual_heal = neg_cleared + (e.current_hp - before_hp).max(0.0);
             }
+            let overflow = (final_heal - actual_heal).max(0.0);
+            heal_data.insert("HealValue".to_string(), final_heal);
+            heal_data.insert("ActualHealValue".to_string(), actual_heal);
+            heal_data.insert("OverflowHealValue".to_string(), overflow);
+
             if actual_heal > 0.0 {
+                self.sync_hp_shared_subtargets(&tid);
                 self.emit_hp_change(&tid, actual_heal, None, "", false)?;
             }
+
+            let mut post_deal_ctx = ExecutionContext::new(&caster_id, &ctx.ability_name);
+            post_deal_ctx.current_skill_type = ctx.current_skill_type.clone();
+            post_deal_ctx.current_attack_type = ctx.current_attack_type.clone();
+            post_deal_ctx.param_entity_id = Some(tid.clone());
+            post_deal_ctx.heal_data = Some(heal_data);
+            self.dispatch_event("OnAfterDealHeal", Some(&caster_id), &mut post_deal_ctx)?;
+            let heal_data = post_deal_ctx.heal_data.unwrap_or_default();
+
+            let mut post_recv_ctx = ExecutionContext::new(&caster_id, &ctx.ability_name);
+            post_recv_ctx.current_skill_type = ctx.current_skill_type.clone();
+            post_recv_ctx.current_attack_type = ctx.current_attack_type.clone();
+            post_recv_ctx.param_entity_id = Some(caster_id.clone());
+            post_recv_ctx.heal_data = Some(heal_data);
+            self.dispatch_event("OnAfterBeingHeal", Some(&tid), &mut post_recv_ctx)?;
         }
         Ok(())
     }
@@ -4078,6 +6100,33 @@ impl PredicateWorld for BattleWorld {
 
     fn stage_type(&self) -> &str {
         &self.stage_type
+    }
+
+    fn current_skill_name(&self) -> &str {
+        &self.current_skill_name
+    }
+
+    fn check_skill_usage_limit(&self, actor_id: &str, skill_key: &str, delay_req: i64) -> bool {
+        if let Some(&(sk_id, tpl_id)) = self
+            .skill_meta_for_cooldown
+            .get(&(actor_id.to_string(), skill_key.to_string()))
+        {
+            let gkey = if sk_id > 0 {
+                (sk_id, String::new())
+            } else {
+                (-tpl_id, skill_key.to_string())
+            };
+            if let Some(&last) = self.global_skill_usage_turn.get(&gkey) {
+                return (self.current_turn_id - last) >= delay_req.max(1);
+            }
+        }
+        match self
+            .skill_usage_turn
+            .get(&(actor_id.to_string(), skill_key.to_string()))
+        {
+            None => true,
+            Some(&last) => (self.current_turn_id - last) >= delay_req.max(1),
+        }
     }
 
     fn in_turn_phase1_end(&self) -> bool {
@@ -4527,5 +6576,183 @@ mod tests {
         world.execute_ability("Ab_3b", ctx2, "OnStart").unwrap();
         assert_eq!(world.damage_log.len(), 6);
         assert!((world.damage_log[3].breakdown.base_dmg - 1250.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_set_die_immediately_only_finalizes_limbo_when_enabled() {
+        let mut world = BattleWorld::new();
+        let servant = Entity::new(EntityId(1), "Servant", 134.0, 4000.0, false);
+        world.add_entity(servant);
+
+        // Enable: false on an alive entity must not kill it
+        let task_disable = serde_json::json!({
+            "$type": "RPG.GameCore.SetDieImmediately",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "Enable": false
+        });
+        let mut ctx = ExecutionContext::new("Servant", "Passive");
+        world.execute_task(&task_disable, &mut ctx).unwrap();
+        assert!((world.get_entity("Servant").unwrap().current_hp - 4000.0).abs() < 1e-6);
+
+        // Enable: true on an alive entity NOT in deathrattle limbo must not kill it
+        let task_enable = serde_json::json!({
+            "$type": "RPG.GameCore.SetDieImmediately",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "Enable": true
+        });
+        world.execute_task(&task_enable, &mut ctx).unwrap();
+        assert!((world.get_entity("Servant").unwrap().current_hp - 4000.0).abs() < 1e-6);
+
+        // Enable: true on an entity in deathrattle limbo finalizes its death
+        world.get_entity_mut("Servant").unwrap().in_deathrattle_limbo = true;
+        world.execute_task(&task_enable, &mut ctx).unwrap();
+        let s = world.get_entity("Servant").unwrap();
+        assert_eq!(s.current_hp, 0.0);
+        assert!(!s.in_deathrattle_limbo);
+    }
+
+    #[test]
+    fn test_sync_entity_hp_after_max_hp_change() {
+        let mut world = BattleWorld::new();
+        let mut hero = Entity::new(EntityId(1), "Hero", 100.0, 2000.0, false);
+        hero.base_white_hp = 1000.0;
+        hero.current_hp = 1000.0; // 50% HP
+        world.add_entity(hero);
+
+        let ab_json = serde_json::json!({
+            "Name": "Ab_MaxHpBuff",
+            "Modifiers": {
+                "M_HpUp": {
+                    "ModifierName": "M_HpUp",
+                    "Properties": {
+                        "HPAddedRatio": {"FixedValue": {"Value": 0.5}}
+                    }
+                }
+            }
+        });
+        world
+            .bundle_mut()
+            .load_ability_json("Ab_MaxHpBuff", &ab_json.to_string())
+            .unwrap();
+
+        let ctx = ExecutionContext::new("Hero", "Ab_MaxHpBuff");
+        let uid = world
+            .add_modifier_with_lifecycle(
+                "Hero",
+                "M_HpUp",
+                "",
+                None,
+                None,
+                None,
+                false,
+                None,
+                false,
+                FxHashMap::default(),
+                FxHashMap::default(),
+                &ctx,
+            )
+            .unwrap()
+            .unwrap();
+        // MaxHP: 2000 -> 2500 (+500 from 1000 * 0.5), HP scales 1000 -> 1250
+        let new_max = world.calculate_entity_stat("Hero", StatType::MaxHpPercent, false, None);
+        assert!((new_max - 2500.0).abs() < 1e-6);
+        assert!((world.get_entity("Hero").unwrap().current_hp - 1250.0).abs() < 1e-6);
+
+        // Removing the buff scales HP back 1250 -> 1000
+        world.destroy_modifier_with_lifecycle(uid).unwrap();
+        let restored_max = world.calculate_entity_stat("Hero", StatType::MaxHpPercent, false, None);
+        assert!((restored_max - 2000.0).abs() < 1e-6);
+        assert!((world.get_entity("Hero").unwrap().current_hp - 1000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_create_servant_attaches_existing_halos_and_scales_white_hp() {
+        let mut world = BattleWorld::new();
+        let mut master = Entity::new(EntityId(1), "Master", 100.0, 4000.0, false);
+        master.base_white_hp = 2000.0;
+        world.add_entity(master);
+
+        let ab_json = serde_json::json!({
+            "Name": "Ab_Halo",
+            "Modifiers": {
+                "M_HaloHolder": {
+                    "ModifierName": "M_HaloHolder",
+                    "AdditionConfig": {
+                        "SubModifierList": [
+                            {
+                                "Name": "M_TeamHpHalo",
+                                "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllTeamMember"},
+                                "IsHaloStatus": true
+                            }
+                        ]
+                    }
+                },
+                "M_TeamHpHalo": {
+                    "ModifierName": "M_TeamHpHalo",
+                    "Properties": {
+                        "HPAddedRatio": {"FixedValue": {"Value": 0.2}}
+                    }
+                }
+            }
+        });
+        world
+            .bundle_mut()
+            .load_ability_json("Ab_Halo", &ab_json.to_string())
+            .unwrap();
+
+        let ctx = ExecutionContext::new("Master", "Ab_Halo");
+        world
+            .add_modifier_with_lifecycle(
+                "Master",
+                "M_HaloHolder",
+                "",
+                None,
+                None,
+                None,
+                false,
+                None,
+                false,
+                FxHashMap::default(),
+                FxHashMap::default(),
+                &ctx,
+            )
+            .unwrap();
+
+        world.servant_blueprints.insert(
+            11413,
+            ServantBlueprint {
+                servant_id: 11413,
+                name: "Memo".to_string(),
+                hp_inherit: 0.5,
+                hp_base: 300.0,
+                speed_inherit: 0.0,
+                speed_base: 160.0,
+                ability_list: Vec::new(),
+                passive_start_abilities: Vec::new(),
+                initial_dynamics: FxHashMap::default(),
+                basic_ability: String::new(),
+                skill_ability: String::new(),
+                skill_abilities_by_key: FxHashMap::default(),
+                skill_sp_bases: FxHashMap::default(),
+            },
+        );
+
+        let summon_task = serde_json::json!({
+            "$type": "RPG.GameCore.CreateServant",
+            "ServantID": {"FixedValue": {"Value": 11413}}
+        });
+        let mut sctx = ExecutionContext::new("Master", "Ab_Summon");
+        world.execute_task(&summon_task, &mut sctx).unwrap();
+
+        let (memo_white_hp, memo_cur_hp) = {
+            let memo = world.get_entity("Memo").unwrap();
+            (memo.base_white_hp, memo.current_hp)
+        };
+        // base_white_hp = 2000 * 0.5 = 1000 (no + hp_base)
+        assert!((memo_white_hp - 1000.0).abs() < 1e-6);
+        // base_max_hp = 4000 * 0.5 + 300 = 2300; halo adds 1000 * 0.2 = 200 -> 2500
+        let memo_max = world.calculate_entity_stat("Memo", StatType::MaxHpPercent, false, None);
+        assert!((memo_max - 2500.0).abs() < 1e-6);
+        assert!((memo_cur_hp - 2500.0).abs() < 1e-6);
     }
 }
