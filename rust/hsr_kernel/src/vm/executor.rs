@@ -266,6 +266,7 @@ pub struct BattleWorld {
     pub attack_targets_by_attacker: FxHashMap<String, Vec<String>>,
     pub pending_after_attack: Option<PendingAfterAttack>,
     pub merged_attack_scope_active: bool,
+    pub regard_as_attack_types: FxHashMap<(String, String, String), String>,
 
     pub summon_blueprints: FxHashMap<i32, SummonMonsterBlueprint>,
     pub summon_seq_by_caster: FxHashMap<String, usize>,
@@ -365,6 +366,7 @@ impl BattleWorld {
             attack_targets_by_attacker: FxHashMap::default(),
             pending_after_attack: None,
             merged_attack_scope_active: false,
+            regard_as_attack_types: FxHashMap::default(),
             summon_blueprints: FxHashMap::default(),
             summon_seq_by_caster: FxHashMap::default(),
             summon_seq_by_name: FxHashMap::default(),
@@ -2152,10 +2154,11 @@ impl BattleWorld {
                     0.0,
                 );
                 for tid in targets {
-                    if self
-                        .get_entity(&tid)
-                        .is_some_and(|e| !e.action_state_false_keys.is_empty())
-                    {
+                    if self.get_entity(&tid).is_some_and(|e| {
+                        !e.action_state_false_keys.is_empty()
+                            || (e.action_delay_locked
+                                && !e.action_delay_lock_whitelist.contains(&ctx.caster_id))
+                    }) {
                         continue;
                     }
                     if self.current_turn_entity.as_deref() == Some(tid.as_str()) {
@@ -3214,6 +3217,225 @@ impl BattleWorld {
                         .push(ctrl_type.clone());
                     if !self.scheduler.continuous_action_hold() {
                         self.scheduler.acquire_continuous_action_hold();
+                    }
+                }
+            }
+            "RPG.GameCore.LockActionDelayChange" => {
+                self.sync_views();
+                let targets = if let Some(ts) = map.get("LockTargetType").or_else(|| map.get("TargetType")) {
+                    resolve_target_type(self, Some(ts), ctx)
+                } else if let Some(ref oid) = ctx.modifier_owner_id {
+                    vec![oid.clone()]
+                } else {
+                    Vec::new()
+                };
+                let is_lock = map.get("IsLock").and_then(Value::as_bool).unwrap_or(true);
+                let wl_ids: FxHashSet<String> = map
+                    .get("WhitelistSourceEntity")
+                    .map(|ws| resolve_target_type(self, Some(ws), ctx).into_iter().collect())
+                    .unwrap_or_default();
+                for tid in targets {
+                    if is_lock {
+                        if let Some(e) = self.get_entity_mut(&tid) {
+                            e.action_delay_locked = true;
+                            e.action_delay_lock_whitelist = wl_ids.clone();
+                        }
+                        if let Some(muid) = ctx.modifier_uid {
+                            if let Some(m) = self.modifier_engine.get_modifier_mut(muid) {
+                                m.applied_lock_action_delay = true;
+                            }
+                        }
+                    } else {
+                        let other_lock = self
+                            .modifier_engine
+                            .get_owner_modifier_uids(&tid, None)
+                            .into_iter()
+                            .any(|uid| {
+                                ctx.modifier_uid != Some(uid)
+                                    && self
+                                        .modifier_engine
+                                        .get_modifier(uid)
+                                        .is_some_and(|m| !m.destroyed && m.applied_lock_action_delay)
+                            });
+                        if !other_lock {
+                            if let Some(e) = self.get_entity_mut(&tid) {
+                                e.action_delay_locked = false;
+                                e.action_delay_lock_whitelist.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.SetDynamicValueByStatusCount" => {
+                self.sync_views();
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let read_targets = resolve_target_type(
+                    self,
+                    map.get("ReadTargetType").or_else(|| map.get("TargetType")),
+                    ctx,
+                );
+                let want_st = map
+                    .get("StatusType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Debuff");
+                let caster_filter: Option<FxHashSet<String>> = map
+                    .get("CasterFilter")
+                    .map(|cf| resolve_target_type(self, Some(cf), ctx).into_iter().collect());
+                let mut cnt = 0.0;
+                if let Some(tid) = read_targets.first() {
+                    for uid in self.modifier_engine.get_owner_modifier_uids(tid, None) {
+                        if let Some(m) = self.modifier_engine.get_modifier(uid) {
+                            if !m.destroyed
+                                && m.status_type == want_st
+                                && caster_filter
+                                    .as_ref()
+                                    .is_none_or(|cf| cf.contains(&m.caster_id))
+                            {
+                                cnt += 1.0;
+                            }
+                        }
+                    }
+                }
+                self.write_dynamic_scoped(map, ctx, kh, cnt)?;
+            }
+            "RPG.GameCore.SetDynamicValueByBehaviorFlagCount" => {
+                self.sync_views();
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let read_targets = resolve_target_type(
+                    self,
+                    map.get("ReadTargetType").or_else(|| map.get("TargetType")),
+                    ctx,
+                );
+                let flag = map
+                    .get("BehaviorFlag")
+                    .or_else(|| map.get("Flag"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut cnt = 0.0;
+                if !flag.is_empty() {
+                    if let Some(tid) = read_targets.first() {
+                        for uid in self.modifier_engine.get_owner_modifier_uids(tid, None) {
+                            if let Some(m) = self.modifier_engine.get_modifier(uid) {
+                                if !m.destroyed && m.behavior_flags.contains(flag) {
+                                    cnt += 1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.write_dynamic_scoped(map, ctx, kh, cnt)?;
+            }
+            "RPG.GameCore.AddRegardAsAttackType" => {
+                self.sync_views();
+                let mut targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                if targets.is_empty() {
+                    let fallback = ctx
+                        .modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone());
+                    if !fallback.is_empty() {
+                        targets.push(fallback);
+                    }
+                }
+                let orig_t = map
+                    .get("OriginalAttackType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let regard_t = map
+                    .get("RegardAttackType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let uname = map.get("UniqueName").and_then(Value::as_str).unwrap_or("");
+                if !orig_t.is_empty() && !regard_t.is_empty() {
+                    for tid in targets {
+                        if !tid.is_empty() {
+                            self.regard_as_attack_types.insert(
+                                (tid, orig_t.to_string(), uname.to_string()),
+                                regard_t.to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            "RPG.GameCore.ClearRegardAsAttackType" => {
+                self.sync_views();
+                let mut targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                if targets.is_empty() {
+                    let fallback = ctx
+                        .modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone());
+                    if !fallback.is_empty() {
+                        targets.push(fallback);
+                    }
+                }
+                let orig_t = map
+                    .get("OriginalAttackType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let uname = map.get("UniqueName").and_then(Value::as_str).unwrap_or("");
+                for tid in targets {
+                    self.regard_as_attack_types.retain(|k, _| {
+                        !(k.0 == tid
+                            && (orig_t.is_empty() || k.1 == orig_t)
+                            && (uname.is_empty() || k.2 == uname))
+                    });
+                }
+            }
+            "RPG.GameCore.AddBehaviorFlagForModifier"
+            | "RPG.GameCore.RemoveBehaviorFlagForModifier" => {
+                self.sync_views();
+                let is_add = t == "RPG.GameCore.AddBehaviorFlagForModifier";
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let mname = str_val(map.get("ModifierName"));
+                let raw_key = if is_add {
+                    "AddBehaviorFlags"
+                } else {
+                    "RemoveBehaviorFlags"
+                };
+                let flags: Vec<String> = map
+                    .get(raw_key)
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !flags.is_empty() {
+                    let caster_filter: Option<FxHashSet<String>> = map
+                        .get("CasterFilter")
+                        .map(|cf| resolve_target_type(self, Some(cf), ctx).into_iter().collect());
+                    for tid in targets {
+                        let uids = self.modifier_engine.get_owner_modifier_uids(
+                            &tid,
+                            if mname.is_empty() { None } else { Some(mname.as_str()) },
+                        );
+                        for uid in uids {
+                            if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                                if caster_filter
+                                    .as_ref()
+                                    .is_some_and(|cf| !cf.contains(&m.caster_id))
+                                {
+                                    continue;
+                                }
+                                for fl in &flags {
+                                    if is_add {
+                                        m.behavior_flags.insert(fl.clone());
+                                    } else {
+                                        m.behavior_flags.remove(fl);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4542,6 +4764,7 @@ impl BattleWorld {
             attached_unselectable_team_entries,
             enabled_negative_hp,
             enabled_negative_hp_targets,
+            applied_lock_action_delay,
         )) = self.modifier_engine.get_modifier(uid).map(|m| {
             (
                 m.owner_id.clone(),
@@ -4564,6 +4787,7 @@ impl BattleWorld {
                 m.attached_unselectable_team_entries.clone(),
                 m.enabled_negative_hp,
                 m.enabled_negative_hp_targets.iter().cloned().collect::<Vec<_>>(),
+                m.applied_lock_action_delay,
             )
         })
         else {
@@ -4652,6 +4876,23 @@ impl BattleWorld {
                     if let Some(e) = self.get_entity_mut(&tid) {
                         e.negative_hp_enabled = false;
                     }
+                }
+            }
+        }
+        if applied_lock_action_delay {
+            let still_locked = self
+                .modifier_engine
+                .get_owner_modifier_uids(&owner_id, None)
+                .into_iter()
+                .any(|luid| {
+                    self.modifier_engine
+                        .get_modifier(luid)
+                        .is_some_and(|m| !m.destroyed && m.applied_lock_action_delay)
+                });
+            if !still_locked {
+                if let Some(e) = self.get_entity_mut(&owner_id) {
+                    e.action_delay_locked = false;
+                    e.action_delay_lock_whitelist.clear();
                 }
             }
         }
@@ -7330,6 +7571,75 @@ impl PredicateWorld for BattleWorld {
 
     fn current_skill_name(&self) -> &str {
         &self.current_skill_name
+    }
+
+    fn is_action_delay_locked_for(&self, target_id: &str, sources: &[String]) -> bool {
+        let Some(e) = self.get_entity(target_id) else {
+            return false;
+        };
+        if !e.action_delay_locked {
+            return false;
+        }
+        if sources.is_empty() {
+            return true;
+        }
+        !sources
+            .iter()
+            .any(|s| e.action_delay_lock_whitelist.contains(s))
+    }
+
+    fn regard_as_attack_types(&self, attacker_id: &str, orig_attack_type: &str) -> Vec<String> {
+        self.regard_as_attack_types
+            .iter()
+            .filter_map(|((r_tid, r_orig, _), r_mapped)| {
+                if r_tid == attacker_id && r_orig == orig_attack_type {
+                    Some(r_mapped.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn is_top_action_delay_target(&self, targets: &[String], compare_pool: &[String]) -> bool {
+        let mut pool_set: FxHashSet<&str> = FxHashSet::default();
+        for tid in compare_pool {
+            if let Some(e) = self.get_entity(tid) {
+                if (e.current_hp > 0.0 || e.is_infinite_hp)
+                    && !e.is_departed
+                    && e.have_action_delay
+                {
+                    pool_set.insert(tid.as_str());
+                }
+            }
+        }
+        if pool_set.is_empty() || targets.is_empty() {
+            return false;
+        }
+        let cur = self.current_turn_entity.as_deref();
+        let mut ordered: Vec<&TargetEntityView> = self
+            .entity_views
+            .iter()
+            .filter(|v| v.current_hp > 0.0 || v.is_infinite_hp)
+            .collect();
+        ordered.sort_by(|a, b| {
+            let key = |v: &TargetEntityView| {
+                let is_cur = if cur == Some(v.name.as_str()) { 0u8 } else { 1u8 };
+                if let Some(q_idx) = self.ready_queue.iter().position(|n| n == &v.name) {
+                    (is_cur, 0u8, q_idx, 0i64, 0i64, 0usize)
+                } else {
+                    let av_r4 = (v.remaining_av * 10000.0).round() as i64;
+                    let neg_spd = -(v.speed * 10000.0).round() as i64;
+                    (is_cur, 1u8, 0usize, av_r4, neg_spd, v.spawn_seq)
+                }
+            };
+            key(a).cmp(&key(b))
+        });
+        let top_id = ordered
+            .into_iter()
+            .find(|v| pool_set.contains(v.name.as_str()))
+            .map(|v| v.name.as_str());
+        top_id.is_some_and(|top| targets.iter().any(|t| t == top))
     }
 
     fn has_infinite_monster_wave_left(&self) -> bool {

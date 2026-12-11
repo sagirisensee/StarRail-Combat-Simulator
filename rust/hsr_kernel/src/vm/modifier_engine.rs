@@ -152,6 +152,7 @@ pub struct VmModifierInstance {
     pub attached_unselectable_team_entries: Vec<(String, String)>,
     pub enabled_negative_hp: bool,
     pub enabled_negative_hp_targets: FxHashSet<String>,
+    pub applied_lock_action_delay: bool,
     pub destroyed: bool,
     pub stats_detached: bool,
 }
@@ -756,6 +757,7 @@ impl ModifierEngine {
                 attached_unselectable_team_entries: Vec::new(),
                 enabled_negative_hp: false,
                 enabled_negative_hp_targets: FxHashSet::default(),
+                applied_lock_action_delay: false,
                 destroyed: false,
                 stats_detached: false,
             };
