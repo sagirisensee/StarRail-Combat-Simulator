@@ -1126,19 +1126,10 @@ impl BattleWorld {
             .enumerate()
             .map(|(i, e)| (e.name.clone(), i))
             .collect();
-        let cbs = self.modifier_engine.collect_event_callbacks(
-            &self.bundle,
+        let propagate_newly_added = matches!(
             event_name,
-            owner_id,
-            None,
-            ctx.param_entity_id.as_deref(),
-            exclude_uid,
-            None,
-            Some(&entity_positions),
+            "OnBeforeHitAll" | "OnBeforeBeingHitAll" | "OnBeforeHit" | "OnBeforeBeingHit"
         );
-        if cbs.is_empty() {
-            return Ok(());
-        }
         let is_mod_lifecycle_listen = matches!(
             event_name,
             "OnListenModifierAdd"
@@ -1149,55 +1140,91 @@ impl BattleWorld {
                 | "OnModifierRemove"
                 | "OnAddModifierSuc"
         );
+        let mut initial_next_uid = self.modifier_engine.next_uid_snapshot();
+        let mut dispatched_cbs: FxHashSet<(u64, usize)> = FxHashSet::default();
+        let max_passes = if propagate_newly_added { 5 } else { 1 };
 
-        for cb_ref in cbs {
-            let guard_key = (cb_ref.mod_uid, event_name.to_string());
-            if is_mod_lifecycle_listen && self.active_listener_events.contains(&guard_key) {
-                continue;
+        for pass in 0..max_passes {
+            if pass > 0 {
+                let cur_next_uid = self.modifier_engine.next_uid_snapshot();
+                if cur_next_uid == initial_next_uid {
+                    break;
+                }
+                initial_next_uid = cur_next_uid;
             }
-            // Re-check liveness before executing each callback
-            let Some(m_caster) = self
-                .modifier_engine
-                .get_modifier(cb_ref.mod_uid)
-                .map(|m| m.caster_id.clone())
-            else {
-                continue;
+            let cbs = self.modifier_engine.collect_event_callbacks(
+                &self.bundle,
+                event_name,
+                owner_id,
+                None,
+                ctx.param_entity_id.as_deref(),
+                exclude_uid,
+                None,
+                Some(&entity_positions),
+            );
+            let batch: Vec<_> = if pass == 0 {
+                cbs
+            } else {
+                cbs.into_iter()
+                    .filter(|c| !dispatched_cbs.contains(&(c.mod_uid, c.cb_idx)))
+                    .collect()
             };
-            let tasks = {
-                let Some(def) = self
-                    .bundle
-                    .lookup_modifier(&cb_ref.mod_name, &cb_ref.ability_name)
+            if batch.is_empty() {
+                if pass == 0 && !propagate_newly_added {
+                    return Ok(());
+                }
+                break;
+            }
+            for cb_ref in batch {
+                dispatched_cbs.insert((cb_ref.mod_uid, cb_ref.cb_idx));
+                let guard_key = (cb_ref.mod_uid, event_name.to_string());
+                if is_mod_lifecycle_listen && self.active_listener_events.contains(&guard_key) {
+                    continue;
+                }
+                // Re-check liveness before executing each callback
+                let Some(m_caster) = self
+                    .modifier_engine
+                    .get_modifier(cb_ref.mod_uid)
+                    .map(|m| m.caster_id.clone())
                 else {
                     continue;
                 };
-                let Some(list) = def.callbacks_by_event.get(event_name) else {
-                    continue;
+                let tasks = {
+                    let Some(def) = self
+                        .bundle
+                        .lookup_modifier(&cb_ref.mod_name, &cb_ref.ability_name)
+                    else {
+                        continue;
+                    };
+                    let Some(list) = def.callbacks_by_event.get(event_name) else {
+                        continue;
+                    };
+                    let Some(cb) = list.iter().find(|c| c.cb_idx == cb_ref.cb_idx) else {
+                        continue;
+                    };
+                    cb.tasks.clone()
                 };
-                let Some(cb) = list.iter().find(|c| c.cb_idx == cb_ref.cb_idx) else {
-                    continue;
-                };
-                cb.tasks.clone()
-            };
-            let mut sub_ctx = ctx.clone();
-            sub_ctx.caster_id = m_caster;
-            sub_ctx.modifier_owner_id = Some(cb_ref.owner_id.clone());
-            sub_ctx.modifier_uid = Some(cb_ref.mod_uid);
-            sub_ctx.ability_name = cb_ref.ability_name.clone();
-            if is_mod_lifecycle_listen {
-                self.active_listener_events.insert(guard_key.clone());
-            }
-            let exec_res = self.execute_tasks(&tasks, &mut sub_ctx);
-            if is_mod_lifecycle_listen {
-                self.active_listener_events.remove(&guard_key);
-            }
-            exec_res?;
+                let mut sub_ctx = ctx.clone();
+                sub_ctx.caster_id = m_caster;
+                sub_ctx.modifier_owner_id = Some(cb_ref.owner_id.clone());
+                sub_ctx.modifier_uid = Some(cb_ref.mod_uid);
+                sub_ctx.ability_name = cb_ref.ability_name.clone();
+                if is_mod_lifecycle_listen {
+                    self.active_listener_events.insert(guard_key.clone());
+                }
+                let exec_res = self.execute_tasks(&tasks, &mut sub_ctx);
+                if is_mod_lifecycle_listen {
+                    self.active_listener_events.remove(&guard_key);
+                }
+                exec_res?;
 
-            // Propagate mutable DamageData / HealData mutations back to caller context
-            if sub_ctx.damage_data.is_some() {
-                ctx.damage_data = sub_ctx.damage_data;
-            }
-            if sub_ctx.heal_data.is_some() {
-                ctx.heal_data = sub_ctx.heal_data;
+                // Propagate mutable DamageData / HealData mutations back to caller context
+                if sub_ctx.damage_data.is_some() {
+                    ctx.damage_data = sub_ctx.damage_data;
+                }
+                if sub_ctx.heal_data.is_some() {
+                    ctx.heal_data = sub_ctx.heal_data;
+                }
             }
         }
         Ok(())
@@ -2056,6 +2083,9 @@ impl BattleWorld {
                         .stack_property(uid, prop_name, val, is_convert, is_refresh);
                     if !is_deferred {
                         if let Some(oid) = owner_opt {
+                            if prop_name == "DirtyHPRatio" {
+                                self.recompute_dirty_hp_ratio(&oid)?;
+                            }
                             if let Some(om) = old_max {
                                 self.sync_entity_hp_after_max_hp_change(&oid, om, false);
                             }
@@ -4806,6 +4836,13 @@ impl BattleWorld {
         }
         stack_res?;
         self.sync_entity_hp_after_max_hp_change(owner_id, old_max, false);
+        if self
+            .modifier_engine
+            .get_modifier(out.uid)
+            .is_some_and(|m| m.properties.contains_key("DirtyHPRatio"))
+        {
+            self.recompute_dirty_hp_ratio(owner_id)?;
+        }
         if self.modifier_engine.get_modifier(out.uid).is_some_and(|m| {
             m.properties
                 .keys()
@@ -4920,6 +4957,10 @@ impl BattleWorld {
                 self.destroy_modifier_with_lifecycle(child_uid)?;
             }
         }
+        let had_dirty_hp = self
+            .modifier_engine
+            .get_modifier(uid)
+            .is_some_and(|m| m.properties.contains_key("DirtyHPRatio"));
         let old_max = self.calculate_entity_stat(&owner_id, StatType::MaxHpPercent, false, None);
         self.modifier_engine.destroy_modifier(&self.bundle, uid);
         if attached_departed && !attached_departed_targets.is_empty() {
@@ -5020,6 +5061,9 @@ impl BattleWorld {
         }
         if has_res_delta_prop && !weak_res_targets.contains(&owner_id) {
             self.recompute_entity_damage_res(&owner_id);
+        }
+        if had_dirty_hp {
+            self.recompute_dirty_hp_ratio(&owner_id)?;
         }
         for tid in &status_res_targets {
             self.recompute_entity_debuff_resist(tid);
@@ -5195,6 +5239,46 @@ impl BattleWorld {
     /// Recompute an entity's elemental `damage_res` from its base `damage_res`,
     /// all active modifiers' `weak_resistance_deltas`, and owner `*ResistanceDelta` properties.
     #[inline(never)]
+    pub fn recompute_dirty_hp_ratio(&mut self, owner_id: &str) -> Result<(), String> {
+        let Some((is_enemy, old_hp)) = self
+            .get_entity(owner_id)
+            .map(|e| (e.is_enemy, e.current_hp))
+        else {
+            return Ok(());
+        };
+        if !is_enemy && self.modifier_engine.has_behavior_flag(owner_id, "ImmuneDebuff", None) {
+            return Ok(());
+        }
+        let total_dirty = self
+            .modifier_engine
+            .get_modifier_property_sum(owner_id, "DirtyHPRatio");
+        let cap_ratio = if is_enemy { 1.0 } else { 0.50 };
+        let new_lock = total_dirty.clamp(0.0, cap_ratio);
+        let max_hp = self.calculate_entity_stat(owner_id, StatType::MaxHpPercent, false, None);
+        if let Some(e) = self.get_entity_mut(owner_id) {
+            e.hp_lock_ratio = new_lock;
+            if !is_enemy {
+                e.clamp_hp(max_hp);
+            } else if old_hp > 1.0 {
+                let cap = e.effective_hp_cap(max_hp).max(1.0);
+                if e.current_hp > cap {
+                    e.current_hp = cap;
+                }
+            }
+        }
+        if !is_enemy {
+            let new_hp = self
+                .get_entity(owner_id)
+                .map(|e| e.current_hp)
+                .unwrap_or(old_hp);
+            let lost = old_hp - new_hp;
+            if lost > 1e-6 {
+                self.emit_hp_change(owner_id, -lost, None, "", false)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn recompute_entity_damage_res(&mut self, entity_id: &str) {
         if entity_id.is_empty() || entity_id == "__LEVEL__" {
             return;
@@ -6997,10 +7081,43 @@ impl BattleWorld {
             }
         }
 
+        let custom_name = str_val(
+            atk_prop
+                .and_then(|p| p.get("CustomName"))
+                .or_else(|| map.get("CustomName")),
+        );
+        let damage_tags: Vec<String> = atk_prop
+            .and_then(|p| p.get("DamageTag"))
+            .or_else(|| map.get("DamageTag"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|tag| match tag {
+                        Value::Object(m) => format!(
+                            "{}:{}",
+                            m.get("EnumIndex").and_then(Value::as_i64).unwrap_or(0),
+                            m.get("Value").and_then(Value::as_i64).unwrap_or(0)
+                        ),
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        other => other.to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut base_ddata: FxHashMap<String, f64> = FxHashMap::default();
         if !is_true_dmg {
             let mut pdd_ctx = prep_ctx.clone();
+            let mut pdd_meta: FxHashMap<String, String> = FxHashMap::default();
+            pdd_meta.insert("AttackerID".to_string(), attacker_id.clone());
+            pdd_meta.insert("Element".to_string(), elem.clone());
+            if !custom_name.is_empty() {
+                pdd_meta.insert("CustomName".to_string(), custom_name.clone());
+            }
             pdd_ctx.damage_data = Some(base_ddata);
+            pdd_ctx.damage_meta = Some(pdd_meta);
+            pdd_ctx.damage_tags = damage_tags.clone();
             self.dispatch_event("OnAttackerPrepareDamageData", Some(&attacker_id), &mut pdd_ctx)?;
             base_ddata = pdd_ctx.damage_data.unwrap_or_default();
         }
@@ -7285,6 +7402,9 @@ impl BattleWorld {
             let mut dmeta: FxHashMap<String, String> = FxHashMap::default();
             dmeta.insert("AttackerID".to_string(), attacker_id.clone());
             dmeta.insert("Element".to_string(), elem.clone());
+            if !custom_name.is_empty() {
+                dmeta.insert("CustomName".to_string(), custom_name.clone());
+            }
 
             let mut hit_ctx = ctx.clone_with_param(Some(tid.clone()));
             hit_ctx.attack_target_ids = targets.clone();
@@ -7295,6 +7415,7 @@ impl BattleWorld {
             };
             hit_ctx.damage_data = Some(ddata);
             hit_ctx.damage_meta = Some(dmeta);
+            hit_ctx.damage_tags = damage_tags.clone();
 
             // Pre-hit callbacks so modifiers can inject damage bonuses via ModifyDamageData
             if !is_true_dmg {
