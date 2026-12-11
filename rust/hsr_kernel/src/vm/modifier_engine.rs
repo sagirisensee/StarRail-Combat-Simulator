@@ -153,6 +153,9 @@ pub struct VmModifierInstance {
     pub enabled_negative_hp: bool,
     pub enabled_negative_hp_targets: FxHashSet<String>,
     pub applied_lock_action_delay: bool,
+    pub stacked_weaknesses: FxHashMap<String, Vec<(String, Vec<String>)>>,
+    pub weak_resistance_deltas: FxHashMap<String, Vec<(String, String, f64)>>,
+    pub stacked_status_resistance: FxHashMap<String, Vec<(String, f64)>>,
     pub destroyed: bool,
     pub stats_detached: bool,
 }
@@ -758,6 +761,9 @@ impl ModifierEngine {
                 enabled_negative_hp: false,
                 enabled_negative_hp_targets: FxHashSet::default(),
                 applied_lock_action_delay: false,
+                stacked_weaknesses: FxHashMap::default(),
+                weak_resistance_deltas: FxHashMap::default(),
+                stacked_status_resistance: FxHashMap::default(),
                 destroyed: false,
                 stats_detached: false,
             };
