@@ -118,6 +118,8 @@ pub struct Entity {
     pub action_state_false_keys: FxHashSet<String>,
     pub saved_distance_before_action_state_false: Option<f64>,
 
+    pub spawn_seq: usize,
+
     // Policy
     pub policy: String,
     pub policy_index: usize,
@@ -222,6 +224,7 @@ impl Entity {
             deferred_insert_death_killer: String::new(),
             action_state_false_keys: FxHashSet::default(),
             saved_distance_before_action_state_false: None,
+            spawn_seq: 0,
             policy: "E".to_string(),
             policy_index: 0,
         }

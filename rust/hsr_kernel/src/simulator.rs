@@ -1681,9 +1681,12 @@ impl TurnSimulator {
                                     let sk_key = mapped.unwrap_or_else(|| "Skill02".to_string());
                                     let eff_sp = self.resolve_sp_delta(&action.actor_id, &sk_key, ss.skill_sp_delta);
                                     if eff_sp < 0 {
-                                        self.world.sp.consume(-eff_sp, &action.actor_id, "Skill", self.world.current_av);
+                                        if self.world.sp.consume(-eff_sp, &action.actor_id, "Skill", self.world.current_av) {
+                                            let _ = self.world.dispatch_listen_bp_change(&action.actor_id, eff_sp);
+                                        }
                                     } else if eff_sp > 0 {
-                                        self.world.sp.generate(eff_sp, &action.actor_id, "Skill", self.world.current_av);
+                                        let gained = self.world.sp.generate(eff_sp, &action.actor_id, "Skill", self.world.current_av);
+                                        let _ = self.world.dispatch_listen_bp_change(&action.actor_id, gained);
                                     }
                                     self.consume_non_persistent_skill_overrides(&action.actor_id, &sk_key);
                                     ("Skill".to_string(), ab, "BPSkill".to_string(), sk_key)
@@ -1703,9 +1706,12 @@ impl TurnSimulator {
                                     let sk_key = mapped.unwrap_or_else(|| "Skill01".to_string());
                                     let eff_sp = self.resolve_sp_delta(&action.actor_id, &sk_key, ss.basic_sp_delta);
                                     if eff_sp > 0 {
-                                        self.world.sp.generate(eff_sp, &action.actor_id, "Basic", self.world.current_av);
+                                        let gained = self.world.sp.generate(eff_sp, &action.actor_id, "Basic", self.world.current_av);
+                                        let _ = self.world.dispatch_listen_bp_change(&action.actor_id, gained);
                                     } else if eff_sp < 0 {
-                                        self.world.sp.consume(-eff_sp, &action.actor_id, "Basic", self.world.current_av);
+                                        if self.world.sp.consume(-eff_sp, &action.actor_id, "Basic", self.world.current_av) {
+                                            let _ = self.world.dispatch_listen_bp_change(&action.actor_id, eff_sp);
+                                        }
                                     }
                                     self.consume_non_persistent_skill_overrides(&action.actor_id, &sk_key);
                                     ("Basic".to_string(), ab, "Normal".to_string(), sk_key)
@@ -3049,12 +3055,13 @@ impl TurnSimulator {
                     .map(|e| e.avatar_id)
                     .unwrap_or(0);
                 if sv_avatar_id == 11512 && eff_sk_key_owned == "Skill01" {
-                    self.world.sp.generate(
+                    let gained = self.world.sp.generate(
                         1,
                         &actor_name,
                         "Servant",
                         self.world.current_av,
                     );
+                    let _ = self.world.dispatch_listen_bp_change(&actor_name, gained);
                 }
                 servant_sk_key_override = Some(eff_sk_key_owned);
                 ("Servant".to_string(), ab, "Servant".to_string())
@@ -3123,37 +3130,43 @@ impl TurnSimulator {
 
                 if use_skill {
                     if eff_skill_sp < 0 {
-                        self.world.sp.consume(
+                        if self.world.sp.consume(
                             -eff_skill_sp,
                             &actor_name,
                             "Skill",
                             self.world.current_av,
-                        );
+                        ) {
+                            let _ = self.world.dispatch_listen_bp_change(&actor_name, eff_skill_sp);
+                        }
                     } else if eff_skill_sp > 0 {
-                        self.world.sp.generate(
+                        let gained = self.world.sp.generate(
                             eff_skill_sp,
                             &actor_name,
                             "Skill",
                             self.world.current_av,
                         );
+                        let _ = self.world.dispatch_listen_bp_change(&actor_name, gained);
                     }
                     self.consume_non_persistent_skill_overrides(&actor_name, &skill_sk_key);
                     ("Skill".to_string(), resolved_skill_ab, "BPSkill".to_string())
                 } else {
                     if eff_basic_sp > 0 {
-                        self.world.sp.generate(
+                        let gained = self.world.sp.generate(
                             eff_basic_sp,
                             &actor_name,
                             "Basic",
                             self.world.current_av,
                         );
+                        let _ = self.world.dispatch_listen_bp_change(&actor_name, gained);
                     } else if eff_basic_sp < 0 {
-                        self.world.sp.consume(
+                        if self.world.sp.consume(
                             -eff_basic_sp,
                             &actor_name,
                             "Basic",
                             self.world.current_av,
-                        );
+                        ) {
+                            let _ = self.world.dispatch_listen_bp_change(&actor_name, eff_basic_sp);
+                        }
                     }
                     self.consume_non_persistent_skill_overrides(&actor_name, &basic_sk_key);
                     ("Basic".to_string(), resolved_basic_ab, "Normal".to_string())

@@ -611,6 +611,44 @@ def export_sim_to_rust(
                 ]
                 if ordered_skill_list:
                     rsim.set_skill_list(name, ordered_skill_list)
+                skill_props_map: Dict[str, Dict[str, float]] = {}
+                if loader is not None:
+                    try:
+                        if bool(getattr(spec, "is_servant", False)):
+                            loader._ensure_servants()
+                            loader._ensure_servant_skills()
+                            sv_row = loader._servants.get(spec.unit_id, {}) or {}
+                            skill_ids = sv_row.get("SkillIDList", ())
+                            skill_map = loader._servant_skills
+                        else:
+                            loader._ensure_avatar_skills()
+                            av_row = loader.get_avatar_config(
+                                spec.unit_id, enhanced=getattr(spec, "enhanced", False)
+                            )
+                            skill_ids = (av_row or {}).get("SkillList", ())
+                            skill_map = loader._avatar_skills
+                        for sid in skill_ids:
+                            if not isinstance(sid, (int, float)):
+                                continue
+                            row = skill_map.get((int(sid), 1)) or skill_map.get((int(sid), 0))
+                            if not isinstance(row, Mapping):
+                                continue
+                            sk_key = str(row.get("SkillTriggerKey") or "")
+                            if not sk_key:
+                                continue
+                            props: Dict[str, float] = {}
+                            for pk, pv in row.items():
+                                if isinstance(pv, Mapping):
+                                    pv = pv.get("Value")
+                                if isinstance(pv, bool) or not isinstance(pv, (int, float)):
+                                    continue
+                                props[str(pk)] = float(pv)
+                            if props:
+                                skill_props_map[sk_key] = props
+                    except Exception:
+                        skill_props_map = {}
+                if skill_props_map:
+                    rsim.set_skill_props(name, skill_props_map)
                 skill_tags_map: Dict[str, List[Tuple[int, int]]] = {}
                 for sk in cfg.get("SkillList") or []:
                     if not isinstance(sk, Mapping):

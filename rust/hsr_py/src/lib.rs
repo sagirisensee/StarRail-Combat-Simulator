@@ -1404,6 +1404,17 @@ impl PyTurnSimulator {
             .insert(entity_name.to_string(), skill_list);
     }
 
+    /// 导出单位各技能行的属性表（SkillTriggerKey -> {属性名: 数值}），
+    /// 供 `RPG.GameCore.SetDynamicValueBySkillProperty` 读取 BPNeed/SPNeed 等。
+    fn set_skill_props(&mut self, entity_name: &str, props: HashMap<String, HashMap<String, f64>>) {
+        for (sk_key, row) in props {
+            self.inner.world.entity_skill_props.insert(
+                (entity_name.to_string(), sk_key),
+                row.into_iter().collect(),
+            );
+        }
+    }
+
     fn set_skill_tags(&mut self, entity_name: &str, skill_tags: HashMap<String, Vec<(i32, i32)>>) {
         if let Some(ent) = self.inner.world.get_entity_mut(entity_name) {
             for (sk_k, tags) in skill_tags {
@@ -2063,6 +2074,10 @@ impl PyTurnSimulator {
             range_states: FxHashMap::default(),
             shield_value,
             shield_max,
+            team_block_rate: 1.0,
+            team_block_max: 0.0,
+            team_block_cur: 0.0,
+            team_block_predicate: None,
             attached_departed: false,
             attached_departed_targets: FxHashSet::default(),
             attached_unselectable: false,
