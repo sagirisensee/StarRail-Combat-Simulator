@@ -1226,6 +1226,41 @@ impl TurnSimulator {
         Ok(())
     }
 
+    /// Apply active `skill_property_overrides` (`BPNeed`) to an actor's base SP delta.
+    fn resolve_sp_delta(&self, actor_id: &str, sk_key: &str, base_sp_delta: i32) -> i32 {
+        if base_sp_delta >= 0 {
+            return base_sp_delta;
+        }
+        let mut sp_cost = -base_sp_delta;
+        if let Some(ovs) = self.world.skill_property_overrides.get(actor_id) {
+            for ov in ovs {
+                if ov.property_type == "BPNeed"
+                    && (ov.skill_name.is_empty() || ov.skill_name == sk_key)
+                    && ov.operator_type != "Unset"
+                {
+                    sp_cost = match ov.operator_type.as_str() {
+                        "Mul" => (sp_cost as f64 * ov.value).round_ties_even() as i32,
+                        "Add" => (sp_cost as f64 + ov.value).round_ties_even() as i32,
+                        _ => ov.value.round_ties_even() as i32,
+                    };
+                }
+            }
+        }
+        -sp_cost
+    }
+
+    /// Clear non-persistent `skill_property_overrides` after a skill key is executed.
+    fn consume_non_persistent_skill_overrides(&mut self, actor_id: &str, sk_key: &str) {
+        if let Some(list) = self.world.skill_property_overrides.get_mut(actor_id) {
+            list.retain(|ov| {
+                ov.persistent || (!ov.skill_name.is_empty() && ov.skill_name != sk_key)
+            });
+            if list.is_empty() {
+                self.world.skill_property_overrides.remove(actor_id);
+            }
+        }
+    }
+
     /// Flush any `TurnInsertAbility` / `TurnInsertAction` emitted by `BattleWorld` into `ActionScheduler`.
     pub fn flush_pending_inserts(&mut self) {
         if !self.world.pending_elation_starts.is_empty() {
@@ -1642,12 +1677,15 @@ impl TurnSimulator {
                                         .filter(|a| !a.is_empty())
                                         .cloned()
                                         .unwrap_or_else(|| ss.skill_ability.clone());
-                                    if ss.skill_sp_delta < 0 {
-                                        self.world.sp.consume(-ss.skill_sp_delta, &action.actor_id, "Skill", self.world.current_av);
-                                    } else if ss.skill_sp_delta > 0 {
-                                        self.world.sp.generate(ss.skill_sp_delta, &action.actor_id, "Skill", self.world.current_av);
+                                    let sk_key = mapped.unwrap_or_else(|| "Skill02".to_string());
+                                    let eff_sp = self.resolve_sp_delta(&action.actor_id, &sk_key, ss.skill_sp_delta);
+                                    if eff_sp < 0 {
+                                        self.world.sp.consume(-eff_sp, &action.actor_id, "Skill", self.world.current_av);
+                                    } else if eff_sp > 0 {
+                                        self.world.sp.generate(eff_sp, &action.actor_id, "Skill", self.world.current_av);
                                     }
-                                    ("Skill".to_string(), ab, "BPSkill".to_string(), mapped.unwrap_or_else(|| "Skill02".to_string()))
+                                    self.consume_non_persistent_skill_overrides(&action.actor_id, &sk_key);
+                                    ("Skill".to_string(), ab, "BPSkill".to_string(), sk_key)
                                 } else {
                                     let mapped = self
                                         .world
@@ -1661,12 +1699,15 @@ impl TurnSimulator {
                                         .filter(|a| !a.is_empty())
                                         .cloned()
                                         .unwrap_or_else(|| ss.basic_ability.clone());
-                                    if ss.basic_sp_delta > 0 {
-                                        self.world.sp.generate(ss.basic_sp_delta, &action.actor_id, "Basic", self.world.current_av);
-                                    } else if ss.basic_sp_delta < 0 {
-                                        self.world.sp.consume(-ss.basic_sp_delta, &action.actor_id, "Basic", self.world.current_av);
+                                    let sk_key = mapped.unwrap_or_else(|| "Skill01".to_string());
+                                    let eff_sp = self.resolve_sp_delta(&action.actor_id, &sk_key, ss.basic_sp_delta);
+                                    if eff_sp > 0 {
+                                        self.world.sp.generate(eff_sp, &action.actor_id, "Basic", self.world.current_av);
+                                    } else if eff_sp < 0 {
+                                        self.world.sp.consume(-eff_sp, &action.actor_id, "Basic", self.world.current_av);
                                     }
-                                    ("Basic".to_string(), ab, "Normal".to_string(), mapped.unwrap_or_else(|| "Skill01".to_string()))
+                                    self.consume_non_persistent_skill_overrides(&action.actor_id, &sk_key);
+                                    ("Basic".to_string(), ab, "Normal".to_string(), sk_key)
                                 };
                                 let targets = if !action.target_ids.is_empty() {
                                     action.target_ids.clone()
@@ -3052,7 +3093,22 @@ impl TurnSimulator {
                     .filter(|a| !a.is_empty())
                     .cloned()
                     .unwrap_or_else(|| ss.basic_ability.clone());
-                let cost = (-ss.skill_sp_delta).max(0);
+                let skill_sk_key = self
+                    .world
+                    .control_skill_mapping
+                    .get(&(actor_name.clone(), "ControlSkill02".to_string()))
+                    .cloned()
+                    .unwrap_or_else(|| "Skill02".to_string());
+                let basic_sk_key = self
+                    .world
+                    .control_skill_mapping
+                    .get(&(actor_name.clone(), "ControlSkill01".to_string()))
+                    .or_else(|| self.world.turn_control_skill_snapshot.get(&actor_name))
+                    .cloned()
+                    .unwrap_or_else(|| "Skill01".to_string());
+                let eff_skill_sp = self.resolve_sp_delta(&actor_name, &skill_sk_key, ss.skill_sp_delta);
+                let eff_basic_sp = self.resolve_sp_delta(&actor_name, &basic_sk_key, ss.basic_sp_delta);
+                let cost = (-eff_skill_sp).max(0);
                 let use_skill = want_skill
                     && !resolved_skill_ab.is_empty()
                     && (cost == 0 || self.world.sp.can_consume(cost));
@@ -3062,38 +3118,40 @@ impl TurnSimulator {
                 }
 
                 if use_skill {
-                    if ss.skill_sp_delta < 0 {
+                    if eff_skill_sp < 0 {
                         self.world.sp.consume(
-                            -ss.skill_sp_delta,
+                            -eff_skill_sp,
                             &actor_name,
                             "Skill",
                             self.world.current_av,
                         );
-                    } else if ss.skill_sp_delta > 0 {
+                    } else if eff_skill_sp > 0 {
                         self.world.sp.generate(
-                            ss.skill_sp_delta,
+                            eff_skill_sp,
                             &actor_name,
                             "Skill",
                             self.world.current_av,
                         );
                     }
+                    self.consume_non_persistent_skill_overrides(&actor_name, &skill_sk_key);
                     ("Skill".to_string(), resolved_skill_ab, "BPSkill".to_string())
                 } else {
-                    if ss.basic_sp_delta > 0 {
+                    if eff_basic_sp > 0 {
                         self.world.sp.generate(
-                            ss.basic_sp_delta,
+                            eff_basic_sp,
                             &actor_name,
                             "Basic",
                             self.world.current_av,
                         );
-                    } else if ss.basic_sp_delta < 0 {
+                    } else if eff_basic_sp < 0 {
                         self.world.sp.consume(
-                            -ss.basic_sp_delta,
+                            -eff_basic_sp,
                             &actor_name,
                             "Basic",
                             self.world.current_av,
                         );
                     }
+                    self.consume_non_persistent_skill_overrides(&actor_name, &basic_sk_key);
                     ("Basic".to_string(), resolved_basic_ab, "Normal".to_string())
                 }
             };
