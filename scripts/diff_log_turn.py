@@ -838,17 +838,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # 统一经 reconcile_log 运行，确保自动推断 non_crits 与 RNG overrides 始终生效
         tech_users_override = _parse_tech_users(args.tech_users, meta)
-        reg_case = GOLDEN_CASES_BY_LOG.get(pathlib.Path(lp).name)
-        eff_skill_levels = (
-            skill_levels_override
-            if skill_levels_override is not None
-            else (reg_case.skill_levels_by_uid if reg_case is not None else None)
-        )
-        eff_disabled_traces = (
-            disabled_traces_override
-            if disabled_traces_override is not None
-            else (reg_case.disabled_traces_by_uid if reg_case is not None else None)
-        )
         r = reconcile_log(
             lp,
             db=char_db,
@@ -862,8 +851,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             on_sim_ready=_on_sim_ready,
             initial_energies=init_ep_override,
             technique_users=tech_users_override,
-            skill_levels_by_uid=eff_skill_levels,
-            disabled_traces_by_uid=eff_disabled_traces,
+            skill_levels_by_uid=skill_levels_override,
+            disabled_traces_by_uid=disabled_traces_override,
         )
         if show_timeline and not args.summary and not args.dot_summary and not args.action_summary and args.init_diag and init_snap[0] is not None:
             _print_init_diag(init_snap[0], verbose=True)

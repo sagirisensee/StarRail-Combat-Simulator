@@ -116,8 +116,6 @@ def _run_single_case(payload: Tuple[GoldenCase, Optional[float]]) -> Dict[str, A
             loadouts=case.loadouts,
             force_data_driven=True,
             av_budget=av_budget,
-            skill_levels_by_uid=case.skill_levels_by_uid,
-            disabled_traces_by_uid=case.disabled_traces_by_uid,
         )
     except Exception as exc:
         return _make_error_row(case, "CRASH", f"{type(exc).__name__}: {exc}", time.perf_counter() - t0)
