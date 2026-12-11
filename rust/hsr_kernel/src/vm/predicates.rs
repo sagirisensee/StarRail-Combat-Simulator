@@ -1341,13 +1341,109 @@ fn eval_predicate_raw(
             Ok(world.is_top_action_delay_target(&targets, &compare_pool))
         }
 
+        // ---- 元素 / 韧性（Stance）谓词族：对齐 ops/predicates.py ----
+        "RPG.GameCore.ByCharacterDamageType" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let raw_want = match pred.get("DamageType") {
+                Some(Value::Object(m)) => m
+                    .get("DamageType")
+                    .map(|v| str_val(Some(v)))
+                    .unwrap_or_default(),
+                Some(other) => str_val(Some(other)),
+                None => String::new(),
+            };
+            // 与 Python 一致：want 归一化失败即为空串，仍参与比较。
+            let want = normalize_element(&raw_want);
+            Ok(targets.iter().any(|tid| {
+                world
+                    .get_entity(tid)
+                    .is_some_and(|e| normalize_element(&e.element) == want)
+            }))
+        }
+
+        "RPG.GameCore.ByCompareStance" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let rhs = eval_num("CompareValue", 0.0);
+            let cmp = str_val(pred.get("CompareType"));
+            let cmp = if cmp.is_empty() { "Equal".to_string() } else { cmp };
+            for tid in &targets {
+                if let Some(e) = world.get_entity(tid) {
+                    if compare_values(e.current_toughness, rhs, &cmp)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        "RPG.GameCore.ByCompareStanceRatio" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let rhs = eval_num("CompareValue", 0.0);
+            let cmp = str_val(pred.get("CompareType"));
+            let cmp = if cmp.is_empty() { "Equal".to_string() } else { cmp };
+            // NOTE: `IncludeRedStance` 的红韧性比例依赖 `Entity::red_*` 字段，`TargetEntityView`
+            // 尚未透出；红韧性未激活时官方逻辑同样回落到常规韧性比例，故此处只实现常规路径。
+            for tid in &targets {
+                let Some(e) = world.get_entity(tid) else {
+                    continue;
+                };
+                let ratio = if e.max_toughness > 0.0 {
+                    e.current_toughness / e.max_toughness
+                } else {
+                    0.0
+                };
+                if compare_values(ratio, rhs, &cmp)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        "RPG.GameCore.ByTargetIsStanceWeak" => {
+            let attackers = if pred.contains_key("AttackerType") {
+                resolve_target_type(world, pred.get("AttackerType"), ctx)
+            } else {
+                Vec::new()
+            };
+            let attackers = if attackers.is_empty() {
+                if ctx.caster_id.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ctx.caster_id.clone()]
+                }
+            } else {
+                attackers
+            };
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            for aid in &attackers {
+                let Some(a_ent) = world.get_entity(aid) else {
+                    continue;
+                };
+                let a_elem = normalize_element(&a_ent.element);
+                if a_elem.is_empty() {
+                    continue;
+                }
+                for tid in &targets {
+                    if let Some(t_ent) = world.get_entity(tid) {
+                        if t_ent.weaknesses.iter().any(|w| w == a_elem) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            Ok(false)
+        }
+
         "RPG.GameCore.ByDieAnimFinished"
         | "RPG.GameCore.ByInTurnBasedGameModeState"
         | "RPG.GameCore.ByBattleMissionTalkFinish" => Ok(true),
         "RPG.GameCore.BySimulateSpeedUp"
         | "RPG.GameCore.ByIsAutoBattle"
         | "RPG.GameCore.ByInTimelinePerform"
-        | "RPG.GameCore.ByHaveUniqueNameEffect" => Ok(false),
+        | "RPG.GameCore.ByHaveUniqueNameEffect"
+        // Python 侧同样恒为 False：引擎不建模空间距离与体型宽度。
+        | "RPG.GameCore.ByDistance"
+        | "RPG.GameCore.ByCharacterSomatoWidthType" => Ok(false),
 
         other => Err(format!("Unimplemented Predicate type: {other}")),
     }
@@ -1465,5 +1561,77 @@ mod tests {
             "Inverse": true
         });
         assert!(!eval_predicate(&w, Some(&inv), &ctx).unwrap());
+    }
+
+    #[test]
+    fn test_element_and_stance_predicates() {
+        let w = DummyPredWorld {
+            entities: vec![TargetEntityView {
+                name: "Sparkle".to_string(),
+                element: "Quantum".to_string(),
+                current_toughness: 30.0,
+                max_toughness: 120.0,
+                weaknesses: vec!["Quantum".to_string(), "Ice".to_string()],
+                ..Default::default()
+            }],
+            sp: 3,
+            dyns: Default::default(),
+        };
+        let ctx = ExecutionContext::new("Sparkle", "Ab");
+
+        // ByCharacterDamageType：本体量子，命中量子、不命中火。
+        let hit = json!({
+            "$type": "RPG.GameCore.ByCharacterDamageType",
+            "TargetType": {"Alias": "Caster"},
+            "DamageType": {"DamageType": "Quantum"}
+        });
+        assert!(eval_predicate(&w, Some(&hit), &ctx).unwrap());
+        let miss = json!({
+            "$type": "RPG.GameCore.ByCharacterDamageType",
+            "TargetType": {"Alias": "Caster"},
+            "DamageType": {"DamageType": "Fire"}
+        });
+        assert!(!eval_predicate(&w, Some(&miss), &ctx).unwrap());
+
+        // ByCompareStance：30/120 韧性。
+        let ge = json!({
+            "$type": "RPG.GameCore.ByCompareStance",
+            "TargetType": {"Alias": "Caster"},
+            "CompareType": "GreaterEqual",
+            "CompareValue": {"FixedValue": {"Value": 30.0}}
+        });
+        assert!(eval_predicate(&w, Some(&ge), &ctx).unwrap());
+        let gt = json!({
+            "$type": "RPG.GameCore.ByCompareStance",
+            "TargetType": {"Alias": "Caster"},
+            "CompareType": "Greater",
+            "CompareValue": {"FixedValue": {"Value": 30.0}}
+        });
+        assert!(!eval_predicate(&w, Some(&gt), &ctx).unwrap());
+
+        // ByCompareStanceRatio：30/120 = 0.25。
+        let ratio = json!({
+            "$type": "RPG.GameCore.ByCompareStanceRatio",
+            "TargetType": {"Alias": "Caster"},
+            "CompareType": "Equal",
+            "CompareValue": {"FixedValue": {"Value": 0.25}}
+        });
+        assert!(eval_predicate(&w, Some(&ratio), &ctx).unwrap());
+
+        // ByTargetIsStanceWeak：默认攻守双方均为 Caster（量子），本体弱量子 → True。
+        let weak = json!({
+            "$type": "RPG.GameCore.ByTargetIsStanceWeak",
+            "TargetType": {"Alias": "Caster"}
+        });
+        assert!(eval_predicate(&w, Some(&weak), &ctx).unwrap());
+
+        // 距离 / 体型：Python 侧恒为 False。
+        for t in [
+            "RPG.GameCore.ByDistance",
+            "RPG.GameCore.ByCharacterSomatoWidthType",
+        ] {
+            let p = json!({"$type": t});
+            assert!(!eval_predicate(&w, Some(&p), &ctx).unwrap(), "{t}");
+        }
     }
 }
