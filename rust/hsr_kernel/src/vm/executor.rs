@@ -751,10 +751,26 @@ impl BattleWorld {
     }
 
     pub fn read_property_mut(&mut self, entity_name: &str, prop_name: &str) -> f64 {
+        if prop_name == "Shield" && entity_name == "__LIGHT_TEAM__" {
+            return self
+                .modifier_engine
+                .get_owner_modifier_uids("__LIGHT_TEAM__", None)
+                .into_iter()
+                .filter_map(|uid| {
+                    let m = self.modifier_engine.get_modifier(uid)?;
+                    if m.destroyed || m.shield_value <= 0.0 {
+                        None
+                    } else {
+                        Some(m.shield_value)
+                    }
+                })
+                .fold(0.0_f64, f64::max);
+        }
         let Some(idx) = self.entities.iter().position(|e| e.name == entity_name) else {
             return 0.0;
         };
         match prop_name {
+            "Shield" => self.entities[idx].shield,
             "CurrentHP" => self.entities[idx].current_hp,
             "NegativeHP" => self.entities[idx].negative_hp,
             "MaxHP" => self.calculate_entity_stat(entity_name, StatType::MaxHpPercent, false, None),
@@ -2829,12 +2845,10 @@ impl BattleWorld {
                     let mut lock_hp_reached = false;
                     let mut should_fire_mortal = false;
                     let mut phase_floor = eff_floor;
+                    if consume_shield && rem > 0.0 {
+                        rem = self.absorb_entity_shield(&tid, rem, false)?.1;
+                    }
                     if let Some(e) = self.get_entity_mut(&tid) {
-                        if consume_shield && e.shield > 0.0 {
-                            let absorbed = e.shield.min(rem);
-                            e.shield -= absorbed;
-                            rem -= absorbed;
-                        }
                         if e.is_enemy && !e.is_infinite_hp && rem > 0.0 && e.current_hp > 0.0 && e.current_hp - rem <= 0.0 {
                             if e.monster_phase.max(1) < e.max_phase.max(1) {
                                 phase_floor = phase_floor.max(1.0);
@@ -3663,6 +3677,7 @@ impl BattleWorld {
             | "RPG.GameCore.StackWeakResistance"
             | "RPG.GameCore.AddWeakByTeamAttackType"
             | "RPG.GameCore.StackStatusResistance"
+            | "RPG.GameCore.RemoveShield"
             | "RPG.GameCore.StackShield") => {
                 self.execute_batch3_task(b3, map, ctx)?;
             }
@@ -5842,6 +5857,90 @@ impl BattleWorld {
         }
     }
 
+    /// Absorb incoming damage against personal shield (updating active shield modifiers)
+    /// and optionally against `__LIGHT_TEAM__` team shield modifiers.
+    pub fn absorb_entity_shield(
+        &mut self,
+        tid: &str,
+        raw_dmg: f64,
+        allow_team_shield: bool,
+    ) -> Result<(f64, f64), String> {
+        if raw_dmg <= 0.0 {
+            return Ok((0.0, raw_dmg));
+        }
+        let mut rem = raw_dmg;
+        let mut total_absorbed = 0.0;
+        let (is_enemy, is_countdown, personal_shield) = match self.get_entity(tid) {
+            Some(e) => (e.is_enemy, e.is_countdown, e.shield),
+            None => return Ok((0.0, raw_dmg)),
+        };
+        if personal_shield > 0.0 {
+            let absorbed = personal_shield.min(rem);
+            if absorbed > 0.0 {
+                if let Some(e) = self.get_entity_mut(tid) {
+                    e.shield = (e.shield - absorbed).max(0.0);
+                }
+                rem -= absorbed;
+                total_absorbed += absorbed;
+                let mut rem_abs = absorbed;
+                let mod_uids = self.modifier_engine.get_owner_modifier_uids(tid, None);
+                for uid in mod_uids {
+                    if rem_abs <= 0.0 {
+                        break;
+                    }
+                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                        if !m.destroyed && m.shield_value > 0.0 {
+                            let used = m.shield_value.min(rem_abs);
+                            m.shield_value = (m.shield_value - used).max(0.0);
+                            rem_abs -= used;
+                        }
+                    }
+                }
+            }
+        }
+        if allow_team_shield && rem > 0.0 && !is_enemy && !is_countdown {
+            let team_uids = self
+                .modifier_engine
+                .get_owner_modifier_uids("__LIGHT_TEAM__", None);
+            for uid in team_uids {
+                if rem <= 0.0 {
+                    break;
+                }
+                let Some((destroyed, cur_shd)) = self
+                    .modifier_engine
+                    .get_modifier(uid)
+                    .map(|m| (m.destroyed, m.shield_value))
+                else {
+                    continue;
+                };
+                if destroyed || cur_shd <= 0.0 {
+                    continue;
+                }
+                let t_abs = cur_shd.min(rem);
+                if t_abs <= 0.0 {
+                    continue;
+                }
+                let new_shd = (cur_shd - t_abs).max(0.0);
+                if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                    m.shield_value = new_shd;
+                }
+                total_absorbed += t_abs;
+                rem -= t_abs;
+                let mut ev_ctx = ExecutionContext::new("", "");
+                ev_ctx.param_entity_id = Some("__LIGHT_TEAM__".to_string());
+                ev_ctx.change_value = -t_abs;
+                self.dispatch_event("OnListenShieldChange", None, &mut ev_ctx)?;
+                if new_shd <= 1e-9 {
+                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                        m.shield_value = 0.0;
+                    }
+                    self.destroy_modifier_with_lifecycle(uid)?;
+                }
+            }
+        }
+        Ok((total_absorbed, rem))
+    }
+
     #[inline(never)]
     fn execute_batch3_task(
         &mut self,
@@ -6427,6 +6526,34 @@ impl BattleWorld {
                             }
                         }
                     }
+                }
+            }
+
+            "RPG.GameCore.RemoveShield" => {
+                self.sync_views();
+                let targets = if map.get("TargetType").is_some() {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    let fallback = ctx
+                        .modifier_owner_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&ctx.caster_id)
+                        .to_string();
+                    if fallback.is_empty() {
+                        vec![]
+                    } else {
+                        vec![fallback]
+                    }
+                };
+                if let Some(muid) = ctx.modifier_uid {
+                    if let Some(m) = self.modifier_engine.get_modifier_mut(muid) {
+                        m.shield_value = 0.0;
+                        m.shield_max = 0.0;
+                    }
+                }
+                for tid in targets {
+                    self.sync_entity_shield(&tid);
                 }
             }
 
@@ -7643,19 +7770,22 @@ impl BattleWorld {
                 let mut neg_hp_event_dmg = 0.0;
                 let mut became_dead = false;
                 let mut lock_hp_reached = false;
-                let mut rem = 0.0;
+                let is_inf = self.get_entity(tid).map(|e| e.is_infinite_hp).unwrap_or(true);
+                let mut rem = if !is_inf && raw_dmg > 0.0 {
+                    if !is_true_dmg {
+                        self.absorb_entity_shield(tid, raw_dmg, true)?.1
+                    } else {
+                        raw_dmg
+                    }
+                } else {
+                    0.0
+                };
                 let mut should_fire_mortal = false;
                 let mut phase_floor = 0.0;
                 let mut can_apply_dmg = false;
                 if let Some(te) = self.get_entity_mut(tid) {
                     if !te.is_infinite_hp && raw_dmg > 0.0 {
                         can_apply_dmg = true;
-                        rem = raw_dmg;
-                        if !is_true_dmg && te.shield > 0.0 {
-                            let absorbed = te.shield.min(rem);
-                            te.shield -= absorbed;
-                            rem -= absorbed;
-                        }
                         let hp_floor = te.min_locked_hp_floor();
                         let before_hp = te.current_hp;
                         if hp_floor > 0.0
@@ -8248,19 +8378,18 @@ impl BattleWorld {
             let mut neg_hp_event_dmg = 0.0;
             let mut became_dead = false;
             let mut lock_hp_reached = false;
-            let mut rem = 0.0;
+            let is_inf = self.get_entity(tid).map(|e| e.is_infinite_hp).unwrap_or(true);
+            let mut rem = if !is_inf {
+                self.absorb_entity_shield(tid, bd.final_damage, true)?.1
+            } else {
+                0.0
+            };
             let mut should_fire_mortal = false;
             let mut phase_floor = 0.0;
             let mut can_apply_dmg = false;
             if let Some(te) = self.get_entity_mut(tid) {
                 if !te.is_infinite_hp {
                     can_apply_dmg = true;
-                    rem = bd.final_damage;
-                    if te.shield > 0.0 {
-                        let absorbed = te.shield.min(rem);
-                        te.shield -= absorbed;
-                        rem -= absorbed;
-                    }
                     let hp_floor = te.min_locked_hp_floor();
                     let before_hp = te.current_hp;
                     if hp_floor > 0.0
@@ -8560,14 +8689,15 @@ impl BattleWorld {
                 total_captured += sp_bd.final_damage;
                 let mut sp_actual_loss = 0.0;
                 let mut sp_became_dead = false;
+                let is_inf = self.get_entity(&st_id).map(|e| e.is_infinite_hp).unwrap_or(true);
+                let sp_rem = if !is_inf {
+                    self.absorb_entity_shield(&st_id, sp_bd.final_damage, true)?.1
+                } else {
+                    0.0
+                };
                 if let Some(te) = self.get_entity_mut(&st_id) {
                     if !te.is_infinite_hp {
-                        let mut rem = sp_bd.final_damage;
-                        if te.shield > 0.0 {
-                            let absorbed = te.shield.min(rem);
-                            te.shield -= absorbed;
-                            rem -= absorbed;
-                        }
+                        let rem = sp_rem;
                         let hp_floor = te.min_locked_hp_floor();
                         let before_hp = te.current_hp;
                         te.current_hp = (te.current_hp - rem).max(hp_floor);
@@ -9939,6 +10069,24 @@ impl TargetWorld for BattleWorld {
     fn entity_property(&self, entity_id: &str, prop_name: &str) -> f64 {
         if prop_name == "AdditionalBP" {
             return self.entity_boost_points.get(entity_id).copied().unwrap_or(0.0);
+        }
+        if prop_name == "Shield" {
+            if entity_id == "__LIGHT_TEAM__" {
+                return self
+                    .modifier_engine
+                    .get_owner_modifier_uids("__LIGHT_TEAM__", None)
+                    .into_iter()
+                    .filter_map(|uid| {
+                        let m = self.modifier_engine.get_modifier(uid)?;
+                        if m.destroyed || m.shield_value <= 0.0 {
+                            None
+                        } else {
+                            Some(m.shield_value)
+                        }
+                    })
+                    .fold(0.0_f64, f64::max);
+            }
+            return self.get_entity(entity_id).map(|e| e.shield).unwrap_or(0.0);
         }
         let Some(e) = TargetWorld::get_entity(self, entity_id) else {
             return 0.0;
