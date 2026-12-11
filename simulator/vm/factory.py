@@ -383,14 +383,29 @@ def build_vm_entity(
                 if "relic_sets" in pre_battle_panel or "relics" in pre_battle_panel:
                     relics = extract_relic_set_pairs(pre_battle_panel.get("relic_sets"))
 
+    raw_skill_tree = pre_battle_panel.get("skill_tree") if pre_battle_panel is not None else None
+    if isinstance(raw_skill_tree, Mapping) and raw_skill_tree:
+        st_levels, st_disabled = vm_loader.parse_skill_tree_overrides(aid, raw_skill_tree, enhanced=enhanced)
+        effective_skill_levels: Optional[Mapping[str, int]] = (
+            {**st_levels, **(dict(skill_levels) if skill_levels else {})}
+            if (st_levels or skill_levels)
+            else None
+        )
+        effective_disabled_traces: Optional[Sequence[str]] = (
+            disabled_traces if disabled_traces is not None else (st_disabled or None)
+        )
+    else:
+        effective_skill_levels = skill_levels
+        effective_disabled_traces = disabled_traces
+
     ent.kit = ConfigAbilityKitAdapter(
         name,
         aid,
         eidolon=eid,
-        skill_levels=skill_levels,
+        skill_levels=effective_skill_levels,
         loader=vm_loader,
         enhanced=enhanced,
-        disabled_traces=disabled_traces,
+        disabled_traces=effective_disabled_traces,
     )
     if getattr(getattr(ent.kit, "spec", None), "uses_special_sp", False):
         ent.uses_special_sp = True
