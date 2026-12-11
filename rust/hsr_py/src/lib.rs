@@ -1953,6 +1953,7 @@ impl PyTurnSimulator {
             attached_unselectable_team_entries: Vec::new(),
             enabled_negative_hp: false,
             enabled_negative_hp_targets: FxHashSet::default(),
+            applied_lock_action_delay: false,
             destroyed: false,
             stats_detached: false,
         };
