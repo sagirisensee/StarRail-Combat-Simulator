@@ -881,6 +881,30 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                 }
                 cur = dedup_preserve(nxt);
             }
+            "GetServantAndDummyCharacter" => {
+                let mut nxt = Vec::new();
+                for eid in &cur {
+                    nxt.extend(servants_of(world, eid));
+                    nxt.extend(dummies_of(world, eid));
+                }
+                cur = dedup_preserve(nxt);
+            }
+            "RemoveNonSelfCreateBattleEvent" => {
+                cur.retain(|eid| {
+                    let Some(e) = world.get_entity(eid) else {
+                        return true;
+                    };
+                    if !e.is_battle_event_entity() {
+                        return true;
+                    }
+                    let creator = e.master_name.as_deref();
+                    let owner = e.summoner_name.as_deref().or(e.master_name.as_deref());
+                    match (creator, owner) {
+                        (Some(c), Some(o)) if !c.is_empty() && !o.is_empty() => c == o,
+                        _ => true,
+                    }
+                });
+            }
             "WithSummoner" => {
                 let mut nxt = cur.clone();
                 for eid in &cur {
