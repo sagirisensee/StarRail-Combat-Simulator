@@ -156,6 +156,8 @@ pub struct VmModifierInstance {
     pub stacked_weaknesses: FxHashMap<String, Vec<(String, Vec<String>)>>,
     pub weak_resistance_deltas: FxHashMap<String, Vec<(String, String, f64)>>,
     pub stacked_status_resistance: FxHashMap<String, Vec<(String, f64)>>,
+    pub disabled_skill_types: FxHashSet<String>,
+    pub stacked_red_stance: (f64, i32),
     pub destroyed: bool,
     pub stats_detached: bool,
 }
@@ -764,6 +766,8 @@ impl ModifierEngine {
                 stacked_weaknesses: FxHashMap::default(),
                 weak_resistance_deltas: FxHashMap::default(),
                 stacked_status_resistance: FxHashMap::default(),
+                disabled_skill_types: FxHashSet::default(),
+                stacked_red_stance: (0.0, 0),
                 destroyed: false,
                 stats_detached: false,
             };

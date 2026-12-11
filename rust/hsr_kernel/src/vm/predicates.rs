@@ -137,6 +137,12 @@ pub trait PredicateWorld: TargetWorld {
     fn is_top_action_delay_target(&self, _targets: &[String], _compare_pool: &[String]) -> bool {
         false
     }
+    fn has_relation_group(&self, _rel: &str) -> bool {
+        false
+    }
+    fn is_relation_group_member(&self, _rel: &str, _member_type: &str, _targets: &[String]) -> bool {
+        false
+    }
 }
 
 /// Evaluate a ConfigAbility Predicate JSON node with `Inverse` support.
@@ -1254,8 +1260,40 @@ fn eval_predicate_raw(
         | "RPG.GameCore.DCGNLKPJHKF"
         | "RPG.GameCore.ByCompareDamageTag"
         | "RPG.GameCore.ByCompareDamageCustomName"
-        | "RPG.GameCore.ByIsHitAllCallBackStack"
-        | "RPG.GameCore.ByTargetRelationGroupMemberType" => Ok(false),
+        | "RPG.GameCore.ByIsHitAllCallBackStack" => Ok(false),
+
+        "RPG.GameCore.ByTargetRelationGroupMemberType" => {
+            let targets = resolve_target_type(
+                world,
+                pred.get("Target").or_else(|| pred.get("TargetType")),
+                ctx,
+            );
+            let rel = pred
+                .get("Relation")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("HPShare");
+            let mtype = pred.get("MemberType").and_then(Value::as_str).unwrap_or("");
+            Ok(world.is_relation_group_member(rel, mtype, &targets))
+        }
+        "RPG.GameCore.ByRelationGroupType" => {
+            let rel = pred
+                .get("Relation")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("HPShare");
+            Ok(world.has_relation_group(rel))
+        }
+        "RPG.GameCore.ByCompareModifierCustomEvent" => {
+            let (enum_idx, ev_val) = match pred.get("EventType") {
+                Some(Value::Object(em)) => (
+                    em.get("EnumIndex").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    em.get("Value").and_then(Value::as_i64).unwrap_or(0) as i32,
+                ),
+                _ => (0, 0),
+            };
+            Ok(ctx.custom_event_type == (enum_idx, ev_val))
+        }
 
         "RPG.GameCore.ByIsTopActionDelayTarget" => {
             let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
