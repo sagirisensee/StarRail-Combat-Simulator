@@ -50,8 +50,6 @@ class GoldenCase:
     require_dot_diffs: bool = False
     check_ult_energy: bool = True
     loadouts_spec: Optional[Tuple[LoadoutSpec, ...]] = None
-    skill_levels_spec: Optional[Tuple[Tuple[int, Tuple[Tuple[str, int], ...]], ...]] = None
-    disabled_traces_spec: Optional[Tuple[Tuple[int, Tuple[str, ...]], ...]] = None
 
     @property
     def log_tag(self) -> str:
@@ -78,17 +76,6 @@ class GoldenCase:
     def loadouts_cli(self) -> str:
         return format_loadouts_cli(self.loadouts_spec)
 
-    @property
-    def skill_levels_by_uid(self) -> Optional[Dict[int, Dict[str, int]]]:
-        if not self.skill_levels_spec:
-            return None
-        return {int(uid): {str(k): int(v) for k, v in pairs} for uid, pairs in self.skill_levels_spec}
-
-    @property
-    def disabled_traces_by_uid(self) -> Optional[Dict[int, Tuple[str, ...]]]:
-        if not self.disabled_traces_spec:
-            return None
-        return {int(uid): tuple(str(x) for x in keys) for uid, keys in self.disabled_traces_spec}
 
 
 # 11 组对齐测试套件（覆盖 battle_logs/ 下全部 26 份 V2 实机日志）
@@ -152,8 +139,6 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
         total_limit=1e-6,
         dot_limit=1e-6,
         require_dot_diffs=True,
-        skill_levels_spec=((1104, (("Skill01", 1), ("Skill02", 3))),),
-        disabled_traces_spec=((1104, ("PointB3",)),),
     ),
     GoldenCase(
         "30511012",
@@ -163,8 +148,6 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
         total_limit=1e-6,
         dot_limit=1e-6,
         require_dot_diffs=False,
-        skill_levels_spec=((1004, (("Skill01", 1), ("Skill02", 6), ("Skill03", 6), ("SkillP01", 5))),),
-        disabled_traces_spec=((1004, ("PointB3",)),),
     ),
     GoldenCase(
         "30511012",
@@ -174,8 +157,6 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
         total_limit=1e-6,
         dot_limit=1e-6,
         require_dot_diffs=False,
-        skill_levels_spec=((1223, (("Skill01", 1), ("Skill02", 2), ("Skill03", 2), ("SkillP01", 2))),),
-        disabled_traces_spec=((1223, ("PointB1", "PointB2", "PointB3")),),
     ),
     # 10. 30511021
     GoldenCase(

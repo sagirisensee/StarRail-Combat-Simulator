@@ -673,6 +673,7 @@ class GameDataLoader:
         self._avatar_skills: Optional[Dict[Tuple[int, int], Dict[str, Any]]] = None
         self._avatar_skill_max_lv: Optional[Dict[int, int]] = None
         self._avatar_trees: Optional[Dict[Tuple[int, int], Dict[str, List[Dict[str, Any]]]]] = None
+        self._avatar_tree_points: Optional[Dict[Tuple[int, int], Dict[int, Dict[str, Any]]]] = None
         self._ranks: Optional[Dict[int, Dict[str, Any]]] = None
         self._servants: Optional[Dict[int, Dict[str, Any]]] = None
         self._servant_skills: Optional[Dict[Tuple[int, int], Dict[str, Any]]] = None
@@ -809,11 +810,14 @@ class GameDataLoader:
                 self._avatar_skill_max_lv[sid] = max(self._avatar_skill_max_lv.get(sid, 1), int(r.get("MaxLevel", lv)))
 
     def _ensure_avatar_trees(self) -> None:
-        if self._avatar_trees is None:
+        if self._avatar_trees is None or self._avatar_tree_points is None:
             self._avatar_trees = {}
+            self._avatar_tree_points = {}
             for r in self._read_excel("AvatarSkillTreeConfig.json"):
                 aid = int(r["AvatarID"])
                 enh_id = int(r.get("EnhancedID") or 0)
+                if int(r.get("Level", 1)) == 1:
+                    self._avatar_tree_points.setdefault((aid, enh_id), {}).setdefault(int(r["PointID"]), r)
                 tk = r.get("PointTriggerKey", "")
                 if not tk:
                     continue
@@ -1201,6 +1205,48 @@ class GameDataLoader:
         self._ensure_status_config_tables()
         assert self._can_dispel_by_mod is not None
         return self._can_dispel_by_mod.get(mod_name)
+
+    def parse_skill_tree_overrides(
+        self,
+        avatar_id: int,
+        skill_tree: Mapping[Any, Any],
+        *,
+        enhanced: bool = False,
+    ) -> Tuple[Dict[str, int], Tuple[str, ...]]:
+        """将 V2 日志 skill_tree (PointID -> base level) 解析为 (trained_levels, disabled_traces)。"""
+        st_map: Dict[int, int] = {}
+        for k, v in skill_tree.items():
+            lv = int(v)
+            if lv > 0:
+                st_map[int(k)] = lv
+        if not st_map:
+            return ({}, ())
+
+        self._ensure_avatars()
+        self._ensure_avatar_trees()
+        assert self._avatar_tree_points is not None
+
+        aid = int(avatar_id)
+        enh_id = int(self.get_avatar_config(aid, enhanced=True).get("EnhancedID") or 0) if enhanced else 0
+        point_rows = self._avatar_tree_points.get((aid, enh_id)) or self._avatar_tree_points.get((aid, 0), {})
+
+        trained_levels: Dict[str, int] = {}
+        disabled_traces: List[str] = []
+        disabled_seen: Set[str] = set()
+        for pid, row in point_rows.items():
+            lv = st_map.get(pid, 0)
+            up_skills = row.get("LevelUpSkillID") or ()
+            if up_skills:
+                if lv > 0:
+                    for sid in up_skills:
+                        trained_levels[str(int(sid))] = lv
+            elif int(row.get("PointType") or 0) == 3:
+                if lv <= 0:
+                    tk = str(row.get("PointTriggerKey") or "").strip()
+                    if tk and tk not in disabled_seen:
+                        disabled_seen.add(tk)
+                        disabled_traces.append(tk)
+        return (trained_levels, tuple(disabled_traces))
 
     # --- 角色/忆灵/光锥/遗器参数解析 ---
     def compute_effective_skill_levels(
