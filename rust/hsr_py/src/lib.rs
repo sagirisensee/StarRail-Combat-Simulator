@@ -14,8 +14,8 @@ use ::hsr_kernel::status::{
 use ::hsr_kernel::entity::{Entity, EntityId};
 use ::hsr_kernel::simulator::{ActorSkillSet, TurnSimulator, WaveSpec};
 use ::hsr_kernel::vm::executor::{
-    BattleEventBlueprint, BattleEventSkillMeta, BattleWorld, ElationSkillSpec, ServantBlueprint,
-    SummonMonsterBlueprint,
+    BattleEventBlueprint, BattleEventSkillMeta, BattleWorld, ElationSkillSpec, PendingInsertAction,
+    ServantBlueprint, SkillPropertyOverride, SummonMonsterBlueprint,
 };
 use ::hsr_kernel::vm::ir::{CompiledAbilityBundle, StackingType};
 use ::hsr_kernel::vm::modifier_engine::{AddModifierParams, ModifierEngine, VmModifierInstance};
@@ -1438,6 +1438,29 @@ impl PyTurnSimulator {
         }
     }
 
+    fn set_skill_property_overrides(
+        &mut self,
+        overrides: HashMap<String, Vec<(String, String, String, f64, bool)>>,
+    ) {
+        for (owner, items) in overrides {
+            let list = self
+                .inner
+                .world
+                .skill_property_overrides
+                .entry(owner)
+                .or_default();
+            for (skill_name, property_type, operator_type, value, persistent) in items {
+                list.push(SkillPropertyOverride {
+                    skill_name,
+                    property_type,
+                    operator_type,
+                    value,
+                    persistent,
+                });
+            }
+        }
+    }
+
     fn set_rank_activated(&mut self, entity_name: &str, trigger_hashes: Vec<i32>) {
         for h in trigger_hashes {
             self.inner
@@ -1819,7 +1842,7 @@ impl PyTurnSimulator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (actor_id, ability_name, target_ids=vec![], priority_key="Character_ChainSkill", dynamic_values=None, custom_strings=None, skill_type="FollowUp", attack_type="Insert"))]
+    #[pyo3(signature = (actor_id, ability_name, target_ids=vec![], priority_key="Character_ChainSkill", dynamic_values=None, custom_strings=None, skill_type="FollowUp", attack_type="Insert", category="FollowUp"))]
     fn schedule_insert_ability(
         &mut self,
         actor_id: &str,
@@ -1830,6 +1853,7 @@ impl PyTurnSimulator {
         custom_strings: Option<&Bound<'_, PyDict>>,
         skill_type: &str,
         attack_type: &str,
+        category: &str,
     ) -> PyResult<u64> {
         let mut dyn_map = FxHashMap::default();
         if let Some(d) = dynamic_values {
@@ -1850,11 +1874,24 @@ impl PyTurnSimulator {
                 str_map.insert(k.extract::<String>()?, v.extract::<String>()?);
             }
         }
+        let cat = match category.to_ascii_uppercase().as_str() {
+            "IMMEDIATE_EXTRA_TURN" | "IMMEDIATEEXTRATURN" => {
+                ActionScheduleCategory::ImmediateExtraTurn
+            }
+            "ULTIMATE" => ActionScheduleCategory::Ultimate,
+            "AUTO_SKILL" | "AUTOSKILL" => ActionScheduleCategory::AutoSkill,
+            "ELATION_SKILL" | "ELATIONSKILL" => ActionScheduleCategory::ElationSkill,
+            "RESERVED_EXTRA_TURN" | "RESERVEDEXTRATURN" => {
+                ActionScheduleCategory::ReservedExtraTurn
+            }
+            "VOYAGE_EXTRA_TURN" | "VOYAGEEXTRATURN" => ActionScheduleCategory::VoyageExtraTurn,
+            _ => ActionScheduleCategory::FollowUp,
+        };
         Ok(self.inner.schedule_followup_ability_with_context(
             actor_id,
             ability_name,
             target_ids,
-            ActionScheduleCategory::FollowUp,
+            cat,
             FollowUpPhase::Normal,
             Some(priority_key.to_string()),
             skill_type,
@@ -1862,6 +1899,54 @@ impl PyTurnSimulator {
             dyn_map,
             str_map,
         ))
+    }
+
+    #[pyo3(signature = (actor_id, name, action_kind="SKILL", category="AUTO_SKILL", target_ids=vec![]))]
+    fn schedule_insert_action(
+        &mut self,
+        actor_id: &str,
+        name: &str,
+        action_kind: &str,
+        category: &str,
+        target_ids: Vec<String>,
+    ) {
+        let kind = match action_kind.to_ascii_uppercase().as_str() {
+            "BASIC" | "NORMAL" => ActionKind::Basic,
+            "ULTIMATE" | "ULTRA" => ActionKind::Ultimate,
+            "FOLLOW_UP" | "FOLLOWUP" => ActionKind::FollowUp,
+            "TALENT" => ActionKind::Talent,
+            _ => ActionKind::Skill,
+        };
+        let cat = match category.to_ascii_uppercase().as_str() {
+            "IMMEDIATE_EXTRA_TURN" | "IMMEDIATEEXTRATURN" => {
+                ActionScheduleCategory::ImmediateExtraTurn
+            }
+            "ULTIMATE" => ActionScheduleCategory::Ultimate,
+            "FOLLOW_UP" | "FOLLOWUP" => ActionScheduleCategory::FollowUp,
+            "ELATION_SKILL" | "ELATIONSKILL" => ActionScheduleCategory::ElationSkill,
+            "RESERVED_EXTRA_TURN" | "RESERVEDEXTRATURN" => {
+                ActionScheduleCategory::ReservedExtraTurn
+            }
+            "VOYAGE_EXTRA_TURN" | "VOYAGEEXTRATURN" => ActionScheduleCategory::VoyageExtraTurn,
+            _ => ActionScheduleCategory::AutoSkill,
+        };
+        self.inner
+            .world
+            .pending_insert_actions
+            .push(PendingInsertAction {
+                actor_id: actor_id.to_string(),
+                name: name.to_string(),
+                action_kind: kind,
+                category: cat,
+                target_ids,
+                custom_tags: Vec::new(),
+                active_predicate: None,
+                on_insert_abort: None,
+                pred_ctx: ExecutionContext::new(actor_id, ""),
+                abort_on_wave_clear: false,
+                emit_insert_events: false,
+            });
+        self.inner.flush_pending_inserts();
     }
 
     fn drain_scheduler(&mut self) -> PyResult<usize> {

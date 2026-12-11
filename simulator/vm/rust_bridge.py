@@ -1484,26 +1484,59 @@ def export_sim_to_rust(
         named_tgts = getattr(getattr(py_sim, "vm_runtime", None), "named_targets", None)
         if named_tgts:
             rsim.set_named_targets({str(k): [str(x) for x in v] for k, v in named_tgts.items() if v})
+        sk_prop_ovs = getattr(getattr(py_sim, "vm_runtime", None), "skill_property_overrides", None)
+        if sk_prop_ovs:
+            rsim.set_skill_property_overrides({
+                str(owner): [
+                    (
+                        str(ov.get("SkillName", "") or ""),
+                        str(ov.get("PropertyType", "") or ""),
+                        str(ov.get("OperatorType", "Set") or "Set"),
+                        float(ov.get("Value", 0.0) or 0.0),
+                        bool(ov.get("Persistent", False)),
+                    )
+                    for ov in ov_list
+                    if isinstance(ov, dict)
+                ]
+                for owner, ov_list in sk_prop_ovs.items()
+                if ov_list
+            })
         sched = getattr(py_sim, "scheduler", None)
         if sched is not None:
             for intent in getattr(sched, "_staging_intents", None) or ():
                 caster = str(getattr(intent, "actor_id", "") or getattr(intent, "caster_name", "") or "")
                 ab = str(getattr(intent, "name", "") or getattr(intent, "ability_name", "") or "")
                 prio = str(getattr(intent, "priority_key", "") or getattr(intent, "priority", "Normal") or "Normal")
+                cat_obj = getattr(intent, "category", None)
+                cat_name = str(getattr(cat_obj, "name", cat_obj) or "FOLLOW_UP")
+                kind_obj = getattr(intent, "action_kind", None)
+                kind_name = str(getattr(kind_obj, "name", kind_obj) or "SKILL")
+                cb_obj = getattr(intent, "callback", None)
+                cb_name = str(getattr(cb_obj, "__name__", "") or "")
                 if caster and ab:
-                    _load_ability_recursive(ab)
-                    sk_t = str(getattr(intent, "skill_type", "") or "FollowUp")
-                    atk_t = str(getattr(intent, "skill_type", "") or "Insert")
-                    rsim.schedule_insert_ability(
-                        caster,
-                        ab,
-                        target_ids=[],
-                        priority_key=prio,
-                        dynamic_values=getattr(intent, "dynamic_values", None),
-                        custom_strings=getattr(intent, "custom_strings", None),
-                        skill_type=sk_t,
-                        attack_type=atk_t,
-                    )
+                    if cat_name == "AUTO_SKILL" or cb_name == "_run_avatar_insert_action":
+                        rsim.schedule_insert_action(
+                            caster,
+                            ab,
+                            action_kind=kind_name,
+                            category=cat_name,
+                            target_ids=[],
+                        )
+                    else:
+                        _load_ability_recursive(ab)
+                        sk_t = str(getattr(intent, "skill_type", "") or "FollowUp")
+                        atk_t = str(getattr(intent, "skill_type", "") or "Insert")
+                        rsim.schedule_insert_ability(
+                            caster,
+                            ab,
+                            target_ids=[],
+                            priority_key=prio,
+                            dynamic_values=getattr(intent, "dynamic_values", None),
+                            custom_strings=getattr(intent, "custom_strings", None),
+                            skill_type=sk_t,
+                            attack_type=atk_t,
+                            category=cat_name,
+                        )
 
     return rsim, stats
 
