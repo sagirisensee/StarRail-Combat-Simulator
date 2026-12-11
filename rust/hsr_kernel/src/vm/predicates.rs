@@ -259,6 +259,22 @@ fn eval_predicate_raw(
             compare_values(lhs, eval_num("CompareValue", 0.0), cmp_type)
         }
 
+        "RPG.GameCore.ByCheckModifierCallBackModifierValue" => {
+            // 读取“当前正在回调的 Modifier 实例”的层数/时长（Python 侧为
+            // ctx.callback_modifier_instance or ctx.modifier_instance）。
+            let Some(uid) = ctx.callback_modifier_uid.or(ctx.modifier_uid) else {
+                return Ok(false);
+            };
+            let vtype = pred
+                .get("ValueType")
+                .and_then(Value::as_str)
+                .unwrap_or("Layer");
+            let Some(lhs) = world.read_modifier_value("", "", vtype, Some(uid)) else {
+                return Ok(false);
+            };
+            compare_values(lhs, eval_num("CompareValue", 0.0), cmp_type)
+        }
+
         "RPG.GameCore.ByCompareParamValue" | "RPG.GameCore.ByCompareChangeValue" => {
             compare_values(ctx.change_value, eval_num("CompareValue", 0.0), cmp_type)
         }
