@@ -1490,10 +1490,9 @@ fn eval_predicate_raw(
         | "RPG.GameCore.ByIsAutoBattle"
         | "RPG.GameCore.ByInTimelinePerform"
         | "RPG.GameCore.ByHaveUniqueNameEffect"
-        // Python 侧同样恒为 False：引擎不建模空间距离、体型宽度、动画参数、
-        // 编队横向宽度，以及"预显示"韧性条表现。
+        // Python 侧同样恒为 False：引擎不建模空间距离、动画参数、编队横向宽度，
+        // 以及"预显示"韧性条表现。（体型宽度已在上面单独置 False。）
         | "RPG.GameCore.ByDistance"
-        | "RPG.GameCore.ByCharacterSomatoWidthType"
         | "RPG.GameCore.ByPreShowStanceBreak"
         | "RPG.GameCore.ByAnimatorParam"
         | "RPG.GameCore.ByCompareTeamFormationWidth" => Ok(false),
