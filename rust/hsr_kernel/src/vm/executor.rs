@@ -239,6 +239,7 @@ pub struct BattleWorld {
     pub ready_queue: Vec<String>,
     pub natural_due_names: FxHashSet<String>,
     pub pending_turn_reset_distance: Option<f64>,
+    pub pending_turn_set_delay_dist: Option<f64>,
     pub pending_turn_immediate_jump: bool,
     last_apc_val: FxHashMap<(u64, usize), f64>,
     watch_depth: u32,
@@ -364,6 +365,7 @@ impl BattleWorld {
             ready_queue: Vec::new(),
             natural_due_names: FxHashSet::default(),
             pending_turn_reset_distance: None,
+            pending_turn_set_delay_dist: None,
             pending_turn_immediate_jump: false,
             last_apc_val: FxHashMap::default(),
             watch_depth: 0,
@@ -4085,9 +4087,11 @@ impl BattleWorld {
                         (raw * 10.0 * spd).max(0.0)
                     };
                     if self.current_turn_entity.as_deref() == Some(tid.as_str()) {
-                        self.pending_turn_reset_distance = Some(dist);
                         if dist <= 1e-6 {
+                            self.pending_turn_set_delay_dist = None;
                             self.pending_turn_immediate_jump = true;
+                        } else {
+                            self.pending_turn_set_delay_dist = Some(dist);
                         }
                     } else {
                         if let Some(e) = self.get_entity_mut(&tid) {
@@ -7710,6 +7714,21 @@ impl BattleWorld {
             ctx,
             0.0,
         );
+        let extra_formula_type = atk_prop
+            .and_then(|p| p.get("ExtraFormulaType"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let extra_pct = if !extra_formula_type.is_empty()
+            && atk_prop.is_some_and(|p| p.contains_key("ExtraDamagePercentage"))
+        {
+            self.eval_dynamic_value(
+                atk_prop.and_then(|p| p.get("ExtraDamagePercentage")),
+                ctx,
+                0.0,
+            )
+        } else {
+            0.0
+        };
         let stance_spec = atk_prop
             .and_then(|p| p.get("StanceValue"))
             .or_else(|| map.get("StanceValue"));
@@ -7756,7 +7775,14 @@ impl BattleWorld {
         let by_base_fastpath =
             is_enemy_to_player_base_dmg || is_level_base_dmg || is_enemy_self_base_dmg;
         if by_base_fastpath {
-            let raw_dmg = (raw_val * hit_split).max(0.0);
+            let src_max_hp = if is_enemy_self_base_dmg
+                && formula_type == "ByMaxHP"
+                && self.get_entity(&attacker_id).is_some()
+            {
+                Some(self.calculate_entity_stat(&attacker_id, StatType::MaxHpPercent, false, None))
+            } else {
+                None
+            };
             let mut total_captured = 0.0;
             for tid in &targets {
                 let (target_was_alive, tgt_is_enemy) = self
@@ -7766,6 +7792,16 @@ impl BattleWorld {
                 if !target_was_alive {
                     continue;
                 }
+                let raw_dmg = if (is_level_base_dmg || is_enemy_self_base_dmg)
+                    && formula_type == "ByMaxHP"
+                {
+                    let base_hp = src_max_hp.unwrap_or_else(|| {
+                        self.calculate_entity_stat(tid, StatType::MaxHpPercent, false, None)
+                    });
+                    (base_hp * (raw_pct * hit_split) + raw_val * hit_split).max(0.0)
+                } else {
+                    (raw_val * hit_split).max(0.0)
+                };
                 let mut actual_hp_loss = 0.0;
                 let mut neg_hp_event_dmg = 0.0;
                 let mut became_dead = false;
@@ -7967,6 +8003,51 @@ impl BattleWorld {
                 laha_ctx.damage_data = Some(final_dd);
                 laha_ctx.param_entity_id = Some(attacker_id.clone());
                 self.dispatch_event("OnListenAfterHitAll", None, &mut laha_ctx)?;
+            } else if is_enemy_self_base_dmg
+                && ctx.modifier_uid.is_none()
+                && atk_type != "Pursued"
+                && is_primary_attack
+            {
+                let eff_sk_type = if ctx.current_skill_type.is_empty() {
+                    atk_type.clone()
+                } else {
+                    ctx.current_skill_type.clone()
+                };
+                let merged_targets = self
+                    .attack_targets_by_attacker
+                    .get(&attacker_id)
+                    .cloned()
+                    .unwrap_or_else(|| targets.clone());
+                let same_attacker = self
+                    .pending_after_attack
+                    .as_ref()
+                    .is_some_and(|p| p.attacker_id == attacker_id);
+                if same_attacker {
+                    if let Some(p) = self.pending_after_attack.as_mut() {
+                        p.total_damage += total_captured;
+                        for tid in merged_targets {
+                            if !p.target_ids.contains(&tid) {
+                                p.target_ids.push(tid);
+                            }
+                        }
+                    }
+                } else {
+                    if self.pending_after_attack.is_some() {
+                        self.settle_attack_boundary()?;
+                    }
+                    self.pending_after_attack = Some(PendingAfterAttack {
+                        attacker_id: attacker_id.clone(),
+                        ability_name: ctx.ability_name.clone(),
+                        target_ids: merged_targets,
+                        attack_type: atk_type,
+                        skill_type: eff_sk_type,
+                        total_damage: total_captured,
+                        base_ddata,
+                    });
+                }
+                if self.attack_scope_depth == 0 {
+                    self.settle_attack_boundary()?;
+                }
             }
             return Ok(());
         }
@@ -8178,9 +8259,37 @@ impl BattleWorld {
                     em *= base_mult_ratio;
                     ef *= base_mult_ratio;
                 }
-                if (perm_base_mult - 1.0).abs() > 1e-12 {
+                if (perm_base_mult - 1.0).abs() > 1e-12
+                    && !(final_formula == "ByBaseDamage" && raw_pct == 0.0)
+                {
                     em *= perm_base_mult;
                     ef *= perm_base_mult;
+                }
+                if !extra_formula_type.is_empty() && extra_pct.abs() > 1e-12 {
+                    let extra_stat_val = match extra_formula_type {
+                        "ByDefence" => {
+                            self.calculate_entity_stat(&attacker_id, StatType::Def, false, None)
+                        }
+                        "ByMaxHP" => self.calculate_entity_stat(
+                            &attacker_id,
+                            StatType::MaxHpPercent,
+                            false,
+                            None,
+                        ),
+                        "ByAttack" => {
+                            self.calculate_entity_stat(&attacker_id, StatType::AtkBase, false, None)
+                        }
+                        _ => 0.0,
+                    };
+                    let mut extra_eff_pct = (if base_mult_ratio > 0.0 {
+                        extra_pct * base_mult_ratio
+                    } else {
+                        extra_pct
+                    }) * hit_split;
+                    if (perm_base_mult - 1.0).abs() > 1e-12 {
+                        extra_eff_pct *= perm_base_mult;
+                    }
+                    ef += extra_stat_val * extra_eff_pct;
                 }
                 (em, ef)
             };

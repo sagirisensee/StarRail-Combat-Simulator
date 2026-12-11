@@ -694,6 +694,9 @@ impl ModifierEngine {
                     }
                 }
             }
+            for &(h, v) in &def.default_dynamic_floats {
+                mod_inst.dynamic_values.entry(h).or_insert(v);
+            }
             for (h, v) in params.resolved_dynamics {
                 mod_inst.dynamic_values.insert(h, v);
             }
@@ -723,6 +726,13 @@ impl ModifierEngine {
             for (k, v) in params.custom_strings {
                 cstrs.insert(k, v);
             }
+            let mut dvals = FxHashMap::default();
+            for &(h, v) in &def.default_dynamic_floats {
+                dvals.insert(h, v);
+            }
+            for (h, v) in params.resolved_dynamics {
+                dvals.insert(h, v);
+            }
 
             let status_type = bundle.get_modifier_status_type(def).to_string();
             let inst = VmModifierInstance {
@@ -743,7 +753,7 @@ impl ModifierEngine {
                 stacking: stacking.clone(),
                 status_type,
                 behavior_flags: def.behavior_flags.clone(),
-                dynamic_values: params.resolved_dynamics,
+                dynamic_values: dvals,
                 properties: FxHashMap::default(),
                 convert_properties: FxHashMap::default(),
                 custom_strings: cstrs,

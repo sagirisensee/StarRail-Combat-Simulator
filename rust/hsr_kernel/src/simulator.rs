@@ -785,6 +785,7 @@ impl TurnSimulator {
         self.world.current_turn_entity = Some(actor_name.clone());
         self.world.current_turn_id += 1;
         self.world.pending_turn_reset_distance = None;
+        self.world.pending_turn_set_delay_dist = None;
         self.world.pending_turn_immediate_jump = false;
         if let Some(mapped) = self
             .world
@@ -2864,11 +2865,12 @@ impl TurnSimulator {
             return Ok(None);
         };
 
-        let (is_enemy, is_memosprite, is_dummy, is_dead, policy, policy_idx) = match self.world.get_entity(&actor_name) {
+        let (is_enemy, is_memosprite, is_dummy, is_countdown, is_dead, policy, policy_idx) = match self.world.get_entity(&actor_name) {
             Some(e) => (
                 e.is_enemy,
                 e.is_memosprite,
                 e.is_dummy,
+                e.is_countdown,
                 e.current_hp <= 0.0 && !e.is_infinite_hp,
                 e.policy.clone(),
                 e.policy_index,
@@ -3056,6 +3058,8 @@ impl TurnSimulator {
                 }
                 servant_sk_key_override = Some(eff_sk_key_owned);
                 ("Servant".to_string(), ab, "Servant".to_string())
+            } else if is_countdown {
+                ("Countdown".to_string(), String::new(), "Skill".to_string())
             } else {
                 let intent_char = if policy.is_empty() {
                     'E'
@@ -3397,7 +3401,10 @@ impl TurnSimulator {
             self.drain_scheduler()?;
         }
 
-        let reset_dist = self.world.pending_turn_reset_distance.take().unwrap_or(10000.0);
+        let mut reset_dist = self.world.pending_turn_reset_distance.take().unwrap_or(10000.0);
+        if let Some(set_delay) = self.world.pending_turn_set_delay_dist.take() {
+            reset_dist = (reset_dist + set_delay).max(0.0);
+        }
         let immediate_jump = std::mem::take(&mut self.world.pending_turn_immediate_jump);
         if let Some(e) = self.world.get_entity_mut(actor_name) {
             e.reset_distance(reset_dist);
