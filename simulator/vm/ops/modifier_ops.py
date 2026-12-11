@@ -709,6 +709,7 @@ class ModifierOpsMixin:
         delta = mval if mfunc == "Add" else (-mval if mfunc in ("Sub", "Minus") else 0)
         if delta != 0:
             sim.port.change_sp(ctx.caster_id, delta, reason=ctx.ability_name or "VM_Skill")
+            sim.resolver.resolve_all()
             me.dispatch_event("OnSPChange", owner_id=ctx.caster_id, change_value=float(delta))
 
     def _op_modify_special_sp(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:

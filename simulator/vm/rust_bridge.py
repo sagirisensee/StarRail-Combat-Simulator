@@ -765,6 +765,17 @@ def export_sim_to_rust(
                 if parsed_eq:
                     rsim.set_equip_dynamics(str(eq_ent), str(eq_ab), parsed_eq)
                     stats.dynamic_entries_loaded += len(parsed_eq)
+        _BUILTIN_STANCE_HASHES = (1659254037, 1182064154, -1315627076)
+        for sp_ent, sp in entity_specs.items():
+            stance_lists = getattr(sp, "ability_stance_lists", None) or {}
+            for ab_nm, ssl in stance_lists.items():
+                stance_map: Dict[int, float] = {}
+                for idx_h, h_val in enumerate(_BUILTIN_STANCE_HASHES):
+                    if idx_h < len(ssl) and float(ssl[idx_h]) > 0.0:
+                        stance_map[h_val] = float(ssl[idx_h])
+                if stance_map:
+                    rsim.set_equip_dynamics(str(sp_ent), str(ab_nm), stance_map)
+                    stats.dynamic_entries_loaded += len(stance_map)
         for ck, cv in (getattr(rt, "control_skill_mapping", None) or {}).items():
             if isinstance(ck, tuple) and len(ck) == 2 and cv:
                 rsim.set_control_skill_mapping(str(ck[0]), str(ck[1]), str(cv))
