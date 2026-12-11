@@ -2896,7 +2896,18 @@ impl BattleWorld {
                     .or_else(|| map.get("ContextScope"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if scope == "ContextAbility" || scope == "ContextTaskTemplate" {
+                if scope == "ContextTaskTemplate"
+                    || (scope.is_empty()
+                        && ctx
+                            .template_dynamics
+                            .as_ref()
+                            .is_some_and(|td| td.contains_key(&to_kh)))
+                {
+                    if let Some(td) = ctx.template_dynamics.as_mut() {
+                        td.insert(to_kh, val);
+                    }
+                    ctx.local_dynamics.insert(to_kh, val);
+                } else if scope == "ContextAbility" {
                     ctx.local_dynamics.insert(to_kh, val);
                 } else if scope == "ContextModifier" || scope == "Modifier" {
                     if let Some(uid) = ctx.modifier_uid {
