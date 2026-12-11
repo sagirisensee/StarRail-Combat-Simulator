@@ -29,6 +29,7 @@ pub struct ExecutionContext {
     pub template_dynamics: Option<FxHashMap<i32, f64>>,
     pub damage_data: Option<FxHashMap<String, f64>>,
     pub damage_meta: Option<FxHashMap<String, String>>,
+    pub damage_tags: Vec<String>,
     pub heal_data: Option<FxHashMap<String, f64>>,
     pub callback_modifier_name: String,
     pub callback_behavior_flags: Vec<String>,

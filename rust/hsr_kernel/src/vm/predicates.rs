@@ -1258,9 +1258,44 @@ fn eval_predicate_raw(
         | "RPG.GameCore.ByCheckInsertAction"
         | "DCGNLKPJHKF"
         | "RPG.GameCore.DCGNLKPJHKF"
-        | "RPG.GameCore.ByCompareDamageTag"
-        | "RPG.GameCore.ByCompareDamageCustomName"
         | "RPG.GameCore.ByIsHitAllCallBackStack" => Ok(false),
+
+        "RPG.GameCore.ByCompareDamageCustomName" => {
+            let want = str_val(pred.get("CustomName"));
+            let got = ctx
+                .damage_meta
+                .as_ref()
+                .and_then(|m| m.get("CustomName"))
+                .map(String::as_str)
+                .unwrap_or("");
+            Ok(got == want)
+        }
+        "RPG.GameCore.ByCompareDamageTag" => {
+            if ctx.damage_tags.is_empty() {
+                return Ok(false);
+            }
+            let want_arr = pred
+                .get("DamageTagList")
+                .or_else(|| pred.get("DamageTag"))
+                .and_then(Value::as_array);
+            let Some(want_arr) = want_arr else {
+                return Ok(false);
+            };
+            let matched = want_arr.iter().any(|tag| {
+                let norm = match tag {
+                    Value::Object(m) => format!(
+                        "{}:{}",
+                        m.get("EnumIndex").and_then(Value::as_i64).unwrap_or(0),
+                        m.get("Value").and_then(Value::as_i64).unwrap_or(0)
+                    ),
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    other => other.to_string(),
+                };
+                ctx.damage_tags.iter().any(|h| h == &norm)
+            });
+            Ok(matched)
+        }
 
         "RPG.GameCore.ByTargetRelationGroupMemberType" => {
             let targets = resolve_target_type(
