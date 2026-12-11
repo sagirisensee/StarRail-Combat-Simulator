@@ -765,13 +765,31 @@ impl BattleWorld {
             "AllDamageTypeAddedRatio" => {
                 self.calculate_entity_stat(entity_name, StatType::DmgBoost, false, None)
             }
-            "BreakDamageAddedRatioBase" | "BreakDamageAddedRatio" => {
-                self.calculate_entity_stat(entity_name, StatType::BreakEffect, false, None)
+            "BreakDamageAddedRatioBase" => {
+                let mut val = self.calculate_entity_stat(entity_name, StatType::BreakEffect, true, None);
+                if self.entities[idx].is_memosprite {
+                    if let Some(master) = self.entities[idx].master_name.clone() {
+                        val = val.max(self.calculate_entity_stat(&master, StatType::BreakEffect, true, None));
+                    }
+                }
+                val
+            }
+            "BreakDamageAddedRatio" => {
+                let mut val = self.calculate_entity_stat(entity_name, StatType::BreakEffect, false, None);
+                if self.entities[idx].is_memosprite {
+                    if let Some(master) = self.entities[idx].master_name.clone() {
+                        val = val.max(self.calculate_entity_stat(&master, StatType::BreakEffect, false, None));
+                    }
+                }
+                val
             }
             "HealRatioBase" => {
                 self.calculate_entity_stat(entity_name, StatType::OutgoingHealing, false, None)
             }
-            "ElationDamageAddedRatioBase" | "ElationDamageAddedRatio" => {
+            "ElationDamageAddedRatioBase" => {
+                self.calculate_entity_stat(entity_name, StatType::Elation, true, None)
+            }
+            "ElationDamageAddedRatio" => {
                 self.calculate_entity_stat(entity_name, StatType::Elation, false, None)
             }
             "CurrentSP" => self.entities[idx].energy,
@@ -2085,6 +2103,15 @@ impl BattleWorld {
                         if let Some(oid) = owner_opt {
                             if prop_name == "DirtyHPRatio" {
                                 self.recompute_dirty_hp_ratio(&oid)?;
+                            } else if prop_name == "SpeedOverride" {
+                                let cur_val = self
+                                    .modifier_engine
+                                    .get_modifier(uid)
+                                    .and_then(|m| m.properties.get("SpeedOverride").copied())
+                                    .unwrap_or(val);
+                                self.apply_speed_override_side_effect(&oid, cur_val);
+                            } else if prop_name == "BaseSpeed" {
+                                self.recompute_countdown_base_speed(&oid);
                             }
                             if let Some(om) = old_max {
                                 self.sync_entity_hp_after_max_hp_change(&oid, om, false);
@@ -4843,6 +4870,20 @@ impl BattleWorld {
         {
             self.recompute_dirty_hp_ratio(owner_id)?;
         }
+        if let Some(spd_ov) = self
+            .modifier_engine
+            .get_modifier(out.uid)
+            .and_then(|m| m.properties.get("SpeedOverride").copied())
+        {
+            self.apply_speed_override_side_effect(owner_id, spd_ov);
+        }
+        if self
+            .modifier_engine
+            .get_modifier(out.uid)
+            .is_some_and(|m| m.properties.contains_key("BaseSpeed"))
+        {
+            self.recompute_countdown_base_speed(owner_id);
+        }
         if self.modifier_engine.get_modifier(out.uid).is_some_and(|m| {
             m.properties
                 .keys()
@@ -4957,10 +4998,14 @@ impl BattleWorld {
                 self.destroy_modifier_with_lifecycle(child_uid)?;
             }
         }
-        let had_dirty_hp = self
+        let (had_dirty_hp, had_base_speed) = self
             .modifier_engine
             .get_modifier(uid)
-            .is_some_and(|m| m.properties.contains_key("DirtyHPRatio"));
+            .map(|m| (
+                m.properties.contains_key("DirtyHPRatio"),
+                m.properties.contains_key("BaseSpeed"),
+            ))
+            .unwrap_or((false, false));
         let old_max = self.calculate_entity_stat(&owner_id, StatType::MaxHpPercent, false, None);
         self.modifier_engine.destroy_modifier(&self.bundle, uid);
         if attached_departed && !attached_departed_targets.is_empty() {
@@ -5064,6 +5109,9 @@ impl BattleWorld {
         }
         if had_dirty_hp {
             self.recompute_dirty_hp_ratio(&owner_id)?;
+        }
+        if had_base_speed {
+            self.recompute_countdown_base_speed(&owner_id);
         }
         for tid in &status_res_targets {
             self.recompute_entity_debuff_resist(tid);
@@ -5277,6 +5325,44 @@ impl BattleWorld {
             }
         }
         Ok(())
+    }
+
+    pub fn apply_speed_override_side_effect(&mut self, owner_id: &str, val: f64) {
+        if owner_id.is_empty() || owner_id == "__LEVEL__" || owner_id == "__LIGHT_TEAM__" {
+            return;
+        }
+        if val.abs() < 1e-12 {
+            return;
+        }
+        if let Some(e) = self.get_entity_mut(owner_id) {
+            e.base_speed = val;
+            if val <= 0.0 {
+                e.distance_remaining = 1e12;
+            }
+        }
+    }
+
+    pub fn recompute_countdown_base_speed(&mut self, owner_id: &str) {
+        if owner_id.is_empty() || owner_id == "__LEVEL__" || owner_id == "__LIGHT_TEAM__" {
+            return;
+        }
+        let Some((is_countdown, init_ov)) = self
+            .get_entity(owner_id)
+            .map(|e| (e.is_countdown, e.initial_override_base_speed))
+        else {
+            return;
+        };
+        if !is_countdown {
+            return;
+        }
+        let stacked = self
+            .modifier_engine
+            .get_modifier_property_sum(owner_id, "BaseSpeed");
+        if stacked > 0.0 || init_ov > 0.0 {
+            if let Some(e) = self.get_entity_mut(owner_id) {
+                e.base_speed = (init_ov + stacked).max(1.0);
+            }
+        }
     }
 
     pub fn recompute_entity_damage_res(&mut self, entity_id: &str) {
@@ -7175,17 +7261,23 @@ impl BattleWorld {
         );
 
         let attacker_is_enemy = self.get_entity(&attacker_id).is_some_and(|e| e.is_enemy);
-        let by_base_fastpath = final_formula == "ByBaseDamage"
-            && ((raw_pct == 0.0
-                && attacker_is_enemy
-                && targets
-                    .iter()
-                    .all(|t| self.get_entity(t).is_some_and(|e| !e.is_enemy)))
-                || (attacker_id == "__LEVEL__" && is_true_dmg)
-                || (attacker_is_enemy
-                    && targets
-                        .iter()
-                        .all(|t| self.get_entity(t).is_some_and(|e| e.is_enemy))));
+        let is_enemy_to_player_base_dmg = final_formula == "ByBaseDamage"
+            && raw_pct == 0.0
+            && attacker_is_enemy
+            && !targets.is_empty()
+            && targets
+                .iter()
+                .all(|t| self.get_entity(t).is_some_and(|e| !e.is_enemy));
+        let is_level_base_dmg =
+            final_formula == "ByBaseDamage" && attacker_id == "__LEVEL__" && is_true_dmg;
+        let is_enemy_self_base_dmg = final_formula == "ByBaseDamage"
+            && attacker_is_enemy
+            && !targets.is_empty()
+            && targets
+                .iter()
+                .all(|t| self.get_entity(t).is_some_and(|e| e.is_enemy));
+        let by_base_fastpath =
+            is_enemy_to_player_base_dmg || is_level_base_dmg || is_enemy_self_base_dmg;
         if by_base_fastpath {
             let raw_dmg = (raw_val * hit_split).max(0.0);
             let mut total_captured = 0.0;
@@ -7194,6 +7286,9 @@ impl BattleWorld {
                     .get_entity(tid)
                     .map(|e| (e.current_hp > 0.0 || e.is_infinite_hp, e.is_enemy))
                     .unwrap_or((false, false));
+                if !target_was_alive {
+                    continue;
+                }
                 let mut actual_hp_loss = 0.0;
                 let mut neg_hp_event_dmg = 0.0;
                 let mut became_dead = false;
@@ -7313,50 +7408,52 @@ impl BattleWorld {
                     }
                 }
                 total_captured += raw_dmg;
-                if raw_dmg > 0.0 {
-                    let bd = DamageBreakdown {
-                        base_dmg: raw_dmg,
-                        crit_mult: 1.0,
-                        is_crit: false,
-                        dmg_boost_mult: 1.0,
-                        def_mult: 1.0,
-                        res_mult: 1.0,
-                        vuln_mult: 1.0,
-                        reduction_mult: 1.0,
-                        barrier_mult: 1.0,
-                        fatigue_mult: 1.0,
-                        final_damage: raw_dmg,
-                        dmg_boost: 0.0,
-                        def_shred: 0.0,
-                        eff_res: 0.0,
-                        elation_point_num: 0.0,
-                        punchline_mult: 1.0,
-                    };
-                    self.damage_log.push(DamageEventRecord {
-                        attacker_id: attacker_id.clone(),
-                        target_id: tid.clone(),
-                        ability_name: ctx.ability_name.clone(),
-                        element: elem.clone(),
-                        skill_type: ctx.current_skill_type.clone(),
-                        attack_type: atk_type.clone(),
-                        toughness_damage: 0.0,
-                        breakdown: bd,
-                    });
+                if is_enemy_to_player_base_dmg {
+                    if raw_dmg > 0.0 {
+                        let bd = DamageBreakdown {
+                            base_dmg: raw_dmg,
+                            crit_mult: 1.0,
+                            is_crit: false,
+                            dmg_boost_mult: 1.0,
+                            def_mult: 1.0,
+                            res_mult: 1.0,
+                            vuln_mult: 1.0,
+                            reduction_mult: 1.0,
+                            barrier_mult: 1.0,
+                            fatigue_mult: 1.0,
+                            final_damage: raw_dmg,
+                            dmg_boost: 0.0,
+                            def_shred: 0.0,
+                            eff_res: 0.0,
+                            elation_point_num: 0.0,
+                            punchline_mult: 1.0,
+                        };
+                        self.damage_log.push(DamageEventRecord {
+                            attacker_id: attacker_id.clone(),
+                            target_id: tid.clone(),
+                            ability_name: ctx.ability_name.clone(),
+                            element: elem.clone(),
+                            skill_type: ctx.current_skill_type.clone(),
+                            attack_type: atk_type.clone(),
+                            toughness_damage: 0.0,
+                            breakdown: bd,
+                        });
+                    }
+                    let mut abha_ctx = ctx.clone_with_param(Some(attacker_id.clone()));
+                    abha_ctx.attack_target_ids = targets.clone();
+                    abha_ctx.current_attack_type = atk_type.clone();
+                    let mut dmap = base_ddata.clone();
+                    dmap.insert("FinalDamage".to_string(), raw_dmg);
+                    dmap.insert("Result_FinalDamageBase".to_string(), raw_dmg);
+                    abha_ctx.damage_data = Some(dmap);
+                    self.dispatch_event("OnAfterBeingHitAll", Some(tid), &mut abha_ctx)?;
+                    let mut labha_ctx = abha_ctx;
+                    labha_ctx.param_entity_id = Some(tid.clone());
+                    labha_ctx.param_entity2_id = Some(attacker_id.clone());
+                    self.dispatch_event("OnListenAfterBeingHitAll", None, &mut labha_ctx)?;
                 }
-                let mut abha_ctx = ctx.clone_with_param(Some(attacker_id.clone()));
-                abha_ctx.attack_target_ids = targets.clone();
-                abha_ctx.current_attack_type = atk_type.clone();
-                let mut dmap = base_ddata.clone();
-                dmap.insert("FinalDamage".to_string(), raw_dmg);
-                dmap.insert("Result_FinalDamageBase".to_string(), raw_dmg);
-                abha_ctx.damage_data = Some(dmap);
-                self.dispatch_event("OnAfterBeingHitAll", Some(tid), &mut abha_ctx)?;
-                let mut labha_ctx = abha_ctx;
-                labha_ctx.param_entity_id = Some(tid.clone());
-                labha_ctx.param_entity2_id = Some(attacker_id.clone());
-                self.dispatch_event("OnListenAfterBeingHitAll", None, &mut labha_ctx)?;
             }
-            if !is_true_dmg {
+            if is_enemy_to_player_base_dmg && !is_true_dmg {
                 let mut laha_ctx = prep_ctx;
                 let mut final_dd = base_ddata;
                 final_dd.insert("FinalDamage".to_string(), total_captured);
@@ -8437,7 +8534,11 @@ impl BattleWorld {
             .get(&dotnet_hash("DV_BE_BaseSpeed"))
             .copied()
             .unwrap_or(0.0);
-        let spd = if robin_spd > 0.0 {
+        let top_spd = self.eval_dynamic_value(map.get("OverrideSpeed"), ctx, 0.0);
+        let init_ov_spd = if top_spd > 0.0 { top_spd } else { 0.0 };
+        let spd = if top_spd > 0.0 {
+            top_spd
+        } else if robin_spd > 0.0 {
             robin_spd
         } else if dv_be_spd > 0.0 {
             dv_be_spd
@@ -8468,6 +8569,7 @@ impl BattleWorld {
             ent.level = eff_level;
             ent.is_enemy = is_enemy_team;
             ent.base_speed = spd;
+            ent.initial_override_base_speed = init_ov_spd;
             ent.base_atk = bp.base_atk;
             ent.base_max_hp = bp.max_hp;
             ent.current_hp = bp.max_hp;
@@ -8486,6 +8588,7 @@ impl BattleWorld {
             let mut ent = Entity::new(eid, be_name.clone(), spd, bp.max_hp, is_enemy_team);
             ent.avatar_id = event_id as u32;
             ent.level = eff_level;
+            ent.initial_override_base_speed = init_ov_spd;
             ent.base_atk = bp.base_atk;
             ent.base_crit_rate = 0.0;
             ent.base_crit_dmg = 0.5;
