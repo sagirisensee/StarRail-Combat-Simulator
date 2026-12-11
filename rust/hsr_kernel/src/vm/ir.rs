@@ -247,6 +247,7 @@ pub struct ModifierDef {
     pub dependency_on_add: Option<String>,
     pub dependency_on_remove: Option<String>,
     pub static_properties: Vec<(String, DynamicFloatSpec)>,
+    pub default_dynamic_floats: Vec<(i32, f64)>,
     pub default_dynamic_strings: Vec<(String, String)>,
     pub dynamic_float_keys: FxHashSet<i32>,
     pub value_binds: Vec<ValueBindSpec>,
@@ -277,6 +278,7 @@ impl Default for ModifierDef {
             dependency_on_add: None,
             dependency_on_remove: None,
             static_properties: Vec::new(),
+            default_dynamic_floats: Vec::new(),
             default_dynamic_strings: Vec::new(),
             dynamic_float_keys: FxHashSet::default(),
             value_binds: Vec::new(),
@@ -408,9 +410,21 @@ impl ModifierDef {
 
         if let Some(Value::Object(dvals)) = map.get("DynamicValues") {
             if let Some(Value::Object(floats)) = dvals.get("Floats") {
-                for fk in floats.keys() {
+                for (fk, fv) in floats {
                     let fh = fk.parse::<i32>().unwrap_or_else(|_| dotnet_hash(fk));
                     def.dynamic_float_keys.insert(fh);
+                    if let Value::Object(entry) = fv {
+                        if !entry.contains_key("Value") && !entry.contains_key("FixedValue") {
+                            let rtype = entry
+                                .get("ReadInfo")
+                                .and_then(|ri| ri.get("Type"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("None");
+                            if (rtype.is_empty() || rtype == "None") && fh == -905709724 {
+                                def.default_dynamic_floats.push((fh, 0.5));
+                            }
+                        }
+                    }
                 }
             }
         }
