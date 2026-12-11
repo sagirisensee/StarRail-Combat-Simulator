@@ -1954,6 +1954,9 @@ impl PyTurnSimulator {
             enabled_negative_hp: false,
             enabled_negative_hp_targets: FxHashSet::default(),
             applied_lock_action_delay: false,
+            stacked_weaknesses: FxHashMap::default(),
+            weak_resistance_deltas: FxHashMap::default(),
+            stacked_status_resistance: FxHashMap::default(),
             destroyed: false,
             stats_detached: false,
         };
