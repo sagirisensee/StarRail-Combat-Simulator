@@ -1434,6 +1434,39 @@ fn eval_predicate_raw(
             Ok(false)
         }
 
+        "RPG.GameCore.ByIsMatchTeammateCount" => {
+            let team = str_val(pred.get("TeamType"));
+            let team = if team.is_empty() {
+                "TeamLight".to_string()
+            } else {
+                team
+            };
+            let want_s = str_val(pred.get("CountType"));
+            let want_s = if want_s.is_empty() {
+                "Count0".to_string()
+            } else {
+                want_s
+            };
+            let want_cnt = want_s
+                .strip_prefix("Count")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let is_dark = team == "TeamDark" || team == "Dark";
+            let cnt = world
+                .entities()
+                .iter()
+                .filter(|e| {
+                    e.is_enemy == is_dark
+                        && !e.is_memosprite
+                        && !e.is_countdown
+                        && !e.is_battle_event
+                        && !e.is_unselectable
+                        && e.is_alive()
+                })
+                .count();
+            Ok(cnt == want_cnt)
+        }
+
         "RPG.GameCore.ByDieAnimFinished"
         | "RPG.GameCore.ByInTurnBasedGameModeState"
         | "RPG.GameCore.ByBattleMissionTalkFinish" => Ok(true),
@@ -1441,9 +1474,13 @@ fn eval_predicate_raw(
         | "RPG.GameCore.ByIsAutoBattle"
         | "RPG.GameCore.ByInTimelinePerform"
         | "RPG.GameCore.ByHaveUniqueNameEffect"
-        // Python 侧同样恒为 False：引擎不建模空间距离与体型宽度。
+        // Python 侧同样恒为 False：引擎不建模空间距离、体型宽度、动画参数、
+        // 编队横向宽度，以及"预显示"韧性条表现。
         | "RPG.GameCore.ByDistance"
-        | "RPG.GameCore.ByCharacterSomatoWidthType" => Ok(false),
+        | "RPG.GameCore.ByCharacterSomatoWidthType"
+        | "RPG.GameCore.ByPreShowStanceBreak"
+        | "RPG.GameCore.ByAnimatorParam"
+        | "RPG.GameCore.ByCompareTeamFormationWidth" => Ok(false),
 
         other => Err(format!("Unimplemented Predicate type: {other}")),
     }
@@ -1625,13 +1662,63 @@ mod tests {
         });
         assert!(eval_predicate(&w, Some(&weak), &ctx).unwrap());
 
-        // 距离 / 体型：Python 侧恒为 False。
+        // 距离 / 体型 / 动画参数 / 编队宽度：Python 侧恒为 False。
         for t in [
             "RPG.GameCore.ByDistance",
             "RPG.GameCore.ByCharacterSomatoWidthType",
+            "RPG.GameCore.ByPreShowStanceBreak",
+            "RPG.GameCore.ByAnimatorParam",
+            "RPG.GameCore.ByCompareTeamFormationWidth",
         ] {
             let p = json!({"$type": t});
             assert!(!eval_predicate(&w, Some(&p), &ctx).unwrap(), "{t}");
         }
+    }
+
+    #[test]
+    fn test_match_teammate_count_predicate() {
+        let mk = |name: &str, enemy: bool| TargetEntityView {
+            name: name.to_string(),
+            is_enemy: enemy,
+            current_hp: 100.0,
+            max_hp: 100.0,
+            ..Default::default()
+        };
+        let w = DummyPredWorld {
+            // 2 名我方存活 + 1 名敌方存活 + 1 名敌方已死（计数时应排除）。
+            entities: vec![
+                mk("Ally1", false),
+                mk("Ally2", false),
+                mk("Enemy1", true),
+                TargetEntityView {
+                    current_hp: 0.0,
+                    ..mk("Enemy2", true)
+                },
+            ],
+            sp: 3,
+            dyns: Default::default(),
+        };
+        let ctx = ExecutionContext::new("Ally1", "Ab");
+
+        let light2 = json!({
+            "$type": "RPG.GameCore.ByIsMatchTeammateCount",
+            "TeamType": "TeamLight",
+            "CountType": "Count2"
+        });
+        assert!(eval_predicate(&w, Some(&light2), &ctx).unwrap());
+
+        let dark1 = json!({
+            "$type": "RPG.GameCore.ByIsMatchTeammateCount",
+            "TeamType": "TeamDark",
+            "CountType": "Count1"
+        });
+        assert!(eval_predicate(&w, Some(&dark1), &ctx).unwrap());
+
+        // 缺省 CountType → Count0，不应命中 2 人。
+        let light_default = json!({
+            "$type": "RPG.GameCore.ByIsMatchTeammateCount",
+            "TeamType": "TeamLight"
+        });
+        assert!(!eval_predicate(&w, Some(&light_default), &ctx).unwrap());
     }
 }
