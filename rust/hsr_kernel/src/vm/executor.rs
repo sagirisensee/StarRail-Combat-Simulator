@@ -3129,7 +3129,7 @@ impl BattleWorld {
                         cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                     }
                     for (_, uid) in cands.into_iter().take(limit) {
-                        self.modifier_engine.destroy_modifier(&self.bundle, uid);
+                        self.destroy_modifier_with_lifecycle(uid)?;
                     }
                 }
             }
