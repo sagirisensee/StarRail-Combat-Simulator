@@ -198,6 +198,24 @@ pub struct ServantBlueprint {
     pub is_player_controlled: bool,
 }
 
+#[derive(Debug)]
+pub struct CloneMutex<T>(std::sync::Mutex<T>);
+
+impl<T> CloneMutex<T> {
+    pub fn new(val: T) -> Self {
+        Self(std::sync::Mutex::new(val))
+    }
+    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, T>> {
+        self.0.lock()
+    }
+}
+
+impl<T: Clone> Clone for CloneMutex<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.0.lock().unwrap().clone()))
+    }
+}
+
 /// Complete mutable battle state host implementing `TargetWorld`, `PredicateWorld`,
 /// and ConfigAbility `TaskExecutor`.
 #[derive(Debug, Clone)]
@@ -259,7 +277,9 @@ pub struct BattleWorld {
 
     pub invasion_monster_params: Vec<f64>,
     pub invasion_monster_rules: FxHashMap<i32, Vec<bool>>,
-    pub invasion_target_cache: FxHashMap<String, bool>,
+    pub invasion_spawn_counts: CloneMutex<FxHashMap<i32, usize>>,
+    pub invasion_target_cache: CloneMutex<FxHashMap<String, bool>>,
+    pub challenge_turns_elapsed: u32,
     pub active_battle_event_ids: FxHashSet<i32>,
     pub pending_inserts: Vec<PendingInsertAbility>,
     pub pending_insert_actions: Vec<PendingInsertAction>,
@@ -380,7 +400,9 @@ impl BattleWorld {
             crit_mode: CritMode::Expected,
             invasion_monster_params: Vec::new(),
             invasion_monster_rules: FxHashMap::default(),
-            invasion_target_cache: FxHashMap::default(),
+            invasion_spawn_counts: CloneMutex::new(FxHashMap::default()),
+            invasion_target_cache: CloneMutex::new(FxHashMap::default()),
+            challenge_turns_elapsed: 0,
             active_battle_event_ids: FxHashSet::default(),
             pending_inserts: Vec::new(),
             pending_insert_actions: Vec::new(),
@@ -2663,6 +2685,9 @@ impl BattleWorld {
                 let delta = self.eval_dynamic_value(map.get("AddDelta"), ctx, 0.0).round() as i64;
                 self.infinite_wave_max_count = (self.infinite_wave_max_count as i64 + delta).max(0) as usize;
             }
+            "RPG.GameCore.LevelChallengeTurnAcc" => {
+                self.challenge_turns_elapsed += 1;
+            }
             "RPG.GameCore.RecordEntityFormationIndex" => {
                 self.sync_views();
                 let targets = resolve_target_type(self, map.get("TargetType"), ctx);
@@ -2802,12 +2827,29 @@ impl BattleWorld {
                     let mut rem = raw_loss;
                     let mut actual_loss = 0.0;
                     let mut lock_hp_reached = false;
+                    let mut should_fire_mortal = false;
+                    let mut phase_floor = eff_floor;
                     if let Some(e) = self.get_entity_mut(&tid) {
                         if consume_shield && e.shield > 0.0 {
                             let absorbed = e.shield.min(rem);
                             e.shield -= absorbed;
                             rem -= absorbed;
                         }
+                        if e.is_enemy && !e.is_infinite_hp && rem > 0.0 && e.current_hp > 0.0 && e.current_hp - rem <= 0.0 {
+                            if e.monster_phase.max(1) < e.max_phase.max(1) {
+                                phase_floor = phase_floor.max(1.0);
+                            } else if phase_floor <= 0.0 {
+                                should_fire_mortal = true;
+                            }
+                        }
+                    }
+                    if should_fire_mortal {
+                        let mut mortal_ctx = ExecutionContext::new(&tid, "");
+                        mortal_ctx.param_entity_id = Some(ctx.caster_id.clone());
+                        mortal_ctx.change_value = rem;
+                        self.dispatch_event("OnBeforeMortallyWonded", Some(&tid), &mut mortal_ctx)?;
+                    }
+                    if let Some(e) = self.get_entity_mut(&tid) {
                         let locked_floor = e.min_locked_hp_floor();
                         let before_hp = e.current_hp;
                         if locked_floor > 0.0
@@ -2816,7 +2858,7 @@ impl BattleWorld {
                         {
                             lock_hp_reached = true;
                         }
-                        let hp_floor = eff_floor.max(locked_floor);
+                        let hp_floor = phase_floor.max(locked_floor);
                         actual_loss = (e.current_hp - hp_floor).min(rem).max(0.0);
                         if actual_loss > 0.0 {
                             e.current_hp -= actual_loss;
@@ -7601,9 +7643,14 @@ impl BattleWorld {
                 let mut neg_hp_event_dmg = 0.0;
                 let mut became_dead = false;
                 let mut lock_hp_reached = false;
+                let mut rem = 0.0;
+                let mut should_fire_mortal = false;
+                let mut phase_floor = 0.0;
+                let mut can_apply_dmg = false;
                 if let Some(te) = self.get_entity_mut(tid) {
                     if !te.is_infinite_hp && raw_dmg > 0.0 {
-                        let mut rem = raw_dmg;
+                        can_apply_dmg = true;
+                        rem = raw_dmg;
                         if !is_true_dmg && te.shield > 0.0 {
                             let absorbed = te.shield.min(rem);
                             te.shield -= absorbed;
@@ -7616,7 +7663,28 @@ impl BattleWorld {
                             && before_hp - rem < hp_floor
                         {
                             lock_hp_reached = true;
+                            rem = (before_hp - hp_floor).max(0.0);
                         }
+                        if te.is_enemy && rem > 0.0 && before_hp > 0.0 && before_hp - rem <= 0.0 {
+                            if te.monster_phase.max(1) < te.max_phase.max(1) {
+                                phase_floor = 1.0;
+                            } else {
+                                should_fire_mortal = true;
+                            }
+                        }
+                    }
+                }
+                if should_fire_mortal {
+                    let mut mortal_ctx = ExecutionContext::new(tid, "");
+                    mortal_ctx.param_entity_id = Some(tid.clone());
+                    mortal_ctx.change_value = rem;
+                    mortal_ctx.param_flags.push("IsHPChangeByDamage".to_string());
+                    self.dispatch_event("OnBeforeMortallyWonded", Some(tid), &mut mortal_ctx)?;
+                }
+                if can_apply_dmg {
+                    if let Some(te) = self.get_entity_mut(tid) {
+                        let hp_floor = te.min_locked_hp_floor().max(phase_floor);
+                        let before_hp = te.current_hp;
                         if !te.is_enemy
                             && te.negative_hp_enabled
                             && rem > 0.0
@@ -8180,9 +8248,14 @@ impl BattleWorld {
             let mut neg_hp_event_dmg = 0.0;
             let mut became_dead = false;
             let mut lock_hp_reached = false;
+            let mut rem = 0.0;
+            let mut should_fire_mortal = false;
+            let mut phase_floor = 0.0;
+            let mut can_apply_dmg = false;
             if let Some(te) = self.get_entity_mut(tid) {
                 if !te.is_infinite_hp {
-                    let mut rem = bd.final_damage;
+                    can_apply_dmg = true;
+                    rem = bd.final_damage;
                     if te.shield > 0.0 {
                         let absorbed = te.shield.min(rem);
                         te.shield -= absorbed;
@@ -8195,7 +8268,28 @@ impl BattleWorld {
                         && before_hp - rem < hp_floor
                     {
                         lock_hp_reached = true;
+                        rem = (before_hp - hp_floor).max(0.0);
                     }
+                    if te.is_enemy && rem > 0.0 && before_hp > 0.0 && before_hp - rem <= 0.0 {
+                        if te.monster_phase.max(1) < te.max_phase.max(1) {
+                            phase_floor = 1.0;
+                        } else {
+                            should_fire_mortal = true;
+                        }
+                    }
+                }
+            }
+            if should_fire_mortal {
+                let mut mortal_ctx = ExecutionContext::new(tid, "");
+                mortal_ctx.param_entity_id = Some(tid.clone());
+                mortal_ctx.change_value = rem;
+                mortal_ctx.param_flags.push("IsHPChangeByDamage".to_string());
+                self.dispatch_event("OnBeforeMortallyWonded", Some(tid), &mut mortal_ctx)?;
+            }
+            if can_apply_dmg {
+                if let Some(te) = self.get_entity_mut(tid) {
+                    let hp_floor = te.min_locked_hp_floor().max(phase_floor);
+                    let before_hp = te.current_hp;
                     if !te.is_enemy
                         && te.negative_hp_enabled
                         && rem > 0.0
@@ -10163,20 +10257,42 @@ impl PredicateWorld for BattleWorld {
     }
 
     fn check_invasion_target(&self, entity_id: &str) -> bool {
-        if let Some(&cached) = self.invasion_target_cache.get(entity_id) {
+        if let Some(&cached) = self.invasion_target_cache.lock().unwrap().get(entity_id) {
             return cached;
         }
         let Some(e) = self.get_entity(entity_id) else {
             return false;
         };
-        if let Some(pat) = self
-            .invasion_monster_rules
-            .get(&e.monster_id)
-            .or_else(|| self.invasion_monster_rules.get(&e.monster_template_id))
-        {
-            return pat.first().copied().unwrap_or(false);
+        if self.invasion_monster_rules.is_empty() {
+            return false;
         }
-        false
+        let rule_key = if self.invasion_monster_rules.contains_key(&e.monster_id) {
+            Some(e.monster_id)
+        } else if self.invasion_monster_rules.contains_key(&e.monster_template_id) {
+            Some(e.monster_template_id)
+        } else if self.invasion_monster_rules.contains_key(&0) {
+            Some(0)
+        } else {
+            None
+        };
+        let hit = if let Some(rk) = rule_key {
+            let pat = &self.invasion_monster_rules[&rk];
+            if pat.is_empty() {
+                true
+            } else {
+                let mut counts = self.invasion_spawn_counts.lock().unwrap();
+                let idx = *counts.get(&rk).unwrap_or(&0);
+                counts.insert(rk, idx + 1);
+                pat[idx % pat.len()]
+            }
+        } else {
+            false
+        };
+        self.invasion_target_cache
+            .lock()
+            .unwrap()
+            .insert(entity_id.to_string(), hit);
+        hit
     }
     fn has_target_lock_hp(&self, entity_id: &str, lock_key: &str) -> bool {
         let Some(e) = self.get_entity(entity_id) else {
@@ -10329,7 +10445,11 @@ mod tests {
         boss.damage_res.insert("Wind".to_string(), 0.20);
         world.add_entity(boss);
 
-        world.invasion_target_cache.insert("Boss".to_string(), true);
+        world
+            .invasion_target_cache
+            .lock()
+            .unwrap()
+            .insert("Boss".to_string(), true);
 
         let ab_json = r#"{
             "TargetInfo": {"TargetType": "SkillTargetEntityList"},

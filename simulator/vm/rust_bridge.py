@@ -782,16 +782,47 @@ def export_sim_to_rust(
 
         stage_type = str(getattr(py_sim, "stage_type", "") or "")
         elation_pts = float(getattr(rt, "elation_points", 0.0) or 0.0)
-        inv_info = getattr(py_sim, "_stage_invasion_info", None)
+        _dir_inv = getattr(py_sim, "_stage_director", None)
+        inv_info = (
+            getattr(_dir_inv, "_stage_invasion_info", None)
+            if _dir_inv is not None
+            else None
+        ) or getattr(py_sim, "_stage_invasion_info", None)
         inv_params: List[float] = []
+        inv_rules: Dict[int, List[bool]] = {}
         if isinstance(inv_info, Mapping):
             raw_p = inv_info.get("params") or ()
             inv_params = [float(x) for x in raw_p]
+            raw_r = inv_info.get("monster_rules") or {}
+            if isinstance(raw_r, Mapping):
+                for rk, rv in raw_r.items():
+                    try:
+                        inv_rules[int(rk)] = [bool(x) for x in (rv or ())]
+                    except (TypeError, ValueError):
+                        pass
         rsim.set_stage_meta(
             stage_type=stage_type,
             elation_points=elation_pts,
             invasion_params=inv_params,
         )
+        raw_counts = getattr(py_sim, "_invasion_spawn_counts", None) or {}
+        inv_counts = (
+            {int(k): int(v) for k, v in raw_counts.items()}
+            if isinstance(raw_counts, Mapping)
+            else {}
+        )
+        raw_decided = getattr(py_sim, "_invasion_entity_decided", None) or {}
+        inv_decided = (
+            {str(k): bool(v) for k, v in raw_decided.items()}
+            if isinstance(raw_decided, Mapping)
+            else {}
+        )
+        if inv_rules or inv_counts or inv_decided:
+            rsim.set_invasion_state(
+                monster_rules=inv_rules or None,
+                spawn_counts=inv_counts or None,
+                decided=inv_decided or None,
+            )
 
     # 4b. Export enemy AI specs (initial enemies) & stage wave summon blueprints
     director = getattr(py_sim, "_stage_director", None)

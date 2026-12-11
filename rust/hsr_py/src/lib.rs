@@ -1491,6 +1491,24 @@ impl PyTurnSimulator {
         self.inner.world.invasion_monster_params = invasion_params;
     }
 
+    #[pyo3(signature = (monster_rules=None, spawn_counts=None, decided=None))]
+    fn set_invasion_state(
+        &mut self,
+        monster_rules: Option<HashMap<i32, Vec<bool>>>,
+        spawn_counts: Option<HashMap<i32, usize>>,
+        decided: Option<HashMap<String, bool>>,
+    ) {
+        if let Some(rules) = monster_rules {
+            self.inner.world.invasion_monster_rules = rules.into_iter().collect();
+        }
+        if let Some(counts) = spawn_counts {
+            *self.inner.world.invasion_spawn_counts.lock().unwrap() = counts.into_iter().collect();
+        }
+        if let Some(dec) = decided {
+            *self.inner.world.invasion_target_cache.lock().unwrap() = dec.into_iter().collect();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         monster_id,
