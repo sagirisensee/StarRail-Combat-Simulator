@@ -105,6 +105,7 @@ pub struct Entity {
     pub elation_echo_point_max: Option<f64>,
     pub toughness_dmg_reduction: f64,
     pub uses_special_sp: bool,
+    pub extra_special_sp: f64,
 
     // Scheduling & deathrattle state
     pub master_name: Option<String>,
@@ -211,6 +212,7 @@ impl Entity {
             elation_echo_point_max: None,
             toughness_dmg_reduction: 0.10,
             uses_special_sp: false,
+            extra_special_sp: 0.0,
             master_name: None,
             follow_up_phase: None,
             extra_immediate_action: false,

@@ -840,8 +840,12 @@ impl BattleWorld {
             "ElationDamageAddedRatio" => {
                 self.calculate_entity_stat(entity_name, StatType::Elation, false, None)
             }
-            "CurrentSP" => self.entities[idx].energy,
-            "MaxSP" => self.entities[idx].max_energy,
+            "CurrentSP" | "CurrentSpecialSP" => self.entities[idx].energy,
+            "MaxSP" | "MaxSpecialSP" => self.entities[idx].max_energy,
+            "CurExtraSpecialSP" => self.entities[idx].extra_special_sp,
+            "MaxExtraSpecialSP" => self
+                .modifier_engine
+                .get_modifier_property_sum(entity_name, "MaxExtraSpecialSP"),
             "SPRatio" => {
                 let e = &self.entities[idx];
                 if e.max_energy > 0.0 { e.energy / e.max_energy } else { 0.0 }
@@ -2135,10 +2139,53 @@ impl BattleWorld {
             "RPG.GameCore.StackProperty" | "RPG.GameCore.ModifyProperty" => {
                 let prop_name = map.get("Property").and_then(Value::as_str).unwrap_or("");
                 let val = self.eval_dynamic_value(
-                    map.get("PropertyValue").or_else(|| map.get("Value")),
+                    map.get("ModifyValue")
+                        .or_else(|| map.get("PropertyValue"))
+                        .or_else(|| map.get("Value")),
                     ctx,
                     0.0,
                 );
+                if t == "RPG.GameCore.ModifyProperty" && prop_name == "CurExtraSpecialSP" {
+                    self.sync_views();
+                    let targets = if map.contains_key("TargetType") {
+                        resolve_target_type(self, map.get("TargetType"), ctx)
+                    } else {
+                        vec![ctx
+                            .modifier_owner_id
+                            .clone()
+                            .unwrap_or_else(|| ctx.caster_id.clone())]
+                    };
+                    let mfunc = map
+                        .get("ModifyFunction")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Add");
+                    for tid in targets {
+                        if tid.is_empty() || tid == "__LEVEL__" {
+                            continue;
+                        }
+                        let Some(cur_val) = self.get_entity(&tid).map(|e| e.extra_special_sp) else {
+                            continue;
+                        };
+                        let raw_nxt = match mfunc {
+                            "Set" => val,
+                            "Sub" | "Minus" => cur_val - val,
+                            _ => cur_val + val,
+                        };
+                        let max_extra = self
+                            .modifier_engine
+                            .get_modifier_property_sum(&tid, "MaxExtraSpecialSP");
+                        let nxt = if max_extra > 0.0 {
+                            raw_nxt.clamp(0.0, max_extra)
+                        } else {
+                            raw_nxt.max(0.0)
+                        };
+                        if let Some(e) = self.get_entity_mut(&tid) {
+                            e.extra_special_sp = nxt;
+                        }
+                        self.check_property_changes(Some(&tid))?;
+                    }
+                    return Ok(());
+                }
                 let is_refresh = map.get("IsRefresh").and_then(Value::as_bool).unwrap_or(false)
                     || t == "RPG.GameCore.ModifyProperty";
                 let is_convert = prop_name.ends_with("Convert");
@@ -2606,6 +2653,7 @@ impl BattleWorld {
                                 v.max(0.0)
                             };
                         }
+                        self.check_property_changes(Some(&ep_tid))?;
                         continue;
                     }
                     if let Some(sr) = map.get("SetMaxSPRatio") {
@@ -2614,6 +2662,7 @@ impl BattleWorld {
                             if let Some(e) = self.get_entity_mut(&ep_tid) {
                                 e.energy = (max_ep * r).clamp(0.0, max_ep);
                             }
+                            self.check_property_changes(Some(&ep_tid))?;
                         }
                         continue;
                     }
@@ -2648,6 +2697,7 @@ impl BattleWorld {
                                 (e.energy + total_gain).max(0.0)
                             };
                         }
+                        self.check_property_changes(Some(&ep_tid))?;
                     }
                 }
             }
@@ -2686,7 +2736,7 @@ impl BattleWorld {
                     ctx,
                     0.0,
                 );
-                self.elation_points = (self.elation_points + delta).max(0.0);
+                self.modify_elation_points(delta, false)?;
             }
 
             // ==================== Combat Ops ====================
@@ -4114,28 +4164,28 @@ impl BattleWorld {
                     .get("FHLJGDGMMHK")
                     .and_then(parse_hash_from_value)
                     .unwrap_or(0);
-                let scope = map.get("AMEKHLANFKP").and_then(Value::as_str).unwrap_or("");
-                let val = self.elation_points;
-                if scope == "ContextAbility" || scope == "ContextTaskTemplate" {
-                    ctx.local_dynamics.insert(kh, val);
-                } else {
-                    let targets = if map.contains_key("HILNFHCPEAD") {
-                        resolve_target_type(self, map.get("HILNFHCPEAD"), ctx)
-                    } else {
-                        vec![ctx.caster_id.clone()]
-                    };
-                    for tid in targets {
-                        self.entity_dynamics.insert((tid, kh), val);
-                    }
+                let owner = ctx
+                    .modifier_owner_id
+                    .as_deref()
+                    .unwrap_or(&ctx.caster_id);
+                let qtype = map.get("PICEOEEKCIN").and_then(Value::as_str);
+                let val = self.elation_points_for_query(owner, qtype);
+                let mut write_spec = serde_json::Map::new();
+                if let Some(sc) = map.get("AMEKHLANFKP") {
+                    write_spec.insert("ContextScope".to_string(), sc.clone());
                 }
+                if let Some(tt) = map.get("HILNFHCPEAD") {
+                    write_spec.insert("TargetType".to_string(), tt.clone());
+                }
+                self.write_dynamic_scoped(&write_spec, ctx, kh, val)?;
             }
             "JDOLDFECMPL" | "RPG.GameCore.JDOLDFECMPL" => {
                 let val = self.eval_dynamic_value(map.get("AJHHCOHFIFA"), ctx, 0.0);
                 let mode = map.get("FKCKKFALPBK").and_then(Value::as_str).unwrap_or("");
                 match mode {
-                    "DADCFBHGLOH" => self.elation_points = val.max(0.0),
-                    "NOKLNMBGACJ" => self.elation_points = (self.elation_points - val).max(0.0),
-                    _ => self.elation_points = (self.elation_points + val).max(0.0),
+                    "DADCFBHGLOH" => self.modify_elation_points(val, true)?,
+                    "NOKLNMBGACJ" => self.modify_elation_points(-val, false)?,
+                    _ => self.modify_elation_points(val, false)?,
                 }
             }
             "IJJGPIPMNAE" | "RPG.GameCore.IJJGPIPMNAE" => {
@@ -4760,6 +4810,38 @@ impl BattleWorld {
             }
             self.check_dynamic_value_changes(None, Some(uid), kh, old_val, val)
         } else {
+            let eff_ab = if !ctx.ability_name.is_empty() {
+                ctx.ability_name.clone()
+            } else if let Some(uid) = ctx.modifier_uid {
+                self.modifier_engine
+                    .get_modifier(uid)
+                    .map(|m| m.ability_name.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if scope == "ContextAbility" && !eff_ab.is_empty() {
+                let eq_key = (target_id.to_string(), eff_ab, kh);
+                let old_val = self
+                    .equip_dynamics
+                    .get(&eq_key)
+                    .copied()
+                    .or_else(|| self.entity_dynamics.get(&(target_id.to_string(), kh)).copied())
+                    .unwrap_or(0.0);
+                self.equip_dynamics.insert(eq_key, val);
+                return self.check_dynamic_value_changes(Some(target_id), None, kh, old_val, val);
+            }
+            if !eff_ab.is_empty() {
+                let eq_key = (target_id.to_string(), eff_ab, kh);
+                if let Some(eq_val) = self.equip_dynamics.get_mut(&eq_key) {
+                    if target_id == "__LEVEL__" {
+                        let old_val = *eq_val;
+                        *eq_val = val;
+                        return self.check_dynamic_value_changes(Some(target_id), None, kh, old_val, val);
+                    }
+                    *eq_val = val;
+                }
+            }
             self.set_entity_dynamic_and_notify(target_id, kh, val)
         }
     }
@@ -10130,6 +10212,98 @@ impl BattleWorld {
         self.watch_depth = self.watch_depth.saturating_sub(1);
         res
     }
+
+    pub fn modify_elation_points(&mut self, value: f64, is_set: bool) -> Result<(), String> {
+        let old_val = self.elation_points;
+        let trunc_val = if value >= 0.0 {
+            (value + 1e-9).floor()
+        } else {
+            (value - 1e-9).ceil()
+        };
+        let new_val = if is_set {
+            trunc_val.max(0.0)
+        } else {
+            (old_val + trunc_val).max(0.0)
+        };
+        let actual_delta = new_val - old_val;
+        self.elation_points = new_val;
+        self.check_elation_point_changes(old_val, new_val, actual_delta)
+    }
+
+    pub fn check_elation_point_changes(
+        &mut self,
+        old_val: f64,
+        new_val: f64,
+        delta: f64,
+    ) -> Result<(), String> {
+        if self.watch_depth >= 8 {
+            return Ok(());
+        }
+        self.watch_depth += 1;
+        let uids = self.modifier_engine.all_active_uids();
+        let mut res = Ok(());
+        for uid in uids {
+            if res.is_err() {
+                break;
+            }
+            let Some((owner_id, caster_id, mod_name, ability_name)) = self
+                .modifier_engine
+                .get_modifier(uid)
+                .map(|m| {
+                    (
+                        m.owner_id.clone(),
+                        m.caster_id.clone(),
+                        m.name.clone(),
+                        m.ability_name.clone(),
+                    )
+                })
+            else {
+                continue;
+            };
+            let epc_list = match self.bundle.lookup_modifier(&mod_name, &ability_name) {
+                Some(def) if !def.on_elation_point_change.is_empty() => {
+                    def.on_elation_point_change.clone()
+                }
+                _ => continue,
+            };
+            for (r_idx, rng) in epc_list.iter().enumerate() {
+                if res.is_err() {
+                    break;
+                }
+                let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
+                cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                cb_ctx.modifier_uid = Some(uid);
+                cb_ctx.param_entity_id = Some(owner_id.clone());
+                cb_ctx.change_value = delta;
+                cb_ctx.change_raw_delta = delta;
+                cb_ctx.change_clamped_add = delta;
+                let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
+                let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
+                let now_in = new_val >= lo - 1e-9 && new_val <= hi + 1e-9;
+                let default_was_in = old_val >= lo - 1e-9 && old_val <= hi + 1e-9;
+                let key = ("epc".to_string(), 0, r_idx);
+                let was_in = self
+                    .modifier_engine
+                    .get_modifier(uid)
+                    .and_then(|m| m.range_states.get(&key).copied())
+                    .unwrap_or(default_was_in);
+                if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                    m.range_states.insert(key, now_in);
+                }
+                if now_in && !was_in && !rng.on_enter.is_empty() {
+                    res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                }
+                if res.is_ok() && now_in && !rng.on_change.is_empty() {
+                    res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                }
+                if res.is_ok() && !now_in && was_in && !rng.on_exit.is_empty() {
+                    res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                }
+            }
+        }
+        self.watch_depth = self.watch_depth.saturating_sub(1);
+        res
+    }
 }
 
 impl TargetWorld for BattleWorld {
@@ -10210,8 +10384,12 @@ impl TargetWorld for BattleWorld {
                     1.0
                 }
             }
-            "CurrentSP" => e.energy,
-            "MaxSP" => e.max_energy,
+            "CurrentSP" | "CurrentSpecialSP" => e.energy,
+            "MaxSP" | "MaxSpecialSP" => e.max_energy,
+            "CurExtraSpecialSP" => self
+                .get_entity(entity_id)
+                .map(|ent| ent.extra_special_sp)
+                .unwrap_or(0.0),
             "SPRatio" => {
                 if e.max_energy > 0.0 {
                     e.energy / e.max_energy
