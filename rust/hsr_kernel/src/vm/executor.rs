@@ -222,6 +222,7 @@ impl<T: Clone> Clone for CloneMutex<T> {
 pub struct BattleWorld {
     pub entities: Vec<Entity>,
     entity_views: Vec<TargetEntityView>,
+    pub next_spawn_seq: usize,
     pub status_mgr: StatusManager,
     pub modifier_engine: ModifierEngine,
     pub sp: SkillPointManager,
@@ -323,6 +324,9 @@ pub struct BattleWorld {
     pub direct_skill_type_disables: FxHashMap<String, FxHashSet<String>>,
     pub triggered_custom_strings: Vec<String>,
     pub skill_property_overrides: FxHashMap<String, Vec<SkillPropertyOverride>>,
+    /// (entity, SkillTriggerKey) -> {属性名: 数值}，供 `SetDynamicValueBySkillProperty` 读取。
+    /// 由 Python 桥在导出单位时填充；缺失该项时该任务按 0 处理（与 Python 无 spec 时一致）。
+    pub entity_skill_props: FxHashMap<(String, String), FxHashMap<String, f64>>,
 
     pub damage_log: Vec<DamageEventRecord>,
     pub task_count: u64,
@@ -350,6 +354,7 @@ impl BattleWorld {
         Self {
             entities: Vec::new(),
             entity_views: Vec::new(),
+            next_spawn_seq: 0,
             status_mgr: StatusManager::new(),
             modifier_engine: ModifierEngine::new(),
             sp: SkillPointManager::new(3, 5, false),
@@ -443,6 +448,7 @@ impl BattleWorld {
             direct_skill_type_disables: FxHashMap::default(),
             triggered_custom_strings: Vec::new(),
             skill_property_overrides: FxHashMap::default(),
+            entity_skill_props: FxHashMap::default(),
             damage_log: Vec::new(),
             task_count: 0,
             strict_unknown_tasks: false,
@@ -477,9 +483,23 @@ impl BattleWorld {
         std::sync::Arc::make_mut(&mut self.bundle)
     }
 
-    pub fn add_entity(&mut self, ent: Entity) {
+    pub fn add_entity(&mut self, mut ent: Entity) {
+        if ent.spawn_seq == 0 {
+            self.next_spawn_seq += 1;
+            ent.spawn_seq = self.next_spawn_seq;
+        }
         self.entities.push(ent);
         self.sync_views();
+    }
+
+    pub fn dispatch_listen_bp_change(&mut self, actor_id: &str, delta: i32) -> Result<(), String> {
+        if delta != 0 {
+            let mut bp_ctx = ExecutionContext::new(actor_id.to_string(), String::new());
+            bp_ctx.param_entity_id = Some(actor_id.to_string());
+            bp_ctx.change_value = delta as f64;
+            self.dispatch_event("OnListenBpChange", None, &mut bp_ctx)?;
+        }
+        Ok(())
     }
 
     pub fn get_entity(&self, name: &str) -> Option<&Entity> {
@@ -674,7 +694,7 @@ impl BattleWorld {
                 summoner_name: e.master_name.clone(),
                 in_deathrattle_limbo: e.in_deathrattle_limbo,
                 vm_limbo_pending: false,
-                spawn_seq: idx,
+                spawn_seq: e.spawn_seq,
                 formation_index: Some(idx as f64),
                 custom_value_tags: Vec::new(),
                 custom_value_tag_hashes: e.custom_value_tag_hashes.clone(),
@@ -870,7 +890,8 @@ impl BattleWorld {
                     self.modifier_engine
                         .sum_convert_property(entity_name, prop_name, base_prop)
                 } else {
-                    0.0
+                    self.modifier_engine
+                        .get_modifier_property_sum(entity_name, prop_name)
                 }
             }
         }
@@ -1931,6 +1952,20 @@ impl BattleWorld {
                     .unwrap_or(0.0);
                 self.write_dynamic_scoped(map, ctx, kh, val)?;
             }
+            "RPG.GameCore.SetDynamicValueByBPChange" => {
+                let kh = map
+                    .get("DynamicKey")
+                    .or_else(|| map.get("Key"))
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let raw = ctx.change_value;
+                let val = if map.get("ValueType").and_then(Value::as_str) == Some("AbsDelta") {
+                    raw.abs()
+                } else {
+                    raw
+                };
+                self.write_dynamic_scoped(map, ctx, kh, val)?;
+            }
             "RPG.GameCore.SetDynamicValueByCurrentBP" => {
                 let kh = map
                     .get("DynamicKey")
@@ -1945,6 +1980,58 @@ impl BattleWorld {
                     .and_then(parse_hash_from_value)
                     .unwrap_or(0);
                 let val = self.sp.max_sp as f64;
+                self.write_dynamic_scoped(map, ctx, kh, val)?;
+            }
+            "RPG.GameCore.SetDynamicValueBySkillProperty" => {
+                // 对齐 `dynamic_ops.py::_op_set_dynamic_value_by_skill_property`：
+                // 从读目标单位指定 SkillTriggerKey 的技能行读取属性（常见为 BPNeed/SPNeed），
+                // 再叠加 `skill_property_overrides` 的 Set/Mul/Add。
+                self.sync_views();
+                let read_tid = if map.contains_key("ReadTargetType") {
+                    resolve_target_type(self, map.get("ReadTargetType"), ctx)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| ctx.caster_id.clone())
+                } else {
+                    ctx.caster_id.clone()
+                };
+                let sk_key = str_val(
+                    map.get("SkillTriggerKey")
+                        .or_else(|| map.get("SkillName")),
+                );
+                let prop_type = str_val(map.get("PropertyType"));
+                let mut val = 0.0f64;
+                if let Some(row) = self
+                    .entity_skill_props
+                    .get(&(read_tid.clone(), sk_key.clone()))
+                {
+                    if let Some(v) = row.get(&prop_type) {
+                        val = *v;
+                    }
+                }
+                if matches!(prop_type.as_str(), "BPNeed" | "BPAdd" | "SPBase") && val < 0.0 {
+                    val = 0.0;
+                }
+                // NOTE: Python 另有 `rt.get_skill_sp_need_override` 覆盖 SPNeed；
+                // Rust 侧暂无该通道，遇到需要它的用例再补。
+                if let Some(ovs) = self.skill_property_overrides.get(&read_tid) {
+                    for ov in ovs {
+                        if ov.property_type == prop_type
+                            && (ov.skill_name.is_empty() || ov.skill_name == sk_key)
+                        {
+                            val = match ov.operator_type.as_str() {
+                                "Mul" => val * ov.value,
+                                "Add" => val + ov.value,
+                                _ => ov.value,
+                            };
+                        }
+                    }
+                }
+                let kh = map
+                    .get("DynamicKey")
+                    .or_else(|| map.get("Key"))
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
                 self.write_dynamic_scoped(map, ctx, kh, val)?;
             }
 
@@ -2728,6 +2815,7 @@ impl BattleWorld {
                     let mut sp_ctx = ExecutionContext::new(ctx.caster_id.clone(), ctx.ability_name.clone());
                     sp_ctx.change_value = delta as f64;
                     self.dispatch_event("OnSPChange", Some(&ctx.caster_id), &mut sp_ctx)?;
+                    self.dispatch_listen_bp_change(&ctx.caster_id, delta)?;
                 }
             }
             "RPG.GameCore.ModifyElationPoint" => {
@@ -2898,7 +2986,10 @@ impl BattleWorld {
                     let mut should_fire_mortal = false;
                     let mut phase_floor = eff_floor;
                     if consume_shield && rem > 0.0 {
-                        rem = self.absorb_entity_shield(&tid, rem, false)?.1;
+                        rem = self.intercept_team_block_damage(&tid, rem)?;
+                        if rem > 0.0 {
+                            rem = self.absorb_entity_shield(&tid, rem, false)?.1;
+                        }
                     }
                     if let Some(e) = self.get_entity_mut(&tid) {
                         if e.is_enemy && !e.is_infinite_hp && rem > 0.0 && e.current_hp > 0.0 && e.current_hp - rem <= 0.0 {
@@ -3719,6 +3810,8 @@ impl BattleWorld {
             }
 
             b3 @ ("RPG.GameCore.SetResilience"
+            | "BCOAEFIKBAO"
+            | "PEMEHFIAHKI"
             | "RPG.GameCore.WaitParallelTimeStamp"
             | "RPG.GameCore.SetTargetUniqueName"
             | "RPG.GameCore.ReleaseTargetUniqueName"
@@ -6027,6 +6120,74 @@ impl BattleWorld {
         Ok((total_absorbed, rem))
     }
 
+    pub fn intercept_team_block_damage(&mut self, target_id: &str, mut raw_dmg: f64) -> Result<f64, String> {
+        if raw_dmg <= 0.0 {
+            return Ok(raw_dmg);
+        }
+        let mut uids: Vec<(u64, u64)> = self
+            .modifier_engine
+            .by_uid
+            .iter()
+            .filter(|(_, m)| {
+                !m.destroyed && m.behavior_flags.contains("TeamBlock") && m.team_block_cur > 0.0
+            })
+            .map(|(&uid, m)| (m.spawn_order, uid))
+            .collect();
+        uids.sort_by_key(|&(so, uid)| (so, uid));
+        let team_block_hash = dotnet_hash("MDF_TeamBlockValue");
+        for (_, uid) in uids {
+            let Some((caster_id, ability_name, owner_id, cur, rate, pred)) = self
+                .modifier_engine
+                .get_modifier(uid)
+                .map(|m| {
+                    (
+                        m.caster_id.clone(),
+                        m.ability_name.clone(),
+                        m.owner_id.clone(),
+                        m.team_block_cur,
+                        m.team_block_rate,
+                        m.team_block_predicate.clone(),
+                    )
+                })
+            else {
+                continue;
+            };
+            if cur <= 0.0 {
+                continue;
+            }
+            if let Some(ref p_val) = pred {
+                let mut p_ctx = ExecutionContext::new(&caster_id, &ability_name);
+                p_ctx.modifier_owner_id = Some(owner_id.clone());
+                p_ctx.modifier_uid = Some(uid);
+                p_ctx.param_entity_id = Some(target_id.to_string());
+                if !eval_predicate(self, Some(p_val), &p_ctx)? {
+                    continue;
+                }
+            }
+            let eff_rate = rate.clamp(0.0, 1.0);
+            let absorbed = cur.min(raw_dmg * eff_rate);
+            if absorbed > 0.0 {
+                let new_val = (cur - absorbed).max(0.0);
+                if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                    m.team_block_cur = new_val;
+                    m.dynamic_values.insert(team_block_hash, new_val);
+                }
+                self.modifier_engine.invalidate_stat_cache(&owner_id);
+                raw_dmg -= absorbed;
+                let mut cb_ctx = ExecutionContext::new(&caster_id, &ability_name);
+                cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                cb_ctx.modifier_uid = Some(uid);
+                cb_ctx.param_entity_id = Some(target_id.to_string());
+                cb_ctx.change_value = -absorbed;
+                self.dispatch_event("OnModifierTeamBlockChange", Some(&owner_id), &mut cb_ctx)?;
+                if raw_dmg <= 0.0 {
+                    break;
+                }
+            }
+        }
+        Ok(raw_dmg.max(0.0))
+    }
+
     #[inline(never)]
     fn execute_batch3_task(
         &mut self,
@@ -6036,6 +6197,45 @@ impl BattleWorld {
     ) -> Result<(), String> {
         match ttype {
             "RPG.GameCore.SetResilience" | "RPG.GameCore.WaitParallelTimeStamp" => {}
+
+            "BCOAEFIKBAO" => {
+                let rate = self.eval_dynamic_value(map.get("OJGEEODEMMO"), ctx, 1.0).clamp(0.0, 1.0);
+                let val = self.eval_dynamic_value(map.get("MCNPMDPMCKM"), ctx, 0.0).max(0.0);
+                let pred = map.get("GODIODIIBNC").cloned();
+                if let Some(uid) = ctx.modifier_uid {
+                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                        m.team_block_rate = rate;
+                        m.team_block_max = val;
+                        m.team_block_cur = val;
+                        m.team_block_predicate = pred;
+                        m.dynamic_values.insert(dotnet_hash("MDF_TeamBlockValue"), val);
+                    }
+                }
+            }
+
+            "PEMEHFIAHKI" => {
+                let mfunc = map.get("HJOALLKGNGP").and_then(Value::as_str).unwrap_or("Set");
+                let val = self.eval_dynamic_value(map.get("MIOOGEBNBGL"), ctx, 0.0);
+                if let Some(uid) = ctx.modifier_uid {
+                    let owner_id = if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                        let cur = m.team_block_cur;
+                        let new_val = match mfunc {
+                            "Add" => (cur + val).max(0.0),
+                            "Sub" | "Minus" => (cur - val).max(0.0),
+                            _ => val.max(0.0),
+                        };
+                        m.team_block_cur = new_val;
+                        m.team_block_max = m.team_block_max.max(new_val);
+                        m.dynamic_values.insert(dotnet_hash("MDF_TeamBlockValue"), new_val);
+                        Some(m.owner_id.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(oid) = owner_id {
+                        self.modifier_engine.invalidate_stat_cache(&oid);
+                    }
+                }
+            }
 
             "RPG.GameCore.SetTargetUniqueName" => {
                 self.sync_views();
@@ -7891,7 +8091,12 @@ impl BattleWorld {
                 let is_inf = self.get_entity(tid).map(|e| e.is_infinite_hp).unwrap_or(true);
                 let mut rem = if !is_inf && raw_dmg > 0.0 {
                     if !is_true_dmg {
-                        self.absorb_entity_shield(tid, raw_dmg, true)?.1
+                        let after_shd = self.absorb_entity_shield(tid, raw_dmg, true)?.1;
+                        if after_shd > 0.0 {
+                            self.intercept_team_block_damage(tid, after_shd)?
+                        } else {
+                            0.0
+                        }
                     } else {
                         raw_dmg
                     }
@@ -8571,7 +8776,12 @@ impl BattleWorld {
             let mut lock_hp_reached = false;
             let is_inf = self.get_entity(tid).map(|e| e.is_infinite_hp).unwrap_or(true);
             let mut rem = if !is_inf {
-                self.absorb_entity_shield(tid, bd.final_damage, true)?.1
+                let after_shd = self.absorb_entity_shield(tid, bd.final_damage, true)?.1;
+                if after_shd > 0.0 {
+                    self.intercept_team_block_damage(tid, after_shd)?
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             };
@@ -8882,7 +9092,12 @@ impl BattleWorld {
                 let mut sp_became_dead = false;
                 let is_inf = self.get_entity(&st_id).map(|e| e.is_infinite_hp).unwrap_or(true);
                 let sp_rem = if !is_inf {
-                    self.absorb_entity_shield(&st_id, sp_bd.final_damage, true)?.1
+                    let after_shd = self.absorb_entity_shield(&st_id, sp_bd.final_damage, true)?.1;
+                    if after_shd > 0.0 {
+                        self.intercept_team_block_damage(&st_id, after_shd)?
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
                 };
@@ -9134,7 +9349,10 @@ impl BattleWorld {
                 } else {
                     self.entities.len()
                 };
+                self.next_spawn_seq += 1;
+                let seq = self.next_spawn_seq;
                 self.entities.insert(insert_idx, ent);
+                self.entities[insert_idx].spawn_seq = seq;
                 for (&dk, &dv) in &bp.initial_dynamics {
                     self.entity_dynamics.insert((summon_name.clone(), dk), dv);
                 }
@@ -9299,7 +9517,10 @@ impl BattleWorld {
                 "Last" | "KeepOnLast" => self.entities.len(),
                 _ => self.entities.len(),
             };
+            self.next_spawn_seq += 1;
+            let seq = self.next_spawn_seq;
             self.entities.insert(insert_idx, ent);
+            self.entities[insert_idx].spawn_seq = seq;
             for (&dk, &dv) in &bp.initial_dynamics {
                 self.entity_dynamics.insert((summon_name.clone(), dk), dv);
             }
@@ -9519,6 +9740,8 @@ impl BattleWorld {
             ent.is_countdown = true;
             ent.battle_event_sub_type = bp.event_sub_type.clone();
             ent.is_dummy = is_dummy;
+            self.next_spawn_seq += 1;
+            ent.spawn_seq = self.next_spawn_seq;
             self.entities.push(ent);
         }
 
@@ -9700,6 +9923,8 @@ impl BattleWorld {
             ent.base_elem_dmg_boost = master.base_elem_dmg_boost;
             ent.base_elation = master.base_elation;
             ent.base_aggro = master.base_aggro;
+            self.next_spawn_seq += 1;
+            ent.spawn_seq = self.next_spawn_seq;
             self.entities.push(ent);
         }
 
