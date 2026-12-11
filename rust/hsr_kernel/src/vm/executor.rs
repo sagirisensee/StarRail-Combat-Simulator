@@ -2553,9 +2553,23 @@ impl BattleWorld {
                     ctx,
                     1.0,
                 );
+                let skip_turn = map
+                    .get("SkipTargetTurn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 for tid in targets {
                     if let Some(e) = self.get_entity_mut(&tid) {
                         e.distance_remaining = (ratio * 10000.0).max(0.0);
+                    }
+                    // Python `_op_reset_action_delay`：命中当前回合持有者时，
+                    // 结束本回合不重置跑道，并在其下一次自然回合跳过主动作。
+                    if skip_turn && self.current_turn_entity.as_deref() == Some(tid.as_str()) {
+                        self.pending_turn_reset_distance = None;
+                        self.pending_turn_set_delay_dist = None;
+                        if let Some(e) = self.get_entity_mut(&tid) {
+                            e.skip_current_turn = true;
+                            e.skip_reset_dist_on_turn_end = true;
+                        }
                     }
                 }
             }

@@ -117,6 +117,11 @@ pub struct Entity {
     pub deferred_insert_death_killer: String,
     pub action_state_false_keys: FxHashSet<String>,
     pub saved_distance_before_action_state_false: Option<f64>,
+    /// `ResetActionDelay(SkipTargetTurn=true)` 命中当前回合持有者时置位：
+    /// 本次回合结束不重置跑道（距离保持 0），使其在同 AV 再动一次。
+    pub skip_reset_dist_on_turn_end: bool,
+    /// 与上一项配套：下次轮到该单位时跳过主动作（Python `_vm_skip_current_turn`）。
+    pub skip_current_turn: bool,
 
     pub spawn_seq: usize,
 
@@ -224,6 +229,8 @@ impl Entity {
             deferred_insert_death_killer: String::new(),
             action_state_false_keys: FxHashSet::default(),
             saved_distance_before_action_state_false: None,
+            skip_reset_dist_on_turn_end: false,
+            skip_current_turn: false,
             spawn_seq: 0,
             policy: "E".to_string(),
             policy_index: 0,

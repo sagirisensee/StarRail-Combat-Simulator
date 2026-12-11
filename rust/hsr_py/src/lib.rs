@@ -1867,6 +1867,40 @@ impl PyTurnSimulator {
             .map_err(PyValueError::new_err)
     }
 
+    /// 诊断用：导出待执行排队的规模与关键标记，用于定位 actor / AV 分歧。
+    fn debug_pending(&self) -> Vec<(String, String)> {
+        let w = &self.inner.world;
+        vec![
+            ("elation_points".to_string(), format!("{}", w.elation_points)),
+            ("in_elation_time".to_string(), format!("{}", w.in_elation_time)),
+            (
+                "pending_elation_starts".to_string(),
+                w.pending_elation_starts.len().to_string(),
+            ),
+            ("pending_inserts".to_string(), w.pending_inserts.len().to_string()),
+            (
+                "pending_insert_actions".to_string(),
+                w.pending_insert_actions.len().to_string(),
+            ),
+            (
+                "one_more".to_string(),
+                w.pending_use_skill_one_more
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            (
+                "immediate_jump".to_string(),
+                w.pending_turn_immediate_jump.to_string(),
+            ),
+            (
+                "ready_queue".to_string(),
+                w.ready_queue.join(","),
+            ),
+        ]
+    }
+
     fn entity_names(&self) -> Vec<String> {
         self.inner.world.entities.iter().map(|e| e.name.clone()).collect()
     }

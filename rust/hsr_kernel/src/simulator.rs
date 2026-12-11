@@ -2889,7 +2889,13 @@ impl TurnSimulator {
             .has_behavior_flag(&actor_name, "DisableAction", None);
 
         let no_living_enemies_for_ally = !is_enemy && !self.has_living_side(true);
-        if !is_dead && !disabled && !no_living_enemies_for_ally {
+        let skip_current_turn = self
+            .world
+            .get_entity_mut(&actor_name)
+            .map(|e| std::mem::take(&mut e.skip_current_turn))
+            .unwrap_or(false);
+
+        if !skip_current_turn && !is_dead && !disabled && !no_living_enemies_for_ally {
             if is_enemy && self.enemy_ai_states.contains_key(&actor_name) {
                 self.execute_enemy_ai_turn(&actor_name)?;
             } else {
@@ -3419,15 +3425,47 @@ impl TurnSimulator {
             reset_dist = (reset_dist + set_delay).max(0.0);
         }
         let immediate_jump = std::mem::take(&mut self.world.pending_turn_immediate_jump);
-        if let Some(e) = self.world.get_entity_mut(actor_name) {
-            e.reset_distance(reset_dist);
-        }
-        if self
+        let skip_reset = self
             .world
             .get_entity(actor_name)
-            .is_some_and(|e| e.distance_remaining <= 1e-6)
-        {
-            self.notify_entity_ready(actor_name, immediate_jump);
+            .is_some_and(|e| e.skip_reset_dist_on_turn_end);
+        if skip_reset {
+            // Python `core._end_current_turn`：`_vm_skip_reset_dist_on_turn_end` 生效时
+            // 不重置跑道，距离仍为 0 则该单位在同 AV 再次就绪。
+            self.world.pending_turn_reset_distance = None;
+            self.world.pending_turn_set_delay_dist = None;
+            let action_state_locked = self
+                .world
+                .get_entity(actor_name)
+                .is_some_and(|e| !e.action_state_false_keys.is_empty());
+            if let Some(e) = self.world.get_entity_mut(actor_name) {
+                e.skip_reset_dist_on_turn_end = false;
+                if action_state_locked {
+                    e.distance_remaining = 1e12;
+                    if e.saved_distance_before_action_state_false.is_none() {
+                        e.saved_distance_before_action_state_false = Some(10000.0);
+                    }
+                }
+            }
+            if !action_state_locked
+                && self
+                    .world
+                    .get_entity(actor_name)
+                    .is_some_and(|e| e.distance_remaining <= 1e-6)
+            {
+                self.notify_entity_ready(actor_name, immediate_jump);
+            }
+        } else {
+            if let Some(e) = self.world.get_entity_mut(actor_name) {
+                e.reset_distance(reset_dist);
+            }
+            if self
+                .world
+                .get_entity(actor_name)
+                .is_some_and(|e| e.distance_remaining <= 1e-6)
+            {
+                self.notify_entity_ready(actor_name, immediate_jump);
+            }
         }
 
         self.world.turn_control_skill_snapshot.remove(actor_name);
