@@ -1461,6 +1461,20 @@ impl PyTurnSimulator {
         }
     }
 
+    fn set_modifier_status_tables(
+        &mut self,
+        status_types: HashMap<String, String>,
+        can_dispel: HashMap<String, bool>,
+    ) {
+        let bundle = self.inner.world.bundle_mut();
+        for (k, v) in status_types {
+            bundle.modifier_status_types.insert(k, v);
+        }
+        for (k, v) in can_dispel {
+            bundle.modifier_can_dispel.insert(k, v);
+        }
+    }
+
     fn set_rank_activated(&mut self, entity_name: &str, trigger_hashes: Vec<i32>) {
         for h in trigger_hashes {
             self.inner

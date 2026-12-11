@@ -1386,6 +1386,14 @@ def export_sim_to_rust(
                 is_player_controlled=bool(sv_cfg.get("IsPlayerControlled", False)),
             )
 
+    # 4b. Sync official StatusConfig tables (StatusType & CanDispel by ModifierName)
+    if loader is not None and hasattr(rsim, "set_modifier_status_tables"):
+        loader._ensure_status_config_tables()
+        rsim.set_modifier_status_tables(
+            dict(getattr(loader, "_status_type_by_mod", None) or {}),
+            dict(getattr(loader, "_can_dispel_by_mod", None) or {}),
+        )
+
     # 5. Sync live VMModifierInstances (post-init techniques, passives, lightcones, relics, stage halos)
     if sync_modifiers and me is not None:
         live_mods = sorted(
