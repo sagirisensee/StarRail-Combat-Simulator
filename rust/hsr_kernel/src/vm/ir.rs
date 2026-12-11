@@ -256,6 +256,7 @@ pub struct ModifierDef {
     pub on_dynamic_value_change: Vec<DynamicValueChangeWatch>,
     pub on_elation_point_change: Vec<RangeWatchDef>,
     pub task_list_templates: FxHashMap<String, Vec<Value>>,
+    pub ui_priority: String,
 }
 
 impl Default for ModifierDef {
@@ -285,6 +286,7 @@ impl Default for ModifierDef {
             on_dynamic_value_change: Vec::new(),
             on_elation_point_change: Vec::new(),
             task_list_templates: FxHashMap::default(),
+            ui_priority: String::new(),
         }
     }
 }
@@ -427,6 +429,14 @@ impl ModifierDef {
                 };
                 def.default_dynamic_strings.push((k.clone(), s));
             }
+        }
+
+        if let Some(prio) = map
+            .get("UIConfig")
+            .and_then(|u| u.get("ModifierUIPriority"))
+            .and_then(Value::as_str)
+        {
+            def.ui_priority = prio.to_string();
         }
 
         if let Some(Value::Object(add_cfg)) = map.get("AdditionConfig") {

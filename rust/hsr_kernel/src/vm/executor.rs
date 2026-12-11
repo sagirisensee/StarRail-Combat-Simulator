@@ -293,11 +293,25 @@ pub struct BattleWorld {
     pub pending_dying_entities: Vec<(String, String)>,
     pub deferred_hp_sync_uids: FxHashSet<u64>,
     pub hp_shared_groups: FxHashMap<String, String>,
+    pub relation_groups: FxHashMap<String, FxHashMap<String, String>>,
+    pub entity_boost_points: FxHashMap<String, f64>,
+    pub direct_skill_type_disables: FxHashMap<String, FxHashSet<String>>,
+    pub triggered_custom_strings: Vec<String>,
+    pub skill_property_overrides: FxHashMap<String, Vec<SkillPropertyOverride>>,
 
     pub damage_log: Vec<DamageEventRecord>,
     pub task_count: u64,
     pub strict_unknown_tasks: bool,
     pub unhandled_task_counts: std::collections::BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillPropertyOverride {
+    pub skill_name: String,
+    pub property_type: String,
+    pub operator_type: String,
+    pub value: f64,
+    pub persistent: bool,
 }
 
 impl Default for BattleWorld {
@@ -392,6 +406,11 @@ impl BattleWorld {
             pending_dying_entities: Vec::new(),
             deferred_hp_sync_uids: FxHashSet::default(),
             hp_shared_groups: FxHashMap::default(),
+            relation_groups: FxHashMap::default(),
+            entity_boost_points: FxHashMap::default(),
+            direct_skill_type_disables: FxHashMap::default(),
+            triggered_custom_strings: Vec::new(),
+            skill_property_overrides: FxHashMap::default(),
             damage_log: Vec::new(),
             task_count: 0,
             strict_unknown_tasks: false,
@@ -767,6 +786,7 @@ impl BattleWorld {
                 let spd = self.calculate_entity_stat(entity_name, StatType::Speed, false, None);
                 self.entities[idx].remaining_av(spd) / 10.0
             }
+            "AdditionalBP" => self.entity_boost_points.get(entity_name).copied().unwrap_or(0.0),
             "RallyHP" => self
                 .modifier_engine
                 .get_owner_modifier_uids(entity_name, None)
@@ -3486,6 +3506,24 @@ impl BattleWorld {
                 self.execute_batch3_task(b3, map, ctx)?;
             }
 
+            b4 @ ("RPG.GameCore.SetDynamicValueByRandom"
+            | "RPG.GameCore.SetEntityRelationGroup"
+            | "RPG.GameCore.RemoveEntityFromRelationGroup"
+            | "RPG.GameCore.TriggerModifierCustomEvent"
+            | "RPG.GameCore.StackRedStance"
+            | "LMJFLOFPDLL"
+            | "RPG.GameCore.TriggerCustomString"
+            | "RPG.GameCore.GlobalModifyInsertAbilityPriority"
+            | "RPG.GameCore.ModifyEntityBoostPoint"
+            | "RPG.GameCore.RemoveModifierByBehaviorFlag"
+            | "RPG.GameCore.AttachSkillTypeDisable"
+            | "DFDELJOIGBJ"
+            | "NKLOMENKLHK"
+            | "RPG.GameCore.RandomSelectInTargetList"
+            | "RPG.GameCore.ModifySkillPropertyByName") => {
+                self.execute_batch4_task(b4, map, ctx)?;
+            }
+
             "RPG.GameCore.TurnInsertAbility" | "RPG.GameCore.TurnInsertAction" => {
                 self.sync_views();
                 let ab_name = str_val(map.get("AbilityName"));
@@ -4823,6 +4861,7 @@ impl BattleWorld {
             status_res_targets,
             had_shield,
             has_res_delta_prop,
+            stacked_red_stance,
         )) = self.modifier_engine.get_modifier(uid).map(|m| {
             (
                 m.owner_id.clone(),
@@ -4853,6 +4892,7 @@ impl BattleWorld {
                 m.properties
                     .keys()
                     .any(|k| super::modifier_engine::element_resistance_delta_prop(k).is_some()),
+                m.stacked_red_stance,
             )
         })
         else {
@@ -4975,6 +5015,19 @@ impl BattleWorld {
         }
         if had_shield {
             self.sync_entity_shield(&owner_id);
+        }
+        if stacked_red_stance.0 > 0.0 || stacked_red_stance.1 > 0 {
+            if let Some(e) = self.get_entity_mut(&owner_id) {
+                e.max_red_stance = (e.max_red_stance - stacked_red_stance.0).max(0.0);
+                e.base_red_stance_count = (e.base_red_stance_count - stacked_red_stance.1).max(0);
+                e.red_stance_count = e.red_stance_count.min(e.base_red_stance_count);
+                if e.max_red_stance <= 0.0 {
+                    e.current_red_stance = 0.0;
+                    e.red_stance_active = false;
+                } else {
+                    e.current_red_stance = e.current_red_stance.min(e.max_red_stance);
+                }
+            }
         }
         self.sync_entity_hp_after_max_hp_change(&owner_id, old_max, true);
         if !on_destroy_tasks.is_empty() {
@@ -5937,6 +5990,567 @@ impl BattleWorld {
                             ev_ctx.param_entity_id = Some(tid);
                             ev_ctx.change_value = delta;
                             self.dispatch_event("OnListenShieldChange", None, &mut ev_ctx)?;
+                        }
+                    }
+                }
+            }
+
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn execute_batch4_task(
+        &mut self,
+        ttype: &str,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        match ttype {
+            "RPG.GameCore.SetDynamicValueByRandom" => {
+                self.sync_views();
+                if let Some(kh) = map.get("DynamicKey").and_then(parse_hash_from_value) {
+                    let lo = self.eval_dynamic_value(map.get("Min"), ctx, 0.0);
+                    let hi = self.eval_dynamic_value(map.get("Max"), ctx, lo);
+                    let is_int = map.get("IsInt").and_then(Value::as_bool).unwrap_or(false);
+                    let val = if is_int {
+                        (lo as i64) as f64
+                    } else {
+                        (lo + hi) * 0.5
+                    };
+                    self.write_dynamic_scoped(map, ctx, kh, val)?;
+                }
+            }
+
+            "RPG.GameCore.SetEntityRelationGroup" => {
+                self.sync_views();
+                let rel = map
+                    .get("Relation")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("HPShare")
+                    .to_string();
+                let mains = resolve_target_type(
+                    self,
+                    map.get("MainTargets").or_else(|| map.get("MainTarget")),
+                    ctx,
+                );
+                let subs = resolve_target_type(
+                    self,
+                    map.get("SubTargets").or_else(|| map.get("SubTarget")),
+                    ctx,
+                );
+                if let Some(main_id) = mains.first().cloned() {
+                    let valid_subs: Vec<String> = subs
+                        .into_iter()
+                        .filter(|sid| !sid.is_empty() && sid != &main_id)
+                        .collect();
+                    if rel == "HPShare" {
+                        for sid in &valid_subs {
+                            self.hp_shared_groups.insert(sid.clone(), main_id.clone());
+                        }
+                    } else {
+                        let grp = self.relation_groups.entry(rel.clone()).or_default();
+                        for sid in &valid_subs {
+                            grp.insert(sid.clone(), main_id.clone());
+                        }
+                    }
+                    for sid in &valid_subs {
+                        let mut s_ctx = ExecutionContext::new(sid.clone(), "");
+                        s_ctx.param_entity_id = Some(main_id.clone());
+                        self.dispatch_event("OnRelationGroupMemberChange", Some(sid), &mut s_ctx)?;
+                    }
+                    for sid in &valid_subs {
+                        let mut m_ctx = ExecutionContext::new(main_id.clone(), "");
+                        m_ctx.param_entity_id = Some(sid.clone());
+                        self.dispatch_event(
+                            "OnRelationGroupMemberChange",
+                            Some(&main_id),
+                            &mut m_ctx,
+                        )?;
+                    }
+                    if rel == "HPShare" {
+                        self.sync_hp_shared_subtargets(&main_id);
+                    }
+                }
+            }
+
+            "RPG.GameCore.RemoveEntityFromRelationGroup" => {
+                self.sync_views();
+                let rel = map
+                    .get("Relation")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("HPShare")
+                    .to_string();
+                let targets = resolve_target_type(
+                    self,
+                    map.get("TargetType")
+                        .or_else(|| map.get("SubTargets"))
+                        .or_else(|| map.get("MainTargets")),
+                    ctx,
+                );
+                if !targets.is_empty() {
+                    if rel == "HPShare" {
+                        self.hp_shared_groups
+                            .retain(|sid, mid| !targets.contains(sid) && !targets.contains(mid));
+                    } else if let Some(grp) = self.relation_groups.get_mut(&rel) {
+                        grp.retain(|sid, mid| !targets.contains(sid) && !targets.contains(mid));
+                    }
+                }
+            }
+
+            "RPG.GameCore.TriggerModifierCustomEvent" => {
+                self.sync_views();
+                let (enum_idx, ev_val) = match map.get("EventType") {
+                    Some(Value::Object(em)) => (
+                        em.get("EnumIndex").and_then(Value::as_i64).unwrap_or(4) as i32,
+                        em.get("Value").and_then(Value::as_i64).unwrap_or(1) as i32,
+                    ),
+                    _ => (4, 1),
+                };
+                let dyn_key = map.get("DynamicKey").and_then(parse_hash_from_value);
+                let dyn_val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
+                let include_limbo = map
+                    .get("IncludeLimbo")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let matches_ev_val = |flags: &FxHashSet<String>| -> bool {
+                    match ev_val {
+                        1 => flags
+                            .iter()
+                            .any(|f| f == "STAT_DOT" || f.starts_with("STAT_DOT_")),
+                        2 => flags.contains("STAT_DOT_Burn"),
+                        3 => flags.contains("STAT_DOT_Electric"),
+                        4 => flags.contains("STAT_DOT_Poison"),
+                        5 => flags.contains("STAT_DOT_Bleed"),
+                        8 => flags.contains("CustomEvent_MonsterChangePhaseTrigger"),
+                        13 => flags.contains("1006"),
+                        _ => true,
+                    }
+                };
+                for tid in targets {
+                    let alive_ok = include_limbo
+                        || self
+                            .get_entity(&tid)
+                            .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+                    if !alive_ok {
+                        continue;
+                    }
+                    let mut uids: Vec<u64> = self
+                        .modifier_engine
+                        .get_owner_modifier_uids(&tid, None)
+                        .into_iter()
+                        .filter(|&uid| {
+                            self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                                !m.destroyed
+                                    && matches_ev_val(&m.behavior_flags)
+                                    && self
+                                        .bundle
+                                        .lookup_modifier(&m.name, &m.ability_name)
+                                        .is_some_and(|d| {
+                                            d.callbacks_by_event.contains_key("OnCustomEvent")
+                                        })
+                            })
+                        })
+                        .collect();
+                    uids.sort_by_key(|&uid| {
+                        let is_bs = self
+                            .modifier_engine
+                            .get_modifier(uid)
+                            .and_then(|m| self.bundle.lookup_modifier(&m.name, &m.ability_name))
+                            .is_some_and(|d| d.ui_priority == "DealDamageBlackSwan");
+                        if is_bs { 1u8 } else { 0u8 }
+                    });
+                    let mut seen: FxHashSet<u64> = uids.iter().copied().collect();
+                    let mut idx = 0usize;
+                    while idx < uids.len() {
+                        let uid = uids[idx];
+                        idx += 1;
+                        let still_alive = include_limbo
+                            || self
+                                .get_entity(&tid)
+                                .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+                        if !still_alive {
+                            break;
+                        }
+                        let Some((m_caster, m_name, m_ab)) = self
+                            .modifier_engine
+                            .get_modifier(uid)
+                            .filter(|m| !m.destroyed)
+                            .map(|m| (m.caster_id.clone(), m.name.clone(), m.ability_name.clone()))
+                        else {
+                            continue;
+                        };
+                        let cb_tasks: Vec<Vec<Value>> = self
+                            .bundle
+                            .lookup_modifier(&m_name, &m_ab)
+                            .and_then(|d| d.callbacks_by_event.get("OnCustomEvent"))
+                            .map(|cbs| cbs.iter().map(|c| c.tasks.clone()).collect())
+                            .unwrap_or_default();
+                        if cb_tasks.is_empty() {
+                            continue;
+                        }
+                        let prev_dyn = if let Some(kh) = dyn_key {
+                            self.modifier_engine.get_modifier_mut(uid).map(|m| {
+                                let old = m.dynamic_values.insert(kh, dyn_val);
+                                (kh, old)
+                            })
+                        } else {
+                            None
+                        };
+                        for tasks in cb_tasks {
+                            let mut sub_ctx = ExecutionContext::new(&m_caster, &m_ab);
+                            sub_ctx.modifier_owner_id = Some(tid.clone());
+                            sub_ctx.modifier_uid = Some(uid);
+                            sub_ctx.param_entity_id = Some(tid.clone());
+                            sub_ctx.custom_event_type = (enum_idx, ev_val);
+                            self.execute_tasks(&tasks, &mut sub_ctx)?;
+                        }
+                        if let Some((kh, old)) = prev_dyn {
+                            if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                                if let Some(ov) = old {
+                                    m.dynamic_values.insert(kh, ov);
+                                } else {
+                                    m.dynamic_values.remove(&kh);
+                                }
+                            }
+                        }
+                        let cur_uids = self.modifier_engine.get_owner_modifier_uids(&tid, None);
+                        for new_uid in cur_uids {
+                            if seen.contains(&new_uid) {
+                                continue;
+                            }
+                            let ok = self.modifier_engine.get_modifier(new_uid).is_some_and(|m| {
+                                !m.destroyed
+                                    && m.behavior_flags.contains("DynamicInjectLoop")
+                                    && matches_ev_val(&m.behavior_flags)
+                                    && self
+                                        .bundle
+                                        .lookup_modifier(&m.name, &m.ability_name)
+                                        .is_some_and(|d| {
+                                            d.callbacks_by_event.contains_key("OnCustomEvent")
+                                        })
+                            });
+                            if ok {
+                                seen.insert(new_uid);
+                                uids.push(new_uid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            "RPG.GameCore.StackRedStance" => {
+                self.sync_views();
+                let ratio = self.eval_dynamic_value(map.get("RedStanceRatio"), ctx, 0.0);
+                let val = self.eval_dynamic_value(map.get("RedStanceValue"), ctx, 0.0);
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let targets = if targets.is_empty() {
+                    ctx.modifier_owner_id
+                        .clone()
+                        .map(|o| vec![o])
+                        .unwrap_or_default()
+                } else {
+                    targets
+                };
+                for tid in targets {
+                    let add_rs = if let Some(e) = self.get_entity_mut(&tid) {
+                        let add = (e.max_toughness * ratio + val).max(0.0);
+                        e.max_red_stance += add;
+                        e.base_red_stance_count += 1;
+                        e.red_stance_count += 1;
+                        if e.red_stance_active {
+                            e.current_red_stance += add;
+                        }
+                        add
+                    } else {
+                        0.0
+                    };
+                    if let Some(uid) = ctx.modifier_uid {
+                        if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                            m.stacked_red_stance.0 += add_rs;
+                            m.stacked_red_stance.1 += 1;
+                        }
+                    }
+                }
+            }
+
+            "LMJFLOFPDLL" => {
+                self.sync_views();
+                if let Some(kh) = map
+                    .get("FHLJGDGMMHK")
+                    .or_else(|| map.get("DynamicKey"))
+                    .and_then(parse_hash_from_value)
+                {
+                    let scope = map
+                        .get("AMEKHLANFKP")
+                        .or_else(|| map.get("ContextScope"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let val = 1.0f64;
+                    if scope == "ContextTaskTemplate" {
+                        if let Some(td) = ctx.template_dynamics.as_mut() {
+                            td.insert(kh, val);
+                        } else {
+                            ctx.local_dynamics.insert(kh, val);
+                        }
+                    } else {
+                        let targets = resolve_target_type(
+                            self,
+                            map.get("OLPAJJAEEHH").or_else(|| map.get("TargetType")),
+                            ctx,
+                        );
+                        if targets.is_empty() {
+                            self.write_dynamic_scoped(map, ctx, kh, val)?;
+                        } else {
+                            for tid in targets {
+                                self.write_dynamic_to_target(map, ctx, &tid, kh, val)?;
+                            }
+                        }
+                    }
+                }
+            }
+
+            "RPG.GameCore.TriggerCustomString" => {
+                let cs = str_val(map.get("CustomString"));
+                if !cs.is_empty() {
+                    self.triggered_custom_strings.push(cs);
+                }
+            }
+
+            "RPG.GameCore.GlobalModifyInsertAbilityPriority" => {
+                let reset = map
+                    .get("ResetToDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if reset {
+                    self.scheduler.reset_priority_overrides();
+                } else if let Some(Value::Object(pm)) = map.get("PriorityKeyMapping") {
+                    let mut ov = std::collections::HashMap::new();
+                    for (k, v) in pm {
+                        if let Some(vs) = v.as_str() {
+                            ov.insert(k.clone(), vs.to_string());
+                        }
+                    }
+                    self.scheduler.set_priority_overrides(ov);
+                }
+            }
+
+            "RPG.GameCore.ModifyEntityBoostPoint" => {
+                self.sync_views();
+                let mut targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                if targets.is_empty() {
+                    let fallback = ctx
+                        .modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone());
+                    if !fallback.is_empty() {
+                        targets.push(fallback);
+                    }
+                }
+                let func = map
+                    .get("ModifyFunction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Add");
+                let val = self.eval_dynamic_value(map.get("ModifyValue"), ctx, 0.0);
+                for tid in targets {
+                    let cur = self.entity_boost_points.get(&tid).copied().unwrap_or(0.0);
+                    let next = match func {
+                        "Set" => val,
+                        "Sub" => cur - val,
+                        _ => cur + val,
+                    }
+                    .max(0.0);
+                    self.entity_boost_points.insert(tid.clone(), next);
+                    self.check_property_changes(Some(&tid))?;
+                }
+            }
+
+            "RPG.GameCore.RemoveModifierByBehaviorFlag" => {
+                self.sync_views();
+                let mut flags: FxHashSet<String> = FxHashSet::default();
+                if let Some(Value::Array(arr)) = map.get("ModifierBehaviorFlags") {
+                    for f in arr {
+                        if let Some(s) = f.as_str() {
+                            if !s.is_empty() {
+                                flags.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = map.get("BehaviorFlag").and_then(Value::as_str) {
+                    if !s.is_empty() {
+                        flags.insert(s.to_string());
+                    }
+                }
+                if !flags.is_empty() {
+                    let pred = map.get("Predicate");
+                    let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                    for tid in targets {
+                        let uids = self.modifier_engine.get_owner_modifier_uids(&tid, None);
+                        let mut to_remove: Vec<u64> = Vec::new();
+                        for uid in uids {
+                            let Some((m_name, m_flags, m_status)) = self
+                                .modifier_engine
+                                .get_modifier(uid)
+                                .filter(|m| {
+                                    !m.destroyed
+                                        && m.behavior_flags.iter().any(|f| flags.contains(f))
+                                })
+                                .map(|m| {
+                                    (
+                                        m.name.clone(),
+                                        m.behavior_flags.iter().cloned().collect::<Vec<_>>(),
+                                        m.status_type.clone(),
+                                    )
+                                })
+                            else {
+                                continue;
+                            };
+                            if let Some(p) = pred {
+                                let mut p_ctx = ctx.clone();
+                                p_ctx.param_entity_id = Some(tid.clone());
+                                p_ctx.callback_modifier_name = m_name;
+                                p_ctx.callback_behavior_flags = m_flags;
+                                p_ctx.callback_status_type = m_status;
+                                p_ctx.callback_modifier_uid = Some(uid);
+                                if !eval_predicate(self, Some(p), &p_ctx).unwrap_or(false) {
+                                    continue;
+                                }
+                            }
+                            to_remove.push(uid);
+                        }
+                        for uid in to_remove {
+                            self.destroy_modifier_with_lifecycle(uid)?;
+                        }
+                    }
+                }
+            }
+
+            "RPG.GameCore.AttachSkillTypeDisable" => {
+                self.sync_views();
+                let mut types: Vec<String> = Vec::new();
+                for key in ["Types", "ControlSkillTypes"] {
+                    if let Some(Value::Array(arr)) = map.get(key) {
+                        for v in arr {
+                            if let Some(s) = v.as_str() {
+                                if !s.is_empty() {
+                                    types.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if !types.is_empty() {
+                    if let Some(uid) = ctx.modifier_uid {
+                        if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                            for t in &types {
+                                m.disabled_skill_types.insert(t.clone());
+                            }
+                        }
+                    } else {
+                        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                        for tid in targets {
+                            let entry = self.direct_skill_type_disables.entry(tid).or_default();
+                            for t in &types {
+                                entry.insert(t.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            "DFDELJOIGBJ" | "NKLOMENKLHK" => {
+                self.sync_views();
+                if let Some(kh) = map
+                    .get("FHLJGDGMMHK")
+                    .or_else(|| map.get("Key"))
+                    .or_else(|| map.get("DynamicKey"))
+                    .and_then(parse_hash_from_value)
+                {
+                    let flag = map
+                        .get("EKFIEAALOFF")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let val = if flag { 1.0 } else { 0.0 };
+                    let targets = resolve_target_type(
+                        self,
+                        map.get("HILNFHCPEAD").or_else(|| map.get("TargetType")),
+                        ctx,
+                    );
+                    for tid in targets {
+                        self.set_entity_dynamic_and_notify(&tid, kh, val)?;
+                        if !ctx.ability_name.is_empty() {
+                            self.equip_dynamics
+                                .insert((tid, ctx.ability_name.clone(), kh), val);
+                        }
+                    }
+                }
+            }
+
+            "RPG.GameCore.RandomSelectInTargetList" => {
+                // No-op in deterministic parity mode (matches Python _op_noop).
+            }
+
+            "RPG.GameCore.ModifySkillPropertyByName" => {
+                self.sync_views();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let mut skill_names: Vec<(String, bool)> = Vec::new();
+                if let Some(Value::Array(arr)) = map.get("SkillTriggerKeyList") {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            if !s.is_empty() {
+                                skill_names.push((s.to_string(), true));
+                            }
+                        }
+                    }
+                }
+                if skill_names.is_empty() {
+                    let sn = str_val(map.get("SkillName"));
+                    if !sn.is_empty() {
+                        skill_names.push((sn, false));
+                    }
+                }
+                if let Some(Value::Array(props)) = map.get("Properties") {
+                    let eval_props: Vec<(String, String, f64)> = props
+                        .iter()
+                        .filter_map(|p| {
+                            let pm = p.as_object()?;
+                            let pt = str_val(pm.get("PropertyType"));
+                            let op = pm
+                                .get("OperatorType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Set")
+                                .to_string();
+                            let v = if op == "Unset" {
+                                0.0
+                            } else {
+                                self.eval_dynamic_value(pm.get("Value"), ctx, 0.0)
+                            };
+                            Some((pt, op, v))
+                        })
+                        .collect();
+                    for tid in targets {
+                        let list = self.skill_property_overrides.entry(tid).or_default();
+                        for (sn, persistent) in &skill_names {
+                            for (pt, op, v) in &eval_props {
+                                if op == "Unset" {
+                                    list.retain(|ov| {
+                                        !(ov.skill_name == *sn && ov.property_type == *pt)
+                                    });
+                                } else {
+                                    list.push(SkillPropertyOverride {
+                                        skill_name: sn.clone(),
+                                        property_type: pt.clone(),
+                                        operator_type: op.clone(),
+                                        value: *v,
+                                        persistent: *persistent,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -8452,6 +9066,48 @@ impl TargetWorld for BattleWorld {
             .map(|s| s.priority)
             .unwrap_or(9999)
     }
+
+    fn entity_property(&self, entity_id: &str, prop_name: &str) -> f64 {
+        if prop_name == "AdditionalBP" {
+            return self.entity_boost_points.get(entity_id).copied().unwrap_or(0.0);
+        }
+        let Some(e) = TargetWorld::get_entity(self, entity_id) else {
+            return 0.0;
+        };
+        match prop_name {
+            "CurrentHP" => e.current_hp,
+            "MaxHP" => e.max_hp,
+            "HPRatio" => {
+                if e.max_hp > 0.0 {
+                    e.current_hp / e.max_hp
+                } else {
+                    1.0
+                }
+            }
+            "CurrentSP" => e.energy,
+            "MaxSP" => e.max_energy,
+            "SPRatio" => {
+                if e.max_energy > 0.0 {
+                    e.energy / e.max_energy
+                } else {
+                    0.0
+                }
+            }
+            "Speed" => e.speed,
+            "CurrentStance" => e.current_toughness,
+            "MaxStance" => e.max_toughness,
+            "ActionDelay" => e.remaining_av / 10.0,
+            _ => {
+                if let Some(base_prop) = convert_property_pair(prop_name) {
+                    self.modifier_engine
+                        .sum_convert_property(entity_id, prop_name, base_prop)
+                } else {
+                    self.modifier_engine
+                        .get_modifier_property_sum(entity_id, prop_name)
+                }
+            }
+        }
+    }
 }
 
 impl PredicateWorld for BattleWorld {
@@ -8600,6 +9256,33 @@ impl PredicateWorld for BattleWorld {
                 }
             })
             .collect()
+    }
+
+    fn has_relation_group(&self, rel: &str) -> bool {
+        if rel == "HPShare" {
+            !self.hp_shared_groups.is_empty()
+        } else {
+            self.relation_groups.get(rel).is_some_and(|m| !m.is_empty())
+        }
+    }
+
+    fn is_relation_group_member(&self, rel: &str, member_type: &str, targets: &[String]) -> bool {
+        let rel_map = if rel == "HPShare" {
+            Some(&self.hp_shared_groups)
+        } else {
+            self.relation_groups.get(rel)
+        };
+        let Some(rm) = rel_map else {
+            return false;
+        };
+        if rm.is_empty() {
+            return false;
+        }
+        match member_type {
+            "Main" => targets.iter().any(|tid| rm.values().any(|m| m == tid)),
+            "Sub" => targets.iter().any(|tid| rm.contains_key(tid)),
+            _ => false,
+        }
     }
 
     fn is_top_action_delay_target(&self, targets: &[String], compare_pool: &[String]) -> bool {

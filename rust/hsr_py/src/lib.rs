@@ -1957,6 +1957,8 @@ impl PyTurnSimulator {
             stacked_weaknesses: FxHashMap::default(),
             weak_resistance_deltas: FxHashMap::default(),
             stacked_status_resistance: FxHashMap::default(),
+            disabled_skill_types: FxHashSet::default(),
+            stacked_red_stance: (0.0, 0),
             destroyed: false,
             stats_detached: false,
         };
