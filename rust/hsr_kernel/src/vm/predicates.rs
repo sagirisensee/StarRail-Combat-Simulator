@@ -128,6 +128,15 @@ pub trait PredicateWorld: TargetWorld {
     fn min_locked_hp_floor(&self, _entity_id: &str) -> f64 {
         0.0
     }
+    fn is_action_delay_locked_for(&self, _target_id: &str, _sources: &[String]) -> bool {
+        false
+    }
+    fn regard_as_attack_types(&self, _attacker_id: &str, _orig_attack_type: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn is_top_action_delay_target(&self, _targets: &[String], _compare_pool: &[String]) -> bool {
+        false
+    }
 }
 
 /// Evaluate a ConfigAbility Predicate JSON node with `Inverse` support.
@@ -439,14 +448,42 @@ fn eval_predicate_raw(
         }
 
         "RPG.GameCore.ByAttackType" => {
+            let mut cur_types: Vec<String> = Vec::new();
+            if !ctx.current_attack_type.is_empty() {
+                cur_types.push(ctx.current_attack_type.clone());
+                let atk_id = ctx
+                    .attack_attacker_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ctx.caster_id.as_str());
+                if !atk_id.is_empty() {
+                    cur_types.extend(world.regard_as_attack_types(atk_id, &ctx.current_attack_type));
+                }
+            }
             if let Some(Value::Array(list)) = pred.get("AttackTypes") {
                 return Ok(list
                     .iter()
                     .filter_map(Value::as_str)
-                    .any(|s| s == ctx.current_attack_type));
+                    .any(|s| cur_types.iter().any(|c| c == s)));
             }
             let want = pred.get("AttackType").and_then(Value::as_str).unwrap_or("");
-            Ok(!want.is_empty() && ctx.current_attack_type == want)
+            Ok(!want.is_empty() && cur_types.iter().any(|c| c == want))
+        }
+
+        "RPG.GameCore.ByIsForbidChangeOthersActionDelay" => {
+            let default_caster = serde_json::json!({"Alias": "Caster"});
+            let sources = resolve_target_type(
+                world,
+                pred.get("TargetType").or(Some(&default_caster)),
+                ctx,
+            );
+            let delay_targets = resolve_target_type(world, pred.get("ActionDelayTargetType"), ctx);
+            for tid in &delay_targets {
+                if world.is_action_delay_locked_for(tid, &sources) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
 
         "RPG.GameCore.ByCheckModifierCallBackName" => {
@@ -1219,6 +1256,17 @@ fn eval_predicate_raw(
         | "RPG.GameCore.ByCompareDamageCustomName"
         | "RPG.GameCore.ByIsHitAllCallBackStack"
         | "RPG.GameCore.ByTargetRelationGroupMemberType" => Ok(false),
+
+        "RPG.GameCore.ByIsTopActionDelayTarget" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let mut compare_pool = resolve_target_type(world, pred.get("CompareTargetType"), ctx);
+            if let Some(excl_spec) = pred.get("ExcludeTargetType") {
+                let excl: FxHashSet<String> =
+                    resolve_target_type(world, Some(excl_spec), ctx).into_iter().collect();
+                compare_pool.retain(|tid| !excl.contains(tid));
+            }
+            Ok(world.is_top_action_delay_target(&targets, &compare_pool))
+        }
 
         "RPG.GameCore.ByDieAnimFinished"
         | "RPG.GameCore.ByInTurnBasedGameModeState"
