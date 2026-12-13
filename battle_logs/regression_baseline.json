@@ -1,10 +1,10 @@
 {
   "schema_version": 2,
-  "git_commit": "23e0511",
-  "git_dirty": false,
-  "updated_at": "2026-12-06T23:53:33+00:00",
+  "git_commit": "9798fdb-dirty",
+  "git_dirty": true,
+  "updated_at": "2026-12-13T08:18:41+00:00",
   "suite_count": 11,
-  "log_count": 26,
+  "log_count": 27,
   "cases": {
     "1052096/20261126_060855": {
       "key": "1052096/20261126_060855",
@@ -152,7 +152,7 @@
       "require_dot_diffs": false,
       "check_ult_energy": true,
       "status": "PASS",
-      "total_err": 1.7465655848382176e-08,
+      "total_err": 1.8371623864327662e-08,
       "max_turn_err": 4.0575548077874615e-08,
       "worst_turn_av": 0.0,
       "first_bad_av": null,
@@ -169,7 +169,7 @@
       "presence_grants": 0,
       "forced_or_failed": 0,
       "golden_total_damage": 47171973.61,
-      "sim_total_damage": 47171972.78
+      "sim_total_damage": 47171972.74
     },
     "30126123/20261122_023749": {
       "key": "30126123/20261122_023749",
@@ -434,6 +434,39 @@
       "forced_or_failed": 0,
       "golden_total_damage": 152177785.83,
       "sim_total_damage": 152177785.94
+    },
+    "30326043/20261211_140857": {
+      "key": "30326043/20261211_140857",
+      "suite": "30326041_43",
+      "stage_id": 30326043,
+      "log_file": "battle_20261211_140857.jsonl",
+      "log_tag": "20261211_140857",
+      "turn_limit": 1e-06,
+      "total_limit": 1e-06,
+      "dot_limit": null,
+      "check_total": true,
+      "check_dot": false,
+      "require_dot_diffs": false,
+      "check_ult_energy": true,
+      "status": "PASS",
+      "total_err": 3.672477067473932e-09,
+      "max_turn_err": 1.7876737101182336e-07,
+      "worst_turn_av": 0.0,
+      "first_bad_av": null,
+      "max_dot_err": 0.0,
+      "dot_count": 0,
+      "turn_matched": 126,
+      "turn_total": 126,
+      "ult_matched": 7,
+      "ult_total": 7,
+      "hit_mismatches": 0,
+      "sp_granted": 0,
+      "ult_energy_granted": 0.0,
+      "memoria_granted": 0.0,
+      "presence_grants": 0,
+      "forced_or_failed": 0,
+      "golden_total_damage": 151013469.46,
+      "sim_total_damage": 151013468.91
     },
     "30510021/20261025_131019": {
       "key": "30510021/20261025_131019",
@@ -779,7 +812,7 @@
       "require_dot_diffs": false,
       "check_ult_energy": true,
       "status": "PASS",
-      "total_err": 4.120060810832059e-10,
+      "total_err": 1.2524182534657189e-10,
       "max_turn_err": 3.413087582486554e-08,
       "worst_turn_av": 446.84,
       "first_bad_av": null,
@@ -796,7 +829,7 @@
       "presence_grants": 0,
       "forced_or_failed": 0,
       "golden_total_damage": 54350134.38,
-      "sim_total_damage": 54350134.36
+      "sim_total_damage": 54350134.38
     },
     "420574/20261124_085908": {
       "key": "420574/20261124_085908",
