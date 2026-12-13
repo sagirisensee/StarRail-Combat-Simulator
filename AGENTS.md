@@ -59,6 +59,36 @@ python scripts/inspect_ability.py --battle-event <id>
 python scripts/inspect_ability.py --monster <id>
 ```
 
+### 2.3 新日志首跑分流（必用 `scripts/new_log_triage.py`）
+
+新录制的日志**先跑分流再看细节**，它把首个分歧自动归类为可行动的五类，并直接给出下一步排查动作：
+
+```powershell
+# 单份日志：输出判定 + 首个分歧现场（AV / 受击数 / R 值 / breakdown）+ 下一步
+python scripts/new_log_triage.py battle_logs/battle_20261213_120000.jsonl
+
+# 批量（默认串行）：--json 按行输出便于统计"新日志一次过率"；退出码 0=全对齐，2=存在未对齐
+python scripts/new_log_triage.py battle_logs/*.jsonl --json
+```
+
+| 判定类别 | 含义 | 下一步 |
+|---|---|---|
+| `未实现官方节点` | `strict=True` 抛 `NotImplementedError` | `inspect_ability.py` 查语义 → 裁剪或实现算子 |
+| `时序/受击错配` | 动作数/受击集合对不上 | `diff_log_turn.py --timeline` 看并排事件 |
+| `随机真值缺失` | `forced_or_failed > 0` 且伤害不可归因 | 补 `auto_rng.py` provider 或要求录制补字段 |
+| `数值乘区偏差` | Hit 数一致、R 命中 0.9/1.25/暴击等签名 | 按 breakdown 最大差值分项定位 |
+| `补发泄漏` | `sp_granted` / `ult_e` / `memoria` 非零 | 核对 `Local_SPAdd`、击杀回能、忆质补发 |
+
+### 2.4 VM 覆盖门禁（`--pve-only` + `--max-pve-gaps`）
+
+```powershell
+# 只看影响 PvE 战斗的缺口（自动排除对决/演化/拳愿/电视节目等游玩模式专属节点族）
+python -m simulator.vm.audit_vm_coverage --pve-only --top 12
+
+# CI 门禁：PvE 相关缺口超过上限时退出码 2（当前基线 570 次 / 137 类，只许降）
+python -m simulator.vm.audit_vm_coverage --pve-only --max-pve-gaps 570
+```
+
 ---
 
 ## 3. 实机日志对齐标准排障 SOP（五步法）
