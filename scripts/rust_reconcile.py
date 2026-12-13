@@ -163,6 +163,9 @@ def reconcile_rust_case(
     *,
     verbose: bool = False,
     max_steps: int = 1600,
+    av_budget_override: Optional[float] = None,
+    inspect_av: Optional[float] = None,
+    av_window: float = 0.05,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     log_path = os.path.join(ROOT_DIR, "battle_logs", log_filename)
@@ -386,6 +389,8 @@ def reconcile_rust_case(
         rust_sim.set_v2_modifier_timeline(tl_entries)
 
     av_budget = float(getattr(golden, "final_av", 0.0) or 0.0)
+    if av_budget_override is not None:
+        av_budget = min(av_budget, float(av_budget_override))
 
     turn_indices = [idx for idx, i in enumerate(timeline) if i.kind in ("basic", "skill")]
     ult_queue: deque = deque(
@@ -700,6 +705,8 @@ def reconcile_rust_case(
     gt_by_av: Dict[float, float] = {}
     gt_total = 0.0
     for t in golden.turns:
+        if av_budget_override is not None and float(t.av) > av_budget + 1e-4:
+            continue
         av_k = round(float(t.av), 2)
         for d in t.damages:
             if d.damage_type == "DoT":
@@ -711,6 +718,8 @@ def reconcile_rust_case(
     rs_total = 0.0
     all_rs_records = rust_sim.damage_log_records_full()
     for av, atk, tgt, ab, elem, stype, dmg, _tough, _crit, is_dot in all_rs_records:
+        if av_budget_override is not None and float(av) > av_budget + 1e-4:
+            continue
         if atk in enemy_names or atk in countdown_names or atk in battle_event_names or atk.startswith("BattleEvent_"):
             continue
         if is_dot or stype == "DoT":
@@ -731,6 +740,70 @@ def reconcile_rust_case(
         if err > 1e-6 or verbose:
             diff_rows.append((av_k, gd, sd, err))
 
+    unhandled_raw = (
+        dict(rust_sim.unhandled_task_counts())
+        if hasattr(rust_sim, "unhandled_task_counts")
+        else {}
+    )
+    unhandled_tasks = sorted(
+        ((k, int(v)) for k, v in unhandled_raw.items() if int(v) > 0),
+        key=lambda kv: (-kv[1], kv[0]),
+    )
+
+    inspect_gt: List[Dict[str, Any]] = []
+    inspect_rs: List[Dict[str, Any]] = []
+    if inspect_av is not None:
+        for t in golden.turns:
+            if abs(float(t.av) - float(inspect_av)) > av_window:
+                continue
+            for d in t.damages:
+                if d.damage_type == "DoT":
+                    continue
+                inspect_gt.append(
+                    {
+                        "av": float(t.av),
+                        "actor": str(getattr(d, "attacker", "") or getattr(t, "actor", "")),
+                        "target": str(getattr(d, "target", "") or ""),
+                        "skill": str(getattr(d, "skill_name", "") or getattr(d, "damage_type", "")),
+                        "damage": float(d.damage),
+                        "is_crit": bool(getattr(d, "is_crit", False)),
+                    }
+                )
+        if hasattr(rust_sim, "damage_diag_records"):
+            for rec in rust_sim.damage_diag_records(float(inspect_av), float(av_window)):
+                if (
+                    rec.actor in enemy_names
+                    or rec.actor in countdown_names
+                    or rec.actor in battle_event_names
+                    or rec.actor.startswith("BattleEvent_")
+                ):
+                    continue
+                if rec.is_dot or rec.skill_type == "DoT":
+                    continue
+                inspect_rs.append(
+                    {
+                        "av": float(rec.av),
+                        "actor": str(rec.actor),
+                        "target": str(rec.target),
+                        "ability": str(rec.ability),
+                        "skill_type": str(rec.skill_type),
+                        "base": float(rec.base),
+                        "dmg_boost": float(rec.dmg_boost),
+                        "def_mult": float(rec.def_mult),
+                        "res_mult": float(rec.res_mult),
+                        "vuln_mult": float(rec.vuln_mult),
+                        "dmg_red": float(rec.dmg_red),
+                        "broken": float(rec.broken),
+                        "crit": float(rec.crit),
+                        "is_crit": bool(rec.is_crit),
+                        "final_dmg": float(rec.final_dmg),
+                        "punchline_mult": float(rec.punchline_mult),
+                        "elation_point_num": float(rec.elation_point_num),
+                        "def_shred": float(rec.def_shred),
+                        "eff_res": float(rec.eff_res),
+                    }
+                )
+
     res = {
         "log": log_filename,
         "stage_id": meta.stage_id,
@@ -747,17 +820,22 @@ def reconcile_rust_case(
         "sim_ms": (t_sim_end - t_sim_start) * 1000.0,
         "total_s": time.perf_counter() - t0,
         "diff_rows": diff_rows,
+        "unhandled_tasks": unhandled_tasks,
+        "inspect_gt": inspect_gt,
+        "inspect_rs": inspect_rs,
     }
     if verbose:
         res["rs_records"] = all_rs_records
     return res
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Direct Rust-to-V2-log reconciliation runner")
     parser.add_argument("case", nargs="?", default=None, help="Log filename or substring (default: first golden case)")
     parser.add_argument("--all", action="store_true", help="Run all golden cases")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print per-AV details")
+    parser.add_argument("--av-budget", type=float, default=None, help="Truncate simulation & GT comparison at this AV")
+    parser.add_argument("--av", type=float, default=None, help="Inspect per-hit multiplier breakdown & GT/RS ratio at this AV")
+    parser.add_argument("--av-window", type=float, default=0.05, help="AV tolerance window for --av inspection (default: 0.05)")
     args = parser.parse_args()
 
     if args.all:
@@ -769,10 +847,17 @@ def main() -> int:
         targets = [GOLDEN_CASES[0].log_file]
 
     passed = 0
+    total_unhandled_types: Dict[str, int] = {}
     for idx, fn in enumerate(targets, 1):
         short = fn.replace(".jsonl", "")
         try:
-            r = reconcile_rust_case(fn, verbose=args.verbose)
+            r = reconcile_rust_case(
+                fn,
+                verbose=args.verbose,
+                av_budget_override=args.av_budget,
+                inspect_av=args.av,
+                av_window=args.av_window,
+            )
         except Exception as exc:
             print(f"[{idx:02d}/{len(targets):02d}] ERR  {short:<26} {type(exc).__name__}: {exc}")
             continue
@@ -780,21 +865,60 @@ def main() -> int:
         if ok:
             passed += 1
         tag = "PASS" if ok else "DIFF"
-        short = fn.replace(".jsonl", "")
+        unhandled = r.get("unhandled_tasks") or []
+        unhandled_total = sum(c for _, c in unhandled)
+        for k, c in unhandled:
+            total_unhandled_types[k] = total_unhandled_types.get(k, 0) + c
         print(
             f"[{idx:02d}/{len(targets):02d}] {tag:<4} {short:<26} "
             f"tot_err={r['tot_err']*100:.6f}% max_turn={r['max_turn_err']*100:.6f}% "
             f"turns={r['turns_matched']}/{r['turns_total']} ults={r['ults_matched']}/{r['ults_total']} "
-            f"sim={r['sim_ms']:.1f}ms"
+            f"unhandled={len(unhandled)}({unhandled_total}) sim={r['sim_ms']:.1f}ms"
         )
+        if unhandled and (not args.all or args.verbose):
+            top_u = ", ".join(f"{k}:{c}" for k, c in unhandled[:12])
+            extra = f" (+{len(unhandled) - 12} more)" if len(unhandled) > 12 else ""
+            print(f"   [unhandled] {top_u}{extra}")
         if (not ok or args.verbose) and r["diff_rows"]:
             for av_k, gd, sd, err in r["diff_rows"][:15]:
                 mark = "OK" if err <= 1e-6 else "!!"
-                print(f"   {mark} av={av_k:7.2f}  GT={gd:12.2f}  RS={sd:12.2f}  err={err*100:.6f}%")
+                ratio_s = f" R={gd/sd:.6f}" if sd > 0.0 and gd > 0.0 and err > 1e-6 else ""
+                print(f"   {mark} av={av_k:7.2f}  GT={gd:12.2f}  RS={sd:12.2f}  err={err*100:.6f}%{ratio_s}")
             if len(r["diff_rows"]) > 15:
                 print(f"   ... ({len(r['diff_rows']) - 15} more rows)")
+        if args.av is not None:
+            gt_hits = r.get("inspect_gt") or []
+            rs_hits = r.get("inspect_rs") or []
+            gt_sum = sum(h["damage"] for h in gt_hits)
+            rs_sum = sum(h["final_dmg"] for h in rs_hits)
+            ratio = (gt_sum / rs_sum) if rs_sum > 0.0 else float("nan")
+            print(
+                f"   === AV {args.av:.2f} (+/-{args.av_window:.2f}) DIAG: "
+                f"GT={gt_sum:.2f} ({len(gt_hits)} hits) vs RS={rs_sum:.2f} ({len(rs_hits)} hits)  R=GT/RS={ratio:.6f} ==="
+            )
+            for i, h in enumerate(gt_hits):
+                print(
+                    f"     GT[{i:02d}] av={h['av']:.2f} {h['actor']} -> {h['target']} "
+                    f"[{h['skill']}] crit={int(h['is_crit'])} dmg={h['damage']:.2f}"
+                )
+            for i, h in enumerate(rs_hits):
+                el_s = f" punch={h['punchline_mult']:.4f}(P={h['elation_point_num']:.0f})" if h["elation_point_num"] > 0 else ""
+                print(
+                    f"     RS[{i:02d}] av={h['av']:.2f} {h['actor']} -> {h['target']} "
+                    f"[{h['ability']}/{h['skill_type']}] dmg={h['final_dmg']:.2f} | "
+                    f"base={h['base']:.2f} boost={h['dmg_boost']:.4f} def={h['def_mult']:.4f}(shred={h['def_shred']:.3f}) "
+                    f"res={h['res_mult']:.4f} vuln={h['vuln_mult']:.4f} red={h['dmg_red']:.4f} "
+                    f"brk={h['broken']:.2f} crit={h['crit']:.4f}({int(h['is_crit'])}){el_s}"
+                )
 
     print(f"\nSummary: {passed}/{len(targets)} <0.0001% Rust-direct V2 GT reconciliation")
+    if total_unhandled_types:
+        top_all = sorted(total_unhandled_types.items(), key=lambda kv: (-kv[1], kv[0]))
+        print(f"Unhandled task types across run ({len(top_all)} distinct):")
+        for k, c in top_all[:20]:
+            print(f"   {c:6d}  {k}")
+        if len(top_all) > 20:
+            print(f"   ... ({len(top_all) - 20} more)")
     return 0 if passed == len(targets) else 1
 
 

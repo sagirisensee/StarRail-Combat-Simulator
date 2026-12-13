@@ -2824,6 +2824,23 @@ impl PyTurnSimulator {
             .collect()
     }
 
+    #[pyo3(signature = (target_av=None, tol=0.05))]
+    fn damage_diag_records(
+        &self,
+        target_av: Option<f64>,
+        tol: f64,
+    ) -> Vec<PyDamageDiagRecord> {
+        let recs = match target_av {
+            Some(av) => ::hsr_kernel::diag::filter_damage_diag_by_av(
+                &self.inner.world.damage_log,
+                av,
+                tol,
+            ),
+            None => ::hsr_kernel::diag::collect_damage_diag(&self.inner.world.damage_log),
+        };
+        recs.into_iter().map(PyDamageDiagRecord::from).collect()
+    }
+
     #[getter]
     fn current_sp(&self) -> i32 {
         self.inner.world.sp.current_sp
@@ -3257,6 +3274,90 @@ impl PyTurnSimulator {
     }
 }
 
+#[pyclass(name = "DamageDiagRecord")]
+#[derive(Clone)]
+struct PyDamageDiagRecord {
+    #[pyo3(get)]
+    av: f64,
+    #[pyo3(get)]
+    actor: String,
+    #[pyo3(get)]
+    target: String,
+    #[pyo3(get)]
+    ability: String,
+    #[pyo3(get)]
+    element: String,
+    #[pyo3(get)]
+    skill_type: String,
+    #[pyo3(get)]
+    attack_type: String,
+    #[pyo3(get)]
+    base: f64,
+    #[pyo3(get)]
+    dmg_boost: f64,
+    #[pyo3(get)]
+    def_mult: f64,
+    #[pyo3(get)]
+    res_mult: f64,
+    #[pyo3(get)]
+    vuln_mult: f64,
+    #[pyo3(get)]
+    dmg_red: f64,
+    #[pyo3(get)]
+    broken: f64,
+    #[pyo3(get)]
+    crit: f64,
+    #[pyo3(get)]
+    is_crit: bool,
+    #[pyo3(get)]
+    is_dot: bool,
+    #[pyo3(get)]
+    toughness_damage: f64,
+    #[pyo3(get)]
+    final_dmg: f64,
+    #[pyo3(get)]
+    raw_dmg_boost: f64,
+    #[pyo3(get)]
+    def_shred: f64,
+    #[pyo3(get)]
+    eff_res: f64,
+    #[pyo3(get)]
+    elation_point_num: f64,
+    #[pyo3(get)]
+    punchline_mult: f64,
+}
+
+impl From<::hsr_kernel::diag::DamageDiagRecord> for PyDamageDiagRecord {
+    fn from(r: ::hsr_kernel::diag::DamageDiagRecord) -> Self {
+        Self {
+            av: r.av,
+            actor: r.actor,
+            target: r.target,
+            ability: r.ability,
+            element: r.element,
+            skill_type: r.skill_type,
+            attack_type: r.attack_type,
+            base: r.base,
+            dmg_boost: r.dmg_boost,
+            def_mult: r.def_mult,
+            res_mult: r.res_mult,
+            vuln_mult: r.vuln_mult,
+            dmg_red: r.dmg_red,
+            broken: r.broken,
+            crit: r.crit,
+            is_crit: r.is_crit,
+            is_dot: r.is_dot,
+            toughness_damage: r.toughness_damage,
+            final_dmg: r.final_dmg,
+            raw_dmg_boost: r.raw_dmg_boost,
+            def_shred: r.def_shred,
+            eff_res: r.eff_res,
+            elation_point_num: r.elation_point_num,
+            punchline_mult: r.punchline_mult,
+        }
+    }
+}
+
 #[pymodule]
 fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dotnet_hash, m)?)?;
@@ -3269,6 +3370,7 @@ fn hsr_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCompiledPostfixExpr>()?;
     m.add_class::<PySkillPointManager>()?;
     m.add_class::<PyDamageBreakdown>()?;
+    m.add_class::<PyDamageDiagRecord>()?;
     m.add_class::<PyStatusManager>()?;
     m.add_class::<PyActionScheduler>()?;
     m.add_class::<PyCompiledAbilityBundle>()?;
