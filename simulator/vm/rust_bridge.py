@@ -325,6 +325,14 @@ def export_sim_to_rust(
         }
         return json.dumps(payload, ensure_ascii=False)
 
+    def _extract_blueprint_phase_fields(
+        bp: Any,
+    ) -> Tuple[int, Optional[List[float]], Optional[List[float]], float]:
+        phase_hps = [float(x) for x in (getattr(bp, "phase_max_hps", None) or ())]
+        phase_toughnesses = [float(x) for x in (getattr(bp, "phase_max_toughnesses", None) or ())]
+        hp_val = float(phase_hps[0]) if phase_hps else float(getattr(bp, "base_hp", 10000.0))
+        return max(1, len(phase_hps)), (phase_hps or None), (phase_toughnesses or None), hp_val
+
     def _collect_monster_blueprint_extras(
         bp: Any,
         stage_loader: Any,
@@ -1091,8 +1099,7 @@ def export_sim_to_rust(
                                 break
                         has_om = found_om if resolved_om else (bp_rank in ("Elite", "Boss", "BigBoss"))
                     ai_json_bp = _serialize_enemy_ai_spec(bp_ai_spec, char_cfg, has_om)
-                phase_hps = getattr(bp, "phase_max_hps", None) or ()
-                hp_val = float(phase_hps[0]) if phase_hps else float(getattr(bp, "base_hp", 10000.0))
+                max_ph, phase_hps_opt, phase_ts_opt, hp_val = _extract_blueprint_phase_fields(bp)
                 dres_bp = {
                     str(k): float(v)
                     for k, v in (getattr(bp, "damage_res", None) or {}).items()
@@ -1119,6 +1126,9 @@ def export_sim_to_rust(
                     initial_dynamics=init_dyns or None,
                     custom_value_tag_hashes=bp_tag_hashes or None,
                     ai_json=ai_json_bp,
+                    max_phase=max_ph,
+                    phase_max_hps=phase_hps_opt,
+                    phase_max_toughnesses=phase_ts_opt,
                 )
             src_spec_inf = getattr(built_stage, "source_spec", None)
             if getattr(src_spec_inf, "stage_infinite_group_id", None) is not None:
@@ -1153,8 +1163,7 @@ def export_sim_to_rust(
                         bp_rank_inf = str(getattr(bp, "rank", "") or "")
                         has_om_inf = bp_rank_inf in ("Elite", "Boss", "BigBoss")
                         ai_json_inf = _serialize_enemy_ai_spec(bp_ai_inf, char_cfg_inf, has_om_inf)
-                    phase_hps_inf = getattr(bp, "phase_max_hps", None) or ()
-                    hp_val_inf = float(phase_hps_inf[0]) if phase_hps_inf else float(getattr(bp, "base_hp", 10000.0))
+                    max_ph_inf, phase_hps_inf_opt, phase_ts_inf_opt, hp_val_inf = _extract_blueprint_phase_fields(bp)
                     dres_inf = {
                         str(k): float(v)
                         for k, v in (getattr(bp, "damage_res", None) or {}).items()
@@ -1182,6 +1191,9 @@ def export_sim_to_rust(
                         initial_dynamics=init_dyns_inf or None,
                         custom_value_tag_hashes=bp_tag_hashes_inf or None,
                         ai_json=ai_json_inf,
+                        max_phase=max_ph_inf,
+                        phase_max_hps=phase_hps_inf_opt,
+                        phase_max_toughnesses=phase_ts_inf_opt,
                     )
 
             # Export current wave's active wave_ability and all pending future waves (wave_idx + 1 ..)
@@ -1275,8 +1287,7 @@ def export_sim_to_rust(
                             if res_v:
                                 has_om_v = fnd_v
                         ai_j = _serialize_enemy_ai_spec(bp_ai, ccfg, has_om_v)
-                    ph_hps = getattr(bp_obj, "phase_max_hps", None) or ()
-                    hp_v = float(ph_hps[0]) if ph_hps else float(getattr(bp_obj, "base_hp", 10000.0))
+                    max_ph_v, ph_hps_opt, ph_ts_opt, hp_v = _extract_blueprint_phase_fields(bp_obj)
                     dres_v = {str(k): float(v) for k, v in (getattr(bp_obj, "damage_res", None) or {}).items()}
                     return {
                         "monster_id": mid_v,
@@ -1300,6 +1311,9 @@ def export_sim_to_rust(
                         "initial_dynamics": idyns or None,
                         "custom_value_tag_hashes": tag_h or None,
                         "ai_json": ai_j,
+                        "max_phase": max_ph_v,
+                        "phase_max_hps": ph_hps_opt,
+                        "phase_max_toughnesses": ph_ts_opt,
                     }
                 for fw_idx in range(wave_idx + 1, len(waves)):
                     fw = waves[fw_idx]
@@ -1995,6 +2009,156 @@ def export_sim_to_rust(
             rsim.set_character_id_groups(
                 {str(k): [int(x) for x in v] for k, v in raw_groups.items()}
             )
+
+    if hasattr(rsim, "set_maze_buff_abilities"):
+        from simulator.vm.stage_data_loader import StageDataLoader
+
+        sdl = getattr(rt, "_cached_stage_loader", None) if rt is not None else None
+        if sdl is None:
+            sdl = StageDataLoader(load_textmap=False)
+            if rt is not None:
+                setattr(rt, "_cached_stage_loader", sdl)
+        mb_rows = sdl._try_read_excel_json("MazeBuff.json") or ()
+        amb_rows = sdl._try_read_excel_json("AvatarMazeBuff.json") or ()
+        mb_lookup: Dict[int, Tuple[str, List[float]]] = {}
+        for row in amb_rows:
+            if not isinstance(row, Mapping):
+                continue
+            rid = int(row.get("ID") or 0)
+            ab_key = str(row.get("InBattleBindingKey") or "")
+            if rid <= 0 or not ab_key:
+                continue
+            if rid not in mb_lookup or int(row.get("Lv") or 0) == 1:
+                params = [
+                    float(p.get("Value", 0.0)) if isinstance(p, Mapping) else float(p)
+                    for p in (row.get("ParamList") or ())
+                ]
+                mb_lookup[rid] = (ab_key, params)
+        for row in mb_rows:
+            if not isinstance(row, Mapping):
+                continue
+            rid = int(row.get("ID") or 0)
+            ab_key = str(row.get("InBattleBindingKey") or "")
+            if rid <= 0 or not ab_key:
+                continue
+            params = [
+                float(p.get("Value", 0.0)) if isinstance(p, Mapping) else float(p)
+                for p in (row.get("ParamList") or ())
+            ]
+            mb_lookup[rid] = (ab_key, params)
+
+        # Discover any MazeBuff IDs referenced in loaded abilities / global templates
+        # (e.g. ShowBattleCardBuffSelection) and recursively load their InBattleBindingKey abilities.
+        referenced_mb_ids: Set[int] = set()
+        has_card_buff_sel = False
+
+        def _scan_for_card_buff(obj: Any) -> None:
+            nonlocal has_card_buff_sel
+            if isinstance(obj, Mapping):
+                if obj.get("$type") == "RPG.GameCore.ShowBattleCardBuffSelection":
+                    has_card_buff_sel = True
+                v = obj.get("Value")
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    iv = int(v)
+                    if iv == v and iv in mb_lookup:
+                        referenced_mb_ids.add(iv)
+                for x in obj.values():
+                    if isinstance(x, (Mapping, list, tuple)):
+                        _scan_for_card_buff(x)
+            elif isinstance(obj, (list, tuple)):
+                for x in obj:
+                    if isinstance(x, (Mapping, list, tuple)):
+                        _scan_for_card_buff(x)
+
+        if loader is not None:
+            for t_name in loaded_gtpls:
+                t_obj = (getattr(loader, "_global_tpl_by_name", None) or {}).get(t_name)
+                if t_obj is not None:
+                    _scan_for_card_buff(t_obj)
+            for ab_name in list(loaded_abilities):
+                ab_obj = loader.get_ability(ab_name)
+                if ab_obj is not None:
+                    _scan_for_card_buff(ab_obj)
+
+        if has_card_buff_sel and loader is not None:
+            for rid in referenced_mb_ids:
+                ab_key, _params = mb_lookup[rid]
+                _load_ability_recursive(ab_key)
+
+        mb_entries: List[Tuple[int, List[Tuple[str, List[float]]]]] = [
+            (rid, [(ab_key, params)])
+            for rid, (ab_key, params) in mb_lookup.items()
+            if ab_key in loaded_abilities
+        ]
+        if mb_entries:
+            rsim.set_maze_buff_abilities(mb_entries)
+
+    if hasattr(rsim, "set_common_skill_pools") and loader is not None:
+        referenced_pools: Set[str] = set()
+
+        def _scan_for_common_pools(obj: Any) -> None:
+            if isinstance(obj, Mapping):
+                if obj.get("$type") == "EOCFKGFAPHJ":
+                    pn = str(obj.get("MBDAKKKPKCG") or "")
+                    if pn:
+                        referenced_pools.add(pn)
+                for x in obj.values():
+                    if isinstance(x, (Mapping, list, tuple)):
+                        _scan_for_common_pools(x)
+            elif isinstance(obj, (list, tuple)):
+                for x in obj:
+                    if isinstance(x, (Mapping, list, tuple)):
+                        _scan_for_common_pools(x)
+
+        for t_name in loaded_gtpls:
+            t_obj = (getattr(loader, "_global_tpl_by_name", None) or {}).get(t_name)
+            if t_obj is not None:
+                _scan_for_common_pools(t_obj)
+        for ab_name in list(loaded_abilities):
+            ab_obj = loader.get_ability(ab_name)
+            if ab_obj is not None:
+                _scan_for_common_pools(ab_obj)
+        for m_doc in list(loaded_gmod_docs.values()):
+            _scan_for_common_pools(m_doc)
+
+        if referenced_pools:
+            pools_out: Dict[str, List[Dict[str, Any]]] = {}
+            for pn in sorted(referenced_pools):
+                pool = loader.get_common_skill_pool(pn, strict=False)
+                if not isinstance(pool, Mapping):
+                    continue
+                defs: List[Dict[str, Any]] = []
+                for sk_entry in (pool.get("SkillList") or ()):
+                    if not isinstance(sk_entry, Mapping):
+                        continue
+                    cfg = sk_entry.get("Config") or {}
+                    sk_ab = sk_entry.get("SkillAbility") or {}
+                    sk_name = str(cfg.get("Name") or sk_ab.get("Skill") or sk_entry.get("Name") or "")
+                    if not sk_name:
+                        continue
+                    entry_ab = str(cfg.get("EntryAbility") or sk_entry.get("EntryAbility") or "")
+                    ab_list = [str(a) for a in (sk_ab.get("AbilityList") or sk_entry.get("AbilityList") or ()) if a]
+                    if not entry_ab and ab_list:
+                        entry_ab = ab_list[0]
+                    if entry_ab:
+                        _load_ability_recursive(entry_ab)
+                    for ab_nm in ab_list:
+                        _load_ability_recursive(ab_nm)
+                    t_info = cfg.get("TargetInfo") or sk_entry.get("TargetInfo") or {}
+                    t_type = str(t_info.get("TargetType") or "") if isinstance(t_info, Mapping) else ""
+                    defs.append({
+                        "skill_id": int(sk_entry.get("SkillID") or 0),
+                        "skill_name": sk_name,
+                        "skill_type": str(cfg.get("SkillType") or sk_entry.get("SkillType") or "Ultra"),
+                        "entry_ability": entry_ab,
+                        "ability_list": ab_list,
+                        "target_type": t_type,
+                        "usable_conditions": list(cfg.get("UsableConditions") or sk_entry.get("UsableConditions") or ()),
+                    })
+                if defs:
+                    pools_out[pn] = defs
+            if pools_out:
+                rsim.set_common_skill_pools(json.dumps(pools_out, ensure_ascii=False))
 
     return rsim, stats
 
