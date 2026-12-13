@@ -42,6 +42,59 @@ pub fn str_val(v: Option<&Value>) -> String {
     }
 }
 
+/// Exact parity with `simulator/vm/ops/predicates.py::_format_dynamic_raw_string`.
+pub fn format_dynamic_raw_string(
+    world: &dyn PredicateWorld,
+    raw_spec: Option<&Value>,
+    ctx: &ExecutionContext,
+) -> String {
+    let raw = match raw_spec {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::Object(m)) => m
+            .get("RawString")
+            .or_else(|| m.get("Value"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    if !raw.contains('{') {
+        return raw;
+    }
+    let owner_id = ctx
+        .modifier_owner_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ctx.caster_id);
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.as_str();
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let var_name = after_open[..close].trim();
+            if let Some(cs) = ctx.custom_strings.get(var_name) {
+                out.push_str(cs);
+            } else {
+                let val = world.get_dynamic_value(owner_id, dotnet_hash(var_name), ctx);
+                let rounded = val.round();
+                if (val - rounded).abs() < 1e-6 {
+                    out.push_str(&(rounded as i64).to_string());
+                } else {
+                    out.push_str(&format!("{val}"));
+                }
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push('{');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn normalize_element(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "physical" | "物理" => "Physical",
@@ -357,7 +410,23 @@ fn eval_predicate_raw(
 
         "RPG.GameCore.ByIsContainModifier" => {
             let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
-            let mname = str_val(pred.get("ModifierName"));
+            let mname = if let Some(Value::Object(mobj)) = pred.get("ModifierName") {
+                if mobj.get("Custom").and_then(Value::as_bool).unwrap_or(false) {
+                    let ck = mobj.get("Key").and_then(Value::as_str).unwrap_or("");
+                    ctx.custom_strings
+                        .get(ck)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| str_val(pred.get("ReferenceModifierName")))
+                } else {
+                    str_val(pred.get("ModifierName"))
+                }
+            } else {
+                str_val(pred.get("ModifierName"))
+            };
+            if mname.is_empty() {
+                return Ok(false);
+            }
             let c_filter = if pred.get("OnlyCheckCasterAdded").and_then(Value::as_bool).unwrap_or(false) {
                 Some(ctx.caster_id.as_str())
             } else {
@@ -1206,7 +1275,11 @@ fn eval_predicate_raw(
                 pred.get("HILNFHCPEAD").or_else(|| pred.get("TargetType")),
                 ctx,
             );
-            let key_str = str_val(pred.get("FHLJGDGMMHK").or_else(|| pred.get("Key")));
+            let key_str = format_dynamic_raw_string(
+                world,
+                pred.get("FHLJGDGMMHK").or_else(|| pred.get("Key")),
+                ctx,
+            );
             if targets.is_empty() || key_str.is_empty() {
                 return Ok(false);
             }
@@ -1847,5 +1920,89 @@ mod tests {
             "TeamType": "TeamLight"
         });
         assert!(!eval_predicate(&w, Some(&light_default), &ctx).unwrap());
+    }
+
+    #[test]
+    fn test_by_is_contain_modifier_custom_no_hardcoded_fallback() {
+        struct ModCheckWorld {
+            entities: Vec<TargetEntityView>,
+            mods: rustc_hash::FxHashSet<(String, String)>,
+        }
+        impl TargetWorld for ModCheckWorld {
+            fn entities(&self) -> &[TargetEntityView] {
+                &self.entities
+            }
+        }
+        impl PredicateWorld for ModCheckWorld {
+            fn get_dynamic_value(&self, _: &str, _: i32, _: &ExecutionContext) -> f64 {
+                0.0
+            }
+            fn has_modifier(&self, owner_id: &str, mod_name: &str, _: Option<&str>) -> bool {
+                self.mods.contains(&(owner_id.to_string(), mod_name.to_string()))
+            }
+            fn has_behavior_flag(&self, _: &str, _: &str, _: Option<&FxHashSet<String>>) -> bool {
+                false
+            }
+            fn read_modifier_value(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<u64>,
+            ) -> Option<f64> {
+                None
+            }
+            fn read_modifier_dynamic(&self, _: u64, _: i32) -> f64 {
+                0.0
+            }
+            fn is_modifier_alive(&self, _: u64) -> bool {
+                true
+            }
+            fn count_status_by_type(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&FxHashSet<String>>,
+            ) -> usize {
+                0
+            }
+            fn current_sp(&self) -> i32 {
+                0
+            }
+        }
+
+        let mut mods = rustc_hash::FxHashSet::default();
+        mods.insert(("DPS".to_string(), "MBattleEvent_Elation_ElationEchoPointBuff".to_string()));
+        mods.insert(("DPS".to_string(), "M_ResolvedCustom".to_string()));
+        mods.insert(("DPS".to_string(), "M_RefFallback".to_string()));
+        let w = ModCheckWorld {
+            entities: vec![TargetEntityView {
+                name: "DPS".to_string(),
+                current_hp: 100.0,
+                max_hp: 100.0,
+                ..Default::default()
+            }],
+            mods,
+        };
+
+        let pred_no_ref = json!({
+            "$type": "RPG.GameCore.ByIsContainModifier",
+            "TargetType": {"Alias": "Caster"},
+            "ModifierName": {"Custom": true, "Key": "ModKey"}
+        });
+        let ctx_empty = ExecutionContext::new("DPS", "Ab");
+        assert!(!eval_predicate(&w, Some(&pred_no_ref), &ctx_empty).unwrap());
+
+        let mut ctx_set = ExecutionContext::new("DPS", "Ab");
+        ctx_set.custom_strings.insert("ModKey".to_string(), "M_ResolvedCustom".to_string());
+        assert!(eval_predicate(&w, Some(&pred_no_ref), &ctx_set).unwrap());
+
+        let pred_with_ref = json!({
+            "$type": "RPG.GameCore.ByIsContainModifier",
+            "TargetType": {"Alias": "Caster"},
+            "ModifierName": {"Custom": true, "Key": "ModKey"},
+            "ReferenceModifierName": "M_RefFallback"
+        });
+        assert!(eval_predicate(&w, Some(&pred_with_ref), &ctx_empty).unwrap());
     }
 }

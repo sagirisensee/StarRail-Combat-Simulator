@@ -25,6 +25,7 @@ pub struct ExecutionContext {
     pub param_entity2_id: Option<String>,
     pub param_skill_targets: Vec<String>,
     pub template_param_targets: Vec<String>,
+    pub template_param_target_spec: Option<Value>,
     pub local_dynamics: FxHashMap<i32, f64>,
     pub template_dynamics: Option<FxHashMap<i32, f64>>,
     pub damage_data: Option<FxHashMap<String, f64>>,
@@ -32,6 +33,8 @@ pub struct ExecutionContext {
     pub damage_tags: Vec<String>,
     pub heal_data: Option<FxHashMap<String, f64>>,
     pub callback_modifier_name: String,
+    pub set_delay_zero_batch: Vec<String>,
+    pub set_delay_zero_prev_av: FxHashMap<String, f64>,
     pub callback_behavior_flags: Vec<String>,
     pub callback_status_type: String,
     pub callback_modifier_uid: Option<u64>,
@@ -259,6 +262,71 @@ pub trait TargetWorld {
     fn resolve_global_target_alias(&self, name: &str) -> Option<&Value> {
         let _ = name;
         None
+    }
+}
+
+/// Thin wrapper over a `&dyn TargetWorld` that temporarily enables `include_limbo() == true`
+/// for `TargetSequence` retry when a `TargetFilter` carries `Predicate.AddedOrAlive == true`
+/// (matching Python `simulator/vm/executor.py::_resolve_targets` `TargetSequence` parity).
+struct LimboOverrideWorld<'a>(&'a dyn TargetWorld);
+
+impl<'a> TargetWorld for LimboOverrideWorld<'a> {
+    fn entities(&self) -> &[TargetEntityView] {
+        self.0.entities()
+    }
+    fn get_entity(&self, id: &str) -> Option<&TargetEntityView> {
+        self.0.get_entity(id)
+    }
+    fn current_turn_entity(&self) -> Option<&str> {
+        self.0.current_turn_entity()
+    }
+    fn named_targets(&self, name: &str) -> Option<&[String]> {
+        self.0.named_targets(name)
+    }
+    fn dynamic_entity_params(&self, owner_id: &str, key: &str) -> Option<&[String]> {
+        self.0.dynamic_entity_params(owner_id, key)
+    }
+    fn modifier_caster_id(&self, mod_uid: u64) -> Option<&str> {
+        self.0.modifier_caster_id(mod_uid)
+    }
+    fn elation_time_units(&self) -> &[String] {
+        self.0.elation_time_units()
+    }
+    fn pick_enemy_retarget(&self, caster_id: &str, candidates: &[String]) -> Option<String> {
+        self.0.pick_enemy_retarget(caster_id, candidates)
+    }
+    fn pick_ally_retarget(&self, caster_id: &str, candidates: &[String]) -> Option<String> {
+        self.0.pick_ally_retarget(caster_id, candidates)
+    }
+    fn enemy_blast_adjoin(&self, caster_id: &str, primary_id: &str) -> Option<Vec<String>> {
+        self.0.enemy_blast_adjoin(caster_id, primary_id)
+    }
+    fn entity_elation_priority(&self, entity_id: &str) -> i32 {
+        self.0.entity_elation_priority(entity_id)
+    }
+    fn entity_property(&self, entity_id: &str, prop_name: &str) -> f64 {
+        self.0.entity_property(entity_id, prop_name)
+    }
+    fn eval_dynamic_num(&self, spec: &Value, ctx: &ExecutionContext, default: f64) -> f64 {
+        self.0.eval_dynamic_num(spec, ctx, default)
+    }
+    fn eval_filter_predicate(&self, pred: &Value, ctx: &ExecutionContext) -> bool {
+        self.0.eval_filter_predicate(pred, ctx)
+    }
+    fn include_limbo(&self) -> bool {
+        true
+    }
+    fn include_phase_limbo(&self) -> bool {
+        self.0.include_phase_limbo()
+    }
+    fn has_any_modifier(&self, entity_id: &str) -> bool {
+        self.0.has_any_modifier(entity_id)
+    }
+    fn is_pending_dead_enemy(&self, entity_id: &str) -> bool {
+        self.0.is_pending_dead_enemy(entity_id)
+    }
+    fn resolve_global_target_alias(&self, name: &str) -> Option<&Value> {
+        self.0.resolve_global_target_alias(name)
     }
 }
 
@@ -575,6 +643,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                     .enumerate()
                     .filter(|(_, e)| {
                         e.is_enemy
+                            && !e.is_battle_event_entity()
                             && (e.summoner_name.as_deref() == Some(ctx.caster_id.as_str())
                                 || e.master_name.as_deref() == Some(ctx.caster_id.as_str()))
                             && (e.is_alive() || (inc_limbo && world.has_any_modifier(&e.name)))
@@ -595,6 +664,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                     .enumerate()
                     .filter(|(_, e)| {
                         e.is_enemy
+                            && !e.is_battle_event_entity()
                             && (e.summoner_name.as_deref() == Some(own_id)
                                 || e.master_name.as_deref() == Some(own_id))
                             && e.is_alive()
@@ -1000,11 +1070,14 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
             } else if let Some(ent) = world.get_entity(other) {
                 vec![ent.name.clone()]
             } else {
+                let other_hash = crate::expr::dotnet_hash(other);
                 world
                     .entities()
                     .iter()
                     .filter(|e| {
-                        (e.unique_name == other || e.custom_value_tags.iter().any(|t| t == other))
+                        (e.unique_name == other
+                            || e.custom_value_tags.iter().any(|t| t == other)
+                            || e.custom_value_tag_hashes.contains(&other_hash))
                             && (e.is_alive()
                                 || e.in_deathrattle_limbo
                                 || e.vm_limbo_pending
@@ -1708,6 +1781,24 @@ pub fn resolve_target_type(
                             _ => {
                                 cur = resolve_target_type(world, Some(step), ctx);
                             }
+                        }
+                    }
+                    if cur.is_empty() && !world.include_limbo() {
+                        let has_added_or_alive = steps[1..].iter().any(|st| {
+                            st.as_object().is_some_and(|sm| {
+                                sm.get("$type").and_then(Value::as_str)
+                                    == Some("RPG.GameCore.TargetFilter")
+                                    && sm
+                                        .get("Predicate")
+                                        .and_then(Value::as_object)
+                                        .and_then(|pm| pm.get("AddedOrAlive"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false)
+                            })
+                        });
+                        if has_added_or_alive {
+                            let limbo_world = LimboOverrideWorld(world);
+                            return resolve_target_type(&limbo_world, spec, ctx);
                         }
                     }
                     return cur;
