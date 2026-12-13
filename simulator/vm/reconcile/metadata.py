@@ -173,6 +173,7 @@ def extract_log_metadata(
     in_enemy_action_ad_window: bool = False
     enemy_turn_ad_reset_seen: bool = False
     enemy_action_delay_deltas_list: list = []
+    enemy_advance_avs_list: list[float] = []
     enemy_shield_avs_list: list = []
     player_shield_avs_list: list = []
     enemy_death_order_list: list = []
@@ -425,6 +426,8 @@ def extract_log_metadata(
                         elif sctx.enemy_delay.get(uid, 0.0) >= 9e11:
                             sctx.enemy_inactive_benched_euids.add(uid)
                     elif ptype == "ActionDelay":
+                        if val < -1.0:
+                            enemy_advance_avs_list.append(round(sctx.cur_av, 2))
                         sctx.enemy_delay[uid] = val
                         if 0.0 <= val < 1e9:
                             sctx.enemy_inactive_benched_euids.discard(uid)
@@ -928,6 +931,7 @@ def extract_log_metadata(
         random_chance_triggers=player_tracker.random_chance_triggers,
         enhanced_avatars=enhanced_avatars,
         enemy_action_delay_deltas=enemy_action_delay_deltas_list,
+        v2_enemy_advance_avs=tuple(enemy_advance_avs_list),
         elation_rt_diags=player_tracker.elation_rt_diags,
         enemy_shield_avs=tuple(enemy_shield_avs_list),
         player_shield_avs=tuple(player_shield_avs_list),

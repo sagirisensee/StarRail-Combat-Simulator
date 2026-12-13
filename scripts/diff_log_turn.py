@@ -68,6 +68,11 @@ def _capture_init_snapshot(sim: Any) -> Dict[str, Any]:
         "mounted_affixes": list(getattr(bs, "mounted_affix_abilities", ()) or ()),
         "mounted_be_abilities": list(getattr(bs, "mounted_battle_event_abilities", ()) or ()),
         "level_ability_dynamics": level_dyn,
+        "enemy_dists": [
+            f"{e.name}:spd={float(getattr(e, 'speed', 0.0) or 0.0):.2f},dist={float(getattr(e, 'distance_remaining', 0.0) or 0.0):.1f}"
+            for e in getattr(sim, "entities", ())
+            if getattr(e, "is_enemy", False) and not getattr(e, "is_countdown", False)
+        ],
         "enemies": [
             e.name
             for e in getattr(sim, "entities", ())
@@ -124,6 +129,7 @@ def _print_init_diag(snap: Mapping[str, Any], *, verbose: bool = False) -> None:
         print(f"    mounted_affixes={snap.get('mounted_affixes') or []}")
         print(f"    mounted_be_abilities={snap.get('mounted_be_abilities') or []}")
         print(f"    w0_enemies={enemies}")
+        print(f"    enemy_dists={snap.get('enemy_dists') or []}")
         print(f"    ready_queue={snap.get('ready_queue') or []}")
         for a in snap.get("allies") or ():
             sv_tag = "[SV] " if a.get("is_memosprite") else ""
@@ -411,6 +417,27 @@ def _print_gt_timeline(
         print(f"  => GT window player non-DoT total = {tot_dmg:,.2f}")
 
 
+_DYN_LABELS: Dict[int, str] = {
+    -73730091: "Skill11_Item_TotalCount",
+    -941553793: "Skill11_Shoot_TotalCount",
+    -81689998: "Skill11_Item_LeftCount",
+    -177294026: "Skill11_Shoot_LeftCount",
+    1309589169: "MDF_Item1ExtraDamage",
+    615588639: "MDF_TempDamage",
+    471034802: "Skill11P2",
+    -1999440872: "Skill11P0",
+    -1868838668: "Skill11P4",
+    1324597429: "Skill03P4_mult",
+    -775542811: "Skill03P2_shootPct",
+    1681150302: "ShootHitSplit",
+    350671164: "CurrentItem",
+    -419053556: "Item1Chance",
+    -419154903: "Item2Chance",
+    -419121078: "Item3Chance",
+    1414305234: "CurScore",
+}
+
+
 def _attach_sim_timeline_recorder(
     sim: Any,
     target_av: float,
@@ -419,12 +446,16 @@ def _attach_sim_timeline_recorder(
     tot_dmg_out: List[float],
     *,
     dump_mods: bool = False,
+    dump_dynamics: bool = False,
+    dump_dirty: bool = False,
     show_energy: bool = False,
     sim_hits_out: Optional[List[Tuple[int, float, str, str, float, str, str]]] = None,
 ) -> None:
     sim._timeline_diag_energy = bool(show_energy)
     seen_enemies = {e.name for e in sim.entities if getattr(e, "is_enemy", False)}
     dumped_mods = [False]
+    dumped_dirty = [False]
+    last_dyn: Dict[str, Dict[str, float]] = {}
     cur_subact = [""]
 
     def _dump_active_mods(av_val: float) -> None:
@@ -465,8 +496,65 @@ def _attach_sim_timeline_recorder(
             return
         if dump_mods:
             _dump_active_mods(av_val)
+        if dump_dirty and not dumped_dirty[0]:
+            dumped_dirty[0] = True
+            rt_dirty = getattr(sim, "vm_runtime", None)
+            me_dirty = getattr(rt_dirty, "modifier_engine", None) if rt_dirty is not None else None
+            if me_dirty is not None:
+                names = [e.name for e in sim.entities if not getattr(e, "is_countdown", False)]
+                lines_out.append(f"  [DIRTY ] av={av_val:6.2f} " + me_dirty.format_dirty_hp_diag(names))
+            _divw = getattr(sim, "_vm_tpl_dyn_writes", None)
+            if _divw:
+                _items = [
+                    f"{_DYN_LABELS.get(int(_h), str(_h))}x{_v[0]}@{_v[1]}"
+                    for _h, _v in sorted(_divw.items(), key=lambda kv: -kv[1][0])[:12]
+                ]
+                lines_out.append(f"  [TPLDYN] av={av_val:6.2f} " + ", ".join(_items))
+            runner_lock = None
+            for _attr in ("_stage_runner", "_stage_director"):
+                _cand = getattr(sim, _attr, None)
+                if _cand is not None and hasattr(_cand, "get_enemy_state"):
+                    runner_lock = _cand
+                    break
+            if runner_lock is not None:
+                for _e in sim.entities:
+                    if not getattr(_e, "is_enemy", False):
+                        continue
+                    try:
+                        _mrs = runner_lock.get_enemy_state(_e.name)
+                    except Exception:
+                        continue
+                    _lk = getattr(_mrs, "lock_hp_ratio", None)
+                    if _lk is not None:
+                        lines_out.append(
+                            f"  [LOCKHP] av={av_val:6.2f} {_e.name} floor_ratio={float(_lk):.6f} "
+                            f"hp={float(getattr(_e, 'current_hp', 0.0)):.1f} max={float(getattr(_e, 'max_hp', 0.0)):.1f} "
+                            f"ent_lock={float(getattr(_e, 'hp_lock_ratio', 0.0) or 0.0):.6f}"
+                        )
+        if dump_dynamics:
+            rt_dyn = getattr(sim, "vm_runtime", None)
+            if rt_dyn is not None:
+                for ent in sim.entities:
+                    if getattr(ent, "is_countdown", False):
+                        continue
+                    dyn = getattr(rt_dyn, "entity_dynamics", {}).get(ent.name) or {}
+                    labeled = {name: float(dyn[h]) for h, name in _DYN_LABELS.items() if h in dyn}
+                    if labeled and labeled != last_dyn.get(ent.name):
+                        last_dyn[ent.name] = dict(labeled)
+                        lines_out.append(
+                            f"  [DYN  ] av={av_val:6.2f} {ent.name}: "
+                            + ", ".join(f"{k}={v:.4g}" for k, v in labeled.items())
+                        )
         if isinstance(ev, TurnBeginEvent):
-            lines_out.append(f"  [TURN ] av={av_val:6.2f} actor={ev.actor_name}")
+            _tb_ent = sim.get_entity(ev.actor_name)
+            _tb_s = ""
+            if _tb_ent is not None:
+                _tb_s = (
+                    f" spd={float(getattr(_tb_ent, 'speed', 0.0) or 0.0):.2f}"
+                    f" dist={float(getattr(_tb_ent, 'distance_remaining', 0.0) or 0.0):.1f}"
+                    f" cur_av={float(getattr(sim, 'current_av', 0.0) or 0.0):.4f}"
+                )
+            lines_out.append(f"  [TURN ] av={av_val:6.2f} actor={ev.actor_name}{_tb_s}")
         elif isinstance(ev, ActionExecuteEvent):
             kind = getattr(ev.action_kind, "name", str(ev.action_kind))
             ev_aid = int(getattr(ev, "action_id", 0) or 0)
@@ -493,6 +581,9 @@ def _attach_sim_timeline_recorder(
                 fat = float(getattr(bd, "fatigue_mult", 1.0) or 1.0)
                 bd_str = (
                     f" base={getattr(bd, 'base_dmg', 0.0):.1f}"
+                    f" bs={getattr(bd, 'base_stat', 0.0):.6g}"
+                    f" pct={getattr(bd, 'skill_multiplier', 0.0):.6g}"
+                    f" flat={getattr(bd, 'flat_damage', 0.0):.6g}"
                     f" dmg%={getattr(bd, 'dmg_boost_mult', 1.0):.4f}"
                     f" def={getattr(bd, 'def_mult', 1.0):.4f}"
                     f" res={getattr(bd, 'res_mult', 1.0):.4f}"
@@ -511,6 +602,12 @@ def _attach_sim_timeline_recorder(
                     bd_str += f" bar={bar:.4f}"
                 if abs(fat - 1.0) > 1e-6:
                     bd_str += f" fat={fat:.4f}"
+            _sp = getattr(sim, "_diag_split_info", None)
+            if _sp is not None and abs(float(ev.damage)) < 1e-9:
+                bd_str += (
+                    f" sp[n={_sp[0]} self={float(_sp[1]):.4g} prim={float(_sp[2]):.6g}"
+                    f" tpct={float(_sp[3]):.6g} hs={float(_sp[4]):.6g} eff={float(_sp[5]):.6g}]"
+                )
             tgt_ent = sim.get_entity(ev.target_name)
             st_str = ""
             if tgt_ent is not None and getattr(tgt_ent, "is_enemy", False):
@@ -519,6 +616,14 @@ def _attach_sim_timeline_recorder(
                     cur_st = float(getattr(tgt_ent, "current_toughness", 0.0) or 0.0)
                     brk_s = " BRK" if getattr(tgt_ent, "is_broken", False) else ""
                     st_str = f" st={cur_st:.2f}/{max_st:.0f}{brk_s}"
+            tgt_diag_str = ""
+            if tgt_ent is not None:
+                lk = float(getattr(tgt_ent, "hp_lock_ratio", 0.0) or 0.0)
+                dr = float(getattr(tgt_ent, "damage_reduction", 0.0) or 0.0)
+                if abs(lk) > 1e-9:
+                    tgt_diag_str += f" lk={lk:.4f}"
+                if abs(dr) > 1e-9:
+                    tgt_diag_str += f" dr={dr:.4f}"
             atk_diag_str = ""
             if atk_ent is not None and getattr(atk_ent, "is_enemy", False):
                 eff_atk = float(getattr(atk_ent, "atk", 0.0) or 0.0)
@@ -539,7 +644,7 @@ def _attach_sim_timeline_recorder(
                 ab_diag_str += f" mod={dmg_mod}"
             line_txt = (
                 f"  [DMG  ] av={av_val:6.2f} {ev.attacker_name} -> {ev.target_name} "
-                f"{dtype:<10s}{act_s} dmg={ev.damage:12.2f} hp={float(getattr(ev, 'target_hp_left', 0.0)):.1f} crit={ev.is_crit}{bd_str}{st_str}{atk_diag_str}{ab_diag_str}"
+                f"{dtype:<10s}{act_s} dmg={ev.damage:12.2f} hp={float(getattr(ev, 'target_hp_left', 0.0)):.1f} crit={ev.is_crit}{bd_str}{st_str}{tgt_diag_str}{atk_diag_str}{ab_diag_str}"
             )
             lines_out.append(line_txt)
             if (
@@ -752,6 +857,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--diff-hits", action="store_true", help="逐 Hit 比对 GT 与 SIM 的玩家非 DoT 伤害（需配合 --av）")
     parser.add_argument("--energy", action="store_true", help="在 --timeline 中输出我方能量变动 [EN   ]")
     parser.add_argument("--dump-mods", action="store_true", help="在 --av 窗口首次动作时输出所有实体的激活 Modifier 与属性增量")
+    parser.add_argument("--dump-dynamics", action="store_true", help="在 --av 窗口内按变化输出 Skill11/MDF 等关键动态量")
+    parser.add_argument("--dump-dirty", action="store_true", help="在 --av 窗口首次动作时输出各实体 DirtyHPRatio/噬命锁定运行时状态")
     parser.add_argument("--init-diag", action="store_true", help="打印关卡开场初始化阶段、Elation 挂载原因与 __LEVEL__ 能力参数表")
     parser.add_argument("--summary", action="store_true", help="同时打印 reconcile_log 摘要")
     parser.add_argument("--dot-summary", action="store_true", help="按 AV 打印 DoT 分项对比摘要")
@@ -781,6 +888,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gt_hits: List[Tuple[int, float, str, str, float, str]] = []
         sim_hits: List[Tuple[int, float, str, str, float, str, str]] = []
         init_snap: List[Optional[Dict[str, Any]]] = [None]
+        sim_ref: List[Optional[Any]] = [None]
         if show_timeline or show_hit_diff:
             _print_gt_timeline(
                 lp,
@@ -821,7 +929,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         def _on_sim_ready(sim: Any) -> None:
             init_snap[0] = _capture_init_snapshot(sim)
-            if show_timeline or show_hit_diff:
+            sim_ref[0] = sim
+            if args.av is not None and (show_timeline or show_hit_diff or args.dump_mods or args.dump_dynamics or args.dump_dirty):
                 sim_lines.clear()
                 sim_hits.clear()
                 tot_dmg[0] = 0.0
@@ -832,6 +941,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     sim_lines,
                     tot_dmg,
                     dump_mods=bool(args.dump_mods),
+                    dump_dynamics=bool(args.dump_dynamics),
+                    dump_dirty=bool(args.dump_dirty),
                     show_energy=bool(args.energy),
                     sim_hits_out=sim_hits if show_hit_diff else None,
                 )
@@ -854,10 +965,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             skill_levels_by_uid=skill_levels_override,
             disabled_traces_by_uid=disabled_traces_override,
         )
+        if sim_ref[0] is not None:
+            _s = sim_ref[0]
+            _alive = [
+                e.name
+                for e in getattr(_s, "entities", ())
+                if getattr(e, "is_enemy", False)
+                and float(getattr(e, "current_hp", 0.0) or 0.0) > 0.0
+            ]
+            _wave = getattr(_s, "current_wave", None)
+            if _wave is None:
+                for attr in ("_stage_runner", "_stage_director"):
+                    _o = getattr(_s, attr, None)
+                    _wave = getattr(_o, "current_wave", None) if _o is not None else None
+                    if _wave is not None:
+                        break
+            print(
+                f"  [FINAL] sim av={float(getattr(_s, 'current_av', 0.0) or 0.0):.2f} "
+                f"wave={_wave} alive_enemies={len(_alive)} {sorted(_alive)}"
+            )
         if show_timeline and not args.summary and not args.dot_summary and not args.action_summary and args.init_diag and init_snap[0] is not None:
             _print_init_diag(init_snap[0], verbose=True)
         if show_timeline:
             _print_sim_timeline_block(lp, args.av, args.av_window, sim_lines, tot_dmg[0])
+        elif args.av is not None and (args.dump_mods or args.dump_dynamics or args.dump_dirty):
+            print(f"\n--- SIM DUMP ({lp}, av={args.av:.2f} +- {args.av_window:.2f}) ---")
+            for _line in sim_lines:
+                print(_line)
         if show_hit_diff:
             _print_hit_diff(args.av, args.av_window, gt_hits, sim_hits)
         if (not show_timeline and not show_hit_diff) or args.summary or args.dot_summary or args.action_summary:

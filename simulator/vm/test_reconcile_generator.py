@@ -1141,7 +1141,17 @@ class TestV2PreBattleAndRelicSets(unittest.TestCase):
                     return False
             return True
 
-        self.assertEqual(len(GOLDEN_CASES), 26)
+        registered = sorted(case.log_file for case in GOLDEN_CASES)
+        expected = sorted(
+            name
+            for name in os.listdir(os.path.join(ROOT_DIR, "battle_logs"))
+            if name.endswith(".jsonl")
+        )
+        self.assertEqual(
+            registered,
+            expected,
+            "GOLDEN_CASES 必须完整覆盖 battle_logs/ 下全部 V2 实机日志",
+        )
         for case in GOLDEN_CASES:
             with self.subTest(log=case.key):
                 log_path = os.path.join(ROOT_DIR, "battle_logs", case.log_file)

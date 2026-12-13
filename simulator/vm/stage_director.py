@@ -1110,18 +1110,21 @@ class DataDrivenStageDirector:
             )
         )
 
-    def can_advance_cleared_wave(
+    def wave_transition_block_reason(
         self,
         *,
         has_vm_infinite_summon: bool,
         ignore_draining: bool = False,
-    ) -> bool:
-        """切波三栅栏联合校验：全灭 + 无亡语/limbo + 无限波池真正耗尽 + 当前原子动作帧已结束。"""
+        check_has_next_wave: bool = False,
+    ) -> Optional[str]:
+        """返回阻止当前波次切换的具体栅栏原因；全部放行则返回 None。"""
+        if check_has_next_wave and self.runner.state.wave_index + 1 >= self.runner.built_stage.num_waves:
+            return "last_wave"
         living_formation_enemies = [
             e for e in self.runner.living_enemies() if not getattr(e, "_is_stage_controller", False)
         ]
         if living_formation_enemies:
-            return False
+            return f"living={[e.name for e in living_formation_enemies]}"
 
         rt = getattr(self.sim, "vm_runtime", None)
         lc = getattr(rt, "lifecycle", None) if rt is not None else None
@@ -1129,24 +1132,24 @@ class DataDrivenStageDirector:
 
         # 栅栏 1：亡语/limbo 悬停态、待执行亡语动作或延后插入死亡未清空时，严禁切波
         for ent in getattr(self.sim, "entities", ()):
-            if (
-                getattr(ent, "_in_deathrattle_limbo", False)
-                or int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0
-                or getattr(ent, "_deferred_insert_death_killer", "")
-            ):
-                return False
+            if getattr(ent, "_in_deathrattle_limbo", False):
+                return f"sim_limbo={ent.name}"
+            if int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+                return f"sim_pdr={ent.name}"
+            if getattr(ent, "_deferred_insert_death_killer", ""):
+                return f"sim_def={ent.name}"
         for mrs in self.runner.state.enemies:
             m_ent = mrs.entity
-            if (
-                getattr(m_ent, "_in_deathrattle_limbo", False)
-                or int(getattr(m_ent, "_pending_deathrattle_actions", 0) or 0) > 0
-                or getattr(m_ent, "_deferred_insert_death_killer", "")
-            ):
-                return False
+            if getattr(m_ent, "_in_deathrattle_limbo", False):
+                return f"mrs_limbo={m_ent.name}"
+            if int(getattr(m_ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+                return f"mrs_pdr={m_ent.name}"
+            if getattr(m_ent, "_deferred_insert_death_killer", ""):
+                return f"mrs_def={m_ent.name}"
         if lc is not None and int(getattr(lc, "pending_deathrattle_together", 0) or 0) > 0:
-            return False
+            return f"pdr_together={lc.pending_deathrattle_together}"
         if sched is not None and sched.has_pending_deathrattle_or_limbo():
-            return False
+            return "sched_dr_limbo"
 
         # 栅栏 2：无限波次切波必须等待补怪池真正耗尽且无待执行 MonsterSummon
         if (
@@ -1154,28 +1157,45 @@ class DataDrivenStageDirector:
             and has_vm_infinite_summon
         ):
             if not self.runner.is_infinite_wave_pool_exhausted():
-                return False
+                return "inf_pool_not_exhausted"
             if sched is not None and sched.has_pending_summon():
-                return False
+                return "sched_pending_summon"
 
         # 栅栏 3：必须处于原子动作帧外部且未在 drain / after_attack 循环内部
-        if sched is not None and (
-            (not ignore_draining and getattr(sched, "_draining", False))
-            or getattr(sched, "_action_frame_depth", 0) > 0
-        ):
-            return False
+        if sched is not None and (not ignore_draining and getattr(sched, "_draining", False)):
+            return "sched_draining"
+        if sched is not None and getattr(sched, "_action_frame_depth", 0) > 0:
+            return f"action_frame_depth={sched._action_frame_depth}"
         if lc is not None and getattr(lc, "in_after_attack", False):
-            return False
+            return "lc_in_after_attack"
 
-        return True
+        return None
+
+    def can_advance_cleared_wave(
+        self,
+        *,
+        has_vm_infinite_summon: bool,
+        ignore_draining: bool = False,
+    ) -> bool:
+        """切波三栅栏联合校验：全灭 + 无亡语/limbo + 无限波池真正耗尽 + 当前原子动作帧已结束。"""
+        return (
+            self.wave_transition_block_reason(
+                has_vm_infinite_summon=has_vm_infinite_summon,
+                ignore_draining=ignore_draining,
+                check_has_next_wave=False,
+            )
+            is None
+        )
 
     def is_next_wave_ready_for_transition(self) -> bool:
         """只读校验：当前波次是否已满足切波条件且仍有下一波等待生成（供调度器在 drain 边界让位，不触发重入）。"""
-        if self.runner.state.wave_index + 1 >= self.runner.built_stage.num_waves:
-            return False
-        return self.can_advance_cleared_wave(
-            has_vm_infinite_summon=self._has_vm_infinite_summon(),
-            ignore_draining=True,
+        return (
+            self.wave_transition_block_reason(
+                has_vm_infinite_summon=self._has_vm_infinite_summon(),
+                ignore_draining=True,
+                check_has_next_wave=True,
+            )
+            is None
         )
 
     def after_step(self) -> None:
@@ -1219,6 +1239,17 @@ class DataDrivenStageDirector:
                     mrs.entity.current_hp = 0.0
                     if rt_clr is not None:
                         rt_clr.modifier_engine.destroy_all_for_entity(mrs.entity.name)
+            cur_turn = getattr(self.sim, "_current_turn_entity", None)
+            if (
+                cur_turn is not None
+                and not getattr(self.sim, "_turn_primary_action_done", False)
+                and not getattr(cur_turn, "is_enemy", False)
+                and not getattr(cur_turn, "is_battle_event", False)
+                and not getattr(cur_turn, "is_countdown", False)
+                and self.runner.state.wave_index + 1 < self.runner.built_stage.num_waves
+            ):
+                setattr(cur_turn, "_vm_skip_reset_dist_on_turn_end", True)
+                self.sim._end_current_turn(cur_turn)
             # Remove defeated enemies from TurnSimulator's active entities before spawning next wave
             next_wave_entities = self.runner.advance_wave_if_cleared(current_av=self.sim.current_av)
             if next_wave_entities is not None:

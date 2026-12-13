@@ -496,23 +496,6 @@ class ExecutionLifecycle:
     def enqueue_pending_dead(self, dead_tid: str) -> None:
         if dead_tid and dead_tid not in self.pending_dead_enemies:
             self.pending_dead_enemies.append(dead_tid)
-        if dead_tid and getattr(self.rt, "in_elation_time", False):
-            sim = self.rt.sim
-            ent = sim.get_entity(dead_tid)
-            if (
-                ent is not None
-                and getattr(ent, "is_enemy", False)
-                and not getattr(ent, "_in_deathrattle_limbo", False)
-            ):
-                sched = getattr(sim, "scheduler", None)
-                if sched is not None:
-                    has_pending_insert = any(
-                        getattr(it, "actor_id", None) == dead_tid
-                        for it in (*sched._immediate_queue, *sched._staging_intents)
-                    )
-                    if has_pending_insert:
-                        enter_deathrattle_limbo(ent)
-                        setattr(ent, "_elation_insert_limbo", True)
 
     def discard_pending_dead(self, dead_tid: str) -> None:
         if dead_tid in self.pending_dead_enemies:
@@ -656,22 +639,46 @@ class ExecutionLifecycle:
         """执行官方 `TriggerSkipDeadHandler`：排空合并攻击窗口内前序子技能跳过的濒死队列。"""
         if not self.pending_skip_dead_enemies:
             return
+        flushed_tids = {item[0] for item in self.pending_skip_dead_enemies}
         for item in self.pending_skip_dead_enemies:
             if not any(x[0] == item[0] for x in self.pending_dying_enemies):
                 self.pending_dying_enemies.append(item)
         self.pending_skip_dead_enemies.clear()
         self.drain_dying_batch()
         self.flush_listen_die()
+        if self.pending_dead_enemies:
+            sim = self.rt.sim
+            remaining_dead: List[str] = []
+            for dead_tid in list(self.pending_dead_enemies):
+                if dead_tid not in flushed_tids:
+                    remaining_dead.append(dead_tid)
+                    continue
+                dead_ent = sim.get_entity(dead_tid)
+                if dead_ent is not None and (
+                    getattr(dead_ent, "_in_deathrattle_limbo", False)
+                    or getattr(dead_ent, "_deferred_insert_death_killer", "")
+                ):
+                    remaining_dead.append(dead_tid)
+                else:
+                    self.finalize_dead_enemy(dead_tid)
+            self.pending_dead_enemies[:] = remaining_dead
 
     def flush_listen_die(self) -> None:
-        """排空延后登记的 `OnListenCharacterDie` 监听回调。"""
+        """排空延后登记的 `OnListenCharacterDie` 监听回调（跳过仍在 skip-dead 窗口内的实体）。"""
         if not self.pending_listen_die:
             return
         self.flushing_listen_die = True
         try:
             while self.pending_listen_die:
-                listen_batch = list(self.pending_listen_die)
-                self.pending_listen_die.clear()
+                skip_dead_set = {tid for tid, _ in self.pending_skip_dead_enemies}
+                listen_batch = [
+                    item for item in self.pending_listen_die if item[0] not in skip_dead_set
+                ]
+                if not listen_batch:
+                    break
+                self.pending_listen_die = [
+                    item for item in self.pending_listen_die if item[0] in skip_dead_set
+                ]
                 for dead_id, killer_id in listen_batch:
                     dead_ent = self.rt.sim.get_entity(dead_id)
                     if dead_ent is not None and getattr(dead_ent, "_in_deathrattle_limbo", False):
@@ -863,8 +870,12 @@ class ExecutionLifecycle:
 
         # Stage 8
         if self.pending_dead_enemies:
+            skip_dead_set = {tid for tid, _ in self.pending_skip_dead_enemies}
             remaining_dead: List[str] = []
             for dead_tid in list(self.pending_dead_enemies):
+                if dead_tid in skip_dead_set:
+                    remaining_dead.append(dead_tid)
+                    continue
                 dead_ent = sim.get_entity(dead_tid)
                 if dead_ent is not None and (
                     getattr(dead_ent, "_in_deathrattle_limbo", False)
@@ -960,8 +971,6 @@ class ExecutionLifecycle:
         setattr(ent, "_elation_insert_limbo", False)
         _, was_deferred_die = clear_deathrattle_limbo(ent)
         ent.current_hp = 0.0
-        if getattr(ent, "is_memosprite", False) and hasattr(sim, "port"):
-            sim.port.despawn_spirit(entity_id, reason="death")
         self._grant_deferred_kill_energy_and_event(ent, def_killer)
         if was_deferred_die:
             if immediate_listen_die:
@@ -969,6 +978,8 @@ class ExecutionLifecycle:
             else:
                 self.defer_or_dispatch_listen_die(entity_id, killer_id=killer_id)
         self.rt.modifier_engine.destroy_all_for_entity(entity_id)
+        if getattr(ent, "is_memosprite", False) and hasattr(sim, "port"):
+            sim.port.despawn_spirit(entity_id, reason="death")
         setattr(ent, "_pre_deathrattle_behavior_flags", frozenset())
         setattr(ent, "_pre_deathrattle_behavior_flags_by_caster", {})
         self.discard_pending_dead(entity_id)

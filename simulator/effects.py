@@ -193,8 +193,26 @@ class EffectResolver:
                     scheduler.commit_reserved_wave()
                 return
         scheduler = getattr(self.simulator, "scheduler", None)
-        if vm_rt is not None and scheduler is not None and scheduler.has_pending_non_limbo_insert(target.name):
+        if (
+            vm_rt is not None
+            and scheduler is not None
+            and not scheduler.has_pending_elation_insert()
+            and scheduler.has_pending_non_limbo_insert(target.name)
+        ):
             setattr(target, "_deferred_insert_death_killer", actual_killer_name)
+            _dcb = getattr(self.simulator, "timeline_diag_cb", None)
+            if callable(_dcb):
+                _its = [
+                    (q_nm, it.name, it.priority_key)
+                    for q_nm, q in (
+                        ("stg", scheduler._staging_intents),
+                        ("imm", scheduler._immediate_queue),
+                        ("fu", scheduler._followup_queue),
+                    )
+                    for it in q
+                    if it.actor_id == target.name and not it.allow_limbo and it.on_dead_abort is not None
+                ]
+                _dcb("DEFERKILL", f"target={target.name} killer={actual_killer_name} intents={_its}")
             scheduler.commit_reserved_wave()
             return
         vm_handles_kill_sp = bool(
@@ -472,6 +490,8 @@ class EffectResolver:
                             cut = min(target.current_toughness, rem_amount)
                             overflow = max(0.0, rem_amount - cut)
                             target.current_toughness -= cut
+                            if target.current_toughness <= 1e-6:
+                                target.current_toughness = 0.0
                             rem_amount = 0.0
                             emit_sim_event(self.simulator, ToughnessReduceEvent(
                                 av=round(av, 2),

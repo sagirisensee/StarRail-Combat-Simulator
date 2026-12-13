@@ -126,6 +126,13 @@ SUMMON_PRIORITY_KEYS: FrozenSet[str] = frozenset(
     }
 )
 
+ELATION_SKILL_PRIORITY_KEYS: FrozenSet[str] = frozenset(
+    {
+        "UseElationSkill",
+        "DuringElationTime_UseElationSkill",
+    }
+)
+
 
 def resolve_effective_priority_key(
     key: Optional[str],
@@ -179,6 +186,19 @@ def is_summon_priority_key(
         return False
     eff = resolve_effective_priority_key(key, overrides or {})
     return str(key) in SUMMON_PRIORITY_KEYS or (eff is not None and eff in SUMMON_PRIORITY_KEYS)
+
+
+def is_elation_skill_priority_key(
+    key: Optional[str],
+    overrides: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """判断给定优先级键在当前映射下是否属于欢愉技（`UseElationSkill` / `DuringElationTime_UseElationSkill`）。"""
+    if not key:
+        return False
+    eff = resolve_effective_priority_key(key, overrides or {})
+    return str(key) in ELATION_SKILL_PRIORITY_KEYS or (
+        eff is not None and eff in ELATION_SKILL_PRIORITY_KEYS
+    )
 
 
 def classify_insert_ability_category(prio_key: str) -> ActionScheduleCategory:

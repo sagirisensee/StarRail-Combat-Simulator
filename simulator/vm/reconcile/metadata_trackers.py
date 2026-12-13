@@ -1187,8 +1187,12 @@ class PlayerTargetTracker:
         self.pending_player_primary_euids = []
         self.pending_player_elation_hits = []
 
+    @staticmethod
+    def _is_bp_draw_delta(val: int) -> bool:
+        return val == 1 or (2 <= val <= 32 and (val - 2) % 6 == 0)
+
     def flush_bp_draw_carry(self) -> None:
-        if self._bp_draw_caster_uid and self._bp_draw_cap_carry in (1, 2, 14):
+        if self._bp_draw_caster_uid and self._is_bp_draw_delta(self._bp_draw_cap_carry):
             self.random_config_draws.append(
                 (self._bp_draw_av, self._bp_draw_caster_uid, 0 if self._bp_draw_cap_carry >= 2 else 1)
             )
@@ -1221,7 +1225,7 @@ class PlayerTargetTracker:
             self._last_special_sp = val
             if self._bp_draw_caster_uid and delta_u > 0:
                 if val < 59.999:
-                    if delta_u in (1, 2, 14):
+                    if self._is_bp_draw_delta(delta_u):
                         self.random_config_draws.append(
                             (round(cur_av, 2), self._bp_draw_caster_uid, 0 if delta_u >= 2 else 1)
                         )
@@ -1233,7 +1237,7 @@ class PlayerTargetTracker:
             if self._bp_draw_caster_uid and extra > 0:
                 tot = self._bp_draw_cap_carry + extra
                 self._bp_draw_cap_carry = 0
-                if tot in (1, 2, 14):
+                if self._is_bp_draw_delta(tot):
                     self.random_config_draws.append(
                         (round(cur_av, 2), self._bp_draw_caster_uid, 0 if tot >= 2 else 1)
                     )

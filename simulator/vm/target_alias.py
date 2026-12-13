@@ -210,6 +210,7 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
         include_unselectable: bool = False,
         include_countdown: bool = True,
         spatial_order: bool = False,
+        include_pending_dead: bool = False,
     ) -> List[str]:
         include_limbo = bool(getattr(rt, "_include_limbo", False))
         has_limbo_suffix = "GetAliveOrLimbo" in parts[1:]
@@ -223,20 +224,31 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
             if not getattr(e, "is_enemy", False):
                 continue
             if not _is_alive_entity(sim, e):
-                pending_dead = getattr(rt, "_pending_dead_enemies", None) or ()
+                pending_dead = (
+                    getattr(getattr(rt, "lifecycle", None), "pending_dead_enemies", None)
+                    or getattr(rt, "_pending_dead_enemies", None)
+                    or ()
+                )
                 if not (
                     (
-                        has_living_wave_enemy
-                        or (include_limbo and (e.name in pending_dead or getattr(e, "_in_deathrattle_limbo", False)))
-                        or (
-                            include_phase_limbo
-                            and (
-                                getattr(e, "_vm_limbo_pending", False)
-                                or (has_limbo_suffix and getattr(e, "_in_deathrattle_limbo", False))
+                        include_pending_dead
+                        and (e.name in pending_dead)
+                        and not getattr(e, "_not_in_formation", False)
+                    )
+                    or (
+                        (
+                            has_living_wave_enemy
+                            or (include_limbo and (e.name in pending_dead or getattr(e, "_in_deathrattle_limbo", False)))
+                            or (
+                                include_phase_limbo
+                                and (
+                                    getattr(e, "_vm_limbo_pending", False)
+                                    or (has_limbo_suffix and getattr(e, "_in_deathrattle_limbo", False))
+                                )
                             )
                         )
+                        and bool(rt.modifier_engine.by_owner.get(e.name))
                     )
-                    and bool(rt.modifier_engine.by_owner.get(e.name))
                 ):
                     continue
             if not include_countdown and _is_battle_event(e):
@@ -405,7 +417,7 @@ def _resolve_single_token(token: str, ctx: ExecutionContext) -> List[str]:
                 blast_fn = getattr(sim, "blast_target_provider", None)
                 caster_ent = sim.get_entity(ctx.caster_id) if ctx.caster_id else None
                 pool = (
-                    _alive_enemies(include_countdown=False, spatial_order=True)
+                    _alive_enemies(include_countdown=False, spatial_order=True, include_pending_dead=True)
                     if primary.is_enemy
                     else _alive_allies(include_countdown=False)
                 )

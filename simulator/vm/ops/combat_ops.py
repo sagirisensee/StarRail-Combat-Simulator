@@ -664,7 +664,7 @@ class CombatOpsMixin:
         atk_seq = int(merged_seq) if merged_seq is not None else int(getattr(sim, "_action_seq", 0))
         atk_key = (atk_seq, spec.eff_attacker_id)
         first_hit_dmg_boost_offset = 0.0
-        if not spec.is_nested_sub and not spec.is_additional_dmg:
+        if not spec.is_nested_sub and not spec.is_additional_dmg and not spec.is_indirect:
             acc_targets = rt._attack_targets_by_key.setdefault(atk_key, [])
             for tid in spec.targets:
                 if tid != "__LEVEL__" and tid not in acc_targets:
@@ -768,20 +768,7 @@ class CombatOpsMixin:
         return sp_base
 
     def _defer_insert_death_if_needed(self, tid: str, ent: Any, killer_id: str) -> bool:
-        """若阵亡敌方存在非亡语悬停态的待执行 TurnInsertAbility，标记延后死亡收口并返回 True。"""
-        if (
-            ent is None
-            or not getattr(ent, "is_enemy", False)
-            or getattr(ent, "_in_deathrattle_limbo", False)
-        ):
-            return False
-        sched = getattr(self.rt.sim, "scheduler", None)
-        if getattr(ent, "_deferred_insert_death_killer", "") or (
-            sched is not None and sched.has_pending_non_limbo_insert(tid)
-        ):
-            if not getattr(ent, "_deferred_insert_death_killer", ""):
-                setattr(ent, "_deferred_insert_death_killer", str(killer_id or "__LEVEL__"))
-            return True
+        """非亡语悬停态的待执行 TurnInsertAbility 不再延后阵亡收口（由 on_dead_abort 兜底）。"""
         return False
 
     def _try_execute_break_damage(self, spec: _DamageSpec, ctx: ExecutionContext) -> bool:
@@ -1089,6 +1076,7 @@ class CombatOpsMixin:
             sp_ratio = self._eval_num(spec.atk_prop.get("SPHitRatio"), ctx, 0.0)
             if sp_ratio > 0.0 and not spec.is_true_dmg and not spec.is_dot_dmg:
                 sp_base = self._resolve_enemy_sp_hit_base(caster_ent_bd, ctx.ability_name)
+            pending_dying_e2p: List[str] = []
             for tid in real_targets:
                 tgt_ent = sim.get_entity(tid)
                 if tgt_ent is None or float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0:
@@ -1204,6 +1192,28 @@ class CombatOpsMixin:
                     },
                     current_attack_type=spec.atk_type,
                 )
+                if (
+                    old_hp > 0.0
+                    and float(getattr(tgt_ent, "current_hp", 0.0)) <= 0.0
+                    and not getattr(tgt_ent, "is_countdown", False)
+                ):
+                    if me.has_behavior_flag(tid, "Deathrattle"):
+                        enter_deathrattle_limbo(tgt_ent)
+                    if tid not in pending_dying_e2p:
+                        pending_dying_e2p.append(tid)
+                    rt.lifecycle.enqueue_pending_dead(tid)
+            for d_tid in pending_dying_e2p:
+                rt.lifecycle.enqueue_or_process_dying(
+                    d_tid,
+                    spec.eff_attacker_id,
+                    defer_in_after_attack=True,
+                )
+            if pending_dying_e2p and not rt.lifecycle.in_attack_scope:
+                rt.lifecycle.drain_dying_batch()
+                for d_tid in pending_dying_e2p:
+                    d_ent = sim.get_entity(d_tid)
+                    if d_ent is not None and float(getattr(d_ent, "current_hp", 0.0)) <= 0.0 and not getattr(d_ent, "_in_deathrattle_limbo", False):
+                        rt.lifecycle.finalize_dead_enemy(d_tid)
             return True
         if is_level_base_dmg or is_enemy_self_base_dmg:
             can_last_kill = bool(spec.atk_prop.get("CanTriggerLastKill", False))
@@ -1296,6 +1306,7 @@ class CombatOpsMixin:
                 and spec.atk_type != "Pursued"
                 and not spec.is_nested_sub
                 and not spec.is_additional_dmg
+                and not spec.is_indirect
                 and not spec.is_true_dmg
             ):
                 eff_sk_type = ctx.current_skill_type or spec.atk_type
@@ -1418,6 +1429,7 @@ class CombatOpsMixin:
                     and not getattr(caster_ent_pre, "is_enemy", False)
                     and not spec.is_nested_sub
                     and not spec.is_additional_dmg
+                    and not spec.is_indirect
                     and not spec.is_true_dmg
                     and not spec.is_dot_dmg
                 ):
@@ -1562,7 +1574,7 @@ class CombatOpsMixin:
                             current_attack_type=spec.atk_type,
                         )
                     me._active_before_hit_order_span = (_before_hit_start, me._next_order)
-                    if not spec.is_nested_sub and not spec.is_additional_dmg:
+                    if not spec.is_nested_sub and not spec.is_additional_dmg and not spec.is_indirect:
                         me.dispatch_event(
                             "OnBeforeBeingHit",
                             owner_id=tid,
@@ -1732,6 +1744,18 @@ class CombatOpsMixin:
                             prim_hit_flat *= tgt_base_mult_ratio
                     primary_pct = prim_hit_pct * split_self_ratio if split_entries else prim_hit_pct
                     primary_flat = prim_hit_flat * split_self_ratio if split_entries else prim_hit_flat
+                    setattr(
+                        sim,
+                        "_diag_split_info",
+                        (
+                            len(split_entries),
+                            float(split_self_ratio),
+                            float(primary_pct),
+                            float(tgt_added_pct),
+                            float(prep.hit_split),
+                            float(hit_eff_pct),
+                        ),
+                    )
                     hit_extra_cr, hit_fixed_cr = _extract_crit_rate_overrides(
                         hit_dmg_data,
                         tgt_hit_data if (tgt_ent is not None and not spec.is_true_dmg) else None,
@@ -2106,6 +2130,7 @@ class CombatOpsMixin:
                 and not spec.is_true_dmg
                 and not spec.is_dot_dmg
                 and not spec.is_additional_dmg
+                and not spec.is_indirect
                 and not spec.is_nested_sub
                 and caster_ent_pre is not None
                 and not getattr(caster_ent_pre, "is_enemy", False)
@@ -2189,7 +2214,7 @@ class CombatOpsMixin:
                 rt._in_after_hit_all_depth = max(0, int(getattr(rt, "_in_after_hit_all_depth", 1) or 1) - 1)
                 rt._current_hit_all_callback_stack = prev_stack_flag
 
-        if not spec.is_nested_sub and not spec.is_additional_dmg:
+        if not spec.is_nested_sub and not spec.is_additional_dmg and not spec.is_indirect:
             eff_sk_type = ctx.current_skill_type or spec.atk_type
             rt.lifecycle.schedule_after_attack(
                 prep.atk_seq,
@@ -2233,6 +2258,13 @@ class CombatOpsMixin:
         target_ratio = max(0.0, float(self._eval_num(task.get("TargetSplitRatio"), ctx, 0.0)))
         dd["HitDamageSplit_SelfRatio"] = float(dd.get("HitDamageSplit_SelfRatio", 1.0)) * self_ratio
         dd.setdefault("HitDamageSplit_Targets", []).append((tuple(split_targets), target_ratio))
+        diag_cb = getattr(sim, "timeline_diag_cb", None)
+        if callable(diag_cb):
+            diag_cb(
+                "HSPLIT",
+                f"owner={owner_id} ab={ctx.ability_name} self={self_ratio:.4g} tgt={target_ratio:.4g} "
+                f"to={list(split_targets)}",
+            )
 
     def _execute_damage(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         spec = self._parse_damage_spec(task, ctx)

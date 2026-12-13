@@ -1057,6 +1057,7 @@ class LogMetadata:
     random_chance_triggers: List[Tuple[float, int]] = field(default_factory=list)
     enhanced_avatars: Set[int] = field(default_factory=set)
     enemy_action_delay_deltas: List[Tuple[float, int, float]] = field(default_factory=list)
+    v2_enemy_advance_avs: Tuple[float, ...] = ()
     elation_rt_diags: List[Tuple[float, int, str, str]] = field(default_factory=list)
     enemy_shield_avs: Tuple[float, ...] = ()
     player_shield_avs: Tuple[float, ...] = ()

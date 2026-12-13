@@ -966,6 +966,39 @@ def attach_v2_rng_truth_providers(sim: Any, meta: LogMetadata) -> None:
                                     fallback_branch = res_branches[0]
                         if fallback_branch is not None:
                             return fallback_branch
+                        if caster_id:
+                            for t_idx, (
+                                _seq,
+                                m_av,
+                                m_kind,
+                                m_caster,
+                                m_owner,
+                                m_name,
+                                _m_layer,
+                                m_flags,
+                            ) in enumerate(timeline):
+                                if t_idx in used_timeline or abs(m_av - av) > 0.25:
+                                    continue
+                                if m_caster != caster_id:
+                                    continue
+                                if m_kind == "ADD":
+                                    branches = owner_of_mod.get(m_name)
+                                    if not branches:
+                                        continue
+                                    if len(branches) == 1:
+                                        return branches[0]
+                                    if fallback_branch is None:
+                                        fallback_branch = branches[0]
+                                elif m_kind == "RESIST" and fallback_branch is None:
+                                    res_branches = [
+                                        bi
+                                        for bi, bm in enumerate(branch_mods)
+                                        if bm and _resist_matches_mods(m_flags, bm, ability_name)
+                                    ]
+                                    if len(res_branches) == 1:
+                                        fallback_branch = res_branches[0]
+                            if fallback_branch is not None:
+                                return fallback_branch
                     else:
                         for m_idx, (m_av, m_caster, m_owner, m_name, _ly, _st, _fl) in enumerate(
                             meta.v2_modifier_events
@@ -988,9 +1021,31 @@ def attach_v2_rng_truth_providers(sim: Any, meta: LogMetadata) -> None:
                         if fallback_mod_idx is not None and fallback_branch is not None:
                             used_mods.add(fallback_mod_idx)
                             return fallback_branch
-                    empty_branches = [bi for bi, s in enumerate(bsets) if not s]
-                    if len(empty_branches) == 1 and len(non_empty) == n_branches - 1:
-                        return empty_branches[0]
+                    if getattr(sim, "vm_runtime", None) is None:
+                        is_observable = [bool(s) for s in bsets]
+                    else:
+                        is_observable = [
+                            any(bool(_get_mod_behavior_flags(mn, ability_name)) for mn in s)
+                            for s in bsets
+                        ]
+                    candidates = [bi for bi in range(n_branches) if not is_observable[bi]]
+                    if any(is_observable):
+                        if len(candidates) == 1:
+                            return candidates[0]
+                        if len(candidates) >= 2:
+                            branch_has_delay = getattr(sim, "_pending_randcfg_branch_has_delay", None)
+                            if isinstance(branch_has_delay, tuple) and len(branch_has_delay) == n_branches:
+                                delay_cands = [bi for bi in candidates if branch_has_delay[bi]]
+                                non_delay_cands = [bi for bi in candidates if not branch_has_delay[bi]]
+                                if delay_cands and non_delay_cands:
+                                    has_adv = any(
+                                        abs(a_av - av) <= 0.25
+                                        for a_av in getattr(meta, "v2_enemy_advance_avs", ())
+                                    )
+                                    if has_adv and len(delay_cands) == 1:
+                                        return delay_cands[0]
+                                    if not has_adv and len(non_delay_cands) == 1:
+                                        return non_delay_cands[0]
             return (
                 prev_rc_tgt(caster_id, target_id, ability_name, n_branches, weights)
                 if callable(prev_rc_tgt)

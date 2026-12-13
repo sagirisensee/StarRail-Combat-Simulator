@@ -1,5 +1,5 @@
 # coding: utf-8
-"""全量 11 组 / 26 份 V2 实机对账黄金用例共享注册表。
+"""全量 11 组 / 27 份 V2 实机对账黄金用例共享注册表。
 
 由全部 `simulator/vm/test_vm_*_alignment.py` 单元测试与 `scripts/regression_matrix.py`
 共同导入，确保限额、配装覆盖与通过判定口径完全一致、消除漂移。
@@ -78,7 +78,7 @@ class GoldenCase:
 
 
 
-# 11 组对齐测试套件（覆盖 battle_logs/ 下全部 26 份 V2 实机日志）
+# 11 组对齐测试套件（覆盖 battle_logs/ 下全部 27 份 V2 实机日志）
 GOLDEN_CASES: Tuple[GoldenCase, ...] = (
     # 1. 1052096 (周本・万色返空主 DoT)
     GoldenCase(
@@ -116,6 +116,7 @@ GOLDEN_CASES: Tuple[GoldenCase, ...] = (
     GoldenCase("30326041_43", 30326041, "battle_20261130_060208.jsonl"),
     GoldenCase("30326041_43", 30326042, "battle_20261203_030952.jsonl"),
     GoldenCase("30326041_43", 30326043, "battle_20261203_031656.jsonl"),
+    GoldenCase("30326041_43", 30326043, "battle_20261211_140857.jsonl"),
     # 8. 30510021
     GoldenCase("30510021", 30510021, "battle_20261025_131019.jsonl"),
     GoldenCase("30510021", 30510021, "battle_20261026_062503.jsonl"),

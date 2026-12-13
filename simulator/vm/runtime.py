@@ -949,7 +949,7 @@ class VMRuntime:
         if actor_ent is not None and not getattr(actor_ent, "is_enemy", False):
             sched = getattr(self.sim, "scheduler", None)
             if sched is not None and sched.has_pending():
-                sched.drain()
+                sched.drain_at_boundary()
                 director = getattr(self.sim, "_stage_director", None)
                 if director is not None and hasattr(director, "sync_spawned_entities"):
                     director.sync_spawned_entities()
@@ -958,7 +958,7 @@ class VMRuntime:
         if actor_ent is not None and not getattr(actor_ent, "is_enemy", False):
             sched = getattr(self.sim, "scheduler", None)
             if sched is not None and sched.has_pending():
-                sched.drain()
+                sched.drain_at_boundary()
                 director = getattr(self.sim, "_stage_director", None)
                 if director is not None and hasattr(director, "sync_spawned_entities"):
                     director.sync_spawned_entities()

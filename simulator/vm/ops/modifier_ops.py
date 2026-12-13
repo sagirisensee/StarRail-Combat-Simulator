@@ -793,7 +793,7 @@ class ModifierOpsMixin:
         if not callable(diag_cb):
             return
         ent = sim.get_entity(tid)
-        if ent is None or getattr(ent, "is_enemy", False):
+        if ent is None:
             return
         new_dist = float(getattr(ent, "distance_remaining", 0.0) or 0.0)
         if abs(new_dist - old_dist) <= 1e-3:

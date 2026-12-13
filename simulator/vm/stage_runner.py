@@ -268,6 +268,7 @@ class StageRunner:
                     ent.distance_remaining = 1e12
                 else:
                     ent = bp.to_entity(name=self._alloc_infinite_name(bp.name))
+                    setattr(ent, "_infinite_formation_slot", formation_count)
                     formation_count += 1
                 self._register_enemy(ent, bp)
                 entities.append(ent)
@@ -430,9 +431,11 @@ class StageRunner:
             if getattr(ent, "_not_in_formation", False) or getattr(ent, "_is_stage_controller", False):
                 continue
             if ent.name == entity_name:
-                if formation_idx not in self.state.recorded_formation_slots:
-                    self.state.recorded_formation_slots.append(formation_idx)
-                return formation_idx
+                raw_slot = getattr(ent, "_infinite_formation_slot", None)
+                slot = int(raw_slot) if raw_slot is not None else formation_idx
+                if slot not in self.state.recorded_formation_slots:
+                    self.state.recorded_formation_slots.append(slot)
+                return slot
             formation_idx += 1
         return None
 
@@ -473,47 +476,62 @@ class StageRunner:
         )
         self._spawn_counter = getattr(self, "_spawn_counter", 0) + 1
         setattr(ent, "_runner_spawn_order", self._spawn_counter)
+        src_wave = self.built_stage.source_spec.waves[self.state.wave_index]
+        max_field = src_wave.max_teammate_count or MAX_ENEMY_SLOTS
+        if formation_slot is not None and formation_slot >= 0:
+            target_slot = int(formation_slot)
+        else:
+            occupied_slots = set()
+            fallback_idx = 0
+            for existing in self.state.enemies:
+                ex_ent = existing.entity
+                if getattr(ex_ent, "_not_in_formation", False) or getattr(ex_ent, "_is_stage_controller", False):
+                    continue
+                if ex_ent.current_hp > 0.0 or getattr(ex_ent, "_in_deathrattle_limbo", False):
+                    raw_slot = getattr(ex_ent, "_infinite_formation_slot", None)
+                    occupied_slots.add(int(raw_slot) if raw_slot is not None else fallback_idx)
+                fallback_idx += 1
+            target_slot = next((s for s in range(max_field) if s not in occupied_slots), max_field)
+        setattr(ent, "_infinite_formation_slot", target_slot)
         mrs = self._register_enemy(ent, bp)
         self.state.enemies.pop()
-        in_formation_indices = [
-            idx
-            for idx, existing in enumerate(self.state.enemies)
-            if not getattr(existing.entity, "_not_in_formation", False)
-            and not getattr(existing.entity, "_is_stage_controller", False)
-        ]
-        if formation_slot is not None and formation_slot >= 0:
+
+        replaced = False
+        fallback_idx = 0
+        for idx, existing in enumerate(self.state.enemies):
+            ex_ent = existing.entity
+            if getattr(ex_ent, "_not_in_formation", False) or getattr(ex_ent, "_is_stage_controller", False):
+                continue
+            raw_slot = getattr(ex_ent, "_infinite_formation_slot", None)
+            cur_slot = int(raw_slot) if raw_slot is not None else fallback_idx
+            fallback_idx += 1
             if (
-                formation_slot < len(in_formation_indices)
-                and self.state.enemies[in_formation_indices[formation_slot]].entity.current_hp <= 0.0
+                ex_ent.current_hp <= 0.0
+                and not getattr(ex_ent, "_in_deathrattle_limbo", False)
+                and cur_slot == target_slot
             ):
-                self.state.enemies[in_formation_indices[formation_slot]] = mrs
+                self.state.enemies[idx] = mrs
+                replaced = True
+                break
+        if not replaced:
+            insert_idx = len(self.state.enemies)
+            last_in_fmt_idx: Optional[int] = None
+            fallback_idx = 0
+            for idx, existing in enumerate(self.state.enemies):
+                ex_ent = existing.entity
+                if getattr(ex_ent, "_not_in_formation", False) or getattr(ex_ent, "_is_stage_controller", False):
+                    continue
+                last_in_fmt_idx = idx
+                raw_slot = getattr(ex_ent, "_infinite_formation_slot", None)
+                cur_slot = int(raw_slot) if raw_slot is not None else fallback_idx
+                fallback_idx += 1
+                if cur_slot > target_slot:
+                    insert_idx = idx
+                    break
             else:
-                living_fmt = [
-                    idx
-                    for idx in in_formation_indices
-                    if self.state.enemies[idx].entity.current_hp > 0.0
-                ]
-                slot = min(int(formation_slot), len(living_fmt))
-                if slot < len(living_fmt):
-                    insert_idx = living_fmt[slot]
-                elif living_fmt:
-                    insert_idx = living_fmt[-1] + 1
-                else:
-                    insert_idx = len(self.state.enemies)
-                self.state.enemies.insert(insert_idx, mrs)
-        else:
-            dead_slot = next(
-                (
-                    idx
-                    for idx in in_formation_indices
-                    if self.state.enemies[idx].entity.current_hp <= 0.0
-                ),
-                None,
-            )
-            if dead_slot is not None:
-                self.state.enemies[dead_slot] = mrs
-            else:
-                self.state.enemies.append(mrs)
+                if last_in_fmt_idx is not None:
+                    insert_idx = last_in_fmt_idx + 1
+            self.state.enemies.insert(insert_idx, mrs)
         return ent
 
     def refill_infinite_wave_slot(self, max_slots: Optional[int] = None) -> List[Entity]:

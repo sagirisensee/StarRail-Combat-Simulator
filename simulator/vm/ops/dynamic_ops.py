@@ -87,6 +87,17 @@ class DynamicOpsMixin:
         ):
             store = ctx.template_dynamics if ctx.template_dynamics is not None else ctx.local_dynamics
             store[key_h] = float(value)
+            _sim_diag = getattr(self.rt, "sim", None)
+            if _sim_diag is not None:
+                _div = getattr(_sim_diag, "_vm_tpl_dyn_writes", None)
+                if _div is None:
+                    _div = {}
+                    setattr(_sim_diag, "_vm_tpl_dyn_writes", _div)
+                _entry = _div.get(key_h)
+                if _entry is None:
+                    _div[key_h] = [1, str(ctx.ability_name or "")]
+                else:
+                    _entry[0] += 1
             return
         for target_id in self._dyn_scope_entities(task, ctx):
             self._write_dyn_to_target(task, ctx, target_id, key_h, value)
@@ -244,9 +255,14 @@ class DynamicOpsMixin:
     def _op_set_dynamic_value_by_modifier_value(self, task: Mapping[str, Any], ctx: ExecutionContext) -> None:
         me = self.rt.modifier_engine
         mname = _str_val(task.get("ModifierName"))
-        targets = self._resolve_targets(task.get("TargetType"), ctx) if "TargetType" in task else [ctx.modifier_owner_id or ctx.caster_id]
+        read_spec = task.get("ReadTargetType") if "ReadTargetType" in task else task.get("TargetType")
+        targets = self._resolve_targets(read_spec, ctx) if read_spec is not None else [ctx.modifier_owner_id or ctx.caster_id]
         mod = None
-        if ctx.modifier_instance is not None and (not mname or ctx.modifier_instance.name == mname):
+        if (
+            ctx.modifier_instance is not None
+            and (not mname or ctx.modifier_instance.name == mname)
+            and ("ReadTargetType" not in task or (targets and ctx.modifier_instance.owner_id == targets[0]))
+        ):
             mod = ctx.modifier_instance
         elif targets and mname:
             found = me.get_modifiers(targets[0], mname)

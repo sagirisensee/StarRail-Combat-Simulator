@@ -674,8 +674,18 @@ def run_trajectory_replay(
     def _fire_due_ults(*, allow_cur_enemy: bool = False) -> None:
         now_av = float(getattr(sim, "current_av", 0.0))
         while ult_queue and ult_queue[0][1].av <= now_av + 1e-4 and not _ult_blocked(ult_queue[0][0], ult_queue[0][1], now_av, allow_cur_enemy=allow_cur_enemy):
-            if allow_cur_enemy and not getattr(ult_queue[0][1], "between_enemy_sub_actions", False):
-                _head_u = ult_queue[0][1]
+            _head_u = ult_queue[0][1]
+            if getattr(sim, "_current_turn_entity", None) is None:
+                _next_actor = getattr(sim, "peek_next_actor", lambda: None)()
+                _peek_av = float(getattr(sim, "peek_landing_av", lambda: float("inf"))())
+                if (
+                    _next_actor is not None
+                    and getattr(_head_u, "turn_owner", "") == _next_actor
+                    and abs(_head_u.av - now_av) <= 0.25
+                    and _peek_av <= now_av + 1e-4
+                ):
+                    break
+            if allow_cur_enemy and not getattr(_head_u, "between_enemy_sub_actions", False):
                 if getattr(_head_u, "kind", "") == "common_ult":
                     _vm_rt_fd = getattr(sim, "vm_runtime", None)
                     if _vm_rt_fd is None or not _vm_rt_fd.can_cast_common_skill(_head_u.actor, _head_u.skill_id):
@@ -1020,7 +1030,14 @@ def run_trajectory_replay(
                                 )
                             )
                         )
-                        if not blocked_enemy and not (cand_ult >= landing_av - 0.25 and _ult_blocked(ult_queue[0][0], ult_queue[0][1], cand_ult)):
+                        cand_turn_owner = _resolve_turn_owner(getattr(ult_queue[0][1], "turn_owner", ""))
+                        blocked_player_owner = (
+                            cand_ult >= landing_av - 0.25
+                            and next_actor is not None
+                            and not getattr(next_actor, "is_enemy", False)
+                            and cand_turn_owner == next_actor.name
+                        )
+                        if not blocked_enemy and not blocked_player_owner and not (cand_ult >= landing_av - 0.25 and _ult_blocked(ult_queue[0][0], ult_queue[0][1], cand_ult)):
                             ult_av = cand_ult
                 dir_av: Optional[float] = None
                 if director is not None and hasattr(director, "peek_next_interrupt_av"):
@@ -1057,6 +1074,11 @@ def run_trajectory_replay(
                     and float(getattr(e, "current_hp", 0.0)) > 0.0
                     and float(getattr(e, "remaining_av", 1e9)) <= 1e-3
                     for e in getattr(sim, "entities", ())
+                )
+                or (
+                    next_actor is not None
+                    and not getattr(next_actor, "is_enemy", False)
+                    and _resolve_turn_owner(getattr(ult_queue[0][1], "turn_owner", "")) == next_actor.name
                 )
             )
         ):
@@ -1104,6 +1126,8 @@ def run_trajectory_replay(
             idle_steps += 1
             if idle_steps > 100:
                 break
+            continue
+        if getattr(sim, "_current_turn_entity", None) is None:
             continue
         idle_steps = 0
         override = None

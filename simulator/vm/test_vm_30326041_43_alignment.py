@@ -54,6 +54,10 @@ class TestVMStage30326041To43Alignment(unittest.TestCase):
     def test_vm_30326043_20261203_031656(self) -> None:
         self._run_vm_case("30326043_031656", "battle_20261203_031656.jsonl")
 
+    @pytest.mark.slow
+    def test_vm_30326043_20261211_140857(self) -> None:
+        self._run_vm_case("30326043_140857", "battle_20261211_140857.jsonl")
+
 
 if __name__ == "__main__":
     unittest.main()

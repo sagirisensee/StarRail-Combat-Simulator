@@ -286,6 +286,20 @@ class ModifierEngine:
         self._cfg_cb_cache[cid] = (cfg, res)
         return res
 
+    def _is_hostile_caster_mod(self, mod: Any) -> bool:
+        """敌方施加于我方实体的 Modifier（如寄生类敌方机制）。"""
+        try:
+            sim = self.rt.sim
+            cid, oid = mod.caster_id, mod.owner_id
+            if cid in (None, "__LEVEL__") or oid in (None, "__LEVEL__", "__LIGHT_TEAM__"):
+                return False
+            c_ent, o_ent = sim.get_entity(cid), sim.get_entity(oid)
+            if c_ent is None or o_ent is None:
+                return False
+            return bool(getattr(c_ent, "is_enemy", False)) and not bool(getattr(o_ent, "is_enemy", False))
+        except Exception:
+            return False
+
     def _cb_has_attack_damage(
         self, cfg: Mapping[str, Any], cb_idx: int, tasks: List[Dict[str, Any]]
     ) -> bool:
@@ -2532,6 +2546,7 @@ class ModifierEngine:
                             )
                             else 0,
                             item[0],
+                            1 if self._is_hostile_caster_mod(item[3]) else 0,
                             item[1],
                             item[2],
                         )

@@ -70,6 +70,29 @@ def _collect_task_modifier_names(node: Any) -> Tuple[str, ...]:
     return tuple(found)
 
 
+def _task_has_modify_action_delay(node: Any) -> bool:
+    """递归检查 Task AST 节点中是否包含 ModifyActionDelay。"""
+    if isinstance(node, (list, tuple)):
+        return any(_task_has_modify_action_delay(item) for item in node)
+    if not isinstance(node, Mapping):
+        return False
+    if node.get("$type") == "RPG.GameCore.ModifyActionDelay":
+        return True
+    for key in (
+        "TaskList",
+        "SuccessTaskList",
+        "FailedTaskList",
+        "OnHit",
+        "OnProjectileHit",
+        "ProjectileOnHitList",
+        "CaseTaskList",
+    ):
+        sub = node.get(key)
+        if sub and _task_has_modify_action_delay(sub):
+            return True
+    return False
+
+
 _PARAM_ENTITY_ALIASES = frozenset({"ParamEntity", "AllParamEntity", "ParamEntity2"})
 
 # 当 TargetType 缺省时不读取 ParamEntity / ability_target_ids 的常见控制流与自身算子
@@ -1445,7 +1468,9 @@ class TaskExecutor(
             )
             best_idx = 0
             prev_rc_hint = getattr(self.rt.sim, "_pending_randcfg_branch_mods", None)
+            prev_delay_hint = getattr(self.rt.sim, "_pending_randcfg_branch_has_delay", None)
             self.rt.sim._pending_randcfg_branch_mods = tuple(_collect_task_modifier_names(b) for b in tlist)
+            self.rt.sim._pending_randcfg_branch_has_delay = tuple(_task_has_modify_action_delay(b) for b in tlist)
             try:
                 prov = getattr(self.rt.sim, "random_config_provider", None)
                 picked = prov(ctx.caster_id, ctx.ability_name, tlist, weights) if callable(prov) else None
@@ -1455,6 +1480,7 @@ class TaskExecutor(
                         picked = t_prov(ctx.caster_id, target_id, ctx.ability_name, len(tlist), weights)
             finally:
                 self.rt.sim._pending_randcfg_branch_mods = prev_rc_hint
+                self.rt.sim._pending_randcfg_branch_has_delay = prev_delay_hint
             src = "default"
             if picked is not None and 0 <= int(picked) < len(tlist):
                 best_idx = int(picked)
@@ -1474,9 +1500,21 @@ class TaskExecutor(
                     len(tlist),
                     best_idx,
                 )
+            _pick_task = tlist[best_idx] if 0 <= best_idx < len(tlist) else None
             diag_cb = getattr(self.rt.sim, "timeline_diag_cb", None)
             if callable(diag_cb):
-                diag_cb("RAND", f"{ctx.caster_id} pick={best_idx}/{len(tlist)} src={src}")
+                _pt = (
+                    str(_pick_task.get("$type") or "")
+                    if isinstance(_pick_task, Mapping)
+                    else type(_pick_task).__name__
+                )
+                _pk = ""
+                if isinstance(_pick_task, Mapping) and _pick_task.get("DynamicKey") is not None:
+                    _pk = _str_val(_pick_task.get("DynamicKey"))
+                diag_cb(
+                    "RAND",
+                    f"{ctx.caster_id} pick={best_idx}/{len(tlist)} src={src} t={_pt} k={_pk} ab={ctx.ability_name}",
+                )
             chosen = tlist[best_idx]
             if isinstance(chosen, Mapping):
                 self.execute_task(chosen, ctx)

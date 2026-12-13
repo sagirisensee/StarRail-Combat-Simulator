@@ -35,6 +35,7 @@ from .priority_table import (
     FOLLOW_UP_PRIORITY_BAND_START,
     MONSTER_INSERT_ABILITY_MAX_RANK,
     is_deathrattle_priority_key,
+    is_elation_skill_priority_key,
     is_summon_priority_key,
     resolve_priority_rank as resolve_table_priority_rank,
 )
@@ -133,12 +134,31 @@ class ActionScheduler:
                     return True
         return False
 
+    def has_pending_dead_insert_abort(self) -> bool:
+        """检查是否存在已阵亡敌方尚未完成 on_dead_abort 中断结算的 TurnInsertAbility。"""
+        for q in (self._staging_intents, self._immediate_queue, self._followup_queue):
+            for it in q:
+                if (
+                    not it.allow_limbo
+                    and it.on_dead_abort is not None
+                    and not self._is_entity_alive(it.actor_id)
+                ):
+                    return True
+        return False
+
     def has_pending_summon(self) -> bool:
         """检查当前是否存在待执行的补怪/召唤意图 (`MonsterSummon` / `DuringElationTime_MonsterSummon`)。"""
         for q in (self._staging_intents, self._immediate_queue):
             for it in q:
                 if is_summon_priority_key(it.priority_key, self._priority_overrides):
                     return True
+        return False
+
+    def has_pending_elation_insert(self) -> bool:
+        """检查当前是否存在待执行的欢愉技插队意图 (`UseElationSkill` / `DuringElationTime_UseElationSkill`)。"""
+        for it in self._immediate_queue:
+            if is_elation_skill_priority_key(it.priority_key, self._priority_overrides):
+                return True
         return False
 
     @property
@@ -584,6 +604,17 @@ class ActionScheduler:
                     del self._immediate_queue[idx]
                     return it
             return _BLOCKED
+        if (
+            is_summon_priority_key(head.priority_key, self._priority_overrides)
+            and self.has_pending_dead_insert_abort()
+        ):
+            for idx, it in enumerate(self._immediate_queue):
+                if max_rank is not None and self.resolve_priority_rank(it) >= max_rank:
+                    break
+                if not is_summon_priority_key(it.priority_key, self._priority_overrides):
+                    del self._immediate_queue[idx]
+                    return it
+            return _EMPTY
         return self._immediate_queue.popleft()
 
     def _pop_next_intent(self) -> object:
@@ -593,6 +624,27 @@ class ActionScheduler:
         # 1. 追击前置即时插队带 (rank < FOLLOW_UP_PRIORITY_BAND_START=95):
         #    包括 Highest / LevelPerform* / MonsterForceKill / MonsterChangePhase / StartElationTime /
         #    MonsterBattleCry / MonsterChangeState / DuringElationTime_* / EndElationTime / AvatarBuffSelf 等
+        if self._immediate_queue:
+            imm_head = self._immediate_queue[0]
+            imm_key = self._priority_overrides.get(imm_head.priority_key, imm_head.priority_key)
+            if imm_head.priority_key == "UseElationSkill" or imm_key == "DuringElationTime_UseElationSkill":
+                director = getattr(self.sim, "_stage_director", None)
+                diag_cb = getattr(self.sim, "timeline_diag_cb", None)
+                if director is not None and hasattr(director, "is_next_wave_ready_for_transition"):
+                    ready = director.is_next_wave_ready_for_transition()
+                    if callable(diag_cb):
+                        reason = None
+                        if not ready and hasattr(director, "wave_transition_block_reason"):
+                            reason = director.wave_transition_block_reason(
+                                has_vm_infinite_summon=director._has_vm_infinite_summon(),
+                                ignore_draining=True,
+                            )
+                        diag_cb(
+                            "WFENCE",
+                            f"head={imm_head.actor_id}:{imm_head.name} key={imm_key} ready={ready} reason={reason} qlen={len(self._immediate_queue)}",
+                        )
+                    if ready:
+                        return _BLOCKED
         pre_res = self._pop_immediate_with_deathrattle_fence(max_rank=FOLLOW_UP_PRIORITY_BAND_START)
         if pre_res is not _EMPTY:
             return pre_res
