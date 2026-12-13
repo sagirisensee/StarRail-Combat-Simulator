@@ -175,6 +175,13 @@ impl ActionScheduler {
             || !self.voyage_queue.is_empty()
     }
 
+    pub fn has_pending_non_immediate(&self) -> bool {
+        !self.staging_intents.is_empty()
+            || !self.followup_queue.is_empty()
+            || !self.reserved_queue.is_empty()
+            || !self.voyage_queue.is_empty()
+    }
+
     #[inline]
     pub fn has_pending_ahead_of_staging_ult(&self) -> bool {
         if !self.followup_queue.is_empty()
@@ -263,12 +270,16 @@ impl ActionScheduler {
     }
 
     pub fn has_pending_elation_insert(&self) -> bool {
-        self.immediate_queue.iter().any(|it| {
-            is_elation_skill_priority_key(
-                it.priority_key.as_deref(),
-                Some(&self.priority_overrides),
-            )
-        })
+        self.staging_intents
+            .iter()
+            .chain(self.immediate_queue.iter())
+            .chain(self.reserved_queue.iter())
+            .any(|it| {
+                is_elation_skill_priority_key(
+                    it.priority_key.as_deref(),
+                    Some(&self.priority_overrides),
+                )
+            })
     }
 
     pub fn has_pending_non_limbo_insert(&self, actor_id: &str) -> bool {

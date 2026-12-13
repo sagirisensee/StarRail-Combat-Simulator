@@ -163,7 +163,29 @@ pub fn elation_basic_level_damage(level: i32) -> f64 {
 
 #[inline]
 pub fn avatar_break_base_damage(level: i32) -> f64 {
-    elation_basic_level_damage(level) * 0.5
+    match level {
+        81 => 3957.8618,
+        82 => 4155.212,
+        83 => 4359.864,
+        84 => 4572.088,
+        85 => 4792.164,
+        86 => 5020.3833,
+        87 => 5257.047,
+        88 => 5502.4663,
+        89 => 5756.967,
+        90 => 6020.884,
+        91 => 6294.5654,
+        92 => 6578.3735,
+        93 => 6872.6826,
+        94 => 7177.881,
+        95 => 7494.3716,
+        96 => 7822.5723,
+        97 => 8162.9165,
+        98 => 8515.854,
+        99 => 8881.85,
+        100 | 120 => 9261.387,
+        _ => elation_basic_level_damage(level) * 0.5,
+    }
 }
 
 pub fn calculate_damage(inp: &DamageInput) -> DamageBreakdown {

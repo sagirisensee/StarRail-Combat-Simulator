@@ -119,6 +119,61 @@ fn canonical_stat_bucket(stat_type: StatType) -> StatType {
 }
 
 #[derive(Debug, Clone)]
+pub struct CasterSnapshot {
+    pub caster_id: String,
+    pub level: i32,
+    pub is_enemy: bool,
+    pub element: String,
+    pub base_elem_dmg_boost: f64,
+    pub use_snapshot_entity: bool,
+    pub atk: f64,
+    pub base_atk: f64,
+    pub max_hp: f64,
+    pub base_hp: f64,
+    pub current_hp: f64,
+    pub def: f64,
+    pub base_def: f64,
+    pub speed: f64,
+    pub base_speed: f64,
+    pub crit_rate: f64,
+    pub crit_dmg: f64,
+    pub dmg_boost: f64,
+    pub res_pen: f64,
+    pub def_ignore: f64,
+    pub break_effect: f64,
+    pub elation: f64,
+    pub elation_extra: f64,
+}
+
+impl CasterSnapshot {
+    pub fn read_property(&self, prop: &str) -> Option<f64> {
+        match prop {
+            "Attack" => Some(self.atk),
+            "BaseAttack" => Some(self.base_atk),
+            "MaxHP" => Some(self.max_hp),
+            "BaseHP" => Some(self.base_hp),
+            "CurrentHP" => Some(self.current_hp),
+            "HPRatio" => Some(if self.max_hp > 0.0 {
+                (self.current_hp / self.max_hp).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }),
+            "Defence" => Some(self.def),
+            "BaseDefence" => Some(self.base_def),
+            "Speed" => Some(self.speed),
+            "BaseSpeed" => Some(self.base_speed),
+            "CriticalChanceBase" => Some(self.crit_rate),
+            "CriticalDamageBase" => Some(self.crit_dmg),
+            "BreakDamageAddedRatio" | "BreakDamageAddedRatioBase" => Some(self.break_effect),
+            "AllDamageTypeAddedRatio" => Some(self.dmg_boost),
+            "ElationDamageAddedRatio" | "ElationDamageAddedRatioBase" => Some(self.elation),
+            "ElationDamageExtraAddedRatio" => Some(self.elation_extra),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct VmModifierInstance {
     pub uid: u64,
     pub spawn_order: u64,
@@ -150,6 +205,9 @@ pub struct VmModifierInstance {
     pub team_block_max: f64,
     pub team_block_cur: f64,
     pub team_block_predicate: Option<serde_json::Value>,
+    pub single_block_max: f64,
+    pub single_block_cur: f64,
+    pub saved_toughness_dmg_reduction: Option<f64>,
     pub attached_departed: bool,
     pub attached_departed_targets: FxHashSet<String>,
     pub attached_unselectable: bool,
@@ -165,6 +223,7 @@ pub struct VmModifierInstance {
     pub stacked_red_stance: (f64, i32),
     pub destroyed: bool,
     pub stats_detached: bool,
+    pub caster_snapshot: Option<CasterSnapshot>,
 }
 
 impl VmModifierInstance {
@@ -291,6 +350,12 @@ impl ModifierEngine {
     pub fn set_modifier_is_halo(&mut self, uid: u64, is_halo: bool) {
         if let Some(m) = self.by_uid.get_mut(&uid) {
             m.is_halo = is_halo;
+        }
+    }
+
+    pub fn set_caster_snapshot(&mut self, uid: u64, snap: CasterSnapshot) {
+        if let Some(m) = self.by_uid.get_mut(&uid) {
+            m.caster_snapshot = Some(snap);
         }
     }
 
@@ -794,6 +859,9 @@ impl ModifierEngine {
                 team_block_max: 0.0,
                 team_block_cur: 0.0,
                 team_block_predicate: None,
+                single_block_max: 0.0,
+                single_block_cur: 0.0,
+                saved_toughness_dmg_reduction: None,
                 attached_departed: false,
                 attached_departed_targets: FxHashSet::default(),
                 attached_unselectable: false,
@@ -809,6 +877,7 @@ impl ModifierEngine {
                 stacked_red_stance: (0.0, 0),
                 destroyed: false,
                 stats_detached: false,
+                caster_snapshot: None,
             };
 
             self.by_uid.insert(new_uid, inst);
