@@ -73,23 +73,27 @@ def py_queues(sim: Any) -> Dict[str, str]:
         out["active_intent"] = (
             f"{getattr(intent, 'actor_id', '?')}:{getattr(intent, 'category', '?')}"
         )
+    if getattr(sched, "continuous_action_hold", False):
+        out["continuous_action_hold"] = "True"
     rt = getattr(sim, "vm_runtime", None)
     if rt is not None:
         for attr in (
+            "elation_points",
+            "in_elation_time",
+            "elation_time_units",
+            "elation_time_custom_tag",
             "_pending_use_skill_one_more",
-            "_elation_time_active",
-            "_elation_points",
-            "_pending_elation_inserts",
+            "_current_skill_name",
         ):
             val = getattr(rt, attr, None)
-            if val is None:
+            if val in (None, "", False, [], {}, 0.0):
                 continue
             try:
                 rendered = str(val)
             except Exception:
                 rendered = "<unrepr>"
             out[f"rt.{attr}"] = rendered[:160]
-    for attr in ("_elation_time_active", "_elation_points", "current_av"):
+    for attr in ("_elation_points", "current_av"):
         val = getattr(sim, attr, None)
         if val is not None:
             out[f"sim.{attr}"] = str(val)
@@ -139,6 +143,26 @@ def main() -> int:
     rs_sim.set_auto_ult(False)
 
     from simulator.effects import DamageAppliedEvent
+    from simulator.events import ActionExecuteEvent
+
+    py_actions: List[Any] = []
+    rt = py_sim.vm_runtime
+
+    def _on_action(ev: Any) -> None:
+        py_actions.append(
+            (
+                ev.actor_name,
+                ev.action_type,
+                getattr(ev.action_kind, "name", str(ev.action_kind)),
+                int(getattr(ev, "skill_config_id", 0)),
+                tuple(getattr(ev, "target_ids", ()) or ()),
+                str(getattr(rt, "_current_skill_name", "") or ""),
+                float(getattr(rt, "elation_points", 0.0) or 0.0),
+                bool(getattr(rt, "in_elation_time", False)),
+            )
+        )
+
+    py_sim.event_bus.subscribe(ActionExecuteEvent, _on_action)
 
     py_dmgs: List[Any] = []
     py_sim.event_bus.subscribe(
@@ -165,6 +189,7 @@ def main() -> int:
         prev_rs_d = distances(rs_sim, is_rust=True)
 
         py_before = len(py_dmgs)
+        py_act_before = len(py_actions)
         py_ent = py_sim.step()
         py_new = py_dmgs[py_before:]
         rs_actor = rs_sim.step()
@@ -182,7 +207,31 @@ def main() -> int:
                 for k, v in q.items()
                 if v not in ("[]", "{}", "None")
             )
+            rs_meta = (
+                dict(rs_sim.debug_pending()) if hasattr(rs_sim, "debug_pending") else {}
+            )
             rows.append(f"     pyQ: {brief or '-'}")
+            py_acts = py_actions[py_act_before:]
+            rs_ev = None
+            if hasattr(rs_sim, "recent_turn_events"):
+                evs = rs_sim.recent_turn_events(1)
+                rs_ev = evs[-1] if evs else None
+            rows.append(
+                "     act: py={} | rs={}".format(
+                    " ".join(
+                        f"{a[0]}/{a[1]}/kind={a[2]}/skid={a[3]}/skill={a[5]}"
+                        f"/elp={a[6]:.1f}/elT={a[7]}"
+                        for a in py_acts
+                    )
+                    or "-",
+                    (
+                        f"{rs_ev[1]}/{rs_ev[3]}/abil={rs_ev[4]}/"
+                        f"av={rs_ev[2]:.4f}/dmg={rs_ev[5]:.1f}"
+                        if rs_ev
+                        else "-"
+                    ),
+                )
+            )
         if flag:
             rows.append("    --- 上一步结束时的 distance ---")
             names = sorted(set(prev_py_d) | set(prev_rs_d), key=lambda n: prev_py_d.get(n, 1e18))

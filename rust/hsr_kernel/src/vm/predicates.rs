@@ -91,6 +91,9 @@ pub trait PredicateWorld: TargetWorld {
     fn current_wave(&self) -> i32 {
         1
     }
+    fn has_more_waves(&self) -> bool {
+        false
+    }
     fn check_skill_usage_limit(&self, _actor_id: &str, _skill_key: &str, _delay_req: i64) -> bool {
         true
     }
@@ -104,10 +107,19 @@ pub trait PredicateWorld: TargetWorld {
     fn stage_type(&self) -> &str {
         ""
     }
+    fn stage_id(&self) -> i32 {
+        0
+    }
     fn in_turn_phase1_end(&self) -> bool {
         false
     }
     fn has_active_battle_event_id(&self, _event_id: i32) -> bool {
+        false
+    }
+    fn eval_random_chance(&self, _ctx: &ExecutionContext, _chance: f64) -> Option<bool> {
+        None
+    }
+    fn has_avatar_or_appended(&self, _avatar_id: u32) -> bool {
         false
     }
     fn check_invasion_target(&self, _entity_id: &str) -> bool {
@@ -141,6 +153,12 @@ pub trait PredicateWorld: TargetWorld {
         false
     }
     fn is_relation_group_member(&self, _rel: &str, _member_type: &str, _targets: &[String]) -> bool {
+        false
+    }
+    fn is_in_character_id_group(&self, _group_name: &str, _avatar_id: i32) -> bool {
+        false
+    }
+    fn is_hit_blocked(&self, _entity_id: &str) -> bool {
         false
     }
 }
@@ -673,7 +691,7 @@ fn eval_predicate_raw(
         "RPG.GameCore.ByIsTargetValid" => {
             let mut targets = resolve_target_type(world, pred.get("TargetType"), ctx);
             if pred.get("AliveOnly").and_then(Value::as_bool).unwrap_or(false) {
-                let inc = world.include_limbo();
+                let inc = world.include_limbo() || world.include_phase_limbo();
                 targets.retain(|tid| {
                     tid == "__LEVEL__"
                         || world.get_entity(tid).is_some_and(|e| {
@@ -756,9 +774,13 @@ fn eval_predicate_raw(
             let elem = normalize_element(&raw_elem);
             Ok(!elem.is_empty()
                 && targets.iter().any(|tid| {
-                    world
-                        .get_entity(tid)
-                        .is_some_and(|e| e.weaknesses.iter().any(|w| normalize_element(w) == elem))
+                    world.get_entity(tid).is_some_and(|e| {
+                        e.weaknesses.iter().any(|w| normalize_element(w) == elem)
+                            && !e
+                                .protected_weaknesses
+                                .iter()
+                                .any(|w| normalize_element(w) == elem)
+                    })
                 }))
         }
 
@@ -822,6 +844,8 @@ fn eval_predicate_raw(
             .is_some_and(|&v| v > 0.5)),
 
         "RPG.GameCore.ByIsInElationTime" => Ok(world.in_elation_time()),
+        "RPG.GameCore.ByHasPausedElationTime" => Ok(false),
+        "RPG.GameCore.ByIsMazeSkillAffectCurrentWave" => Ok(world.current_wave() == 1),
         "RPG.GameCore.ByIsInsertAction" => {
             Ok(matches!(ctx.current_attack_type.as_str(), "Insert" | "Pursued"))
         }
@@ -835,6 +859,9 @@ fn eval_predicate_raw(
         }
         "RPG.GameCore.ByRandomChance" => {
             let chance = eval_num("Chance", 0.0);
+            if let Some(res) = world.eval_random_chance(ctx, chance) {
+                return Ok(res);
+            }
             Ok(chance >= 0.5)
         }
         "RPG.GameCore.ByCheckCustomValueBool" => {
@@ -1074,6 +1101,13 @@ fn eval_predicate_raw(
             let cur = world.stage_type();
             Ok(!want.is_empty() && !cur.is_empty() && want == cur)
         }
+        "RPG.GameCore.ByCompareStageID" => {
+            let cur_sid = world.stage_id() as f64;
+            let target_sid = eval_num("StageID", 0.0);
+            let cmp_raw = str_val(pred.get("CompareType"));
+            let cmp_type = if cmp_raw.is_empty() { "Equal" } else { cmp_raw.as_str() };
+            compare_values(cur_sid, target_sid, cmp_type)
+        }
         "RPG.GameCore.ByCompareTurnActionEntityTeamType" => {
             let is_dark = world
                 .current_turn_entity()
@@ -1209,6 +1243,13 @@ fn eval_predicate_raw(
                 && world
                     .get_entity(cid)
                     .is_some_and(|e| e.is_alive() || e.in_deathrattle_limbo))
+        }
+        "EMGMPMKEKOD" | "RPG.GameCore.EMGMPMKEKOD" => {
+            let aid = eval_num("ACCJKGEKHKP", 0.0).round_ties_even() as i64;
+            if aid <= 0 {
+                return Ok(false);
+            }
+            Ok(world.has_avatar_or_appended(aid as u32))
         }
         "MDCEMPKNOKN" => {
             let owner_id = ctx
@@ -1397,19 +1438,51 @@ fn eval_predicate_raw(
             let rhs = eval_num("CompareValue", 0.0);
             let cmp = str_val(pred.get("CompareType"));
             let cmp = if cmp.is_empty() { "Equal".to_string() } else { cmp };
-            // NOTE: `IncludeRedStance` 的红韧性比例依赖 `Entity::red_*` 字段，`TargetEntityView`
-            // 尚未透出；红韧性未激活时官方逻辑同样回落到常规韧性比例，故此处只实现常规路径。
+            let inc_red = pred
+                .get("IncludeRedStance")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             for tid in &targets {
                 let Some(e) = world.get_entity(tid) else {
                     continue;
                 };
-                let ratio = if e.max_toughness > 0.0 {
+                let ratio = if inc_red && e.red_stance_active && e.max_red_stance > 0.0 {
+                    e.current_red_stance / e.max_red_stance
+                } else if e.max_toughness > 0.0 {
                     e.current_toughness / e.max_toughness
                 } else {
                     0.0
                 };
                 if compare_values(ratio, rhs, &cmp)? {
                     return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        "RPG.GameCore.ByCompareRedStanceCount" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let lhs = targets
+                .first()
+                .and_then(|tid| world.get_entity(tid))
+                .map(|e| e.red_stance_count as f64)
+                .unwrap_or(0.0);
+            let rhs = eval_num("CompareValue", 0.0);
+            let cmp = str_val(pred.get("CompareType"));
+            let cmp = if cmp.is_empty() { "Equal".to_string() } else { cmp };
+            compare_values(lhs, rhs, &cmp)
+        }
+
+        "RPG.GameCore.ByContainsRedStance" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            for tid in &targets {
+                if let Some(e) = world.get_entity(tid) {
+                    if e.red_stance_count > 0
+                        || e.red_stance_active
+                        || world.has_behavior_flag(tid, "RedStance", None)
+                    {
+                        return Ok(true);
+                    }
                 }
             }
             Ok(false)
@@ -1481,6 +1554,45 @@ fn eval_predicate_raw(
                 })
                 .count();
             Ok(cnt == want_cnt)
+        }
+
+        "RPG.GameCore.ByIsInCharacterIDGroup" => {
+            let default_caster = serde_json::json!({"Alias": "Caster"});
+            let targets = resolve_target_type(
+                world,
+                pred.get("TargetType").or(Some(&default_caster)),
+                ctx,
+            );
+            let group_name = pred.get("Group").and_then(|v| v.as_str()).unwrap_or("");
+            if group_name.is_empty() {
+                return Ok(false);
+            }
+            Ok(targets.iter().any(|tid| {
+                world.get_entity(tid).is_some_and(|e| {
+                    e.avatar_id > 0 && world.is_in_character_id_group(group_name, e.avatar_id)
+                })
+            }))
+        }
+
+        "RPG.GameCore.ByIsGenderType" => {
+            let gender = pred
+                .get("Gender")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GENDER_MAN");
+            Ok(gender == "GENDER_MAN")
+        }
+
+        "RPG.GameCore.ByCheckFightFinish" => {
+            let has_enemy = world.entities().iter().any(|e| e.is_enemy && e.is_alive());
+            let has_ally = world.entities().iter().any(|e| !e.is_enemy && e.is_alive());
+            let has_more_waves = world.has_more_waves();
+            Ok((!has_enemy && !has_more_waves) || !has_ally)
+        }
+
+        "RPG.GameCore.ByIsTriggeredBlockDamage" => {
+            let default_t = serde_json::json!({"Alias": "ModifierOwnerEntity"});
+            let targets = resolve_target_type(world, Some(pred.get("TargetType").unwrap_or(&default_t)), ctx);
+            Ok(targets.iter().any(|tid| world.is_hit_blocked(tid)))
         }
 
         "RPG.GameCore.ByDieAnimFinished"

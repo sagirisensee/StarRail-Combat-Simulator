@@ -637,8 +637,10 @@ pub struct AbilityDef {
     pub target_info_type: String,
     pub on_start: Vec<Value>,
     pub on_add: Vec<Value>,
+    pub on_insert_abort: Vec<Value>,
     pub modifiers: FxHashMap<String, ModifierDef>,
     pub task_list_templates: FxHashMap<String, Vec<Value>>,
+    pub default_dynamic_floats: Vec<(i32, f64)>,
 }
 
 impl AbilityDef {
@@ -661,6 +663,9 @@ impl AbilityDef {
         if let Some(Value::Array(arr)) = map.get("OnAdd") {
             ab.on_add = arr.clone();
         }
+        if let Some(Value::Array(arr)) = map.get("OnInsertAbort") {
+            ab.on_insert_abort = arr.clone();
+        }
         if let Some(Value::Object(mods)) = map.get("Modifiers") {
             for (mname, mval) in mods {
                 ab.modifiers
@@ -678,6 +683,44 @@ impl AbilityDef {
                             .cloned()
                             .unwrap_or_default();
                         ab.task_list_templates.insert(tname.to_string(), tasks);
+                    }
+                }
+            }
+        }
+        if let Some(Value::Object(dvals)) = map.get("DynamicValues") {
+            if let Some(Value::Object(floats)) = dvals.get("Floats") {
+                for (fk, fv) in floats {
+                    let fh = fk.parse::<i32>().unwrap_or_else(|_| dotnet_hash(fk));
+                    if let Value::Object(entry) = fv {
+                        if let Some(raw_v) = entry.get("Value") {
+                            let num = match raw_v {
+                                Value::Object(om) => om.get("Value").and_then(Value::as_f64).unwrap_or(0.0),
+                                Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                                _ => 0.0,
+                            };
+                            ab.default_dynamic_floats.push((fh, num));
+                            continue;
+                        }
+                        if let Some(raw_fv) = entry.get("FixedValue") {
+                            let num = match raw_fv {
+                                Value::Object(om) => om.get("Value").and_then(Value::as_f64).unwrap_or(0.0),
+                                Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                                _ => 0.0,
+                            };
+                            ab.default_dynamic_floats.push((fh, num));
+                            continue;
+                        }
+                        if let Some(rtype) = entry
+                            .get("ReadInfo")
+                            .and_then(|ri| ri.get("Type"))
+                            .and_then(Value::as_str)
+                        {
+                            if rtype == "ClientOnly" && fh == 1681150302 {
+                                ab.default_dynamic_floats.push((fh, 5.0));
+                            } else if rtype == "None" && fh == -2014921304 {
+                                ab.default_dynamic_floats.push((fh, 5.0));
+                            }
+                        }
                     }
                 }
             }
@@ -785,6 +828,21 @@ impl CompiledAbilityBundle {
             }
         }
         self.global_modifiers.get(mod_name)
+    }
+
+    pub fn lookup_modifier_with_ref(
+        &self,
+        mod_name: &str,
+        ref_name: &str,
+        ability_name: &str,
+    ) -> Option<&ModifierDef> {
+        self.lookup_modifier(mod_name, ability_name).or_else(|| {
+            if !ref_name.is_empty() && ref_name != mod_name {
+                self.lookup_modifier(ref_name, ability_name)
+            } else {
+                None
+            }
+        })
     }
 
     pub fn get_modifier_status_type<'a>(&'a self, def: &'a ModifierDef) -> &'a str {
