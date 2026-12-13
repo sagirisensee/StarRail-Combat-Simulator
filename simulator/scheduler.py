@@ -29,6 +29,11 @@ from .actions import (
     FollowUpPhase,
     ScheduledActionIntent,
 )
+from .death_funnel import (
+    has_deferred_insert_kill,
+    has_pending_deathrattle_actions,
+    in_deathrattle_limbo,
+)
 from .events import ActionExecuteEvent, PrimaryDamageCompleteEvent, ActionEndEvent, TurnBeginEvent
 from .lifecycle import emit_sim_event
 from .priority_table import (
@@ -117,9 +122,9 @@ class ActionScheduler:
     def has_pending_deathrattle_or_limbo(self) -> bool:
         """亡语栅栏检查：是否存在待执行亡语动作 (`MonsterDeathRattle*`/`MonsterForceKill`) 或处于亡语悬停态的实体。"""
         for ent in getattr(self.sim, "entities", ()):
-            if getattr(ent, "_in_deathrattle_limbo", False):
+            if in_deathrattle_limbo(ent):
                 return True
-            if int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+            if has_pending_deathrattle_actions(ent):
                 return True
         rt = getattr(self.sim, "vm_runtime", None)
         lc = getattr(rt, "lifecycle", None) if rt is not None else None
@@ -335,7 +340,7 @@ class ActionScheduler:
             lc = getattr(rt, "lifecycle", None) if rt is not None else None
             if lc is not None and hasattr(lc, "finalize_deferred_insert_death"):
                 for ent in list(getattr(self.sim, "entities", ())):
-                    if getattr(ent, "_deferred_insert_death_killer", "") and not self.has_pending_non_limbo_insert(ent.name):
+                    if has_deferred_insert_kill(ent) and not self.has_pending_non_limbo_insert(ent.name):
                         lc.finalize_deferred_insert_death(ent.name)
         return removed
 
@@ -569,7 +574,7 @@ class ActionScheduler:
         return (
             getattr(ent, "current_hp", 1.0) > 0
             or getattr(ent, "is_infinite_hp", False)
-            or getattr(ent, "_in_deathrattle_limbo", False)
+            or in_deathrattle_limbo(ent)
         )
 
     def _discard_dead_heads(self) -> None:
@@ -749,7 +754,7 @@ class ActionScheduler:
                     finalized_any = False
                     if lc_end is not None and hasattr(lc_end, "finalize_deferred_insert_death"):
                         for ent_end in list(getattr(self.sim, "entities", ())):
-                            if getattr(ent_end, "_deferred_insert_death_killer", "") and not self.has_pending_non_limbo_insert(ent_end.name):
+                            if has_deferred_insert_kill(ent_end) and not self.has_pending_non_limbo_insert(ent_end.name):
                                 lc_end.finalize_deferred_insert_death(ent_end.name)
                                 finalized_any = True
                     if finalized_any:

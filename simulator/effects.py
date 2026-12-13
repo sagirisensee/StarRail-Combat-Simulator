@@ -14,6 +14,7 @@ from .events import (
     ToughnessReduceEvent, WeaknessBreakEvent, HPLostEvent
 )
 from .damage import DamageCalculator, DamageRequest, DamageBreakdown
+from .death_funnel import defer_defeat_kill, defer_insert_kill, in_deathrattle_limbo
 from .actions import DamageType
 from .lifecycle import emit_sim_event
 
@@ -187,7 +188,7 @@ class EffectResolver:
         if vm_rt is not None and vm_rt.modifier_engine.has_behavior_flag(target.name, "Deathrattle"):
             summoner_id = getattr(target, "summoner_name", None)
             if not summoner_id or not vm_rt.modifier_engine.has_behavior_flag(summoner_id, "Break"):
-                setattr(target, "_deferred_defeat_killer", actual_killer_name)
+                defer_defeat_kill(target, actual_killer_name)
                 scheduler = getattr(self.simulator, "scheduler", None)
                 if scheduler is not None:
                     scheduler.commit_reserved_wave()
@@ -199,7 +200,7 @@ class EffectResolver:
             and not scheduler.has_pending_elation_insert()
             and scheduler.has_pending_non_limbo_insert(target.name)
         ):
-            setattr(target, "_deferred_insert_death_killer", actual_killer_name)
+            defer_insert_kill(target, actual_killer_name)
             _dcb = getattr(self.simulator, "timeline_diag_cb", None)
             if callable(_dcb):
                 _its = [
@@ -924,7 +925,7 @@ class EffectResolver:
                     raw_dmg = vm_rt.modifier_engine.intercept_team_block_damage(target.name, raw_dmg)
 
             vm_atk_type = "DOT" if resolved_damage_type == DamageType.DOT else ""
-            was_alive = getattr(target, "current_hp", 0.0) > 0 or getattr(target, "_in_deathrattle_limbo", False)
+            was_alive = getattr(target, "current_hp", 0.0) > 0 or in_deathrattle_limbo(target)
             was_strictly_alive = getattr(target, "current_hp", 0.0) > 0
             notify_vm_being_hit = bool(
                 vm_rt is not None

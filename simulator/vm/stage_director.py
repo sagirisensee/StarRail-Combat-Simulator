@@ -7,6 +7,11 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from simulator.core import Entity, TurnSimulator
+from simulator.death_funnel import (
+    has_deferred_insert_kill,
+    has_pending_deathrattle_actions,
+    in_deathrattle_limbo,
+)
 from simulator.events import (
     EnemyDefeatedEvent,
     HPLostEvent,
@@ -1132,19 +1137,19 @@ class DataDrivenStageDirector:
 
         # 栅栏 1：亡语/limbo 悬停态、待执行亡语动作或延后插入死亡未清空时，严禁切波
         for ent in getattr(self.sim, "entities", ()):
-            if getattr(ent, "_in_deathrattle_limbo", False):
+            if in_deathrattle_limbo(ent):
                 return f"sim_limbo={ent.name}"
-            if int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+            if has_pending_deathrattle_actions(ent):
                 return f"sim_pdr={ent.name}"
-            if getattr(ent, "_deferred_insert_death_killer", ""):
+            if has_deferred_insert_kill(ent):
                 return f"sim_def={ent.name}"
         for mrs in self.runner.state.enemies:
             m_ent = mrs.entity
-            if getattr(m_ent, "_in_deathrattle_limbo", False):
+            if in_deathrattle_limbo(m_ent):
                 return f"mrs_limbo={m_ent.name}"
-            if int(getattr(m_ent, "_pending_deathrattle_actions", 0) or 0) > 0:
+            if has_pending_deathrattle_actions(m_ent):
                 return f"mrs_pdr={m_ent.name}"
-            if getattr(m_ent, "_deferred_insert_death_killer", ""):
+            if has_deferred_insert_kill(m_ent):
                 return f"mrs_def={m_ent.name}"
         if lc is not None and int(getattr(lc, "pending_deathrattle_together", 0) or 0) > 0:
             return f"pdr_together={lc.pending_deathrattle_together}"

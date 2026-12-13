@@ -24,6 +24,7 @@ import base64
 from collections import Counter
 from dataclasses import dataclass, field
 import json
+import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -266,6 +267,23 @@ def _walk_config_ability(
             )
 
 
+# 游玩模式专属节点族（对决/演化/拳愿/电视节目等），与 PvE 战斗对账无关：
+# 既不计入 PvE 缺口门禁，也不在 `--pve-only` 清单里展示。
+PVE_IRRELEVANT_TASK_SUBSTRINGS: Tuple[str, ...] = (
+    "VersusBar",
+    "EvolveBuild",
+    "FightFest",
+    "Television",
+    "ScoreCounter",
+    "ActivityTelevision",
+)
+
+
+def is_pve_relevant_task_type(name: str) -> bool:
+    """判断缺失节点是否可能影响 PvE 战斗（游玩模式专属节点族一律排除）。"""
+    return not any(token in str(name) for token in PVE_IRRELEVANT_TASK_SUBSTRINGS)
+
+
 @dataclass(frozen=True)
 class DomainCoverageStats:
     """Coverage summary for a single ConfigAbility domain (e.g. BattleEvent, Monster)."""
@@ -335,7 +353,28 @@ class CoverageAuditReport:
     prunable_types_count: int
     domains: Mapping[str, DomainCoverageStats]
 
-    def to_markdown(self, top_n: int = 25, domains: Optional[Sequence[str]] = None) -> str:
+    def pve_gap_types(self) -> Dict[str, int]:
+        """PvE 相关缺口节点类型 -> 出现次数（排除游玩模式专属节点族）。"""
+        merged: Counter[str] = Counter()
+        for st in self.domains.values():
+            for name, cnt in st.missing_tasks.items():
+                if is_pve_relevant_task_type(name):
+                    merged[str(name)] += int(cnt)
+            for name, cnt in st.noop_tasks.items():
+                if is_pve_relevant_task_type(name):
+                    merged[str(name)] += int(cnt)
+        return dict(merged)
+
+    def pve_gap_occurrences(self) -> int:
+        """PvE 相关缺口出现次数总和（CI 门禁口径）。"""
+        return sum(self.pve_gap_types().values())
+
+    def to_markdown(
+        self,
+        top_n: int = 25,
+        domains: Optional[Sequence[str]] = None,
+        pve_only: bool = False,
+    ) -> str:
         """Render a concise Markdown summary highlighting missing tasks & predicates."""
         lines: List[str] = [
             "# VM ConfigAbility 静态覆盖率审计报告",
@@ -373,13 +412,23 @@ class CoverageAuditReport:
             if not domains and dom_name == "5StarAvatar" and not has_gaps:
                 continue
             lines.extend(["", f"## {dom_name} 高频缺失清单 (Top {top_n})"])
-            if st.missing_tasks:
+            missing_tasks = {
+                k: v
+                for k, v in st.missing_tasks.items()
+                if not pve_only or is_pve_relevant_task_type(k)
+            }
+            noop_tasks = {
+                k: v
+                for k, v in st.noop_tasks.items()
+                if not pve_only or is_pve_relevant_task_type(k)
+            }
+            if missing_tasks:
                 lines.append("### 缺失 Task `$type`")
-                for k, cnt in list(st.missing_tasks.items())[:top_n]:
+                for k, cnt in list(missing_tasks.items())[:top_n]:
                     lines.append(f"- `{k}`: {cnt}")
-            if st.noop_tasks:
+            if noop_tasks:
                 lines.append("### 已登记未实现节点（机械缺口 fail-fast / 未定性混淆 no-op）")
-                for k, cnt in list(st.noop_tasks.items())[:top_n]:
+                for k, cnt in list(noop_tasks.items())[:top_n]:
                     tag = "[机械缺口]" if k in MECHANICAL_GAP_TASK_TYPES else "[未定性混淆]"
                     lines.append(f"- `{k}`: {cnt} {tag}")
             if st.missing_predicates:
@@ -406,6 +455,16 @@ class CoverageAuditReport:
             lines.extend(["", "## 未支持的 Modifier Stacking 枚举汇总"])
             for sk_name, cnt in all_missing_stacking.most_common():
                 lines.append(f"- `{sk_name}`: {cnt}")
+
+        lines.extend(
+            [
+                "",
+                "## PvE 缺口门禁口径",
+                f"- PvE 相关缺口: `{self.pve_gap_occurrences()}` 次 / "
+                f"`{len(self.pve_gap_types())}` 类"
+                f"（排除 {len(PVE_IRRELEVANT_TASK_SUBSTRINGS)} 个游玩模式专属节点族）",
+            ]
+        )
 
         return "\n".join(lines)
 
@@ -672,9 +731,29 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         default=25,
         help="Maximum missing entries to list per domain (default: 25).",
     )
+    parser.add_argument(
+        "--pve-only",
+        action="store_true",
+        help="只列与 PvE 战斗相关的缺口（过滤对决/演化/拳愿/电视节目等游玩模式专属节点族）。",
+    )
+    parser.add_argument(
+        "--max-pve-gaps",
+        type=int,
+        default=None,
+        help="PvE 相关缺口出现次数超过该值时以退出码 2 失败（CI 门禁）。",
+    )
     args = parser.parse_args(argv)
     report = VMCoverageAuditor().audit_all()
-    print(report.to_markdown(top_n=args.top, domains=args.domain))
+    print(report.to_markdown(top_n=args.top, domains=args.domain, pve_only=args.pve_only))
+    pve_gaps = report.pve_gap_occurrences()
+    if args.max_pve_gaps is not None and pve_gaps > args.max_pve_gaps:
+        print(
+            f"\n[GATE] PvE 缺口 {pve_gaps} 次 > 允许上限 {args.max_pve_gaps} 次",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    if args.max_pve_gaps is not None:
+        print(f"\n[GATE] PvE 缺口 {pve_gaps} 次 <= 允许上限 {args.max_pve_gaps} 次")
 
 
 if __name__ == "__main__":

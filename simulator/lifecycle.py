@@ -15,6 +15,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
+from .death_funnel import (  # noqa: F401 - 兼容既有 `from .lifecycle import ...` 导入路径
+    clear_deathrattle_limbo,
+    decrement_deathrattle_actions,
+    enter_deathrattle_limbo,
+    increment_deathrattle_actions,
+    is_entity_alive_or_limbo,
+)
 from .events import (
     ActionEndEvent,
     ActionExecuteEvent,
@@ -248,59 +255,8 @@ class CallbackInterventionHook(InterventionHook):
             self._on_drain_boundary()
 
 
-def is_entity_alive_or_limbo(ent: Any) -> bool:
-    """判断实体是否仍处于存活、无限生命或亡语悬停态 (`_in_deathrattle_limbo`)。"""
-    return bool(
-        ent is not None
-        and (
-            float(getattr(ent, "current_hp", 0.0)) > 0.0
-            or bool(getattr(ent, "is_infinite_hp", False))
-            or bool(getattr(ent, "_in_deathrattle_limbo", False))
-        )
-    )
-
-
-def enter_deathrattle_limbo(ent: Any) -> None:
-    """将实体置入亡语悬停态，等待其临终反噬/亡语插队动作完成再正式退场。"""
-    if ent is not None:
-        setattr(ent, "_in_deathrattle_limbo", True)
-        setattr(ent, "_deathrattle_stripped", False)
-
-
-def clear_deathrattle_limbo(ent: Any, *, clear_deferred_die: bool = True) -> Tuple[bool, bool]:
-    """清理实体的亡语悬停态及计数标志，返回 `(was_limbo, was_deferred_die)`。"""
-    if ent is None:
-        return False, False
-    was_limbo = bool(getattr(ent, "_in_deathrattle_limbo", False))
-    was_deferred_die = bool(getattr(ent, "_deferred_listen_die", False))
-    if was_limbo:
-        setattr(ent, "_in_deathrattle_limbo", False)
-    if clear_deferred_die and was_deferred_die:
-        setattr(ent, "_deferred_listen_die", False)
-    setattr(ent, "_deathrattle_stripped", False)
-    setattr(ent, "_die_immediately_after_deathrattle", False)
-    setattr(ent, "_pending_deathrattle_actions", 0)
-    return was_limbo, was_deferred_die
-
-
-def increment_deathrattle_actions(ent: Any) -> int:
-    """递增实体待完成的异步亡语插队动作计数。"""
-    if ent is None:
-        return 0
-    cnt = int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) + 1
-    setattr(ent, "_pending_deathrattle_actions", cnt)
-    return cnt
-
-
-def decrement_deathrattle_actions(ent: Any) -> int:
-    """递减实体待完成的异步亡语插队动作计数（钳位至 >= 0）。"""
-    if ent is None:
-        return 0
-    cnt = max(0, int(getattr(ent, "_pending_deathrattle_actions", 0) or 0) - 1)
-    setattr(ent, "_pending_deathrattle_actions", cnt)
-    return cnt
-
-
+# 阵亡收口的读写策略已收敛到 simulator/death_funnel.py；此处保留同名再导出，
+# 让既有 `from .lifecycle import enter_deathrattle_limbo` 等导入路径继续可用。
 class ExecutionLifecycle:
     """管理攻击作用域、延后死亡/亡语队列与 8 阶段统一结算栅栏的单一真值状态机。"""
 
