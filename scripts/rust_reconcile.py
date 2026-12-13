@@ -10,6 +10,7 @@ damage directly against Ground Truth (GT) log damage.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -70,6 +71,7 @@ def _build_enemy_target_plan_entries(
     target_plan: Sequence[Dict[str, Any]],
     enemy_uid_map: Dict[int, str],
     enemy_hits: Sequence[Any] = (),
+    enemy_friend_targets: Sequence[Any] = (),
 ) -> List[Tuple[float, str, List[List[str]]]]:
     hits_by_key: Dict[Tuple[float, int], deque] = defaultdict(deque)
     for h in enemy_hits or ():
@@ -109,19 +111,19 @@ def _build_enemy_target_plan_entries(
                         # gain when a memosprite was actually hit).
                         ordered: List[str] = []
                         if sr_sel:
-                            ordered.append(str(sr_sel))
+                            ordered.append(_resolve_turn_owner(str(sr_sel), enemy_uid_map))
                         for ht in sr_v2_hits:
-                            hs = str(ht)
+                            hs = _resolve_turn_owner(str(ht), enemy_uid_map)
                             if hs and hs not in ordered:
                                 ordered.append(hs)
                         sub_lists[idx] = ordered
                     else:
                         if sr_sel:
-                            s = str(sr_sel)
+                            s = _resolve_turn_owner(str(sr_sel), enemy_uid_map)
                             sub_lists[idx] = [s] + [x for x in sub_lists[idx] if x != s]
                         sr_hits = getattr(sr, "hit_allies", None) or []
                         for ht in sr_hits:
-                            hs = str(ht)
+                            hs = _resolve_turn_owner(str(ht), enemy_uid_map)
                             if hs and hs not in sub_lists[idx]:
                                 sub_lists[idx].append(hs)
             else:
@@ -130,9 +132,9 @@ def _build_enemy_target_plan_entries(
                 if h_hits:
                     ordered = []
                     if v2_sel:
-                        ordered.append(str(v2_sel))
+                        ordered.append(_resolve_turn_owner(str(v2_sel), enemy_uid_map))
                     for ht in h_hits:
-                        hs = str(ht)
+                        hs = _resolve_turn_owner(str(ht), enemy_uid_map)
                         if hs and hs not in ordered:
                             ordered.append(hs)
                     if sub_lists:
@@ -140,12 +142,35 @@ def _build_enemy_target_plan_entries(
                     else:
                         sub_lists = [ordered]
                 elif v2_sel:
-                    s = str(v2_sel)
+                    s = _resolve_turn_owner(str(v2_sel), enemy_uid_map)
                     if sub_lists:
                         sub_lists[0] = [s] + [x for x in sub_lists[0] if x != s]
                     else:
                         sub_lists = [[s]]
         entries.append((av, actor_name, sub_lists))
+    for (h_av, h_uid), rem_q in hits_by_key.items():
+        while rem_q:
+            h = rem_q.popleft()
+            actor_name = str(enemy_uid_map[h_uid]) if h_uid in enemy_uid_map else ""
+            sub_recs = getattr(h, "sub_records", None) or []
+            sub_lists = []
+            if sub_recs:
+                for sr in sub_recs:
+                    sr_sel = getattr(sr, "v2_selected_target", None)
+                    sub_lists.append(
+                        [_resolve_turn_owner(str(sr_sel), enemy_uid_map)] if sr_sel else []
+                    )
+            else:
+                v2_sel = getattr(h, "v2_selected_target", None)
+                if v2_sel:
+                    sub_lists = [[_resolve_turn_owner(str(v2_sel), enemy_uid_map)]]
+            if any(sub_lists):
+                entries.append((float(h_av), actor_name, sub_lists))
+    for f_av, f_caster, _f_sid, f_tgt in enemy_friend_targets or ():
+        c_nm = _resolve_turn_owner(str(f_caster), enemy_uid_map)
+        t_nm = _resolve_turn_owner(str(f_tgt), enemy_uid_map)
+        if c_nm and t_nm:
+            entries.append((float(f_av), c_nm, [[t_nm]]))
     return entries
 
 
@@ -166,6 +191,7 @@ def reconcile_rust_case(
     av_budget_override: Optional[float] = None,
     inspect_av: Optional[float] = None,
     av_window: float = 0.05,
+    show_timeline: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     log_path = os.path.join(ROOT_DIR, "battle_logs", log_filename)
@@ -264,11 +290,53 @@ def reconcile_rust_case(
         e.name for e in getattr(py_sim, "entities", ()) if getattr(e, "is_memosprite", False)
     }
 
+    # Populate ServantBlueprint skill_target_infos (e.g., Servant Skill01 AllEnemy TargetInfo)
+    if hasattr(rust_sim, "set_servant_skill_target_infos") and hasattr(py_sim, "vm_runtime") and py_sim.vm_runtime is not None:
+        _sv_loader = getattr(py_sim.vm_runtime, "loader", None)
+        if _sv_loader is not None:
+            _seen_sv_ti: set[int] = set()
+            for _ent in getattr(py_sim, "entities", ()) or ():
+                if getattr(_ent, "is_enemy", False):
+                    continue
+                _av_id = getattr(_ent, "avatar_id", None)
+                if not _av_id:
+                    continue
+                _cand_sv = 10000 + int(_av_id)
+                if _cand_sv in _seen_sv_ti:
+                    continue
+                if hasattr(_sv_loader, "_ensure_servants"):
+                    _sv_loader._ensure_servants()
+                if _cand_sv not in getattr(_sv_loader, "_servants", {}):
+                    continue
+                _seen_sv_ti.add(_cand_sv)
+                _sv_spec = _sv_loader.load_servant(_cand_sv, owner_avatar_id=int(_av_id), eidolon=int(getattr(_ent, "eidolon", 0) or 0))
+                _sv_cfg = getattr(_sv_spec, "config", None) or {}
+                _ti_map: Dict[str, str] = {}
+                for _sk in _sv_cfg.get("SkillList") or ():
+                    if isinstance(_sk, dict) and _sk.get("Name") and isinstance(_sk.get("TargetInfo"), dict):
+                        _ti_map[str(_sk["Name"])] = json.dumps(_sk["TargetInfo"], ensure_ascii=False)
+                if _ti_map:
+                    rust_sim.set_servant_skill_target_infos(_cand_sv, _ti_map)
+                from simulator.golden.models import SERVANT_NAMES as _SV_NAMES
+                _sv_name = str(_SV_NAMES.get(_cand_sv, f"Servant_{_cand_sv}"))
+                _sv_stance_lists = getattr(_sv_spec, "ability_stance_lists", None) or {}
+                for _ab_nm, _ssl in _sv_stance_lists.items():
+                    _smap = {
+                        _h: float(_ssl[_i])
+                        for _i, _h in enumerate((1659254037, 1182064154, -1315627076))
+                        if _i < len(_ssl) and float(_ssl[_i]) > 0.0
+                    }
+                    if _smap:
+                        rust_sim.set_equip_dynamics(_sv_name, str(_ab_nm), _smap)
+
     # Attach V2 crit oracle, enemy target plan, enemy retarget oracle, & modifier oracle
     rust_sim.set_crit_oracle(_build_crit_oracle_entries(golden, enemy_uid_map))
     rust_sim.set_enemy_target_plan(
         _build_enemy_target_plan_entries(
-            target_plan, enemy_uid_map, getattr(meta, "enemy_hits", ()) or ()
+            target_plan,
+            enemy_uid_map,
+            getattr(meta, "enemy_hits", ()) or (),
+            getattr(meta, "v2_enemy_friend_targets", ()) or (),
         )
     )
     if hasattr(rust_sim, "set_enemy_attack_skip_plan"):
@@ -325,6 +393,15 @@ def reconcile_rust_case(
             be_rt_entries.append((float(h_av), str(v_nm)))
     if be_rt_entries and hasattr(rust_sim, "set_battle_event_retarget_oracle"):
         rust_sim.set_battle_event_retarget_oracle(be_rt_entries)
+    mod_rt_entries: List[Tuple[float, str, str, str]] = [
+        (float(m_av), str(m_caster or ""), str(m_owner or ""), str(m_name or ""))
+        for (_seq, m_av, m_kind, m_caster, m_owner, m_name, _m_layer, _m_flags) in (
+            getattr(meta, "v2_modifier_timeline", ()) or ()
+        )
+        if m_kind == "ADD" and m_owner and m_name
+    ]
+    if mod_rt_entries and hasattr(rust_sim, "set_mod_add_retarget_oracle"):
+        rust_sim.set_mod_add_retarget_oracle(mod_rt_entries)
     be_act_entries: List[Tuple[float, int, int, str]] = [
         (float(b_av), int(b_id), int(b_sid), str(b_tgt or ""))
         for (b_av, b_id, b_sid, b_tgt) in (getattr(meta, "battle_event_actions", ()) or ())
@@ -387,6 +464,57 @@ def reconcile_rust_case(
             if idx_tl not in used_tl_init
         ]
         rust_sim.set_v2_modifier_timeline(tl_entries)
+    if hasattr(rust_sim, "set_v2_enemy_advance_avs"):
+        rust_sim.set_v2_enemy_advance_avs(
+            [float(a) for a in (getattr(meta, "v2_enemy_advance_avs", ()) or ())]
+        )
+    if hasattr(rust_sim, "set_v2_enemy_spawns"):
+        rust_sim.set_v2_enemy_spawns(
+            [(float(a), int(mid), str(nm)) for a, mid, nm in (getattr(meta, "enemy_spawns", ()) or ())]
+        )
+    if hasattr(rust_sim, "set_pending_wave_enemy_phases"):
+        _sd_ph = getattr(py_sim, "_stage_director", None)
+        _rn_ph = getattr(_sd_ph, "runner", None) if _sd_ph is not None else getattr(py_sim, "_stage_runner", None)
+        _bs_ph = getattr(_rn_ph, "built_stage", None) if _rn_ph is not None else None
+        for _w_i, _w_obj in enumerate(getattr(_bs_ph, "waves", ()) or ()):
+            if _w_i == 0:
+                continue
+            for _bp_ph in getattr(_w_obj, "enemies", ()) or ():
+                _ph_hps = [float(x) for x in (getattr(_bp_ph, "phase_max_hps", None) or ())]
+                _ph_t = [float(x) for x in (getattr(_bp_ph, "phase_max_toughnesses", None) or ())]
+                _mp = max(int(getattr(_bp_ph, "max_phase", 1) or 1), len(_ph_hps), 1)
+                if _mp > 1 or len(_ph_hps) > 1:
+                    rust_sim.set_pending_wave_enemy_phases(
+                        int(_w_i),
+                        int(getattr(_bp_ph, "monster_id", 0) or 0),
+                        _mp,
+                        _ph_hps,
+                        _ph_t,
+                    )
+    if hasattr(rust_sim, "set_card_buff_selection_oracle"):
+        confirmed_light: List[Tuple[float, int]] = [
+            (float(a), 700027) for a in (getattr(meta, "player_shield_avs", ()) or ())
+        ]
+        observed_dark: List[Tuple[float, int]] = [
+            (float(a), 700028) for a in (getattr(meta, "enemy_shield_avs", ()) or ())
+        ]
+        shake_by_av: Dict[float, Set[str]] = defaultdict(set)
+        for m_ev in getattr(meta, "v2_modifier_events", ()) or ():
+            if str(m_ev[3] or "") == "MMonster_W5_AsatPramad_00_Shake":
+                shake_by_av[round(float(m_ev[0]), 2)].add(str(m_ev[2] or ""))
+        for s_av, owners in shake_by_av.items():
+            if len(owners) >= 2:
+                observed_dark.append((float(s_av), 700030))
+        if confirmed_light or observed_dark:
+            rust_sim.set_card_buff_selection_oracle(confirmed_light, observed_dark)
+    if hasattr(rust_sim, "set_action_delay_chance_oracle") and getattr(meta, "enemy_action_delay_deltas", ()):
+        ad_entries: List[Tuple[float, int, float]] = [
+            (float(d_av), int(d_uid), float(d_val))
+            for (d_av, d_uid, d_val) in meta.enemy_action_delay_deltas
+        ]
+        rust_sim.set_action_delay_chance_oracle(ad_entries)
+    if inspect_av is not None and hasattr(rust_sim, "set_diag_trace_enabled"):
+        rust_sim.set_diag_trace_enabled(True)
 
     av_budget = float(getattr(golden, "final_av", 0.0) or 0.0)
     if av_budget_override is not None:
@@ -441,7 +569,7 @@ def reconcile_rust_case(
                     if idx < len(seq) and seq[idx]:
                         return [str(seq[idx])]
                     return None
-        elif kind in ("basic", "skill", "ult"):
+        elif kind in ("basic", "skill"):
             for (p_av, p_name), enames in player_enemy_targets.items():
                 if p_name == actor and abs(float(p_av) - key_av) <= 0.05 and enames:
                     cur_idx = player_enemy_cursor.get((p_av, p_name), 0)
@@ -530,6 +658,7 @@ def reconcile_rust_case(
         for sq in servant_queues.values()
         for _idx, item in sq
     ]
+    timeline_turn_seqs = [int(getattr(it, "turn_seq", -1)) for it in timeline]
     rust_sim.set_replay_plan(
         replay_ults,
         replay_turn_meta,
@@ -538,6 +667,7 @@ def reconcile_rust_case(
         replay_actor_actions,
         replay_servant_actions,
         servant_skill02_ids,
+        timeline_turn_seqs,
     )
     has_break_in_log = (
         any(getattr(d, "damage_type", "") == "Break" for t in golden.turns for d in t.damages)
@@ -560,10 +690,20 @@ def reconcile_rust_case(
         head_u = rust_sim.peek_replay_ult()
         nxt_peek = rust_sim.peek_next_actor()
         land_peek = float(rust_sim.peek_landing_av())
+        def _is_enemy_name(nm: Optional[str]) -> bool:
+            if not nm:
+                return False
+            if nm in enemy_names:
+                return True
+            if hasattr(rust_sim, "is_enemy_entity") and rust_sim.is_enemy_entity(nm):
+                enemy_names.add(nm)
+                return True
+            return False
+
         has_pending_spirit_at_budget = (
             nxt_peek is not None
             and nxt_peek not in player_actors
-            and nxt_peek not in enemy_names
+            and not _is_enemy_name(nxt_peek)
             and nxt_peek not in countdown_names
             and land_peek <= av_budget + 1e-4
         )
@@ -594,7 +734,7 @@ def reconcile_rust_case(
                             cand_ult >= land_av - 0.25
                             and nxt is not None
                             and (
-                                nxt in enemy_names
+                                _is_enemy_name(nxt)
                                 or nxt in countdown_names
                                 or nxt in battle_event_names
                                 or nxt.startswith("BattleEvent_")
@@ -604,7 +744,7 @@ def reconcile_rust_case(
                         blocked_player_owner = (
                             cand_ult >= land_av - 0.25
                             and nxt is not None
-                            and nxt not in enemy_names
+                            and not _is_enemy_name(nxt)
                             and nxt not in countdown_names
                             and nxt not in battle_event_names
                             and not nxt.startswith("BattleEvent_")
@@ -625,11 +765,19 @@ def reconcile_rust_case(
                     break
                 if aha_av is not None and (ult_av is None or aha_av <= ult_av + 1e-6):
                     rust_sim.advance_clock(aha_av - now0)
+                    if show_timeline and (inspect_av is None or abs(float(rust_sim.current_av) - float(inspect_av)) <= av_window):
+                        en_s = [(n, round(rust_sim.entity_state(n)[1], 2)) for n in sorted(player_actors) if rust_sim.entity_state(n)]
+                        print(f"  [RS_AHA ] av={float(rust_sim.current_av):7.4f} en_before={en_s}")
                     rust_sim.fire_due_aha_turns()
+                    if show_timeline and (inspect_av is None or abs(float(rust_sim.current_av) - float(inspect_av)) <= av_window):
+                        en_s = [(n, round(rust_sim.entity_state(n)[1], 2)) for n in sorted(player_actors) if rust_sim.entity_state(n)]
+                        print(f"  [RS_AHA ] av={float(rust_sim.current_av):7.4f} en_after={en_s}")
                     rust_sim.replay_fire_due_ults(False)
                 else:
                     assert ult_av is not None
                     rust_sim.advance_clock(ult_av - now0)
+                    if show_timeline and (inspect_av is None or abs(float(rust_sim.current_av) - float(inspect_av)) <= av_window):
+                        print(f"  [RS_ULT ] av={float(rust_sim.current_av):7.4f} head={head_u}")
                     if hasattr(rust_sim, "fire_due_aha_turns"):
                         rust_sim.fire_due_aha_turns()
                     rust_sim.replay_fire_due_ults(False)
@@ -643,7 +791,7 @@ def reconcile_rust_case(
             and head_u[3] != "环境/插队"
             and nxt is not None
             and (
-                nxt in enemy_names
+                _is_enemy_name(nxt)
                 or nxt in countdown_names
                 or (
                     nxt not in battle_event_names
@@ -659,6 +807,8 @@ def reconcile_rust_case(
 
         actor_name = rust_sim.advance_to_next_turn()
         if actor_name is None:
+            if show_timeline and (inspect_av is None or abs(float(rust_sim.current_av) - float(inspect_av)) <= av_window):
+                print(f"  [RS_NONE] av={float(rust_sim.current_av):7.4f}")
             idle_steps += 1
             if idle_steps > 50:
                 break
@@ -667,18 +817,23 @@ def reconcile_rust_case(
 
         head_u = rust_sim.peek_replay_ult()
         if (
-            float(rust_sim.current_av) < 1e-4
+            (hasattr(rust_sim, "should_fire_pre_turn_ults") and rust_sim.should_fire_pre_turn_ults(actor_name))
+            or float(rust_sim.current_av) < 1e-4
             or (
-                actor_name not in enemy_names
+                not _is_enemy_name(actor_name)
                 and head_u is not None
                 and head_u[3] == actor_name
             )
         ):
             rust_sim.replay_fire_due_ults(False)
+            if rust_sim.current_turn_entity() is None:
+                if show_timeline and (inspect_av is None or abs(float(rust_sim.current_av) - float(inspect_av)) <= av_window):
+                    print(f"  [RS_SKIP] av={float(rust_sim.current_av):7.4f} actor={actor_name} head={head_u}")
+                continue
 
         override: Optional[str] = None
         target_ids: Optional[List[str]] = None
-        if actor_name not in enemy_names and actor_name not in countdown_names:
+        if not _is_enemy_name(actor_name) and actor_name not in countdown_names:
             dec = rust_sim.pop_replay_actor_decision(actor_name, False)
             if dec is not None:
                 override, target_ids = dec
@@ -689,6 +844,10 @@ def reconcile_rust_case(
             ):
                 break
 
+        if show_timeline and (inspect_av is None or abs(float(rust_sim.current_av) - float(inspect_av)) <= av_window):
+            be_s = [(n, round(rust_sim.entity_state(n)[3], 1)) for n in rust_sim.entity_names() if n.startswith("BattleEvent_") and rust_sim.entity_state(n)]
+            en_s = [(n, round(rust_sim.entity_state(n)[1], 1), round(rust_sim.entity_state(n)[3], 1)) for n in sorted(player_actors) if rust_sim.entity_state(n)]
+            print(f"  [RS_TURN] av={float(rust_sim.current_av):7.4f} actor={actor_name} ov={override} tgts={target_ids} en={en_s} be={be_s}")
         rust_sim.execute_current_turn(override, target_ids)
         if hasattr(rust_sim, "fire_due_aha_turns"):
             rust_sim.fire_due_aha_turns()
@@ -714,6 +873,8 @@ def reconcile_rust_case(
             gt_by_av[av_k] = gt_by_av.get(av_k, 0.0) + float(d.damage)
             gt_total += float(d.damage)
 
+    if hasattr(rust_sim, "all_enemy_names"):
+        enemy_names.update(rust_sim.all_enemy_names())
     rs_by_av: Dict[float, float] = {}
     rs_total = 0.0
     all_rs_records = rust_sim.damage_log_records_full()
@@ -752,7 +913,38 @@ def reconcile_rust_case(
 
     inspect_gt: List[Dict[str, Any]] = []
     inspect_rs: List[Dict[str, Any]] = []
+    inspect_plans: List[Tuple[int, float, str, str, int, Optional[List[str]]]] = []
+    inspect_spawns: List[Tuple[float, str, int, List[int]]] = []
+    inspect_defers: List[Tuple[float, str, str, bool, bool, str]] = []
+    inspect_mods: List[Tuple[str, List[Tuple[str, int, int]]]] = []
+    inspect_debuffs: List[Tuple[float, str, str, str]] = []
+    inspect_be_hits: List[Tuple[float, str, str, str, str, float]] = []
+    inspect_delays: List[Tuple[float, str, float, float, str, str, List[str]]] = []
     if inspect_av is not None:
+        if hasattr(rust_sim, "delay_diag"):
+            inspect_delays = list(rust_sim.delay_diag(float(inspect_av), float(av_window)))
+        if hasattr(rust_sim, "infinite_spawn_diag"):
+            inspect_spawns = list(rust_sim.infinite_spawn_diag(float(inspect_av), float(av_window)))
+        if hasattr(rust_sim, "defer_kill_diag"):
+            inspect_defers = list(rust_sim.defer_kill_diag(float(inspect_av), float(av_window)))
+        if hasattr(rust_sim, "debuff_stack_diag"):
+            inspect_debuffs = list(rust_sim.debuff_stack_diag(float(inspect_av), float(av_window)))
+        inspect_plans = [
+            row
+            for row in sorted(replay_actor_actions, key=lambda x: x[0])
+            if abs(float(row[1]) - float(inspect_av)) <= av_window
+        ]
+        for u_row in replay_ults:
+            if abs(float(u_row[1]) - float(inspect_av)) <= av_window:
+                inspect_plans.append(
+                    (int(u_row[0]), float(u_row[1]), str(u_row[2]), f"ULT(ow={u_row[5]},k={u_row[3]},ts={u_row[6]},betw={u_row[7]})", int(u_row[4]), u_row[8])
+                )
+        for s_row in replay_servant_actions:
+            if abs(float(s_row[1]) - float(inspect_av)) <= av_window:
+                inspect_plans.append(
+                    (int(s_row[0]), float(s_row[1]), str(s_row[2]), str(s_row[3]), int(s_row[4]), s_row[5])
+                )
+        inspect_plans.sort(key=lambda x: x[0])
         for t in golden.turns:
             if abs(float(t.av) - float(inspect_av)) > av_window:
                 continue
@@ -770,13 +962,32 @@ def reconcile_rust_case(
                     }
                 )
         if hasattr(rust_sim, "damage_diag_records"):
-            for rec in rust_sim.damage_diag_records(float(inspect_av), float(av_window)):
-                if (
-                    rec.actor in enemy_names
-                    or rec.actor in countdown_names
-                    or rec.actor in battle_event_names
-                    or rec.actor.startswith("BattleEvent_")
-                ):
+            for r_idx, rec in enumerate(rust_sim.damage_diag_records(float(inspect_av), float(av_window))):
+                if rec.actor in battle_event_names or rec.actor.startswith("BattleEvent_"):
+                    inspect_be_hits.append(
+                        (
+                            float(rec.av),
+                            f"#{r_idx}:{rec.actor}",
+                            str(rec.target),
+                            str(rec.ability),
+                            str(rec.skill_type),
+                            float(rec.final_dmg),
+                        )
+                    )
+                    continue
+                if rec.actor in enemy_names:
+                    inspect_be_hits.append(
+                        (
+                            float(rec.av),
+                            f"E#{r_idx}:{rec.actor}",
+                            str(rec.target),
+                            str(rec.ability),
+                            str(rec.skill_type),
+                            float(rec.final_dmg),
+                        )
+                    )
+                    continue
+                if rec.actor in countdown_names:
                     continue
                 if rec.is_dot or rec.skill_type == "DoT":
                     continue
@@ -803,6 +1014,32 @@ def reconcile_rust_case(
                         "eff_res": float(rec.eff_res),
                     }
                 )
+        if hasattr(rust_sim, "entity_modifier_layers"):
+            seen_tgts: List[str] = []
+            for h in inspect_rs:
+                tgt = str(h.get("target") or "")
+                if tgt and tgt not in seen_tgts:
+                    seen_tgts.append(tgt)
+                if len(seen_tgts) >= 5:
+                    break
+            if not seen_tgts:
+                for nm in enemy_names:
+                    if rust_sim.entity_modifier_layers(nm):
+                        seen_tgts.append(nm)
+                    if len(seen_tgts) >= 5:
+                        break
+            for nm in sorted(player_actors):
+                if nm not in seen_tgts and rust_sim.entity_modifier_layers(nm):
+                    seen_tgts.append(nm)
+            for tgt in seen_tgts:
+                layers = list(rust_sim.entity_modifier_layers(tgt))
+                if layers:
+                    hp_s = ""
+                    if hasattr(rust_sim, "entity_state"):
+                        st_tup = rust_sim.entity_state(tgt)
+                        if st_tup is not None:
+                            hp_s = f" hp={float(st_tup[0]):.1f} st={float(st_tup[2]):.1f} brk={int(bool(st_tup[4]))}"
+                    inspect_mods.append((f"{tgt}{hp_s}", layers))
 
     res = {
         "log": log_filename,
@@ -823,6 +1060,13 @@ def reconcile_rust_case(
         "unhandled_tasks": unhandled_tasks,
         "inspect_gt": inspect_gt,
         "inspect_rs": inspect_rs,
+        "inspect_plans": inspect_plans,
+        "inspect_spawns": inspect_spawns,
+        "inspect_defers": inspect_defers,
+        "inspect_mods": inspect_mods,
+        "inspect_debuffs": inspect_debuffs,
+        "inspect_be_hits": inspect_be_hits,
+        "inspect_delays": inspect_delays,
     }
     if verbose:
         res["rs_records"] = all_rs_records
@@ -836,6 +1080,7 @@ def main() -> int:
     parser.add_argument("--av-budget", type=float, default=None, help="Truncate simulation & GT comparison at this AV")
     parser.add_argument("--av", type=float, default=None, help="Inspect per-hit multiplier breakdown & GT/RS ratio at this AV")
     parser.add_argument("--av-window", type=float, default=0.05, help="AV tolerance window for --av inspection (default: 0.05)")
+    parser.add_argument("--timeline", action="store_true", help="Print Rust turn timeline (filtered by --av/--av-window if given)")
     args = parser.parse_args()
 
     if args.all:
@@ -857,6 +1102,7 @@ def main() -> int:
                 av_budget_override=args.av_budget,
                 inspect_av=args.av,
                 av_window=args.av_window,
+                show_timeline=args.timeline,
             )
         except Exception as exc:
             print(f"[{idx:02d}/{len(targets):02d}] ERR  {short:<26} {type(exc).__name__}: {exc}")
@@ -896,6 +1142,21 @@ def main() -> int:
                 f"   === AV {args.av:.2f} (+/-{args.av_window:.2f}) DIAG: "
                 f"GT={gt_sum:.2f} ({len(gt_hits)} hits) vs RS={rs_sum:.2f} ({len(rs_hits)} hits)  R=GT/RS={ratio:.6f} ==="
             )
+            for db_av, db_own, db_mod, db_cas in (r.get("inspect_debuffs") or []):
+                print(f"     DEBUFF av={db_av:.2f} owner={db_own} mod={db_mod} caster={db_cas}")
+            for m_tgt, m_layers in (r.get("inspect_mods") or []):
+                m_str = ", ".join(f"{n}(L={l},t={t})" for n, l, t in m_layers)
+                print(f"     MODS[{m_tgt}] {m_str}")
+            for d_av, d_tid, d_killer, d_has_el, d_def, d_qsum in (r.get("inspect_defers") or []):
+                print(f"     DEFER av={d_av:.2f} tid={d_tid} killer={d_killer} has_elation={d_has_el} deferred={d_def} {d_qsum}")
+            for s_av, s_name, s_slot, s_rem in (r.get("inspect_spawns") or []):
+                print(f"     SPAWN av={s_av:.2f} {s_name} slot={s_slot} rem_slots={s_rem}")
+            for p_idx, p_av, p_actor, p_kind, p_sid, p_tgts in (r.get("inspect_plans") or []):
+                print(f"     PLAN[#{p_idx}] av={p_av:.2f} {p_actor} kind={p_kind} sid={p_sid} tgts={p_tgts}")
+            for b_av, b_act, b_tgt, b_ab, b_st, b_dmg in (r.get("inspect_be_hits") or []):
+                print(f"     BE_DMG av={b_av:.2f} {b_act} -> {b_tgt} [{b_ab}/{b_st}] dmg={b_dmg:.2f}")
+            for dl_av, dl_tid, _dl_old, _dl_new, dl_op, dl_cur, dl_rq in (r.get("inspect_delays") or []):
+                print(f"     DELAY av={dl_av:.2f} {dl_tid} op={dl_op} cur={dl_cur} rq={dl_rq}")
             for i, h in enumerate(gt_hits):
                 print(
                     f"     GT[{i:02d}] av={h['av']:.2f} {h['actor']} -> {h['target']} "

@@ -1606,6 +1606,9 @@ impl PyTurnSimulator {
         initial_dynamics=None,
         custom_value_tag_hashes=None,
         ai_json=None,
+        max_phase=1,
+        phase_max_hps=None,
+        phase_max_toughnesses=None,
     ))]
     fn register_summon_blueprint(
         &mut self,
@@ -1630,7 +1633,12 @@ impl PyTurnSimulator {
         initial_dynamics: Option<HashMap<i32, f64>>,
         custom_value_tag_hashes: Option<Vec<i32>>,
         ai_json: Option<String>,
+        max_phase: i32,
+        phase_max_hps: Option<Vec<f64>>,
+        phase_max_toughnesses: Option<Vec<f64>>,
     ) {
+        let ph_hps = phase_max_hps.unwrap_or_default();
+        let eff_max_phase = max_phase.max(ph_hps.len() as i32).max(1);
         self.inner.world.summon_blueprints.insert(
             monster_id,
             SummonMonsterBlueprint {
@@ -1658,6 +1666,9 @@ impl PyTurnSimulator {
                     .into_iter()
                     .collect(),
                 ai_spec_json: ai_json,
+                max_phase: eff_max_phase,
+                phase_max_hps: ph_hps,
+                phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
             },
         );
     }
@@ -1675,6 +1686,23 @@ impl PyTurnSimulator {
         self.inner.world.infinite_wave_cursor = cursor;
         self.inner.world.infinite_wave_max_count = max_count;
         self.inner.world.infinite_wave_max_field = max_field.max(1);
+        if is_infinite {
+            let mut formation_count = 0usize;
+            for e in &mut self.inner.world.entities {
+                if !e.is_enemy
+                    || e.is_stage_controller
+                    || e.is_battle_event
+                    || e.is_countdown
+                    || e.not_in_formation
+                {
+                    continue;
+                }
+                if e.infinite_formation_slot.is_none() {
+                    e.infinite_formation_slot = Some(formation_count);
+                }
+                formation_count += 1;
+            }
+        }
         if let Some(slots) = recorded_formation_slots {
             self.inner.world.recorded_formation_slots = slots;
         }
@@ -1703,7 +1731,10 @@ impl PyTurnSimulator {
         passive_start_abilities=Vec::new(),
         initial_dynamics=None,
         custom_value_tag_hashes=None,
-        ai_json=None
+        ai_json=None,
+        max_phase=1,
+        phase_max_hps=None,
+        phase_max_toughnesses=None
     ))]
     fn add_infinite_wave_enemy(
         &mut self,
@@ -1729,7 +1760,12 @@ impl PyTurnSimulator {
         initial_dynamics: Option<HashMap<i32, f64>>,
         custom_value_tag_hashes: Option<Vec<i32>>,
         ai_json: Option<String>,
+        max_phase: i32,
+        phase_max_hps: Option<Vec<f64>>,
+        phase_max_toughnesses: Option<Vec<f64>>,
     ) {
+        let ph_hps = phase_max_hps.unwrap_or_default();
+        let eff_max_phase = max_phase.max(ph_hps.len() as i32).max(1);
         self.inner.world.infinite_wave_pool.push((
             SummonMonsterBlueprint {
                 monster_id,
@@ -1756,6 +1792,9 @@ impl PyTurnSimulator {
                     .into_iter()
                     .collect(),
                 ai_spec_json: ai_json,
+                max_phase: eff_max_phase,
+                phase_max_hps: ph_hps,
+                phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
             },
             elite_group,
         ));
@@ -1923,9 +1962,24 @@ impl PyTurnSimulator {
                     .unwrap_or_default()
                     .into_iter()
                     .collect(),
+                skill_target_infos: Default::default(),
                 is_player_controlled,
             },
         );
+    }
+
+    fn set_servant_skill_target_infos(
+        &mut self,
+        servant_id: i32,
+        target_infos_json: HashMap<String, String>,
+    ) {
+        if let Some(bp) = self.inner.world.servant_blueprints.get_mut(&servant_id) {
+            for (k, v_json) in target_infos_json {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&v_json) {
+                    bp.skill_target_infos.insert(k, val);
+                }
+            }
+        }
     }
 
     fn set_entity_player_controlled(&mut self, entity_name: &str, value: bool) {
@@ -1992,6 +2046,23 @@ impl PyTurnSimulator {
 
     fn entity_names(&self) -> Vec<String> {
         self.inner.world.entities.iter().map(|e| e.name.clone()).collect()
+    }
+
+    fn is_enemy_entity(&self, name: &str) -> bool {
+        self.inner
+            .world
+            .get_entity(name)
+            .is_some_and(|e| e.is_enemy)
+    }
+
+    fn all_enemy_names(&self) -> Vec<String> {
+        self.inner
+            .world
+            .entities
+            .iter()
+            .filter(|e| e.is_enemy)
+            .map(|e| e.name.clone())
+            .collect()
     }
 
     /// 诊断用：返回最近 N 条动作记录 (turn_id, actor, av, action_kind, ability_name, damage)。
@@ -2240,6 +2311,9 @@ impl PyTurnSimulator {
             team_block_predicate: team_block_predicate_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()),
+            single_block_max: 0.0,
+            single_block_cur: 0.0,
+            saved_toughness_dmg_reduction: None,
             attached_departed: false,
             attached_departed_targets: FxHashSet::default(),
             attached_unselectable: false,
@@ -2255,6 +2329,7 @@ impl PyTurnSimulator {
             stacked_red_stance: (0.0, 0),
             destroyed: false,
             stats_detached: false,
+            caster_snapshot: None,
         };
         let bundle = self.inner.world.bundle.clone();
         self.inner
@@ -2478,6 +2553,13 @@ impl PyTurnSimulator {
             .collect();
     }
 
+    fn set_mod_add_retarget_oracle(&mut self, entries: Vec<(f64, String, String, String)>) {
+        *self.inner.world.mod_add_retarget_oracle.lock().unwrap() = entries
+            .into_iter()
+            .map(|(av, c, o, m)| (av, c, o, m, false))
+            .collect();
+    }
+
     fn set_battle_event_action_plan(&mut self, entries: Vec<(f64, i32, i32, String)>) {
         self.inner.set_battle_event_action_plan(entries);
     }
@@ -2552,6 +2634,63 @@ impl PyTurnSimulator {
             .collect();
     }
 
+    fn set_v2_enemy_advance_avs(&mut self, avs: Vec<f64>) {
+        self.inner.world.v2_enemy_advance_avs = avs;
+    }
+
+    fn set_v2_enemy_spawns(&mut self, spawns: Vec<(f64, i32, String)>) {
+        self.inner.world.v2_enemy_spawns = spawns;
+        self.inner.world.used_v2_spawn_indices.clear();
+    }
+
+    fn infinite_spawn_diag(&self, target_av: f64, av_window: f64) -> Vec<(f64, String, usize, Vec<i32>)> {
+        self.inner
+            .world
+            .infinite_spawn_diag
+            .iter()
+            .filter(|(av, _, _, _)| (*av - target_av).abs() <= av_window)
+            .cloned()
+            .collect()
+    }
+
+    fn defer_kill_diag(&self, target_av: f64, av_window: f64) -> Vec<(f64, String, String, bool, bool, String)> {
+        self.inner
+            .world
+            .defer_kill_diag
+            .iter()
+            .filter(|(av, _, _, _, _, _)| (*av - target_av).abs() <= av_window)
+            .cloned()
+            .collect()
+    }
+
+    fn debuff_stack_diag(&self, target_av: f64, av_window: f64) -> Vec<(f64, String, String, String)> {
+        self.inner
+            .world
+            .debuff_stack_diag
+            .iter()
+            .filter(|(av, _, _, _)| (*av - target_av).abs() <= av_window)
+            .cloned()
+            .collect()
+    }
+
+    fn set_diag_trace_enabled(&mut self, enabled: bool) {
+        self.inner.world.diag_trace_enabled = enabled;
+    }
+
+    fn delay_diag(
+        &self,
+        target_av: f64,
+        av_window: f64,
+    ) -> Vec<(f64, String, f64, f64, String, String, Vec<String>)> {
+        self.inner
+            .world
+            .delay_diag
+            .iter()
+            .filter(|(av, _, _, _, _, _, _)| (*av - target_av).abs() <= av_window)
+            .cloned()
+            .collect()
+    }
+
     fn set_character_id_groups(&mut self, groups: std::collections::HashMap<String, Vec<i32>>) {
         self.inner.world.character_id_groups = groups
             .into_iter()
@@ -2560,7 +2699,37 @@ impl PyTurnSimulator {
     }
 
     #[allow(clippy::type_complexity)]
-    #[pyo3(signature = (ults, turn_meta, player_actors, enemy_names, actor_actions=None, servant_actions=None, servant_skill02_ids=None))]
+    fn set_maze_buff_abilities(&mut self, entries: Vec<(i64, Vec<(String, Vec<f64>)>)>) {
+        self.inner.world.maze_buff_abilities = entries.into_iter().collect();
+    }
+
+    fn set_card_buff_selection_oracle(
+        &mut self,
+        confirmed_light: Vec<(f64, i64)>,
+        observed_dark: Vec<(f64, i64)>,
+    ) {
+        self.inner.world.card_buff_confirmed_light = confirmed_light;
+        self.inner.world.card_buff_observed_dark = observed_dark;
+    }
+
+    fn set_action_delay_chance_oracle(&mut self, entries: Vec<(f64, i32, f64)>) {
+        self.inner.world.enemy_action_delay_deltas = entries
+            .into_iter()
+            .map(|(av, uid, val)| (av, uid, val, false))
+            .collect();
+    }
+
+    fn set_common_skill_pools(&mut self, pools_json: &str) -> PyResult<()> {
+        let parsed: std::collections::HashMap<String, Vec<::hsr_kernel::vm::executor::CommonSkillDef>> =
+            serde_json::from_str(pools_json).map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("invalid common_skill_pools JSON: {e}"))
+            })?;
+        self.inner.world.common_skill_pools = parsed.into_iter().collect();
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (ults, turn_meta, player_actors, enemy_names, actor_actions=None, servant_actions=None, servant_skill02_ids=None, timeline_turn_seqs=None))]
     fn set_replay_plan(
         &mut self,
         ults: Vec<(usize, f64, String, String, i32, String, i32, bool, Option<Vec<String>>)>,
@@ -2570,6 +2739,7 @@ impl PyTurnSimulator {
         actor_actions: Option<Vec<(usize, f64, String, String, i32, Option<Vec<String>>)>>,
         servant_actions: Option<Vec<(usize, f64, String, String, i32, Option<Vec<String>>)>>,
         servant_skill02_ids: Option<std::collections::HashMap<String, i32>>,
+        timeline_turn_seqs: Option<Vec<i32>>,
     ) {
         use ::hsr_kernel::simulator::{ReplayActionEntry, ReplayPlan, ReplayTurnMeta, ReplayUltEntry};
         let mut actor_queues: ::rustc_hash::FxHashMap<String, std::collections::VecDeque<ReplayActionEntry>> =
@@ -2639,6 +2809,7 @@ impl PyTurnSimulator {
                 .unwrap_or_default()
                 .into_iter()
                 .collect(),
+            timeline_turn_seqs: timeline_turn_seqs.unwrap_or_default(),
             ults_matched: 0,
             turns_matched: 0,
             sp_granted: 0,
@@ -2665,6 +2836,10 @@ impl PyTurnSimulator {
             _ => "Basic",
         };
         Some((kind_str.to_string(), tgts))
+    }
+
+    fn should_fire_pre_turn_ults(&self, actor_name: &str) -> bool {
+        self.inner.should_fire_pre_turn_ults(actor_name)
     }
 
     #[pyo3(signature = (check_av=None))]
@@ -3042,7 +3217,10 @@ impl PyTurnSimulator {
         passive_start_abilities=vec![],
         initial_dynamics=None,
         custom_value_tag_hashes=None,
-        ai_json=None
+        ai_json=None,
+        max_phase=1,
+        phase_max_hps=None,
+        phase_max_toughnesses=None
     ))]
     fn add_pending_wave_enemy(
         &mut self,
@@ -3069,7 +3247,12 @@ impl PyTurnSimulator {
         initial_dynamics: Option<HashMap<i32, f64>>,
         custom_value_tag_hashes: Option<Vec<i32>>,
         ai_json: Option<String>,
+        max_phase: i32,
+        phase_max_hps: Option<Vec<f64>>,
+        phase_max_toughnesses: Option<Vec<f64>>,
     ) {
+        let ph_hps = phase_max_hps.unwrap_or_default();
+        let eff_max_phase = max_phase.max(ph_hps.len() as i32).max(1);
         self.inner.add_pending_wave_enemy_blueprint(
             wave_index,
             SummonMonsterBlueprint {
@@ -3097,8 +3280,29 @@ impl PyTurnSimulator {
                     .into_iter()
                     .collect(),
                 ai_spec_json: ai_json,
+                max_phase: eff_max_phase,
+                phase_max_hps: ph_hps,
+                phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
             },
             elite_group,
+        );
+    }
+
+    #[pyo3(signature = (wave_index, monster_id, max_phase=1, phase_max_hps=None, phase_max_toughnesses=None))]
+    fn set_pending_wave_enemy_phases(
+        &mut self,
+        wave_index: i32,
+        monster_id: i32,
+        max_phase: i32,
+        phase_max_hps: Option<Vec<f64>>,
+        phase_max_toughnesses: Option<Vec<f64>>,
+    ) {
+        self.inner.set_pending_wave_enemy_phases(
+            wave_index,
+            monster_id,
+            max_phase,
+            phase_max_hps.unwrap_or_default(),
+            phase_max_toughnesses.unwrap_or_default(),
         );
     }
 
@@ -3125,7 +3329,10 @@ impl PyTurnSimulator {
         passive_start_abilities=vec![],
         initial_dynamics=None,
         custom_value_tag_hashes=None,
-        ai_json=None
+        ai_json=None,
+        max_phase=1,
+        phase_max_hps=None,
+        phase_max_toughnesses=None
     ))]
     fn add_pending_wave_summon_blueprint(
         &mut self,
@@ -3151,7 +3358,12 @@ impl PyTurnSimulator {
         initial_dynamics: Option<HashMap<i32, f64>>,
         custom_value_tag_hashes: Option<Vec<i32>>,
         ai_json: Option<String>,
+        max_phase: i32,
+        phase_max_hps: Option<Vec<f64>>,
+        phase_max_toughnesses: Option<Vec<f64>>,
     ) {
+        let ph_hps = phase_max_hps.unwrap_or_default();
+        let eff_max_phase = max_phase.max(ph_hps.len() as i32).max(1);
         self.inner.add_pending_wave_summon_blueprint(
             wave_index,
             monster_id,
@@ -3180,6 +3392,9 @@ impl PyTurnSimulator {
                     .into_iter()
                     .collect(),
                 ai_spec_json: ai_json,
+                max_phase: eff_max_phase,
+                phase_max_hps: ph_hps,
+                phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
             },
         );
     }
