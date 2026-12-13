@@ -244,6 +244,13 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
 - **1 秒级构造单测防线 (`simulator/test_scheduler_mechanics.py`)**：
   - 每修复或新增一组关键调度/插队/切波/阿哈时刻时序（如亡语 vs 补怪、补怪 vs 我方追击、无限波池未耗尽 vs 已耗尽切波、清屏中止追加回合 `OnInsertAbort`、`EndElationTime` 与补怪相对序），必须同步在 [`simulator/test_scheduler_mechanics.py`](simulator/test_scheduler_mechanics.py) 沉淀最小构造单测，确保改动调度器时 **1 秒内**即可回归验证全部时序红线。
 
+### 5.3 Rust 独立内核对账与排障经验（先对照 Python 黄金实现，再原生落地）
+
+Python 引擎已对全量 V2 黄金日志实现 `< 0.0001%` 归零，是 Rust 独立内核（`rust/hsr_kernel/`）最直接的语义参照：
+1. **首步并排对撞（禁止凭空盲猜）**：Rust 在某份日志首个分歧 AV 出现动作序、受击数或乘区偏差时，**第一步直接并排运行** `python scripts/diff_log_turn.py <log> --av <av> --av-budget <av+1> --timeline` 与 `python scripts/rust_reconcile.py <case> --av <av> --av-budget <av+1>`，把两边同一 AV 的 `[TURN]/[ACT]/[DELAY]/[DMG]` 逐行比对，30 秒内锁定首处行为分叉。
+2. **源码 1-to-1 核对语义，纯 Rust 原生实现**：定位分叉事件后，**直接打开对应 Python 源码**（如 `simulator/vm/ops/modifier_ops.py`、`simulator/core.py`、`simulator/scheduler.py`、`simulator/golden/replay.py`）逐分支比对 Rust（`rust/hsr_kernel/src/simulator.rs`、`executor.rs`、`scheduler.rs`），找出条件/顺序/状态标记的细微差异（例如 `ModifyActionDelay(-1.0)` 命中当前回合持有者时是否立即 `notify_entity_ready(..., false)` 入队、是否错误置 `pending_turn_immediate_jump`），随后用纯 Rust 原生逻辑等价修复，严禁引入 Python 运行时回退或角色/怪物硬编码。
+3. **沉淀永久诊断输出**：若 `rust_reconcile.py --av` 看不到导致分叉的中间态（如 `ready_queue` 跳变 `DELAY`、敌方受击 `E_DMG`、回合/大招能量与剩余距离 `en=`/`dist=`），直接将其永久沉淀进 `rust_reconcile.py`（及必要的 Rust 只读诊断记录），禁止写一次性临时脚本。
+
 ---
 
 ## 6. 全仓工程核心戒律与质量红线
