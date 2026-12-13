@@ -126,6 +126,7 @@ pub struct VmModifierInstance {
     pub caster_id: String,
     pub owner_id: String,
     pub ability_name: String,
+    pub reference_mod_name: String,
     pub layer: i32,
     pub max_layer: i32,
     pub life_time: Option<f64>,
@@ -217,6 +218,9 @@ pub struct AddModifierOutcome {
     pub uid: u64,
     pub is_new: bool,
     pub replaced_existing: bool,
+    /// True when `Unique` / `EntityUnique` / `RetainGlobalLatestUnique` hit an existing instance
+    /// and returned early without refreshing, stacking, or firing callbacks.
+    pub skipped_unique: bool,
 }
 
 /// A single scheduled callback entry returned by `collect_event_callbacks`, already sorted
@@ -263,6 +267,11 @@ impl ModifierEngine {
     #[inline]
     pub fn next_uid_snapshot(&self) -> u64 {
         self.next_uid
+    }
+
+    #[inline]
+    pub fn next_order_snapshot(&self) -> u64 {
+        self.next_order
     }
 
     pub fn invalidate_stat_cache(&mut self, owner_id: &str) {
@@ -564,6 +573,7 @@ impl ModifierEngine {
                             uid: first_uid,
                             is_new: false,
                             replaced_existing: false,
+                            skipped_unique: true,
                         });
                     }
                 }
@@ -601,6 +611,7 @@ impl ModifierEngine {
                         uid: first_uid,
                         is_new: false,
                         replaced_existing: false,
+                        skipped_unique: true,
                     });
                 }
             }
@@ -710,6 +721,15 @@ impl ModifierEngine {
             if !params.ability_name.is_empty() {
                 mod_inst.ability_name = params.ability_name.to_string();
             }
+            if !params.reference_mod_name.is_empty() {
+                mod_inst.reference_mod_name = params.reference_mod_name.to_string();
+            }
+            if !def.value_binds.is_empty() {
+                mod_inst.value_binds = def.value_binds.clone();
+            }
+            if mod_inst.behavior_flags.is_empty() && !def.behavior_flags.is_empty() {
+                mod_inst.behavior_flags = def.behavior_flags.clone();
+            }
             exist_uid
         } else {
             let new_uid = self.next_uid;
@@ -746,6 +766,7 @@ impl ModifierEngine {
                 caster_id: params.caster_id.to_string(),
                 owner_id: params.owner_id.to_string(),
                 ability_name: params.ability_name.to_string(),
+                reference_mod_name: params.reference_mod_name.to_string(),
                 layer: init_layer,
                 max_layer: eff_max_layer,
                 life_time: eff_life,
@@ -876,6 +897,7 @@ impl ModifierEngine {
             uid,
             is_new,
             replaced_existing,
+            skipped_unique: false,
         })
     }
 
@@ -889,7 +911,7 @@ impl ModifierEngine {
     ) where
         F: FnMut(i32) -> f64,
     {
-        let (owner_id, mod_name, ability_name, had_props) = {
+        let (owner_id, mod_name, ref_name, ability_name, had_props) = {
             let Some(m) = self.by_uid.get_mut(&uid) else {
                 return;
             };
@@ -902,12 +924,13 @@ impl ModifierEngine {
             (
                 m.owner_id.clone(),
                 m.name.clone(),
+                m.reference_mod_name.clone(),
                 m.ability_name.clone(),
                 hp,
             )
         };
         let mut wrote_static = false;
-        if let Some(def) = bundle.lookup_modifier(&mod_name, &ability_name) {
+        if let Some(def) = bundle.lookup_modifier_with_ref(&mod_name, &ref_name, &ability_name) {
             if !def.static_properties.is_empty() {
                 let mut static_vals = Vec::with_capacity(def.static_properties.len());
                 if let Some(m) = self.by_uid.get(&uid) {
@@ -1032,7 +1055,49 @@ impl ModifierEngine {
                     .unwrap_or((0.0, 0.0));
             }
         }
+        let table = self.compute_stat_table(entity_name, exclude_transfers, category, is_enemy);
+        let res = table
+            .get(&canonical_stat_bucket(stat_type))
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        self.stat_cache_by_owner
+            .entry(entity_name.to_string())
+            .or_default()
+            .insert(cache_key, table);
+        res
+    }
 
+    pub fn get_stat_sums_ref(
+        &self,
+        entity_name: &str,
+        stat_type: StatType,
+        exclude_transfers: bool,
+        category: Option<StatusCategory>,
+        is_enemy: bool,
+    ) -> (f64, f64) {
+        let cache_key: StatCacheKey = (exclude_transfers, category, is_enemy);
+        if let Some(owner_cache) = self.stat_cache_by_owner.get(entity_name) {
+            if let Some(table) = owner_cache.get(&cache_key) {
+                return table
+                    .get(&canonical_stat_bucket(stat_type))
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+            }
+        }
+        let table = self.compute_stat_table(entity_name, exclude_transfers, category, is_enemy);
+        table
+            .get(&canonical_stat_bucket(stat_type))
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+
+    fn compute_stat_table(
+        &self,
+        entity_name: &str,
+        exclude_transfers: bool,
+        category: Option<StatusCategory>,
+        is_enemy: bool,
+    ) -> FxHashMap<StatType, (f64, f64)> {
         let mut table: FxHashMap<StatType, (f64, f64)> = FxHashMap::default();
         let zero_props = self.reinit_zero_props_by_owner.get(entity_name);
         if let Some(uids) = self.by_owner.get(entity_name) {
@@ -1141,15 +1206,7 @@ impl ModifierEngine {
             }
         }
 
-        let res = table
-            .get(&canonical_stat_bucket(stat_type))
-            .copied()
-            .unwrap_or((0.0, 0.0));
-        self.stat_cache_by_owner
-            .entry(entity_name.to_string())
-            .or_default()
-            .insert(cache_key, table);
-        res
+        table
     }
 
     /// Destroy a modifier and cascade-destroy its `sub_modifier_links` and `DependencyOnRemove` dependents.
@@ -1166,7 +1223,7 @@ impl ModifierEngine {
         uid: u64,
         destroyed_uids: &mut Vec<u64>,
     ) {
-        let (owner_id, mod_name, ability_name, sub_links, had_props) = {
+        let (owner_id, mod_name, ref_name, ability_name, sub_links, had_props) = {
             let Some(m) = self.by_uid.get_mut(&uid) else {
                 return;
             };
@@ -1178,6 +1235,7 @@ impl ModifierEngine {
             (
                 m.owner_id.clone(),
                 m.name.clone(),
+                m.reference_mod_name.clone(),
                 m.ability_name.clone(),
                 m.sub_modifier_links.clone(),
                 !m.properties.is_empty(),
@@ -1198,7 +1256,7 @@ impl ModifierEngine {
         self.skip_turn_end_uids.remove(&uid);
         self.by_uid.remove(&uid);
 
-        if let Some(def) = bundle.lookup_modifier(&mod_name, &ability_name) {
+        if let Some(def) = bundle.lookup_modifier_with_ref(&mod_name, &ref_name, &ability_name) {
             for ev_name in def.callbacks_by_event.keys() {
                 if let Some(b) = self.by_event.get_mut(ev_name) {
                     b.remove(&uid);
@@ -1384,6 +1442,7 @@ impl ModifierEngine {
         exclude_modifier_uid: Option<u64>,
         already_done: Option<&FxHashSet<(u64, usize)>>,
         entity_positions: Option<&FxHashMap<String, usize>>,
+        entities: Option<&[crate::entity::Entity]>,
     ) -> Vec<DispatchedCallbackRef> {
         let is_listen = event_name.starts_with("OnListen");
         let is_owner_scoped = owner_id.is_some() && !is_listen;
@@ -1400,6 +1459,7 @@ impl ModifierEngine {
         struct SortEntry {
             extra_bucket: i32,
             priority: i32,
+            hostile_caster: u8,
             ent_pos: i64,
             maze_order: i32,
             spawn_order: u64,
@@ -1412,7 +1472,7 @@ impl ModifierEngine {
             let Some(m) = self.by_uid.get(&uid) else {
                 continue;
             };
-            if m.destroyed || Some(uid) == exclude_modifier_uid {
+            if m.destroyed || m.stats_detached || Some(uid) == exclude_modifier_uid {
                 continue;
             }
             if event_name == "OnListenCharacterCreate"
@@ -1431,7 +1491,7 @@ impl ModifierEngine {
                     continue;
                 }
             }
-            let Some(def) = bundle.lookup_modifier(&m.name, &m.ability_name) else {
+            let Some(def) = bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name) else {
                 continue;
             };
             let Some(cbs) = def.callbacks_by_event.get(event_name) else {
@@ -1467,9 +1527,32 @@ impl ModifierEngine {
                 } else {
                     (0, 0)
                 };
+                let hostile_caster = if event_name == "OnAfterAttack" {
+                    if let Some(ents) = entities {
+                        let cid = m.caster_id.as_str();
+                        let oid = m.owner_id.as_str();
+                        if !cid.is_empty()
+                            && cid != "__LEVEL__"
+                            && !oid.is_empty()
+                            && oid != "__LEVEL__"
+                            && oid != "__LIGHT_TEAM__"
+                        {
+                            let c_enemy = ents.iter().find(|e| e.name == cid).is_some_and(|e| e.is_enemy);
+                            let o_ally = ents.iter().find(|e| e.name == oid).is_some_and(|e| !e.is_enemy);
+                            if c_enemy && o_ally { 1 } else { 0 }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
                 entries.push(SortEntry {
                     extra_bucket,
                     priority: cb.priority,
+                    hostile_caster,
                     ent_pos,
                     maze_order,
                     spawn_order: m.spawn_order,
@@ -1489,7 +1572,7 @@ impl ModifierEngine {
 
         if entries.len() > 1 {
             if event_name == "OnAfterAttack" {
-                entries.sort_by_key(|e| (e.extra_bucket, e.priority, e.spawn_order, e.cb_idx));
+                entries.sort_by_key(|e| (e.extra_bucket, e.priority, e.hostile_caster, e.spawn_order, e.cb_idx));
             } else if event_name == "OnEnterBattle" {
                 entries.sort_by_key(|e| (e.priority, e.ent_pos, e.maze_order, e.spawn_order, e.cb_idx));
             } else {
@@ -1524,7 +1607,7 @@ impl ModifierEngine {
             self.next_order = self.next_order.max(inst.spawn_order + 1);
         }
 
-        if let Some(def) = bundle.lookup_modifier(&inst.name, &inst.ability_name) {
+        if let Some(def) = bundle.lookup_modifier_with_ref(&inst.name, &inst.reference_mod_name, &inst.ability_name) {
             if inst.status_type.is_empty() {
                 inst.status_type = bundle.get_modifier_status_type(def).to_string();
             }
@@ -1803,6 +1886,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(cbs.len(), 2);
         assert_eq!(cbs[0].mod_name, "M_Early"); // Priority -92 before -80
@@ -1835,6 +1919,7 @@ mod tests {
             &bundle,
             "OnAfterAttack",
             Some("DPS"),
+            None,
             None,
             None,
             None,

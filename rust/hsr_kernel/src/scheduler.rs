@@ -11,9 +11,9 @@
 //!   3. Wave-clear transition fence (`abort_on_wave_clear` pops to trigger `OnInsertAbort`; cross-wave intents block)
 
 use crate::priority_table::{
-    is_deathrattle_priority_key, is_summon_priority_key, resolve_priority_rank, ActionKind,
-    ActionScheduleCategory, FollowUpPhase, FOLLOW_UP_PRIORITY_BAND_START,
-    MONSTER_INSERT_ABILITY_MAX_RANK,
+    is_deathrattle_priority_key, is_elation_skill_priority_key, is_summon_priority_key,
+    resolve_priority_rank, ActionKind, ActionScheduleCategory, FollowUpPhase,
+    FOLLOW_UP_PRIORITY_BAND_START, MONSTER_INSERT_ABILITY_MAX_RANK,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -175,6 +175,33 @@ impl ActionScheduler {
             || !self.voyage_queue.is_empty()
     }
 
+    #[inline]
+    pub fn has_pending_ahead_of_staging_ult(&self) -> bool {
+        if !self.followup_queue.is_empty()
+            || !self.reserved_queue.is_empty()
+            || !self.voyage_queue.is_empty()
+        {
+            return true;
+        }
+        self.staging_intents.iter().any(|it| {
+            !matches!(
+                it.category,
+                ActionScheduleCategory::ReservedExtraTurn | ActionScheduleCategory::VoyageExtraTurn
+            )
+        })
+    }
+
+    pub fn count_pending_actions(&self, actor_id: &str, name: &str) -> usize {
+        self.staging_intents
+            .iter()
+            .chain(self.immediate_queue.iter())
+            .chain(self.followup_queue.iter())
+            .chain(self.reserved_queue.iter())
+            .chain(self.voyage_queue.iter())
+            .filter(|it| it.actor_id == actor_id && it.name == name)
+            .count()
+    }
+
     fn find_entity<'a>(world: &'a dyn SchedulerWorld, actor_id: &str) -> Option<(usize, &'a SchedulerEntityInfo)> {
         world.entities().iter().enumerate().find(|(_, e)| {
             e.name == actor_id || (e.avatar_id != 0 && e.avatar_id.to_string() == actor_id)
@@ -216,11 +243,69 @@ impl ActionScheduler {
         false
     }
 
+    pub fn has_pending_dead_insert_abort(&self, world: &dyn SchedulerWorld) -> bool {
+        self.staging_intents
+            .iter()
+            .chain(self.immediate_queue.iter())
+            .chain(self.followup_queue.iter())
+            .any(|it| {
+                !it.allow_limbo
+                    && it.has_dead_abort
+                    && !Self::is_entity_alive(world, &it.actor_id)
+            })
+    }
+
     pub fn has_pending_summon(&self) -> bool {
         self.staging_intents
             .iter()
             .chain(self.immediate_queue.iter())
             .any(|it| is_summon_priority_key(it.priority_key.as_deref(), Some(&self.priority_overrides)))
+    }
+
+    pub fn has_pending_elation_insert(&self) -> bool {
+        self.immediate_queue.iter().any(|it| {
+            is_elation_skill_priority_key(
+                it.priority_key.as_deref(),
+                Some(&self.priority_overrides),
+            )
+        })
+    }
+
+    pub fn has_pending_non_limbo_insert(&self, actor_id: &str) -> bool {
+        self.staging_intents
+            .iter()
+            .chain(self.immediate_queue.iter())
+            .chain(self.followup_queue.iter())
+            .any(|it| it.actor_id == actor_id && !it.allow_limbo && it.has_dead_abort)
+    }
+
+    pub fn abort_pending_actions(&mut self, actor_ids: Option<&[String]>, name: &str) -> usize {
+        if name.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let matches_target = |it: &ScheduledActionIntent| -> bool {
+            it.name == name
+                && match actor_ids {
+                    None => true,
+                    Some(ids) => ids.iter().any(|aid| aid == &it.actor_id),
+                }
+        };
+        let before = self.staging_intents.len();
+        self.staging_intents.retain(|it| !matches_target(it));
+        removed += before - self.staging_intents.len();
+
+        for q in [
+            &mut self.immediate_queue,
+            &mut self.followup_queue,
+            &mut self.reserved_queue,
+            &mut self.voyage_queue,
+        ] {
+            let b = q.len();
+            q.retain(|it| !matches_target(it));
+            removed += b - q.len();
+        }
+        removed
     }
 
     pub fn enqueue(&mut self, world: &dyn SchedulerWorld, mut intent: ScheduledActionIntent) -> u64 {
@@ -404,11 +489,44 @@ impl ActionScheduler {
             }
             return PopResult::Blocked;
         }
+        if is_summon_priority_key(head.priority_key.as_deref(), Some(&self.priority_overrides))
+            && self.has_pending_dead_insert_abort(world)
+        {
+            let mut found_idx = None;
+            for (idx, it) in self.immediate_queue.iter().enumerate() {
+                if let Some(mr) = max_rank {
+                    if self.intent_rank(it) >= mr {
+                        break;
+                    }
+                }
+                if !is_summon_priority_key(
+                    it.priority_key.as_deref(),
+                    Some(&self.priority_overrides),
+                ) {
+                    found_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = found_idx {
+                return PopResult::Intent(self.immediate_queue.remove(idx).unwrap());
+            }
+            return PopResult::Empty;
+        }
         PopResult::Intent(self.immediate_queue.pop_front().unwrap())
     }
 
     pub fn pop_next_intent(&mut self, world: &dyn SchedulerWorld) -> PopResult {
         self.discard_dead_heads(world);
+
+        if let Some(imm_head) = self.immediate_queue.front() {
+            if is_elation_skill_priority_key(
+                imm_head.priority_key.as_deref(),
+                Some(&self.priority_overrides),
+            ) && world.is_next_wave_ready_for_transition()
+            {
+                return PopResult::Blocked;
+            }
+        }
 
         // 1. Pre-FollowUp immediate band (rank < 95)
         match self.pop_immediate_with_deathrattle_fence(world, Some(FOLLOW_UP_PRIORITY_BAND_START)) {
@@ -655,5 +773,41 @@ mod tests {
             _ => panic!("expected ultimate"),
         };
         assert_eq!(p2, 21);
+    }
+
+    #[test]
+    fn test_abort_pending_actions_and_elation_query() {
+        let world = MockWorld {
+            entities: vec![ally("Hero", None)],
+            wave_ready: false,
+        };
+        let mut sched = ActionScheduler::new();
+        let mut elation = mk_intent(
+            30,
+            "Hero",
+            ActionScheduleCategory::ImmediateExtraTurn,
+            FollowUpPhase::Normal,
+            Some("UseElationSkill"),
+        );
+        elation.name = "Ab_Elation".to_string();
+        let mut other = mk_intent(
+            31,
+            "Hero",
+            ActionScheduleCategory::FollowUp,
+            FollowUpPhase::Normal,
+            Some("Character_ChainSkill"),
+        );
+        other.name = "Ab_FollowUp".to_string();
+        sched.enqueue(&world, elation);
+        sched.enqueue(&world, other);
+        sched.commit_staging_wave(&world);
+
+        assert!(sched.has_pending_elation_insert());
+        assert_eq!(sched.count_pending_actions("Hero", "Ab_FollowUp"), 1);
+
+        let removed = sched.abort_pending_actions(Some(&["Hero".to_string()]), "Ab_FollowUp");
+        assert_eq!(removed, 1);
+        assert_eq!(sched.count_pending_actions("Hero", "Ab_FollowUp"), 0);
+        assert!(sched.has_pending_elation_insert());
     }
 }

@@ -465,6 +465,7 @@ def export_sim_to_rust(
         basic_sp_delta = 1
         skill_sp_delta = -1
         sp_bases_by_key: Dict[str, float] = {}
+        sp_needs_by_key: Dict[str, float] = {}
         if not ent.is_enemy and not getattr(ent, "is_memosprite", False) and loader is not None:
             av_id = getattr(ent, "avatar_id", None)
             if av_id is not None:
@@ -485,6 +486,12 @@ def export_sim_to_rust(
                             if isinstance(sp_base_raw, Mapping) and "Value" in sp_base_raw:
                                 try:
                                     sp_bases_by_key[str(sk_key)] = float(sp_base_raw["Value"])
+                                except (TypeError, ValueError):
+                                    pass
+                            sp_need_raw = sk_row.get("SPNeed")
+                            if isinstance(sp_need_raw, Mapping) and "Value" in sp_need_raw:
+                                try:
+                                    sp_needs_by_key[str(sk_key)] = float(sp_need_raw["Value"])
                                 except (TypeError, ValueError):
                                     pass
                         if sk_key not in ("Skill01", "Skill02"):
@@ -550,8 +557,30 @@ def export_sim_to_rust(
             basic_sp_delta=basic_sp_delta,
             skill_sp_delta=skill_sp_delta,
         )
+        spawn_seq = int(getattr(ent, "_spawn_seq", 0) or 0)
+        if spawn_seq > 0 and hasattr(rsim, "set_entity_spawn_seq"):
+            rsim.set_entity_spawn_seq(name, spawn_seq)
+        if sp_bases_by_key and spec is not None:
+            _sp_cfg = getattr(spec, "config", None)
+            if isinstance(_sp_cfg, Mapping):
+                for _sa in _sp_cfg.get("SkillAbilityList") or ():
+                    if isinstance(_sa, Mapping):
+                        _sk_k = str(_sa.get("Skill") or "")
+                        if _sk_k in sp_bases_by_key:
+                            _sp_v = sp_bases_by_key[_sk_k]
+                            for _ab_n in _sa.get("AbilityList") or ():
+                                if _ab_n:
+                                    sp_bases_by_key.setdefault(str(_ab_n), _sp_v)
+                for _sk in _sp_cfg.get("SkillList") or ():
+                    if isinstance(_sk, Mapping):
+                        _sk_k = str(_sk.get("Name") or "")
+                        _ab_n = str(_sk.get("EntryAbility") or "")
+                        if _sk_k in sp_bases_by_key and _ab_n:
+                            sp_bases_by_key.setdefault(_ab_n, sp_bases_by_key[_sk_k])
         if sp_bases_by_key:
             rsim.set_skill_sp_bases(name, sp_bases_by_key)
+        if sp_needs_by_key and hasattr(rsim, "set_skill_sp_needs"):
+            rsim.set_skill_sp_needs(name, sp_needs_by_key)
         if spec is not None:
             cfg = getattr(spec, "config", None)
             if isinstance(cfg, Mapping):
@@ -611,6 +640,13 @@ def export_sim_to_rust(
                 ]
                 if ordered_skill_list:
                     rsim.set_skill_list(name, ordered_skill_list)
+                hold_turn_keys = [
+                    str(sk.get("Name") or "")
+                    for sk in (cfg.get("SkillList") or ())
+                    if isinstance(sk, Mapping) and "FakeSkillConfig" in sk
+                ]
+                if hold_turn_keys:
+                    rsim.set_hold_turn_skills(name, hold_turn_keys)
                 skill_props_map: Dict[str, Dict[str, float]] = {}
                 if loader is not None:
                     try:
@@ -736,7 +772,10 @@ def export_sim_to_rust(
             monster_template_id=int(getattr(ent, "monster_template_id", 0) or 0),
             monster_rank=str(getattr(ent, "monster_rank", "") or ""),
             monster_phase=int(getattr(ent, "monster_phase", 1) or 1),
-            max_phase=int(getattr(ent, "max_phase", 1) or 1),
+            max_phase=max(
+                int(getattr(ent, "max_phase", 1) or 1),
+                len(getattr(ent, "phase_max_hps", None) or ()),
+            ),
             avatar_base_type=avatar_base_type,
             base_def=float(getattr(ent, "base_def", 600.0)),
             base_white_hp=float(getattr(ent, "base_white_hp", 0.0)),
@@ -764,6 +803,19 @@ def export_sim_to_rust(
             reinit_zero_props=reinit_zero_props or None,
             custom_value_tag_hashes=[int(h) for h in (getattr(ent, "custom_value_tag_hashes", None) or ())] or None,
             damaging_control_skills=damaging_control_skills or None,
+            elation_echo_point_max=(
+                float(getattr(ent, "_elation_echo_point_max"))
+                if getattr(ent, "_elation_echo_point_max", None) is not None
+                else None
+            ),
+            phase_max_hps=(
+                [float(x) for x in (getattr(ent, "phase_max_hps", None) or ())]
+                or None
+            ),
+            phase_max_toughnesses=(
+                [float(x) for x in (getattr(ent, "phase_max_toughnesses", None) or ())]
+                or None
+            ),
         )
         stats.entities_exported += 1
         if getattr(ent, "is_memosprite", False):
@@ -787,6 +839,43 @@ def export_sim_to_rust(
 
     # 4. Export __LEVEL__ dynamics, equip_dynamics, control_skill_mapping & stage metadata
     if rt is not None:
+        appended_ids = sorted(
+            int(aid) for aid in (getattr(rt, "appended_global_avatar_ids", None) or ()) if int(aid) > 0
+        )
+        if appended_ids and hasattr(rsim, "set_appended_global_avatar_ids"):
+            rsim.set_appended_global_avatar_ids(appended_ids)
+            if loader is not None and hasattr(rsim, "set_appended_global_avatar_props"):
+                try:
+                    promo_rows = loader._read_excel("AvatarPromotionConfig.json") or ()
+                    best_by_aid: Dict[int, Tuple[int, Mapping[str, Any]]] = {}
+                    aid_set = set(appended_ids)
+                    for row in promo_rows:
+                        if not isinstance(row, Mapping):
+                            continue
+                        aid = int(row.get("AvatarID") or 0)
+                        if aid not in aid_set:
+                            continue
+                        promo = int(row.get("Promotion") or 0)
+                        prev = best_by_aid.get(aid)
+                        if prev is None or promo > prev[0]:
+                            best_by_aid[aid] = (promo, row)
+                    def _pnum(v: Any) -> float:
+                        if isinstance(v, Mapping):
+                            return float(v.get("Value", 0.0) or 0.0)
+                        return float(v or 0.0)
+                    appended_props: Dict[int, Dict[str, float]] = {}
+                    for aid, (_, brow) in best_by_aid.items():
+                        lv_steps = max(0, int(brow.get("MaxLevel") or 80) - 1)
+                        appended_props[aid] = {
+                            "BaseSpeed": _pnum(brow.get("SpeedBase")),
+                            "BaseHP": _pnum(brow.get("HPBase")) + _pnum(brow.get("HPAdd")) * lv_steps,
+                            "BaseAttack": _pnum(brow.get("AttackBase")) + _pnum(brow.get("AttackAdd")) * lv_steps,
+                            "BaseDefence": _pnum(brow.get("DefenceBase")) + _pnum(brow.get("DefenceAdd")) * lv_steps,
+                        }
+                    if appended_props:
+                        rsim.set_appended_global_avatar_props(appended_props)
+                except Exception:
+                    pass
         lvl_dyns = _collect_entity_dynamics(rt, "__LEVEL__", None)
         if lvl_dyns:
             rsim.set_entity_dynamics("__LEVEL__", lvl_dyns)
@@ -818,9 +907,22 @@ def export_sim_to_rust(
             if isinstance(ck, tuple) and len(ck) == 2 and cv:
                 rsim.set_control_skill_mapping(str(ck[0]), str(ck[1]), str(cv))
 
-        stage_type = str(getattr(py_sim, "stage_type", "") or "")
-        elation_pts = float(getattr(rt, "elation_points", 0.0) or 0.0)
         _dir_inv = getattr(py_sim, "_stage_director", None)
+        _runner_meta = getattr(_dir_inv, "runner", None) if _dir_inv is not None else getattr(py_sim, "_stage_runner", None)
+        _built_meta = getattr(_runner_meta, "built_stage", None) if _runner_meta is not None else None
+        _src_spec_meta = getattr(_built_meta, "source_spec", None) if _built_meta is not None else None
+        stage_type = str(
+            getattr(py_sim, "stage_type", "")
+            or getattr(_built_meta, "stage_type", "")
+            or ""
+        )
+        stage_id = int(
+            getattr(_built_meta, "stage_id", 0)
+            or getattr(_src_spec_meta, "stage_id", 0)
+            or getattr(py_sim, "stage_id", 0)
+            or 0
+        )
+        elation_pts = float(getattr(rt, "elation_points", 0.0) or 0.0)
         inv_info = (
             getattr(_dir_inv, "_stage_invasion_info", None)
             if _dir_inv is not None
@@ -829,7 +931,7 @@ def export_sim_to_rust(
         inv_params: List[float] = []
         inv_rules: Dict[int, List[bool]] = {}
         if isinstance(inv_info, Mapping):
-            raw_p = inv_info.get("params") or ()
+            raw_p = inv_info.get("monster_params") or inv_info.get("params") or ()
             inv_params = [float(x) for x in raw_p]
             raw_r = inv_info.get("monster_rules") or {}
             if isinstance(raw_r, Mapping):
@@ -842,6 +944,7 @@ def export_sim_to_rust(
             stage_type=stage_type,
             elation_points=elation_pts,
             invasion_params=inv_params,
+            stage_id=stage_id,
         )
         raw_counts = getattr(py_sim, "_invasion_spawn_counts", None) or {}
         inv_counts = (
@@ -1027,6 +1130,7 @@ def export_sim_to_rust(
                     int(getattr(st_inf, "infinite_wave_cursor", 0) or 0),
                     int(getattr(st_inf, "infinite_wave_max_count", len(waves[wave_idx].enemies)) or 0),
                     max_field_inf,
+                    [int(s) for s in (getattr(st_inf, "recorded_formation_slots", None) or ())],
                 )
                 for bp in getattr(waves[wave_idx], "enemies", ()) or ():
                     mid_inf = int(getattr(bp, "monster_id", 0) or 0)
@@ -1079,6 +1183,169 @@ def export_sim_to_rust(
                         custom_value_tag_hashes=bp_tag_hashes_inf or None,
                         ai_json=ai_json_inf,
                     )
+
+            # Export current wave's active wave_ability and all pending future waves (wave_idx + 1 ..)
+            if 0 <= wave_idx < len(src_waves):
+                cur_wa = getattr(src_waves[wave_idx], "wave_ability", None)
+                if cur_wa:
+                    rsim.set_active_wave_ability(str(cur_wa))
+            if wave_idx + 1 < len(waves):
+                challenge_mode_mw = str(getattr(src_spec_inf, "challenge_mode", "Other") or "Other")
+                is_inf_stage_mw = getattr(src_spec_inf, "stage_infinite_group_id", None) is not None
+                is_moc_stage_mw = (
+                    challenge_mode_mw == "MoC"
+                    if challenge_mode_mw != "Other"
+                    else (not is_inf_stage_mw and str(getattr(built_stage, "stage_type", "") or "") == "Challenge")
+                )
+                def _build_bp_payload(bp_obj: Any, mid_fallback: int, src_monster_obj: Any = None, name_override: Optional[str] = None) -> Dict[str, Any]:
+                    mid_v = int(getattr(bp_obj, "monster_id", mid_fallback) or mid_fallback)
+                    ab_l = [str(a) for a in (getattr(bp_obj, "ability_list", None) or ())]
+                    ccfg, pstarts, idyns = _collect_monster_blueprint_extras(bp_obj, stage_loader)
+                    if src_monster_obj is not None:
+                        for ck, cv in (getattr(src_monster_obj, "custom_values", None) or {}).items():
+                            if ck == "AIFlag" or not isinstance(cv, (int, float)):
+                                continue
+                            ki = int(ck) if isinstance(ck, int) else int(hsr_kernel.dotnet_hash(str(ck)))
+                            idyns[ki] = float(cv)
+                    tag_h = [
+                        int(hsr_kernel.dotnet_hash(str(t)))
+                        for t in (getattr(bp_obj, "custom_value_tags", None) or ())
+                        if t
+                    ]
+                    ai_j: Optional[str] = None
+                    bp_ai = getattr(bp_obj, "ai_spec", None)
+                    if bp_ai is None and ai_loader is not None and stage_loader is not None and mid_v > 0:
+                        try:
+                            c_sp = stage_loader.compile_monster(mid_v, int(getattr(bp_obj, "level", 80)))
+                            bp_ai = ai_loader.compile_monster_ai(c_sp)
+                        except Exception:
+                            bp_ai = None
+                    if bp_ai is not None:
+                        bp_rk = str(getattr(bp_obj, "rank", "") or "")
+                        has_om_v = bp_rk in ("Elite", "Boss", "BigBoss")
+                        if bp_rk in ("Elite", "LittleBoss", "Boss", "BigBoss") and loader is not None:
+                            q_v: List[str] = [str(a) for a in ab_l if a]
+                            for a in ccfg.get("AbilityList") or ():
+                                if a:
+                                    q_v.append(str(a))
+                            for sk_c in ccfg.get("SkillList") or ():
+                                if isinstance(sk_c, Mapping) and sk_c.get("EntryAbility"):
+                                    q_v.append(str(sk_c["EntryAbility"]))
+                            for sb_c in ccfg.get("SkillAbilityList") or ():
+                                if isinstance(sb_c, Mapping):
+                                    for a in sb_c.get("AbilityList") or ():
+                                        if a:
+                                            q_v.append(str(a))
+                            seen_v: Set[str] = set()
+                            res_v = False
+                            fnd_v = False
+                            def _scan_v(node: Any) -> bool:
+                                if node == "OneMorePerTurn":
+                                    return True
+                                if isinstance(node, Mapping):
+                                    nt = node.get("$type", "")
+                                    if nt == "RPG.GameCore.TriggerAbility":
+                                        an = node.get("AbilityName")
+                                        av = an.get("Value") if isinstance(an, Mapping) else an
+                                        if av and str(av) not in seen_v:
+                                            q_v.append(str(av))
+                                    elif nt == "RPG.GameCore.TriggerParallelAbility":
+                                        for pe in node.get("ParallelAbilityList") or ():
+                                            if isinstance(pe, Mapping):
+                                                an = pe.get("AbilityName")
+                                                av = an.get("Value") if isinstance(an, Mapping) else an
+                                                if av and str(av) not in seen_v:
+                                                    q_v.append(str(av))
+                                    return any(_scan_v(v) for v in node.values())
+                                if isinstance(node, list):
+                                    return any(_scan_v(it) for it in node)
+                                return False
+                            while q_v:
+                                ab_n = q_v.pop(0)
+                                if not ab_n or ab_n in seen_v:
+                                    continue
+                                seen_v.add(ab_n)
+                                ab_d = loader.get_ability(ab_n)
+                                if not ab_d:
+                                    continue
+                                res_v = True
+                                if _scan_v(ab_d):
+                                    fnd_v = True
+                                    break
+                            if res_v:
+                                has_om_v = fnd_v
+                        ai_j = _serialize_enemy_ai_spec(bp_ai, ccfg, has_om_v)
+                    ph_hps = getattr(bp_obj, "phase_max_hps", None) or ()
+                    hp_v = float(ph_hps[0]) if ph_hps else float(getattr(bp_obj, "base_hp", 10000.0))
+                    dres_v = {str(k): float(v) for k, v in (getattr(bp_obj, "damage_res", None) or {}).items()}
+                    return {
+                        "monster_id": mid_v,
+                        "monster_template_id": int(getattr(bp_obj, "monster_template_id", 0) or 0),
+                        "name": name_override or str(getattr(bp_obj, "name", f"Monster_{mid_v}")),
+                        "rank": str(getattr(bp_obj, "rank", "") or ""),
+                        "level": int(getattr(bp_obj, "level", 80)),
+                        "max_hp": hp_v,
+                        "base_atk": float(getattr(bp_obj, "base_atk", 500.0)),
+                        "base_def": float(getattr(bp_obj, "base_def", 500.0)),
+                        "base_speed": float(getattr(bp_obj, "base_speed", 100.0)),
+                        "max_toughness": float(getattr(bp_obj, "max_toughness", 30.0)),
+                        "initial_distance": float(getattr(bp_obj, "initial_distance", 10000.0)),
+                        "initial_delay_ratio": float(getattr(bp_obj, "initial_delay_ratio", 1.0)),
+                        "is_boss": bool(getattr(bp_obj, "is_boss", False)),
+                        "weaknesses": [str(w) for w in (getattr(bp_obj, "weaknesses", None) or ())],
+                        "damage_res": dres_v or None,
+                        "effect_res": float(getattr(bp_obj, "effect_res", 0.10)),
+                        "ability_list": ab_l,
+                        "passive_start_abilities": pstarts,
+                        "initial_dynamics": idyns or None,
+                        "custom_value_tag_hashes": tag_h or None,
+                        "ai_json": ai_j,
+                    }
+                for fw_idx in range(wave_idx + 1, len(waves)):
+                    fw = waves[fw_idx]
+                    src_fw = src_waves[fw_idx] if fw_idx < len(src_waves) else None
+                    fw_ab = getattr(src_fw, "wave_ability", None) if src_fw is not None else None
+                    if fw_ab:
+                        _load_ability_recursive(str(fw_ab))
+                    fw_ab_params = [float(x) for x in (getattr(src_fw, "wave_ability_params", None) or ())] if src_fw is not None else []
+                    fw_clear_prev = bool(getattr(src_fw, "clear_previous_ability", False)) if src_fw is not None else False
+                    fw_max_cnt = int(getattr(src_fw, "max_monster_count", 0) or 0) if src_fw is not None else 0
+                    if fw_max_cnt <= 0:
+                        fw_max_cnt = len(getattr(fw, "enemies", ()) or ())
+                    fw_max_fld = int(getattr(src_fw, "max_teammate_count", 5) or 5) if src_fw is not None else 5
+                    rsim.configure_pending_wave(
+                        wave_index=fw_idx,
+                        is_moc=is_moc_stage_mw,
+                        is_infinite_wave=is_inf_stage_mw,
+                        infinite_wave_max_count=fw_max_cnt,
+                        infinite_wave_max_field=fw_max_fld,
+                        wave_ability=str(fw_ab) if fw_ab else None,
+                        wave_ability_params=fw_ab_params,
+                        clear_previous_ability=fw_clear_prev,
+                    )
+                    fw_enemies = list(getattr(fw, "enemies", ()) or ())
+                    fw_src_monsters = list(getattr(src_fw, "monsters", ()) or ()) if src_fw is not None else []
+                    fw_spawned_names: List[Optional[str]] = [None] * len(fw_enemies)
+                    if not is_inf_stage_mw and hasattr(fw, "spawn_entities"):
+                        try:
+                            fw_spawned_names = [str(e.name) for e in fw.spawn_entities()]
+                        except Exception:
+                            fw_spawned_names = [None] * len(fw_enemies)
+                    for e_i, bp_fw in enumerate(fw_enemies):
+                        src_m = fw_src_monsters[e_i] if e_i < len(fw_src_monsters) else None
+                        nm_ov = fw_spawned_names[e_i] if e_i < len(fw_spawned_names) else None
+                        pl = _build_bp_payload(bp_fw, 0, src_monster_obj=src_m, name_override=nm_ov)
+                        rsim.add_pending_wave_enemy(
+                            wave_index=fw_idx,
+                            elite_group=int(getattr(bp_fw, "elite_group", 0) or 0),
+                            **pl,
+                        )
+                    fw_sbps = getattr(fw, "summon_blueprints", None) or {}
+                    fw_src_summons = getattr(src_fw, "summon_monsters", None) or {} if src_fw is not None else {}
+                    for smid, sbp in fw_sbps.items():
+                        src_sm_fw = fw_src_summons.get(smid) or fw_src_summons.get(int(getattr(sbp, "monster_id", smid)))
+                        pl_s = _build_bp_payload(sbp, int(smid), src_monster_obj=src_sm_fw)
+                        rsim.add_pending_wave_summon_blueprint(wave_index=fw_idx, **pl_s)
 
     # 4b. Export BattleEventBlueprints (from built_stage, wave monsters, and CreateBattleEvent scan)
     if loader is not None:
@@ -1134,6 +1401,11 @@ def export_sim_to_rust(
                 _collect_create_be_ids(ab_doc, be_ids_to_export)
         for m_doc in list(loaded_gmod_docs.values()):
             _collect_create_be_ids(m_doc, be_ids_to_export)
+        if (
+            getattr(director, "_has_cycle_aha_extra_turn", False)
+            or getattr(py_sim, "_replay_interrupt_driver", None) is not None
+        ):
+            be_ids_to_export.add(70001)
 
         if be_ids_to_export:
             bec_by_id: dict[int, dict[str, Any]] = {}
@@ -1241,13 +1513,24 @@ def export_sim_to_rust(
                     eff_spd = float(compiled_be.effective_speed)
                     eff_hp, eff_atk = base_hp, base_atk
                 else:
-                    base_spd = overrides.get("BaseSpeed", top_spd if top_spd > 0.0 else 140.0)
+                    ov_spd = overrides.get("BaseSpeed", 0.0)
                     if bool(bec_row.get("HardLevel", False)) and curve is not None:
                         eff_hp = base_hp * float(curve.hp_ratio) if is_dummy else base_hp
                         eff_atk = base_atk * float(curve.atk_ratio) if is_dummy else base_atk
-                        eff_spd = base_spd * float(curve.speed_ratio)
                     else:
-                        eff_hp, eff_atk, eff_spd = base_hp, base_atk, base_spd
+                        eff_hp, eff_atk = base_hp, base_atk
+                    if top_spd > 0.0 and not is_dummy:
+                        eff_spd = top_spd
+                    elif ov_spd > 0.0:
+                        eff_spd = (
+                            ov_spd * float(curve.speed_ratio)
+                            if (bool(bec_row.get("HardLevel", False)) and curve is not None)
+                            else ov_spd
+                        )
+                    elif top_spd > 0.0:
+                        eff_spd = top_spd
+                    else:
+                        eff_spd = 140.0
 
                 eff_level = stage_level if is_dummy else (
                     int(curve.level) if (bool(bec_row.get("HardLevel", False)) and curve is not None) else 80
@@ -1424,6 +1707,7 @@ def export_sim_to_rust(
                 loader._ensure_servant_skills()
             sv_row = getattr(loader, "_servants", {}).get(sv_id_int)
             sv_skills = getattr(loader, "_servant_skills", {})
+            sv_skill_ids_by_key: Dict[str, int] = {}
             if isinstance(sv_row, Mapping):
                 for sid in sv_row.get("SkillIDList") or ():
                     sk_row = sv_skills.get((int(sid), 1))
@@ -1431,12 +1715,28 @@ def export_sim_to_rust(
                         continue
                     sk_key = sk_row.get("SkillTriggerKey")
                     if sk_key:
+                        sv_skill_ids_by_key[str(sk_key)] = int(sid)
                         sp_base_raw = sk_row.get("SPBase")
                         if isinstance(sp_base_raw, Mapping) and "Value" in sp_base_raw:
                             try:
                                 sv_sp_bases[str(sk_key)] = float(sp_base_raw["Value"])
                             except (TypeError, ValueError):
                                 pass
+            if sv_sp_bases and isinstance(sv_cfg, Mapping):
+                for _sa in sv_cfg.get("SkillAbilityList") or ():
+                    if isinstance(_sa, Mapping):
+                        _sk_k = str(_sa.get("Skill") or "")
+                        if _sk_k in sv_sp_bases:
+                            _sp_v = sv_sp_bases[_sk_k]
+                            for _ab_n in _sa.get("AbilityList") or ():
+                                if _ab_n:
+                                    sv_sp_bases.setdefault(str(_ab_n), _sp_v)
+                for _sk in sv_cfg.get("SkillList") or ():
+                    if isinstance(_sk, Mapping):
+                        _sk_k = str(_sk.get("Name") or "")
+                        _ab_n = str(_sk.get("EntryAbility") or "")
+                        if _sk_k in sv_sp_bases and _ab_n:
+                            sv_sp_bases.setdefault(_ab_n, sv_sp_bases[_sk_k])
             sv_name = SERVANT_NAMES.get(sv_id_int, f"Servant_{sv_id_int}")
             rsim.register_servant_blueprint(
                 servant_id=sv_id_int,
@@ -1452,6 +1752,7 @@ def export_sim_to_rust(
                 skill_ability=sv_skill_ab,
                 skill_abilities_by_key=sv_by_key or None,
                 skill_sp_bases=sv_sp_bases or None,
+                skill_ids_by_key=sv_skill_ids_by_key or None,
                 is_player_controlled=bool(sv_cfg.get("IsPlayerControlled", False)),
             )
 
@@ -1499,6 +1800,26 @@ def export_sim_to_rust(
                 (str(t), str(n), int(u))
                 for (t, n, u) in (getattr(m, "sub_modifier_links", None) or ())
             ]
+            sw_raw = getattr(m, "stacked_weaknesses", None) or {}
+            sw_arg = {
+                str(tid): [(str(op), [str(el) for el in elems]) for (op, elems) in ops]
+                for tid, ops in sw_raw.items()
+                if ops
+            } or None
+            wrd_raw = getattr(m, "weak_resistance_deltas", None) or {}
+            wrd_arg = {
+                str(tid): [(str(k1), str(k2), float(dv)) for (k1, k2, dv) in ops]
+                for tid, ops in wrd_raw.items()
+                if ops
+            } or None
+            ssr_raw = getattr(m, "stacked_status_resistance", None) or {}
+            ssr_arg = {
+                str(tid): [(str(k1), float(dv)) for (k1, dv) in ops]
+                for tid, ops in ssr_raw.items()
+                if ops
+            } or None
+            dst_raw = getattr(m, "_disabled_skill_types", None) or ()
+            dst_arg = [str(s) for s in dst_raw] or None
             lt_raw = getattr(m, "life_time", None)
             rsim.restore_modifier_instance(
                 uid=int(getattr(m, "uid", 0) or 0),
@@ -1523,11 +1844,26 @@ def export_sim_to_rust(
                 halo_parent_uid=int(m.halo_parent_uid) if getattr(m, "halo_parent_uid", None) is not None else None,
                 shield_value=float(getattr(m, "shield_value", 0.0) or 0.0),
                 shield_max=float(getattr(m, "shield_max", 0.0) or 0.0),
+                team_block_rate=float(getattr(m, "team_block_rate", 1.0) if getattr(m, "team_block_rate", None) is not None else 1.0),
+                team_block_max=float(getattr(m, "team_block_max", 0.0) or 0.0),
+                team_block_cur=float(getattr(m, "team_block_cur", 0.0) or 0.0),
+                team_block_predicate_json=(
+                    json.dumps(getattr(m, "team_block_predicate"), ensure_ascii=False)
+                    if getattr(m, "team_block_predicate", None) is not None
+                    else None
+                ),
+                stacked_weaknesses=sw_arg,
+                weak_resistance_deltas=wrd_arg,
+                stacked_status_resistance=ssr_arg,
+                disabled_skill_types=dst_arg,
             )
             stats.modifiers_synced += 1
 
     # 6. Sync live runtime entity state, battle_started, ready_queue & staged inserts
     if sync_modifiers:
+        _stage_director = getattr(py_sim, "_stage_director", None)
+        _stage_runner = getattr(_stage_director, "runner", None) if _stage_director is not None else None
+        _port = getattr(py_sim, "port", None)
         for ent in getattr(py_sim, "entities", ()):
             raw_hp = getattr(ent, "current_hp", 0.0)
             raw_en = getattr(ent, "energy", 0.0)
@@ -1535,9 +1871,34 @@ def export_sim_to_rust(
             raw_dist = getattr(ent, "distance_remaining", 10000.0)
             raw_sh = getattr(ent, "shield", 0.0)
             raw_locks = getattr(ent, "_locked_hp_thresholds", None)
-            locks_arg = (
+            locks_dict = (
                 {str(k): float(v) for k, v in raw_locks.items()}
                 if isinstance(raw_locks, dict) and raw_locks
+                else {}
+            )
+            if _stage_runner is not None:
+                try:
+                    _mrs = _stage_runner.get_enemy_state(str(ent.name))
+                    _lhr = getattr(_mrs, "lock_hp_ratio", None)
+                    if _lhr is not None and float(_lhr) > 0.0:
+                        _max_hp = (
+                            float(_port.max_hp(str(ent.name)))
+                            if _port is not None
+                            else float(getattr(ent, "max_hp", 0.0) or 0.0)
+                        )
+                        if _max_hp > 0.0:
+                            locks_dict["__lock_hp_stage__"] = max(1.0, _max_hp * float(_lhr))
+                except KeyError:
+                    pass
+            locks_arg = locks_dict if locks_dict else None
+            raw_bw = getattr(ent, "_base_weaknesses", None)
+            bw_arg = [str(w) for w in raw_bw] if raw_bw is not None else None
+            raw_pw = getattr(ent, "_protected_weaknesses", None)
+            pw_arg = [str(w) for w in raw_pw] if raw_pw else None
+            raw_bdr = getattr(ent, "_base_damage_res", None)
+            bdr_arg = (
+                {str(k): float(v) for k, v in raw_bdr.items()}
+                if isinstance(raw_bdr, dict)
                 else None
             )
             rsim.set_entity_runtime_state(
@@ -1549,6 +1910,15 @@ def export_sim_to_rust(
                 distance_remaining=10000.0 if raw_dist is None else float(raw_dist),
                 shield=0.0 if raw_sh is None else float(raw_sh),
                 locked_hp_thresholds=locks_arg,
+                max_red_stance=float(getattr(ent, "max_red_stance", 0.0) or 0.0),
+                current_red_stance=float(getattr(ent, "current_red_stance", 0.0) or 0.0),
+                red_stance_count=int(getattr(ent, "red_stance_count", 0) or 0),
+                base_red_stance_count=int(getattr(ent, "base_red_stance_count", 0) or 0),
+                red_stance_active=bool(getattr(ent, "red_stance_active", False)),
+                base_weaknesses=bw_arg,
+                protected_weaknesses=pw_arg,
+                base_damage_res=bdr_arg,
+                toughness_locked=bool(getattr(ent, "toughness_locked", False)),
             )
         rsim.set_battle_started(bool(getattr(py_sim, "battle_started", False)))
         ready_q = [str(n) for n in (getattr(py_sim, "_ready_queue", None) or ())]
@@ -1558,6 +1928,9 @@ def export_sim_to_rust(
         hp_shared = getattr(getattr(py_sim, "vm_runtime", None), "hp_shared_groups", None)
         if hp_shared:
             rsim.set_hp_shared_groups({str(k): str(v) for k, v in hp_shared.items()})
+        boost_pts = getattr(getattr(py_sim, "vm_runtime", None), "entity_boost_points", None)
+        if boost_pts:
+            rsim.set_entity_boost_points({str(k): float(v) for k, v in boost_pts.items()})
         named_tgts = getattr(getattr(py_sim, "vm_runtime", None), "named_targets", None)
         if named_tgts:
             rsim.set_named_targets({str(k): [str(x) for x in v] for k, v in named_tgts.items() if v})
@@ -1614,6 +1987,14 @@ def export_sim_to_rust(
                             attack_type=atk_t,
                             category=cat_name,
                         )
+
+    if loader is not None and hasattr(rsim, "set_character_id_groups"):
+        loader.get_character_id_group("")
+        raw_groups = getattr(loader, "_character_id_groups", None) or {}
+        if raw_groups:
+            rsim.set_character_id_groups(
+                {str(k): [int(x) for x in v] for k, v in raw_groups.items()}
+            )
 
     return rsim, stats
 

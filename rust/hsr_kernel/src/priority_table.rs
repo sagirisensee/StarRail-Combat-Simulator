@@ -260,6 +260,11 @@ pub fn is_deathrattle_priority_key<S: BuildHasher>(
 }
 
 #[inline]
+fn is_elation_skill_raw(key: &str) -> bool {
+    matches!(key, "UseElationSkill" | "DuringElationTime_UseElationSkill")
+}
+
+#[inline]
 pub fn is_summon_priority_key<S: BuildHasher>(
     key: Option<&str>,
     overrides: Option<&HashMap<String, String, S>>,
@@ -273,6 +278,25 @@ pub fn is_summon_priority_key<S: BuildHasher>(
     if let Some(ov) = overrides {
         if let Some(eff) = ov.get(k) {
             return is_summon_raw(eff);
+        }
+    }
+    false
+}
+
+#[inline]
+pub fn is_elation_skill_priority_key<S: BuildHasher>(
+    key: Option<&str>,
+    overrides: Option<&HashMap<String, String, S>>,
+) -> bool {
+    let Some(k) = key.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if is_elation_skill_raw(k) {
+        return true;
+    }
+    if let Some(ov) = overrides {
+        if let Some(eff) = ov.get(k) {
+            return is_elation_skill_raw(eff);
         }
     }
     false
