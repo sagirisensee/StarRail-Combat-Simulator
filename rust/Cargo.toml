@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "hsr_kernel",
+    "hsr_data",
+    "hsr_reconcile",
     "hsr_py",
 ]
 
