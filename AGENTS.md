@@ -246,10 +246,10 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
 
 ### 5.3 Rust 独立内核对账与排障经验（先对照 Python 黄金实现，再原生落地）
 
-Python 引擎已对全量 V2 黄金日志实现 `< 0.0001%` 归零，是 Rust 独立内核（`rust/hsr_kernel/`）最直接的语义参照：
+Rust 独立内核（`rust/hsr_kernel/`）已在**严格零钉齐模式**（`scripts/rust_reconcile.py` 永久禁用 `replay_pin_next_player_turn`，任何 AV 漂移 `> 0.015` 直接报错）下达成 **27/27 V2 黄金日志 `< 0.0001%` 归零**。后续扩展新日志或 M2/M3 重构时遵循：
 1. **首步并排对撞（禁止凭空盲猜）**：Rust 在某份日志首个分歧 AV 出现动作序、受击数或乘区偏差时，**第一步直接并排运行** `python scripts/diff_log_turn.py <log> --av <av> --av-budget <av+1> --timeline` 与 `python scripts/rust_reconcile.py <case> --av <av> --av-budget <av+1>`，把两边同一 AV 的 `[TURN]/[ACT]/[DELAY]/[DMG]` 逐行比对，30 秒内锁定首处行为分叉。
-2. **源码 1-to-1 核对语义，纯 Rust 原生实现**：定位分叉事件后，**直接打开对应 Python 源码**（如 `simulator/vm/ops/modifier_ops.py`、`simulator/core.py`、`simulator/scheduler.py`、`simulator/golden/replay.py`）逐分支比对 Rust（`rust/hsr_kernel/src/simulator.rs`、`executor.rs`、`scheduler.rs`），找出条件/顺序/状态标记的细微差异（例如 `ModifyActionDelay(-1.0)` 命中当前回合持有者时是否立即 `notify_entity_ready(..., false)` 入队、是否错误置 `pending_turn_immediate_jump`），随后用纯 Rust 原生逻辑等价修复，严禁引入 Python 运行时回退或角色/怪物硬编码。
-3. **沉淀永久诊断输出**：若 `rust_reconcile.py --av` 看不到导致分叉的中间态（如 `ready_queue` 跳变 `DELAY`、敌方受击 `E_DMG`、回合/大招能量与剩余距离 `en=`/`dist=`），直接将其永久沉淀进 `rust_reconcile.py`（及必要的 Rust 只读诊断记录），禁止写一次性临时脚本。
+2. **源码 1-to-1 核对语义，纯 Rust 原生实现**：定位分叉事件后，**直接打开对应 Python 源码**（如 `simulator/vm/ops/modifier_ops.py`、`simulator/core.py`、`simulator/scheduler.py`、`simulator/golden/replay.py`）逐分支比对 Rust（`rust/hsr_kernel/src/simulator.rs`、`executor.rs`、`scheduler.rs`），找出条件/顺序/状态标记的细微差异，随后用纯 Rust 原生逻辑等价修复，严禁引入 Python 运行时回退、行动条强行钉齐或角色/怪物硬编码。
+3. **沉淀永久诊断输出**：若 `rust_reconcile.py --av` 看不到导致分叉的中间态（如 `ready_queue` 跳变 `DELAY`、敌方受击 `E_DMG`、回合/大招能量与剩余距离 `en=`/`dist=`），直接将其永久沉淀进 `rust_reconcile.py`（及受 `diag_trace_enabled` 守卫的 Rust 只读诊断记录），禁止写一次性临时脚本。
 
 ---
 
