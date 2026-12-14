@@ -868,6 +868,16 @@ def export_sim_to_rust(
             rsim.set_rank_activated(name, ranks)
             stats.rank_hashes_loaded += len(ranks)
 
+        if spec is not None and hasattr(rsim, "set_non_negative_dynamics"):
+            c_floats = ((getattr(spec, "config", None) or {}).get("DynamicValues") or {}).get("Floats") or {}
+            non_neg = [
+                int(h_str)
+                for h_str, f_def in c_floats.items()
+                if isinstance(f_def, Mapping) and (f_def.get("ReadInfo") or {}).get("Type") == "None"
+            ]
+            if non_neg:
+                rsim.set_non_negative_dynamics(name, non_neg)
+
     # 4. Export __LEVEL__ dynamics, equip_dynamics, control_skill_mapping & stage metadata
     if rt is not None:
         appended_ids = sorted(

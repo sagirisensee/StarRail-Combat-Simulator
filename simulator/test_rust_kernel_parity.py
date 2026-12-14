@@ -1154,6 +1154,41 @@ class TestRustKernelParity(unittest.TestCase):
                 f"{log_file} t=0 bridge invariant drift: {res['mismatches'][:5]}",
             )
 
+    def test_rust_reconcile_av_drift_fail_fast(self) -> None:
+        """Verify Rust V2 GT reconciliation fails fast with AVDriftError on turn AV drift."""
+        from scripts.rust_reconcile import AVDriftError, reconcile_rust_case
+
+        # Clean aligned case must pass with zero AV drift
+        res = reconcile_rust_case(
+            "battle_20261114_155925.jsonl",
+            stop_on_av_drift=True,
+            raise_on_av_drift=True,
+        )
+        self.assertIsNone(res["av_drift"])
+        self.assertLess(res["tot_err"], 1e-6)
+        self.assertLess(res["max_turn_err"], 1e-6)
+
+        # Force drift violation via impossible tolerance: must abort immediately with AVDriftError
+        with self.assertRaises(AVDriftError) as ctx:
+            reconcile_rust_case(
+                "battle_20261114_155925.jsonl",
+                stop_on_av_drift=True,
+                av_drift_tol=-1.0,
+                raise_on_av_drift=True,
+            )
+        self.assertLessEqual(ctx.exception.drift["turn_idx"], 1)
+
+        # Non-raising mode must stop early on first drifted turn without finishing the battle
+        stopped = reconcile_rust_case(
+            "battle_20261114_155925.jsonl",
+            stop_on_av_drift=True,
+            av_drift_tol=-1.0,
+            raise_on_av_drift=False,
+        )
+        self.assertIsNotNone(stopped["av_drift"])
+        self.assertLessEqual(stopped["av_drift"]["turn_idx"], 1)
+        self.assertLess(stopped["turns_matched"], stopped["turns_total"])
+
 
 if __name__ == "__main__":
     unittest.main()
