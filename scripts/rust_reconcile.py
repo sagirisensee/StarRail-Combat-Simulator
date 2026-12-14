@@ -843,6 +843,14 @@ def reconcile_rust_case(
                 and int(rust_sim.replay_turns_matched()) >= len(turn_indices)
             ):
                 break
+            if target_ids is None and player_enemy_targets:
+                key_av = round(float(rust_sim.current_av), 2)
+                for (p_av, p_name), enames in player_enemy_targets.items():
+                    if p_name == actor_name and abs(float(p_av) - key_av) <= 0.05 and enames:
+                        cur_idx = player_enemy_cursor.get((p_av, p_name), 0)
+                        player_enemy_cursor[(p_av, p_name)] = cur_idx + 1
+                        target_ids = [str(enames[min(cur_idx, len(enames) - 1)])]
+                        break
 
         if show_timeline and (inspect_av is None or abs(float(rust_sim.current_av) - float(inspect_av)) <= av_window):
             be_s = [(n, round(rust_sim.entity_state(n)[3], 1)) for n in rust_sim.entity_names() if n.startswith("BattleEvent_") and rust_sim.entity_state(n)]

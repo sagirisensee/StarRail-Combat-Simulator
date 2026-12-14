@@ -155,8 +155,11 @@ def export_sim_to_rust(
 
     scanned_gtpls: Set[str] = set()
     scanned_gmods: Set[str] = set()
+    has_avatar_change: bool = False
+    avatar_change_ids: Set[int] = set()
 
     def _collect_ability_refs(node: Any, out_queue: List[str]) -> None:
+        nonlocal has_avatar_change
         if isinstance(node, Mapping):
             nt = node.get("$type", "")
             if nt in (
@@ -197,6 +200,21 @@ def export_sim_to_rust(
                     gmod = (getattr(loader, "_global_mod_by_name", None) or {}).get(mval)
                     if gmod is not None:
                         _collect_ability_refs(gmod, out_queue)
+            elif nt == "RPG.GameCore.AttachAvatarChange":
+                has_avatar_change = True
+                nid = node.get("NewAvatarID")
+                if isinstance(nid, Mapping) and "FixedValue" in nid:
+                    fv = nid["FixedValue"]
+                    if isinstance(fv, Mapping):
+                        fv = fv.get("Value", 0)
+                    try:
+                        iv = int(round(float(fv)))
+                        if iv > 0:
+                            avatar_change_ids.add(iv)
+                    except (TypeError, ValueError):
+                        pass
+                elif isinstance(nid, (int, float)) and int(nid) > 0:
+                    avatar_change_ids.add(int(nid))
             for v in node.values():
                 _collect_ability_refs(v, out_queue)
         elif isinstance(node, list):
@@ -381,7 +399,11 @@ def export_sim_to_rust(
                 init_dyns[int(hsr_kernel.dotnet_hash(str(ck)))] = float(cv)
         floats = (char_cfg.get("DynamicValues") or {}).get("Floats") or {}
         if isinstance(floats, Mapping):
-            if int(getattr(bp, "max_phase", 1) or 1) > 1:
+            _bp_max_phase = max(
+                int(getattr(bp, "max_phase", 1) or 1),
+                len(getattr(bp, "phase_max_hps", None) or ()),
+            )
+            if _bp_max_phase > 1:
                 for pf in ("ChangePhase", "InsertCheck", "PhaseInsertCheck", "ChangePhaseCheck"):
                     h_pf = int(hsr_kernel.dotnet_hash(pf))
                     if str(h_pf) in floats and pf not in custom_vals:
@@ -824,6 +846,7 @@ def export_sim_to_rust(
                 [float(x) for x in (getattr(ent, "phase_max_toughnesses", None) or ())]
                 or None
             ),
+            stance_count=max(1, int(getattr(ent, "max_stance_count", getattr(ent, "stance_count", 1)) or 1)),
         )
         stats.entities_exported += 1
         if getattr(ent, "is_memosprite", False):
@@ -1129,6 +1152,7 @@ def export_sim_to_rust(
                     max_phase=max_ph,
                     phase_max_hps=phase_hps_opt,
                     phase_max_toughnesses=phase_ts_opt,
+                    stance_count=max(1, int(getattr(bp, "max_stance_count", getattr(bp, "stance_count", 1)) or 1)),
                 )
             src_spec_inf = getattr(built_stage, "source_spec", None)
             if getattr(src_spec_inf, "stage_infinite_group_id", None) is not None:
@@ -1194,6 +1218,7 @@ def export_sim_to_rust(
                         max_phase=max_ph_inf,
                         phase_max_hps=phase_hps_inf_opt,
                         phase_max_toughnesses=phase_ts_inf_opt,
+                        stance_count=max(1, int(getattr(bp, "max_stance_count", getattr(bp, "stance_count", 1)) or 1)),
                     )
 
             # Export current wave's active wave_ability and all pending future waves (wave_idx + 1 ..)
@@ -1314,6 +1339,7 @@ def export_sim_to_rust(
                         "max_phase": max_ph_v,
                         "phase_max_hps": ph_hps_opt,
                         "phase_max_toughnesses": ph_ts_opt,
+                        "stance_count": max(1, int(getattr(bp_obj, "max_stance_count", getattr(bp_obj, "stance_count", 1)) or 1)),
                     }
                 for fw_idx in range(wave_idx + 1, len(waves)):
                     fw = waves[fw_idx]
@@ -1770,6 +1796,90 @@ def export_sim_to_rust(
                 is_player_controlled=bool(sv_cfg.get("IsPlayerControlled", False)),
             )
 
+    # 4a2. Register AvatarChange (ActivityAvatarConfig) blueprints when AttachAvatarChange is referenced
+    if has_avatar_change and loader is not None and hasattr(rsim, "register_avatar_change_blueprint"):
+        if hasattr(loader, "ensure_ability_index"):
+            loader.ensure_ability_index()
+        try:
+            ac_rows = loader._read_excel("ActivityAvatarConfig.json")
+            ac_sk_rows = loader._read_excel("ActivityAvatarSkillConfig.json")
+        except Exception:
+            ac_rows = []
+            ac_sk_rows = []
+        for row in ac_rows:
+            aid = int(row.get("AvatarID", 0) or 0)
+            if aid <= 0:
+                continue
+            if avatar_change_ids and aid not in avatar_change_ids:
+                continue
+            jp = str(row.get("JsonPath", "") or "")
+            try:
+                ac_char_cfg = loader._read_json(jp) if jp else {}
+            except Exception:
+                ac_char_cfg = {}
+            ac_skill_ids = [int(s) for s in (row.get("SkillList") or ()) if isinstance(s, int)]
+            ac_skill_params: Dict[str, List[float]] = {}
+            ac_skill_sp_cost: Dict[str, int] = {}
+            ac_skill_id_map: Dict[str, int] = {}
+            for srow in ac_sk_rows:
+                sid = int(srow.get("SkillID", 0) or 0)
+                if (ac_skill_ids and sid in ac_skill_ids) or (not ac_skill_ids and sid // 100 == aid):
+                    tkey = str(srow.get("SkillTriggerKey", "") or "")
+                    if tkey and tkey not in ac_skill_params:
+                        ac_skill_params[tkey] = [
+                            float(p.get("Value", 0.0) if isinstance(p, Mapping) else (p or 0.0))
+                            for p in (srow.get("ParamList") or ())
+                        ]
+                        ac_skill_id_map[tkey] = sid
+                        bp_need = srow.get("BPNeed")
+                        bp_add = srow.get("BPAdd")
+                        if isinstance(bp_need, Mapping) and float(bp_need.get("Value", 0.0)) > 0:
+                            ac_skill_sp_cost[tkey] = int(round(float(bp_need["Value"])))
+                        elif isinstance(bp_add, Mapping) and float(bp_add.get("Value", 0.0)) > 0:
+                            ac_skill_sp_cost[tkey] = -int(round(float(bp_add["Value"])))
+            ac_dyn_floats: Dict[int, float] = {}
+            for h_str, entry in ((ac_char_cfg.get("DynamicValues") or {}).get("Floats") or {}).items():
+                if not isinstance(entry, Mapping):
+                    continue
+                ri = entry.get("ReadInfo") or {}
+                if ri.get("Type") == "SkillParam":
+                    tkey = str(ri.get("TriggerKey", "") or "")
+                    idx = int(ri.get("Index", 0) or 0)
+                    plist = ac_skill_params.get(tkey, [])
+                    if 0 <= idx < len(plist):
+                        ac_dyn_floats[int(h_str)] = float(plist[idx])
+            skill01_ab = ""
+            passive_ab = ""
+            ac_ab_names: List[str] = []
+            for sk_entry in ac_char_cfg.get("SkillList") or ():
+                if not isinstance(sk_entry, Mapping):
+                    continue
+                sn = str(sk_entry.get("Name", "") or "")
+                ea = str(sk_entry.get("EntryAbility", "") or "")
+                if ea:
+                    ac_ab_names.append(ea)
+                    if sn == "Skill01" and not skill01_ab:
+                        skill01_ab = ea
+                    elif sn in ("SkillP01", "PassiveSkill01") and not passive_ab:
+                        passive_ab = ea
+            for extra_ab in (
+                skill01_ab,
+                skill01_ab.replace("_Phase01", "_Phase02") if skill01_ab else "",
+                passive_ab,
+            ):
+                if extra_ab and extra_ab not in ac_ab_names:
+                    ac_ab_names.append(extra_ab)
+            for ab_n in ac_ab_names:
+                _load_ability_recursive(ab_n)
+            rsim.register_avatar_change_blueprint(
+                avatar_id=aid,
+                skill01_ability=skill01_ab,
+                skill01_sp_cost=int(ac_skill_sp_cost.get("Skill01", 0)),
+                skill01_id=int(ac_skill_id_map.get("Skill01", aid * 100 + 1)),
+                passive_ability=passive_ab,
+                initial_dynamics=ac_dyn_floats or None,
+            )
+
     # 4b. Sync official StatusConfig tables (StatusType & CanDispel by ModifierName)
     if loader is not None and hasattr(rsim, "set_modifier_status_tables"):
         loader._ensure_status_config_tables()
@@ -1933,6 +2043,8 @@ def export_sim_to_rust(
                 protected_weaknesses=pw_arg,
                 base_damage_res=bdr_arg,
                 toughness_locked=bool(getattr(ent, "toughness_locked", False)),
+                current_stance_count=int(getattr(ent, "current_stance_count", 1) or 0),
+                max_stance_count=max(1, int(getattr(ent, "max_stance_count", 1) or 1)),
             )
         rsim.set_battle_started(bool(getattr(py_sim, "battle_started", False)))
         ready_q = [str(n) for n in (getattr(py_sim, "_ready_queue", None) or ())]

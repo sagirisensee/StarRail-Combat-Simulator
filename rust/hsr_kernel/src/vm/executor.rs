@@ -168,6 +168,7 @@ pub struct SummonMonsterBlueprint {
     pub max_phase: i32,
     pub phase_max_hps: Vec<f64>,
     pub phase_max_toughnesses: Vec<f64>,
+    pub stance_count: i32,
 }
 
 /// Skill metadata for a `DummyCharacter` / `BattleEvent` entity.
@@ -222,6 +223,17 @@ pub struct ServantBlueprint {
     pub skill_ids_by_key: FxHashMap<String, i32>,
     pub skill_target_infos: FxHashMap<String, Value>,
     pub is_player_controlled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AvatarChangeBlueprint {
+    pub avatar_id: i32,
+    pub skill01_ability: String,
+    pub skill01_sp_cost: i32,
+    pub skill01_id: i32,
+    pub passive_ability: String,
+    pub initial_dynamics: FxHashMap<i32, f64>,
+    pub skill_param_bindings: Vec<(i32, String, usize)>,
 }
 
 #[derive(Debug)]
@@ -285,6 +297,7 @@ pub struct BattleWorld {
     pub pending_turn_reset_distance: Option<f64>,
     pub pending_turn_set_delay_dist: Option<f64>,
     pub pending_turn_immediate_jump: bool,
+    pub turn_primary_action_done: bool,
     last_apc_val: FxHashMap<(u64, usize), f64>,
     watch_depth: u32,
     task_depth: u32,
@@ -436,6 +449,8 @@ pub struct BattleWorld {
     pub battle_event_skills: FxHashMap<String, FxHashMap<String, BattleEventSkillMeta>>,
     pub battle_event_default_skill: FxHashMap<String, String>,
     pub servant_blueprints: FxHashMap<i32, ServantBlueprint>,
+    pub avatar_change_blueprints: FxHashMap<i32, AvatarChangeBlueprint>,
+    pub override_turn_action_entity_id: Option<String>,
     pub newly_summoned_servants: Vec<(String, ServantBlueprint)>,
     pub added_abilities: FxHashSet<(String, String)>,
     pub pending_dying_entities: Vec<(String, String)>,
@@ -498,6 +513,7 @@ impl BattleWorld {
             pending_turn_reset_distance: None,
             pending_turn_set_delay_dist: None,
             pending_turn_immediate_jump: false,
+            turn_primary_action_done: false,
             last_apc_val: FxHashMap::default(),
             watch_depth: 0,
             task_depth: 0,
@@ -618,6 +634,8 @@ impl BattleWorld {
             battle_event_skills: FxHashMap::default(),
             battle_event_default_skill: FxHashMap::default(),
             servant_blueprints: FxHashMap::default(),
+            avatar_change_blueprints: FxHashMap::default(),
+            override_turn_action_entity_id: None,
             newly_summoned_servants: Vec::new(),
             added_abilities: FxHashSet::default(),
             pending_dying_entities: Vec::new(),
@@ -1776,6 +1794,9 @@ impl BattleWorld {
                 is_proxy: false,
                 is_dummy: e.is_dummy,
                 is_backup: false,
+                is_avatar_change_target: e.is_avatar_change_target,
+                avatar_change_source_id: e.avatar_change_source_id.clone(),
+                avatar_change_target_id: e.avatar_change_target_id.clone(),
                 is_infinite_hp: e.is_infinite_hp,
                 is_boss: e.is_boss,
                 current_hp: e.current_hp,
@@ -1783,6 +1804,7 @@ impl BattleWorld {
                 current_toughness: e.current_toughness,
                 max_toughness: e.max_toughness,
                 is_broken: e.is_broken,
+                current_stance_count: e.current_stance_count,
                 max_red_stance: e.max_red_stance,
                 current_red_stance: e.current_red_stance,
                 red_stance_count: e.red_stance_count,
@@ -4548,15 +4570,27 @@ impl BattleWorld {
                     }) {
                         continue;
                     }
-                    if self.current_turn_entity.as_deref() == Some(tid.as_str()) {
+                    let is_cur_turn = self.current_turn_entity.as_deref() == Some(tid.as_str());
+                    if is_cur_turn {
                         if delta <= -1.0 + 1e-6 {
                             self.pending_turn_reset_distance = Some(0.0);
                             if let Some(e) = self.get_entity_mut(&tid) {
                                 e.distance_remaining = 0.0;
                             }
                             self.notify_entity_ready(&tid, false);
+                            continue;
                         }
-                        continue;
+                        if delta.abs() > 1e-9
+                            && self.turn_primary_action_done
+                            && self.get_entity(&tid).is_some_and(|e| {
+                                !e.is_enemy && e.distance_remaining <= 1e-6
+                            })
+                        {
+                            let base_d = self.pending_turn_reset_distance.unwrap_or(10000.0);
+                            let next_d = (base_d + delta * 10000.0).max(0.0);
+                            self.pending_turn_reset_distance = Some(next_d);
+                            continue;
+                        }
                     }
                     let (became_ready, pushed_back) = if let Some(e) = self.get_entity_mut(&tid) {
                         if delta < 0.0 {
@@ -4571,11 +4605,13 @@ impl BattleWorld {
                     } else {
                         (false, false)
                     };
-                    if became_ready {
-                        self.notify_entity_ready(&tid, true);
-                    } else if pushed_back {
-                        self.ready_queue.retain(|n| n != &tid);
-                        self.natural_due_names.remove(&tid);
+                    if !is_cur_turn {
+                        if became_ready {
+                            self.notify_entity_ready(&tid, true);
+                        } else if pushed_back {
+                            self.ready_queue.retain(|n| n != &tid);
+                            self.natural_due_names.remove(&tid);
+                        }
                     }
                 }
             }
@@ -5057,6 +5093,19 @@ impl BattleWorld {
             "RPG.GameCore.CreateServant" => {
                 self.exec_create_servant(map, ctx)?;
             }
+            "RPG.GameCore.SetCurrentTurnActionEntity" => {
+                self.sync_views();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                if let Some(first) = targets.into_iter().next() {
+                    self.override_turn_action_entity_id = Some(first);
+                }
+            }
+            "RPG.GameCore.AttachAvatarChange" => {
+                self.exec_attach_avatar_change(map, ctx)?;
+            }
+            "RPG.GameCore.DetachAvatarChange" => {
+                self.exec_detach_avatar_change(map, ctx)?;
+            }
             "RPG.GameCore.HealHP" => {
                 self.exec_heal_hp(map, ctx)?;
             }
@@ -5392,13 +5441,25 @@ impl BattleWorld {
                     .and_then(parse_hash_from_value)
                     .unwrap_or(0);
                 let vtype = map.get("VariateType").and_then(Value::as_str).unwrap_or("");
+                let owner_or_caster = || {
+                    ctx.modifier_owner_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&ctx.caster_id)
+                        .to_string()
+                };
                 let read_tid = if map.contains_key("ReadTargetType") {
                     resolve_target_type(self, map.get("ReadTargetType"), ctx)
                         .into_iter()
                         .next()
-                        .unwrap_or_else(|| ctx.caster_id.clone())
+                        .unwrap_or_else(owner_or_caster)
+                } else if vtype == "TargetCharacterID" && map.contains_key("TargetType") {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(owner_or_caster)
                 } else {
-                    ctx.caster_id.clone()
+                    owner_or_caster()
                 };
                 let val = match vtype {
                     "ParamValue" => ctx.change_value,
@@ -5509,16 +5570,19 @@ impl BattleWorld {
                     .next()
                     .unwrap_or_else(|| ctx.caster_id.clone());
                 let from_mod = str_val(map.get("FromModifierName"));
-                let val = if !from_mod.is_empty() {
+                let mod_val = if !from_mod.is_empty() {
                     let uids = self
                         .modifier_engine
                         .get_owner_modifier_uids(&from_tid, Some(&from_mod));
-                    uids.first()
-                        .map(|&u| self.read_modifier_dynamic(u, from_kh))
-                        .unwrap_or(0.0)
+                    uids.first().and_then(|&u| {
+                        self.modifier_engine
+                            .get_modifier(u)
+                            .and_then(|m| m.dynamic_values.get(&from_kh).copied())
+                    })
                 } else {
-                    self.get_dynamic_value(&from_tid, from_kh, ctx)
+                    None
                 };
+                let val = mod_val.unwrap_or_else(|| self.get_dynamic_value(&from_tid, from_kh, ctx));
                 let scope = map
                     .get("TargetContextScope")
                     .or_else(|| map.get("ContextScope"))
@@ -5537,20 +5601,6 @@ impl BattleWorld {
                     ctx.local_dynamics.insert(to_kh, val);
                 } else if scope == "ContextAbility" {
                     ctx.local_dynamics.insert(to_kh, val);
-                } else if scope == "ContextModifier" || scope == "Modifier" {
-                    if let Some(uid) = ctx.modifier_uid {
-                        let old_val = self.read_modifier_dynamic(uid, to_kh);
-                        if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
-                            m.dynamic_values.insert(to_kh, val);
-                        }
-                        self.check_dynamic_value_changes(None, Some(uid), to_kh, old_val, val)?;
-                    } else {
-                        let tid = ctx
-                            .modifier_owner_id
-                            .clone()
-                            .unwrap_or_else(|| ctx.caster_id.clone());
-                        self.set_entity_dynamic_and_notify(&tid, to_kh, val)?;
-                    }
                 } else {
                     let to_targets = if map.contains_key("ToTargetType") {
                         resolve_target_type(self, map.get("ToTargetType"), ctx)
@@ -5560,8 +5610,42 @@ impl BattleWorld {
                             .clone()
                             .unwrap_or_else(|| ctx.caster_id.clone())]
                     };
-                    for tid in to_targets {
-                        self.set_entity_dynamic_and_notify(&tid, to_kh, val)?;
+                    let mut mod_target: Option<u64> = None;
+                    if let Some(uid) = ctx.modifier_uid {
+                        if scope == "ContextModifier" || scope == "Modifier" {
+                            mod_target = Some(uid);
+                        } else if !matches!(scope, "ContextCaster" | "SummonerEntity" | "TargetEntity") {
+                            let belongs_to_mod = self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                                let owner_ok = !map.contains_key("ToTargetType")
+                                    || to_targets.first().is_some_and(|t| t == &m.owner_id);
+                                if !owner_ok {
+                                    return false;
+                                }
+                                m.dynamic_values.contains_key(&to_kh)
+                                    || self
+                                        .bundle
+                                        .lookup_modifier_with_ref(
+                                            &m.name,
+                                            &m.reference_mod_name,
+                                            &m.ability_name,
+                                        )
+                                        .is_some_and(|def| def.dynamic_float_keys.contains(&to_kh))
+                            });
+                            if belongs_to_mod {
+                                mod_target = Some(uid);
+                            }
+                        }
+                    }
+                    if let Some(uid) = mod_target {
+                        let old_val = self.read_modifier_dynamic(uid, to_kh);
+                        if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                            m.dynamic_values.insert(to_kh, val);
+                        }
+                        self.check_dynamic_value_changes(None, Some(uid), to_kh, old_val, val)?;
+                    } else {
+                        for tid in to_targets {
+                            self.set_entity_dynamic_and_notify(&tid, to_kh, val)?;
+                        }
                     }
                 }
             }
@@ -6412,6 +6496,13 @@ impl BattleWorld {
                     }
                     for actor_id in actors {
                         let is_level_caster = actor_id == "__LEVEL__";
+                        if !is_level_caster
+                            && self
+                                .get_entity(&actor_id)
+                                .is_some_and(|e| e.avatar_change_target_id.is_some() && !e.is_enemy)
+                        {
+                            continue;
+                        }
                         let is_enemy_caster = !is_level_caster
                             && self.get_entity(&actor_id).is_some_and(|e| e.is_enemy);
                         if !is_level_caster
@@ -6678,6 +6769,7 @@ impl BattleWorld {
                             let wb = e.is_broken;
                             e.is_broken = false;
                             e.current_toughness = e.max_toughness;
+                            e.current_stance_count = e.max_stance_count.max(1);
                             wb
                         })
                         .unwrap_or(false);
@@ -6690,7 +6782,46 @@ impl BattleWorld {
                 }
             }
             "PGFAJJBCMDK" => {}
-            "RPG.GameCore.SetStanceCount" => {}
+            "RPG.GameCore.SetStanceCount" => {
+                self.sync_views();
+                let mut targets = if map.get("TargetType").is_some() {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    Vec::new()
+                };
+                if targets.is_empty() {
+                    let fb = ctx
+                        .modifier_owner_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&ctx.caster_id)
+                        .to_string();
+                    if !fb.is_empty() {
+                        targets.push(fb);
+                    }
+                }
+                let cnt_spec = map
+                    .get("StanceCount")
+                    .or_else(|| map.get("Count"))
+                    .or_else(|| map.get("Value"));
+                let explicit_cnt = cnt_spec
+                    .map(|v| (self.eval_dynamic_num(v, ctx, 1.0).round() as i32).max(0));
+                for tid in targets {
+                    if tid.is_empty() || tid == "__LEVEL__" {
+                        continue;
+                    }
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        if let Some(cnt) = explicit_cnt {
+                            e.current_stance_count = cnt;
+                            if cnt > 0 {
+                                e.max_stance_count = e.max_stance_count.max(1).max(cnt);
+                            }
+                        } else {
+                            e.current_stance_count = e.max_stance_count.max(1);
+                        }
+                    }
+                }
+            }
             "RPG.GameCore.TriggerStanceCountDown" => {
                 // 1-to-1 with Python stage_ops.py::_op_trigger_stance_count_down + enemy_port.py::break_entity_toughness_and_deduct_hp
                 self.sync_views();
@@ -6890,6 +7021,7 @@ impl BattleWorld {
                             let was_broken_stance = e.is_broken || e.current_toughness <= 0.0;
                             e.is_broken = false;
                             e.current_toughness = e.max_toughness;
+                            e.current_stance_count = e.max_stance_count.max(1);
                             if e.max_red_stance > 0.0 {
                                 e.current_red_stance = e.max_red_stance;
                             }
@@ -6905,6 +7037,7 @@ impl BattleWorld {
                             new_hp = e.current_hp;
                             e.is_broken = false;
                             e.current_toughness = e.max_toughness;
+                            e.current_stance_count = e.max_stance_count.max(1);
                         }
                         now_broken = e.is_broken;
                     }
@@ -7406,6 +7539,9 @@ impl BattleWorld {
                     if ent.current_hp <= 0.0 && !ent.is_infinite_hp {
                         continue;
                     }
+                    if ent.avatar_change_target_id.is_some() && !ent.is_enemy {
+                        continue;
+                    }
                     if !excl_flags.is_empty()
                         && excl_flags
                             .iter()
@@ -7601,14 +7737,38 @@ impl BattleWorld {
                             remaining -= take;
                             if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
                                 m.dynamic_values.insert(echo_hash, new_m);
-                                if has_prop {
+                            }
+                            self.check_dynamic_value_changes(None, Some(uid), echo_hash, cur_m, new_m)?;
+                            let need_prop_sync = has_prop
+                                && self
+                                    .modifier_engine
+                                    .get_modifier(uid)
+                                    .map(|m| {
+                                        !m.destroyed
+                                            && (m
+                                                .properties
+                                                .get("ElationEchoPoint")
+                                                .copied()
+                                                .unwrap_or(0.0)
+                                                - new_m)
+                                                .abs()
+                                                > 1e-9
+                                    })
+                                    .unwrap_or(false);
+                            if need_prop_sync {
+                                if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
                                     m.properties.insert("ElationEchoPoint".to_string(), new_m);
                                 }
-                            }
-                            if has_prop {
                                 self.modifier_engine.invalidate_stat_cache(&tid);
+                                self.check_property_changes(Some(&tid))?;
                             }
-                            if new_m <= 1e-9 {
+                            if new_m <= 1e-9
+                                && self
+                                    .modifier_engine
+                                    .get_modifier(uid)
+                                    .map(|m| !m.destroyed)
+                                    .unwrap_or(false)
+                            {
                                 self.destroy_modifier_with_lifecycle(uid)?;
                             }
                             if remaining <= 1e-9 {
@@ -10173,6 +10333,7 @@ impl BattleWorld {
         let cap_ratio = if is_enemy { 1.0 } else { 0.50 };
         let new_lock = total_dirty.clamp(0.0, cap_ratio);
         let max_hp = self.calculate_entity_stat(owner_id, StatType::MaxHpPercent, false, None);
+        let mut enemy_clamped = false;
         if let Some(e) = self.get_entity_mut(owner_id) {
             e.hp_lock_ratio = new_lock;
             if !is_enemy {
@@ -10181,8 +10342,12 @@ impl BattleWorld {
                 let cap = e.effective_hp_cap(max_hp).max(1.0);
                 if e.current_hp > cap {
                     e.current_hp = cap;
+                    enemy_clamped = true;
                 }
             }
+        }
+        if enemy_clamped {
+            self.sync_hp_shared_subtargets(owner_id);
         }
         if !is_enemy {
             let new_hp = self
@@ -11568,7 +11733,8 @@ impl BattleWorld {
                     sval *= (1.0 + brk_eff).max(0.0);
                 }
                 if sval > 0.0 {
-                    let st_el = if !explicit_elem.is_empty() {
+                    let has_explicit_elem = !explicit_elem.is_empty();
+                    let default_el = if has_explicit_elem {
                         explicit_elem
                     } else {
                         self.get_entity(&atk_id)
@@ -11577,8 +11743,16 @@ impl BattleWorld {
                             .unwrap_or_else(|| "Fire".to_string())
                     };
                     for tid in targets {
-                        let Some(prev_locked) = self.get_entity(&tid).map(|e| e.toughness_locked) else {
+                        let Some((prev_locked, cur_sc)) = self
+                            .get_entity(&tid)
+                            .map(|e| (e.toughness_locked, e.current_stance_count))
+                        else {
                             continue;
+                        };
+                        let st_el = if !has_explicit_elem && cur_sc > 1 {
+                            "Imaginary".to_string()
+                        } else {
+                            default_el.clone()
                         };
                         if !force_stance && prev_locked {
                             continue;
@@ -11697,17 +11871,40 @@ impl BattleWorld {
                     .to_string();
                 let targets = resolve_target_type(
                     self,
-                    map.get("TargetType")
+                    map.get("Target")
+                        .or_else(|| map.get("TargetType"))
                         .or_else(|| map.get("SubTargets"))
                         .or_else(|| map.get("MainTargets")),
                     ctx,
                 );
                 if !targets.is_empty() {
+                    let mut removed: Vec<(String, String)> = Vec::new();
                     if rel == "HPShare" {
-                        self.hp_shared_groups
-                            .retain(|sid, mid| !targets.contains(sid) && !targets.contains(mid));
+                        self.hp_shared_groups.retain(|sid, mid| {
+                            if targets.contains(sid) || targets.contains(mid) {
+                                removed.push((sid.clone(), mid.clone()));
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     } else if let Some(grp) = self.relation_groups.get_mut(&rel) {
-                        grp.retain(|sid, mid| !targets.contains(sid) && !targets.contains(mid));
+                        grp.retain(|sid, mid| {
+                            if targets.contains(sid) || targets.contains(mid) {
+                                removed.push((sid.clone(), mid.clone()));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    for (sid, mid) in &removed {
+                        let mut s_ctx = ExecutionContext::new(sid.clone(), "");
+                        s_ctx.param_entity_id = Some(mid.clone());
+                        self.dispatch_event("OnRelationGroupMemberChange", Some(sid), &mut s_ctx)?;
+                        let mut m_ctx = ExecutionContext::new(mid.clone(), "");
+                        m_ctx.param_entity_id = Some(sid.clone());
+                        self.dispatch_event("OnRelationGroupMemberChange", Some(mid), &mut m_ctx)?;
                     }
                 }
             }
@@ -13730,9 +13927,10 @@ impl BattleWorld {
                 && stance_val > 0.0
                 && tgt_can_stance
             {
-                let extra_stance_ratio = tgt_dmg_data
-                    .get("Attacker_StanceBreakAddedRatio")
-                    .copied()
+                let extra_stance_ratio = ctx
+                    .damage_data
+                    .as_ref()
+                    .and_then(|d| d.get("Attacker_StanceBreakAddedRatio").copied())
                     .unwrap_or(0.0);
                 let break_eff =
                     self.calculate_entity_stat(&attacker_id, StatType::BreakEfficiency, false, None)
@@ -14392,7 +14590,7 @@ impl BattleWorld {
                 break;
             }
             let in_red = self.get_entity(tid).is_some_and(|e| e.is_broken);
-            let (overflow, is_red_stance_break, was_already_broken) = if in_red {
+            let (overflow, is_red_stance_break, was_already_broken, is_sub_stance) = if in_red {
                 let Some(te) = self.get_entity_mut(tid) else {
                     break;
                 };
@@ -14420,7 +14618,7 @@ impl BattleWorld {
                     te.red_stance_active = false;
                     te.current_red_stance = 0.0;
                 }
-                (ov, true, true)
+                (ov, true, true, false)
             } else {
                 let Some(te) = self.get_entity_mut(tid) else {
                     break;
@@ -14437,21 +14635,36 @@ impl BattleWorld {
                 if te.current_toughness > 0.0 {
                     break;
                 }
-                te.is_broken = true;
-                te.delay_action(0.25);
-                let pushed_back = te.distance_remaining > 1e-6;
-                if pushed_back {
-                    self.ready_queue.retain(|n| n != tid);
-                    self.natural_due_names.remove(tid);
+                let cur_sc = te.current_stance_count.max(1);
+                if cur_sc > 1 {
+                    te.current_stance_count = cur_sc - 1;
+                    te.current_toughness = (te.max_toughness - ov).max(0.0);
+                    rem_amount = if te.current_toughness <= 1e-6 && ov > te.max_toughness {
+                        ov - te.max_toughness
+                    } else {
+                        0.0
+                    };
+                    (ov, false, false, true)
+                } else {
+                    te.current_stance_count = 0;
+                    te.is_broken = true;
+                    te.delay_action(0.25);
+                    let pushed_back = te.distance_remaining > 1e-6;
+                    if pushed_back {
+                        self.ready_queue.retain(|n| n != tid);
+                        self.natural_due_names.remove(tid);
+                    }
+                    rem_amount = ov;
+                    (ov, false, false, false)
                 }
-                rem_amount = ov;
-                (ov, false, false)
             };
 
-            // Dispatch OnBeforeBeingBreak
-            let mut bbb_ctx = ExecutionContext::new(tid, ability_name);
-            bbb_ctx.param_entity_id = Some(attacker_id.to_string());
-            self.dispatch_event("OnBeforeBeingBreak", Some(tid), &mut bbb_ctx)?;
+            // Dispatch OnBeforeBeingBreak (skipped on sub-stance bar depletion)
+            if !is_sub_stance {
+                let mut bbb_ctx = ExecutionContext::new(tid, ability_name);
+                bbb_ctx.param_entity_id = Some(attacker_id.to_string());
+                self.dispatch_event("OnBeforeBeingBreak", Some(tid), &mut bbb_ctx)?;
+            }
 
             // Compute Weakness Break damage (matching simulator/effects.py:512-668)
             let (atk_lvl, atk_is_memo, atk_master) = self
@@ -14750,7 +14963,8 @@ impl BattleWorld {
                 }
             }
 
-            // Dispatch OnBeingBreak / OnRedStanceBeingBreak & OnListenBreak (matching executor.py:264-281)
+            // Dispatch OnBeingBreak / OnRedStanceBeingBreak & OnListenBreak + elemental debuff (skipped on sub-stance bar depletion)
+            if !is_sub_stance {
             let mut brk_ev_ctx = ExecutionContext::new(tid, ability_name);
             brk_ev_ctx.param_entity_id = Some(attacker_id.to_string());
             if is_red_stance_break {
@@ -14853,6 +15067,7 @@ impl BattleWorld {
                     )?;
                 }
             }
+            }
 
             // Dispatch OnTriggerBreak on breaker
             let mut tb_ctx = ExecutionContext::new(attacker_id, ability_name);
@@ -14860,6 +15075,12 @@ impl BattleWorld {
             self.dispatch_event("OnTriggerBreak", Some(attacker_id), &mut tb_ctx)?;
 
             if break_killed {
+                break;
+            }
+            if is_sub_stance {
+                if rem_amount > 1e-9 {
+                    continue;
+                }
                 break;
             }
             if !is_red_stance_break {
@@ -14937,6 +15158,8 @@ impl BattleWorld {
                 ent.level = bp.level;
                 ent.max_toughness = bp.max_toughness;
                 ent.current_toughness = bp.max_toughness;
+                ent.max_stance_count = bp.stance_count.max(1);
+                ent.current_stance_count = bp.stance_count.max(1);
                 ent.distance_remaining = init_dist;
                 ent.is_boss = bp.is_boss;
                 ent.weaknesses = bp.weaknesses.clone();
@@ -15219,6 +15442,8 @@ impl BattleWorld {
             ent.level = bp.level;
             ent.max_toughness = bp.max_toughness;
             ent.current_toughness = bp.max_toughness;
+            ent.max_stance_count = bp.stance_count.max(1);
+            ent.current_stance_count = bp.stance_count.max(1);
             ent.distance_remaining = init_dist;
             ent.is_boss = bp.is_boss;
             ent.weaknesses = bp.weaknesses.clone();
@@ -15801,6 +16026,232 @@ impl BattleWorld {
             }
         }
         self.sync_views();
+        Ok(())
+    }
+
+    fn exec_attach_avatar_change(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let src_id = ctx
+            .modifier_owner_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ctx.caster_id.as_str())
+            .to_string();
+        let Some(source) = self.get_entity(&src_id).cloned() else {
+            return Ok(());
+        };
+        if source.avatar_change_target_id.is_some() {
+            return Ok(());
+        }
+        let new_avatar_id = self
+            .eval_dynamic_value(map.get("NewAvatarID"), ctx, 0.0)
+            .round() as i32;
+        if new_avatar_id <= 0 {
+            return Ok(());
+        }
+        let new_name = format!("UID_{new_avatar_id}");
+        self.entities.retain(|e| e.name != new_name);
+
+        let eid = EntityId(self.next_summon_eid);
+        self.next_summon_eid += 1;
+        let mut new_ent = Entity::new(
+            eid,
+            new_name.clone(),
+            source.base_speed,
+            source.base_max_hp,
+            false,
+        );
+        new_ent.avatar_id = new_avatar_id as u32;
+        new_ent.level = source.level;
+        new_ent.path = source.path.clone();
+        new_ent.base_white_hp = source.base_white_hp;
+        new_ent.base_atk = source.base_atk;
+        new_ent.base_white_atk = source.base_white_atk;
+        new_ent.base_def = source.base_def;
+        new_ent.base_white_def = source.base_white_def;
+        new_ent.base_white_speed = source.base_white_speed;
+        new_ent.base_crit_rate = source.base_crit_rate;
+        new_ent.base_crit_dmg = source.base_crit_dmg;
+        new_ent.base_err = source.base_err;
+        new_ent.max_energy = source.max_energy;
+        new_ent.is_avatar_change_target = true;
+        new_ent.avatar_change_source_id = Some(source.name.clone());
+        new_ent.avatar_change_group = str_val(map.get("ConfigGroupName"));
+        new_ent.policy = "A".to_string();
+        self.next_spawn_seq += 1;
+        new_ent.spawn_seq = self.next_spawn_seq;
+
+        if let Some(src_mut) = self.get_entity_mut(&source.name) {
+            src_mut.avatar_change_target_id = Some(new_name.clone());
+            src_mut.saved_unselectable_before_avatar_change = Some(src_mut.is_unselectable);
+            src_mut.saved_distance_before_avatar_change = Some(src_mut.distance_remaining);
+            src_mut.is_unselectable = true;
+            src_mut.distance_remaining = 1e12;
+        }
+        self.entities.push(new_ent);
+        self.sync_views();
+
+        // Copy non-debuff, non-self-cast, non-halo HP modifiers from source to new_name
+        let copy_candidates: Vec<(String, String, String, Option<f64>, FxHashMap<i32, f64>)> = self
+            .modifier_engine
+            .get_owner_modifier_uids(&source.name, None)
+            .into_iter()
+            .filter_map(|uid| {
+                let m = self.modifier_engine.get_modifier(uid)?;
+                if m.destroyed
+                    || m.properties.is_empty()
+                    || m.caster_id == source.name
+                    || m.status_type == "Debuff"
+                    || m.halo_parent_uid.is_some()
+                    || !(m.properties.contains_key("HPAddedRatio")
+                        || m.properties.contains_key("HPDelta"))
+                {
+                    return None;
+                }
+                let cfg_ok = self
+                    .bundle
+                    .lookup_modifier(&m.name, &m.ability_name)
+                    .map(|mc| {
+                        mc.callbacks_by_event.keys().all(|ev| {
+                            matches!(ev.as_str(), "OnCreate" | "OnStack" | "OnDestroy")
+                        })
+                    })
+                    .unwrap_or(true);
+                if !cfg_ok {
+                    return None;
+                }
+                Some((
+                    m.name.clone(),
+                    m.caster_id.clone(),
+                    m.ability_name.clone(),
+                    m.life_time,
+                    m.dynamic_values.clone(),
+                ))
+            })
+            .collect();
+        for (mname, mcaster, mab, mlt, mdyn) in copy_candidates {
+            let copy_ctx = ExecutionContext::new(mcaster, mab);
+            let _ = self.add_modifier_with_lifecycle(
+                &new_name,
+                &mname,
+                &mname,
+                mlt,
+                Some(1),
+                None,
+                false,
+                None,
+                false,
+                mdyn,
+                FxHashMap::default(),
+                &copy_ctx,
+            );
+        }
+        let max_hp1 = self.calculate_entity_stat(&new_name, StatType::MaxHpPercent, false, None);
+        if max_hp1 > 0.0 {
+            if let Some(e) = self.get_entity_mut(&new_name) {
+                e.current_hp = max_hp1;
+            }
+        }
+
+        let bp_opt = self.avatar_change_blueprints.get(&new_avatar_id).cloned();
+        if let Some(ref bp) = bp_opt {
+            for (&dh, &dv) in &bp.initial_dynamics {
+                self.entity_dynamics.insert((new_name.clone(), dh), dv);
+            }
+        }
+
+        self.sync_views();
+        let mut create_listen_ctx = ExecutionContext::new(&new_name, "");
+        create_listen_ctx.param_entity_id = Some(new_name.clone());
+        self.dispatch_event("OnListenCharacterCreate", None, &mut create_listen_ctx)?;
+        self.attach_halos_to_new_entity(&new_name)?;
+        let mut btype_ctx = ExecutionContext::new(&new_name, "");
+        btype_ctx.param_entity_id = Some(new_name.clone());
+        self.dispatch_event("OnListenAvatarBaseTypeChange", None, &mut btype_ctx)?;
+        let max_hp2 = self.calculate_entity_stat(&new_name, StatType::MaxHpPercent, false, None);
+        if max_hp2 > 0.0 {
+            if let Some(e) = self.get_entity_mut(&new_name) {
+                e.current_hp = max_hp2;
+            }
+        }
+        self.sync_views();
+
+        if let Some(Value::Array(on_create)) = map.get("OnNewAvatarCreate") {
+            if !on_create.is_empty() {
+                let mut create_ctx = ctx.clone_with_param(Some(new_name.clone()));
+                self.execute_tasks(on_create, &mut create_ctx)?;
+            }
+        }
+
+        if let Some(ref bp) = bp_opt {
+            if !bp.passive_ability.is_empty() && self.bundle.abilities.contains_key(&bp.passive_ability) {
+                let mut sub = ExecutionContext::new(&new_name, &bp.passive_ability);
+                sub.ability_target_ids = vec![new_name.clone()];
+                sub.modifier_owner_id = Some(new_name.clone());
+                self.execute_ability(&bp.passive_ability, sub, "OnStart")?;
+            }
+        }
+        self.sync_views();
+        Ok(())
+    }
+
+    fn exec_detach_avatar_change(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views();
+        let targets = resolve_target_type(self, map.get("NewAvatar"), ctx);
+        for tid in targets {
+            let (already_detaching, src_id) = match self.get_entity(&tid) {
+                Some(e) => (e.detaching_avatar_change, e.avatar_change_source_id.clone()),
+                None => continue,
+            };
+            if already_detaching {
+                continue;
+            }
+            if let Some(e) = self.get_entity_mut(&tid) {
+                e.detaching_avatar_change = true;
+            }
+            if let Some(ref sid) = src_id {
+                if let Some(source) = self.get_entity_mut(sid) {
+                    source.avatar_change_target_id = None;
+                    source.is_unselectable = source
+                        .saved_unselectable_before_avatar_change
+                        .unwrap_or(false);
+                    if let Some(sd) = source.saved_distance_before_avatar_change {
+                        source.distance_remaining = sd;
+                    }
+                }
+                let sheep_uids: Vec<u64> = self
+                    .modifier_engine
+                    .get_owner_modifier_uids(sid, None)
+                    .into_iter()
+                    .filter(|&uid| {
+                        self.modifier_engine
+                            .get_modifier(uid)
+                            .is_some_and(|m| m.name.contains("SheepStatus"))
+                    })
+                    .collect();
+                for uid in sheep_uids {
+                    self.destroy_modifier_with_lifecycle(uid)?;
+                }
+            }
+            if let Some(e) = self.get_entity_mut(&tid) {
+                e.current_hp = 0.0;
+                e.distance_remaining = 1e12;
+            }
+            self.entities.retain(|e| e.name != tid);
+            self.sync_views();
+            self.modifier_engine.destroy_all_for_entity(&self.bundle, &tid);
+            let mut die_ctx = ExecutionContext::new(&tid, "");
+            die_ctx.param_entity_id = Some(tid.clone());
+            self.dispatch_event("OnListenCharacterDie", None, &mut die_ctx)?;
+            self.sync_views();
+        }
         Ok(())
     }
 
@@ -16417,6 +16868,10 @@ impl TargetWorld for BattleWorld {
         self.current_turn_entity.as_deref()
     }
 
+    fn override_turn_action_entity(&self) -> Option<&str> {
+        self.override_turn_action_entity_id.as_deref()
+    }
+
     fn named_targets(&self, name: &str) -> Option<&[String]> {
         self.named_targets_map.get(name).map(Vec::as_slice)
     }
@@ -16464,6 +16919,16 @@ impl TargetWorld for BattleWorld {
 
     fn resolve_global_target_alias(&self, name: &str) -> Option<&Value> {
         self.bundle.global_target_aliases.get(name)
+    }
+
+    fn relation_group_map(&self, rel: &str) -> Option<&FxHashMap<String, String>> {
+        self.relation_groups.get(rel).or_else(|| {
+            if rel == "HPShare" {
+                Some(&self.hp_shared_groups)
+            } else {
+                None
+            }
+        })
     }
 
     fn elation_time_units(&self) -> &[String] {
@@ -17299,6 +17764,7 @@ mod tests {
                 max_phase: 1,
                 phase_max_hps: Vec::new(),
                 phase_max_toughnesses: Vec::new(),
+                stance_count: 1,
             },
         );
 
@@ -17794,6 +18260,8 @@ mod tests {
                 max_phase: 3,
                 phase_max_hps: vec![10000.0, 12000.0, 16500.0],
                 phase_max_toughnesses: vec![1200.0, 1320.0, 2040.0],
+                stance_count: 1,
+                stance_count: 1,
             },
         );
 

@@ -71,6 +71,8 @@ pub struct Entity {
     pub toughness_locked: bool,
     pub protected_weaknesses: FxHashSet<String>,
     pub is_broken: bool,
+    pub current_stance_count: i32,
+    pub max_stance_count: i32,
     pub max_red_stance: f64,
     pub current_red_stance: f64,
     pub red_stance_count: i32,
@@ -141,6 +143,14 @@ pub struct Entity {
     /// 与上一项配套：下次轮到该单位时跳过主动作（Python `_vm_skip_current_turn`）。
     pub skip_current_turn: bool,
 
+    pub is_avatar_change_target: bool,
+    pub avatar_change_source_id: Option<String>,
+    pub avatar_change_target_id: Option<String>,
+    pub avatar_change_group: String,
+    pub saved_unselectable_before_avatar_change: Option<bool>,
+    pub saved_distance_before_avatar_change: Option<f64>,
+    pub detaching_avatar_change: bool,
+
     pub spawn_seq: usize,
 
     // Policy
@@ -205,6 +215,8 @@ impl Entity {
             toughness_locked: false,
             protected_weaknesses: FxHashSet::default(),
             is_broken: false,
+            current_stance_count: 1,
+            max_stance_count: 1,
             max_red_stance: 0.0,
             current_red_stance: 0.0,
             red_stance_count: 0,
@@ -267,6 +279,13 @@ impl Entity {
             saved_distance_before_action_state_false: None,
             skip_reset_dist_on_turn_end: false,
             skip_current_turn: false,
+            is_avatar_change_target: false,
+            avatar_change_source_id: None,
+            avatar_change_target_id: None,
+            avatar_change_group: String::new(),
+            saved_unselectable_before_avatar_change: None,
+            saved_distance_before_avatar_change: None,
+            detaching_avatar_change: false,
             spawn_seq: 0,
             policy: "E".to_string(),
             policy_index: 0,

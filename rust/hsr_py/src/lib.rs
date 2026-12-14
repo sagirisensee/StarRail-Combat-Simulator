@@ -14,8 +14,9 @@ use ::hsr_kernel::status::{
 use ::hsr_kernel::entity::{Entity, EntityId};
 use ::hsr_kernel::simulator::{ActorSkillSet, TurnSimulator, WaveSpec};
 use ::hsr_kernel::vm::executor::{
-    BattleEventBlueprint, BattleEventSkillMeta, BattleWorld, ElationSkillSpec, PendingInsertAction,
-    ServantBlueprint, SkillPropertyOverride, SummonMonsterBlueprint,
+    AvatarChangeBlueprint, BattleEventBlueprint, BattleEventSkillMeta, BattleWorld,
+    ElationSkillSpec, PendingInsertAction, ServantBlueprint, SkillPropertyOverride,
+    SummonMonsterBlueprint,
 };
 use ::hsr_kernel::vm::ir::{CompiledAbilityBundle, StackingType};
 use ::hsr_kernel::vm::modifier_engine::{AddModifierParams, ModifierEngine, VmModifierInstance};
@@ -1209,6 +1210,7 @@ impl PyTurnSimulator {
         elation_echo_point_max=None,
         phase_max_hps=None,
         phase_max_toughnesses=None,
+        stance_count=1,
     ))]
     fn configure_entity_meta(
         &mut self,
@@ -1249,6 +1251,7 @@ impl PyTurnSimulator {
         elation_echo_point_max: Option<f64>,
         phase_max_hps: Option<Vec<f64>>,
         phase_max_toughnesses: Option<Vec<f64>>,
+        stance_count: i32,
     ) -> PyResult<()> {
         let Some(e) = self.inner.world.get_entity_mut(name) else {
             return Err(PyKeyError::new_err(format!("Entity not found: {name}")));
@@ -1303,6 +1306,9 @@ impl PyTurnSimulator {
         if let Some(ph_t) = phase_max_toughnesses {
             e.phase_max_toughnesses = ph_t;
         }
+        let sc = stance_count.max(1);
+        e.max_stance_count = sc;
+        e.current_stance_count = sc;
         if let Some(zp) = reinit_zero_props {
             self.inner
                 .world
@@ -1609,6 +1615,7 @@ impl PyTurnSimulator {
         max_phase=1,
         phase_max_hps=None,
         phase_max_toughnesses=None,
+        stance_count=1,
     ))]
     fn register_summon_blueprint(
         &mut self,
@@ -1636,6 +1643,7 @@ impl PyTurnSimulator {
         max_phase: i32,
         phase_max_hps: Option<Vec<f64>>,
         phase_max_toughnesses: Option<Vec<f64>>,
+        stance_count: i32,
     ) {
         let ph_hps = phase_max_hps.unwrap_or_default();
         let eff_max_phase = max_phase.max(ph_hps.len() as i32).max(1);
@@ -1669,6 +1677,7 @@ impl PyTurnSimulator {
                 max_phase: eff_max_phase,
                 phase_max_hps: ph_hps,
                 phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
+                stance_count: stance_count.max(1),
             },
         );
     }
@@ -1734,7 +1743,8 @@ impl PyTurnSimulator {
         ai_json=None,
         max_phase=1,
         phase_max_hps=None,
-        phase_max_toughnesses=None
+        phase_max_toughnesses=None,
+        stance_count=1,
     ))]
     fn add_infinite_wave_enemy(
         &mut self,
@@ -1763,6 +1773,7 @@ impl PyTurnSimulator {
         max_phase: i32,
         phase_max_hps: Option<Vec<f64>>,
         phase_max_toughnesses: Option<Vec<f64>>,
+        stance_count: i32,
     ) {
         let ph_hps = phase_max_hps.unwrap_or_default();
         let eff_max_phase = max_phase.max(ph_hps.len() as i32).max(1);
@@ -1795,6 +1806,7 @@ impl PyTurnSimulator {
                 max_phase: eff_max_phase,
                 phase_max_hps: ph_hps,
                 phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
+                stance_count: stance_count.max(1),
             },
             elite_group,
         ));
@@ -1980,6 +1992,37 @@ impl PyTurnSimulator {
                 }
             }
         }
+    }
+
+    #[pyo3(signature = (
+        avatar_id,
+        skill01_ability="",
+        skill01_sp_cost=0,
+        skill01_id=0,
+        passive_ability="",
+        initial_dynamics=None,
+    ))]
+    fn register_avatar_change_blueprint(
+        &mut self,
+        avatar_id: i32,
+        skill01_ability: &str,
+        skill01_sp_cost: i32,
+        skill01_id: i32,
+        passive_ability: &str,
+        initial_dynamics: Option<HashMap<i32, f64>>,
+    ) {
+        self.inner.world.avatar_change_blueprints.insert(
+            avatar_id,
+            AvatarChangeBlueprint {
+                avatar_id,
+                skill01_ability: skill01_ability.to_string(),
+                skill01_sp_cost,
+                skill01_id,
+                passive_ability: passive_ability.to_string(),
+                initial_dynamics: initial_dynamics.unwrap_or_default().into_iter().collect(),
+                skill_param_bindings: Vec::new(),
+            },
+        );
     }
 
     fn set_entity_player_controlled(&mut self, entity_name: &str, value: bool) {
@@ -2338,7 +2381,7 @@ impl PyTurnSimulator {
             .restore_modifier_instance(&bundle, inst)
     }
 
-    #[pyo3(signature = (name, current_hp, energy, current_toughness, is_broken=false, distance_remaining=10000.0, shield=0.0, locked_hp_thresholds=None, max_red_stance=0.0, current_red_stance=0.0, red_stance_count=0, base_red_stance_count=0, red_stance_active=false, base_weaknesses=None, protected_weaknesses=None, base_damage_res=None, toughness_locked=None))]
+    #[pyo3(signature = (name, current_hp, energy, current_toughness, is_broken=false, distance_remaining=10000.0, shield=0.0, locked_hp_thresholds=None, max_red_stance=0.0, current_red_stance=0.0, red_stance_count=0, base_red_stance_count=0, red_stance_active=false, base_weaknesses=None, protected_weaknesses=None, base_damage_res=None, toughness_locked=None, current_stance_count=None, max_stance_count=None))]
     #[allow(clippy::too_many_arguments)]
     fn set_entity_runtime_state(
         &mut self,
@@ -2359,6 +2402,8 @@ impl PyTurnSimulator {
         protected_weaknesses: Option<Vec<String>>,
         base_damage_res: Option<HashMap<String, f64>>,
         toughness_locked: Option<bool>,
+        current_stance_count: Option<i32>,
+        max_stance_count: Option<i32>,
     ) -> PyResult<()> {
         let Some(e) = self.inner.world.get_entity_mut(name) else {
             return Err(PyKeyError::new_err(format!("Entity not found: {name}")));
@@ -2388,6 +2433,12 @@ impl PyTurnSimulator {
         }
         if let Some(tl) = toughness_locked {
             e.toughness_locked = tl;
+        }
+        if let Some(msc) = max_stance_count {
+            e.max_stance_count = msc.max(1);
+        }
+        if let Some(csc) = current_stance_count {
+            e.current_stance_count = csc.max(0);
         }
         self.inner.world.sync_views();
         Ok(())
@@ -3220,7 +3271,8 @@ impl PyTurnSimulator {
         ai_json=None,
         max_phase=1,
         phase_max_hps=None,
-        phase_max_toughnesses=None
+        phase_max_toughnesses=None,
+        stance_count=1,
     ))]
     fn add_pending_wave_enemy(
         &mut self,
@@ -3250,6 +3302,7 @@ impl PyTurnSimulator {
         max_phase: i32,
         phase_max_hps: Option<Vec<f64>>,
         phase_max_toughnesses: Option<Vec<f64>>,
+        stance_count: i32,
     ) {
         let ph_hps = phase_max_hps.unwrap_or_default();
         let eff_max_phase = max_phase.max(ph_hps.len() as i32).max(1);
@@ -3283,6 +3336,7 @@ impl PyTurnSimulator {
                 max_phase: eff_max_phase,
                 phase_max_hps: ph_hps,
                 phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
+                stance_count: stance_count.max(1),
             },
             elite_group,
         );
@@ -3332,7 +3386,8 @@ impl PyTurnSimulator {
         ai_json=None,
         max_phase=1,
         phase_max_hps=None,
-        phase_max_toughnesses=None
+        phase_max_toughnesses=None,
+        stance_count=1,
     ))]
     fn add_pending_wave_summon_blueprint(
         &mut self,
@@ -3361,6 +3416,7 @@ impl PyTurnSimulator {
         max_phase: i32,
         phase_max_hps: Option<Vec<f64>>,
         phase_max_toughnesses: Option<Vec<f64>>,
+        stance_count: i32,
     ) {
         let ph_hps = phase_max_hps.unwrap_or_default();
         let eff_max_phase = max_phase.max(ph_hps.len() as i32).max(1);
@@ -3395,6 +3451,7 @@ impl PyTurnSimulator {
                 max_phase: eff_max_phase,
                 phase_max_hps: ph_hps,
                 phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
+                stance_count: stance_count.max(1),
             },
         );
     }
