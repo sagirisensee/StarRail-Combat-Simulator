@@ -748,39 +748,55 @@ impl CompiledAbilityBundle {
     pub fn load_ability_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
         let val: Value =
             serde_json::from_str(json_str).map_err(|e| format!("Invalid ability JSON: {e}"))?;
-        let def = AbilityDef::from_json(name, &val);
-        self.abilities.insert(name.to_string(), def);
+        self.load_ability_value(name, &val);
         Ok(())
+    }
+
+    pub fn load_ability_value(&mut self, name: &str, val: &Value) {
+        let def = AbilityDef::from_json(name, val);
+        self.abilities.insert(name.to_string(), def);
     }
 
     pub fn load_global_modifier_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
         let val: Value =
             serde_json::from_str(json_str).map_err(|e| format!("Invalid modifier JSON: {e}"))?;
-        let def = ModifierDef::from_json(name, &val);
-        self.global_modifiers.insert(name.to_string(), def);
+        self.load_global_modifier_value(name, &val);
         Ok(())
+    }
+
+    pub fn load_global_modifier_value(&mut self, name: &str, val: &Value) {
+        let def = ModifierDef::from_json(name, val);
+        self.global_modifiers.insert(name.to_string(), def);
     }
 
     pub fn load_global_template_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
         let val: Value =
             serde_json::from_str(json_str).map_err(|e| format!("Invalid template JSON: {e}"))?;
+        self.load_global_template_value(name, &val);
+        Ok(())
+    }
+
+    pub fn load_global_template_value(&mut self, name: &str, val: &Value) {
         let tasks = match val {
-            Value::Array(arr) => arr,
-            Value::Object(mut m) => m
-                .remove("TaskList")
+            Value::Array(arr) => arr.clone(),
+            Value::Object(m) => m
+                .get("TaskList")
                 .and_then(|v| v.as_array().cloned())
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
         self.global_templates.insert(name.to_string(), tasks);
-        Ok(())
     }
 
     pub fn load_global_target_alias_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
         let val: Value =
             serde_json::from_str(json_str).map_err(|e| format!("Invalid target alias JSON: {e}"))?;
-        self.global_target_aliases.insert(name.to_string(), val);
+        self.load_global_target_alias_value(name, &val);
         Ok(())
+    }
+
+    pub fn load_global_target_alias_value(&mut self, name: &str, val: &Value) {
+        self.global_target_aliases.insert(name.to_string(), val.clone());
     }
 
     pub fn find_template(

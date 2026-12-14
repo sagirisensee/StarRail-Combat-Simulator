@@ -329,6 +329,7 @@ pub struct BattleWorld {
     pub skill_meta_for_cooldown: FxHashMap<(String, String), (i32, i32)>,
     pub stage_type: String,
     pub stage_id: i32,
+    pub hard_level_ratios: FxHashMap<String, f64>,
     pub in_turn_phase1_end: bool,
     pub in_modifier_phase1_depth: usize,
     pub apc_defer_depth: usize,
@@ -440,6 +441,7 @@ pub struct BattleWorld {
     pub record_break_damage: bool,
     pub task_count: u64,
     pub strict_unknown_tasks: bool,
+    pub has_cycle_aha_extra_turn: bool,
     pub unhandled_task_counts: std::collections::BTreeMap<String, usize>,
 }
 
@@ -506,6 +508,7 @@ impl BattleWorld {
             skill_meta_for_cooldown: FxHashMap::default(),
             stage_type: String::new(),
             stage_id: 0,
+            hard_level_ratios: FxHashMap::default(),
             in_turn_phase1_end: false,
             in_modifier_phase1_depth: 0,
             apc_defer_depth: 0,
@@ -601,6 +604,7 @@ impl BattleWorld {
             record_break_damage: false,
             task_count: 0,
             strict_unknown_tasks: true,
+            has_cycle_aha_extra_turn: false,
             unhandled_task_counts: std::collections::BTreeMap::new(),
         }
     }
@@ -2539,6 +2543,18 @@ impl BattleWorld {
                     .and_then(parse_hash_from_value)
                     .unwrap_or(0);
                 let val = self.sp.max_sp as f64;
+                self.write_dynamic_scoped(map, ctx, kh, val)?;
+            }
+            "RPG.GameCore.SetDynamicValueByHardLevelProperty" => {
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let prop = map
+                    .get("Property")
+                    .and_then(Value::as_str)
+                    .unwrap_or("HPRatio");
+                let val = self.hard_level_ratios.get(prop).copied().unwrap_or(1.0);
                 self.write_dynamic_scoped(map, ctx, kh, val)?;
             }
             "RPG.GameCore.SetDynamicValueBySkillProperty" => {
