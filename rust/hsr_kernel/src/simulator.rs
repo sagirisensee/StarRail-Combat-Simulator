@@ -1551,6 +1551,13 @@ impl TurnSimulator {
         if u_owner.starts_with("UID_") && now_av < entry.av - 1e-4 {
             return true;
         }
+        if self
+            .world
+            .get_entity(&entry.actor)
+            .is_some_and(|e| e.avatar_change_target_id.is_some())
+        {
+            return true;
+        }
         if owner_is_player && (now_av - entry.av).abs() <= 0.5 {
             if self
                 .world
@@ -2608,6 +2615,7 @@ impl TurnSimulator {
             .unwrap_or((false, false));
         self.turn_began_broken = is_broken_start;
         self.turn_primary_action_done = false;
+        self.world.turn_primary_action_done = false;
 
         let mut tb_ctx = ExecutionContext::new(actor_name.clone(), "");
         tb_ctx.param_entity_id = Some(actor_name.clone());
@@ -2625,6 +2633,7 @@ impl TurnSimulator {
             if let Some(e) = self.world.get_entity_mut(&actor_name) {
                 e.is_broken = false;
                 e.current_toughness = e.max_toughness;
+                e.current_stance_count = e.max_stance_count.max(1);
                 e.red_stance_active = false;
                 e.current_red_stance = 0.0;
                 e.red_stance_count = e.base_red_stance_count;
@@ -5616,6 +5625,21 @@ impl TurnSimulator {
                     .skill_sets
                     .get(&actor_name)
                     .cloned()
+                    .or_else(|| {
+                        let avatar_id = self
+                            .world
+                            .get_entity(&actor_name)
+                            .filter(|e| e.is_avatar_change_target)
+                            .map(|e| e.avatar_id as i32)?;
+                        self.world
+                            .avatar_change_blueprints
+                            .get(&avatar_id)
+                            .map(|bp| ActorSkillSet {
+                                basic_ability: bp.skill01_ability.clone(),
+                                basic_sp_delta: -bp.skill01_sp_cost,
+                                ..ActorSkillSet::default()
+                            })
+                    })
                     .unwrap_or_default();
                 let resolved_skill_ab = self
                     .world
@@ -5964,6 +5988,7 @@ impl TurnSimulator {
             }
         }
         self.turn_primary_action_done = true;
+        self.world.turn_primary_action_done = true;
 
         // Enqueue auto-ultimates & drain scheduler
         if self.auto_ult {
@@ -6078,6 +6103,7 @@ impl TurnSimulator {
         self.world.current_turn_entity = None;
         self.turn_began_broken = false;
         self.turn_primary_action_done = false;
+        self.world.turn_primary_action_done = false;
         self.world.sync_views();
         Ok(())
     }
@@ -6115,6 +6141,8 @@ impl TurnSimulator {
         ent.level = bp.level;
         ent.max_toughness = bp.max_toughness;
         ent.current_toughness = bp.max_toughness;
+        ent.max_stance_count = bp.stance_count.max(1);
+        ent.current_stance_count = bp.stance_count.max(1);
         ent.distance_remaining = if is_controller { 1e12 } else { bp.initial_distance };
         ent.is_boss = bp.is_boss;
         ent.is_unselectable = is_controller;

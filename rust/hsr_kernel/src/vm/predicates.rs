@@ -1072,7 +1072,11 @@ fn eval_predicate_raw(
                 return Ok(false);
             }
             Ok(targets.iter().any(|tid| {
-                world.get_entity(tid).is_some_and(|e| {
+                let eff_tid = world
+                    .get_entity(tid)
+                    .and_then(|e| e.avatar_change_source_id.as_deref())
+                    .unwrap_or(tid.as_str());
+                world.get_entity(eff_tid).is_some_and(|e| {
                     !e.avatar_base_type.is_empty()
                         && allowed.iter().any(|a| a == &e.avatar_base_type)
                 })
@@ -1176,6 +1180,12 @@ fn eval_predicate_raw(
             let cmp_raw = str_val(pred.get("CompareType"));
             let cmp_type = if cmp_raw.is_empty() { "Equal" } else { cmp_raw.as_str() };
             compare_values(cur_sid, target_sid, cmp_type)
+        }
+        "RPG.GameCore.ByIsCharacterChangeTarget" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            Ok(targets
+                .iter()
+                .any(|tid| world.get_entity(tid).is_some_and(|e| e.is_avatar_change_target)))
         }
         "RPG.GameCore.ByCompareTurnActionEntityTeamType" => {
             let is_dark = world
@@ -1533,6 +1543,19 @@ fn eval_predicate_raw(
             Ok(false)
         }
 
+        "RPG.GameCore.ByCompareStanceCount" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let lhs = targets
+                .first()
+                .and_then(|tid| world.get_entity(tid))
+                .map(|e| e.current_stance_count as f64)
+                .unwrap_or(0.0);
+            let rhs = eval_num("CompareValue", 0.0);
+            let cmp = str_val(pred.get("CompareType"));
+            let cmp = if cmp.is_empty() { "Equal".to_string() } else { cmp };
+            compare_values(lhs, rhs, &cmp)
+        }
+
         "RPG.GameCore.ByCompareRedStanceCount" => {
             let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
             let lhs = targets
@@ -1641,7 +1664,11 @@ fn eval_predicate_raw(
                 return Ok(false);
             }
             Ok(targets.iter().any(|tid| {
-                world.get_entity(tid).is_some_and(|e| {
+                let eff_tid = world
+                    .get_entity(tid)
+                    .and_then(|e| e.avatar_change_source_id.as_deref())
+                    .unwrap_or(tid.as_str());
+                world.get_entity(eff_tid).is_some_and(|e| {
                     e.avatar_id > 0 && world.is_in_character_id_group(group_name, e.avatar_id)
                 })
             }))

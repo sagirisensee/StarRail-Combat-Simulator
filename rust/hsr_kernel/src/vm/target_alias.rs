@@ -94,6 +94,9 @@ pub struct TargetEntityView {
     pub is_proxy: bool,
     pub is_dummy: bool,
     pub is_backup: bool,
+    pub is_avatar_change_target: bool,
+    pub avatar_change_source_id: Option<String>,
+    pub avatar_change_target_id: Option<String>,
     pub is_infinite_hp: bool,
     pub is_boss: bool,
     pub current_hp: f64,
@@ -101,6 +104,7 @@ pub struct TargetEntityView {
     pub current_toughness: f64,
     pub max_toughness: f64,
     pub is_broken: bool,
+    pub current_stance_count: i32,
     pub max_red_stance: f64,
     pub current_red_stance: f64,
     pub red_stance_count: i32,
@@ -165,6 +169,9 @@ pub trait TargetWorld {
         self.entities().iter().find(|e| e.name == id)
     }
     fn current_turn_entity(&self) -> Option<&str> {
+        None
+    }
+    fn override_turn_action_entity(&self) -> Option<&str> {
         None
     }
     fn named_targets(&self, name: &str) -> Option<&[String]> {
@@ -263,6 +270,10 @@ pub trait TargetWorld {
         let _ = name;
         None
     }
+    fn relation_group_map(&self, rel: &str) -> Option<&FxHashMap<String, String>> {
+        let _ = rel;
+        None
+    }
 }
 
 /// Thin wrapper over a `&dyn TargetWorld` that temporarily enables `include_limbo() == true`
@@ -279,6 +290,9 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     }
     fn current_turn_entity(&self) -> Option<&str> {
         self.0.current_turn_entity()
+    }
+    fn override_turn_action_entity(&self) -> Option<&str> {
+        self.0.override_turn_action_entity()
     }
     fn named_targets(&self, name: &str) -> Option<&[String]> {
         self.0.named_targets(name)
@@ -327,6 +341,9 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     }
     fn resolve_global_target_alias(&self, name: &str) -> Option<&Value> {
         self.0.resolve_global_target_alias(name)
+    }
+    fn relation_group_map(&self, rel: &str) -> Option<&FxHashMap<String, String>> {
+        self.0.relation_group_map(rel)
     }
 }
 
@@ -779,8 +796,16 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                 ctx.ability_target_ids.clone()
             }
         }
-        "CurrentTurnOwnerEntity" | "CurrentTurnActionEntity" => {
+        "CurrentTurnOwnerEntity" => {
             world.current_turn_entity().map(str::to_string).into_iter().collect()
+        }
+        "CurrentTurnActionEntity" => {
+            world
+                .current_turn_entity()
+                .or_else(|| world.override_turn_action_entity())
+                .map(str::to_string)
+                .into_iter()
+                .collect()
         }
         "CurrentAimAtTarget" => ctx.ability_target_ids.first().cloned().into_iter().collect(),
         "AllLightTeam" | "AllLightMember" => alive_allies(world, ctx, false, false),
@@ -1120,6 +1145,34 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                         .get_entity(eid)
                         .is_some_and(|e| e.is_unselectable_for(vie))
                 });
+            }
+            "GetCharacterChangeTarget" => {
+                let mut nxt = Vec::new();
+                for eid in &cur {
+                    if let Some(tid) = world
+                        .get_entity(eid)
+                        .and_then(|e| e.avatar_change_target_id.as_deref())
+                    {
+                        if world.get_entity(tid).is_some() {
+                            nxt.push(tid.to_string());
+                        }
+                    }
+                }
+                cur = dedup_preserve(nxt);
+            }
+            "GetCharacterChangeSource" => {
+                let mut nxt = Vec::new();
+                for eid in &cur {
+                    if let Some(sid) = world
+                        .get_entity(eid)
+                        .and_then(|e| e.avatar_change_source_id.as_deref())
+                    {
+                        if world.get_entity(sid).is_some() {
+                            nxt.push(sid.to_string());
+                        }
+                    }
+                }
+                cur = dedup_preserve(nxt);
             }
             "GetAliveOnly" => {
                 cur.retain(|eid| {
@@ -1524,6 +1577,57 @@ pub fn resolve_target_type(
                 }
                 return matched.into_iter().map(|(_, e)| e.name.clone()).collect();
             }
+            if t == "RPG.GameCore.TargetFetchRelationGroupMember" {
+                let rel = map
+                    .get("Relation")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("HPShare");
+                let Some(rel_map) = world.relation_group_map(rel) else {
+                    return Vec::new();
+                };
+                if rel_map.is_empty() {
+                    return Vec::new();
+                }
+                let anchor = ctx
+                    .modifier_owner_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ctx.caster_id.as_str());
+                if anchor.is_empty() {
+                    return Vec::new();
+                }
+                let main_id = if let Some(mid) = rel_map.get(anchor) {
+                    mid.as_str()
+                } else if rel_map.values().any(|v| v == anchor) {
+                    anchor
+                } else {
+                    return Vec::new();
+                };
+                let mtype = map.get("MemberType").and_then(Value::as_str).unwrap_or("");
+                if mtype == "Main" {
+                    return vec![main_id.to_string()];
+                }
+                if mtype == "Sub" {
+                    let mut subs: Vec<String> = Vec::new();
+                    for e in world.entities() {
+                        if rel_map.get(&e.name).is_some_and(|mid| mid == main_id) {
+                            subs.push(e.name.clone());
+                        }
+                    }
+                    let mut extra: Vec<String> = rel_map
+                        .iter()
+                        .filter(|(sid, mid)| {
+                            mid.as_str() == main_id && !subs.iter().any(|x| x == *sid)
+                        })
+                        .map(|(sid, _)| sid.clone())
+                        .collect();
+                    extra.sort();
+                    subs.extend(extra);
+                    return subs;
+                }
+                return Vec::new();
+            }
             if t == "RPG.GameCore.TargetSequence" {
                 if let Some(Value::Array(steps)) = map.get("Sequence") {
                     if steps.is_empty() {
@@ -1734,6 +1838,45 @@ pub fn resolve_target_type(
                                         }
                                     }
                                 }
+                            }
+                            "RPG.GameCore.TargetFetchRelationGroupMember" => {
+                                let rel = sm
+                                    .get("Relation")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("HPShare");
+                                let mtype = sm
+                                    .get("MemberType")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Sub");
+                                let mut nxt = Vec::new();
+                                if let Some(rel_map) = world.relation_group_map(rel) {
+                                    for tid in &cur {
+                                        if mtype == "Main" {
+                                            if let Some(mid) = rel_map.get(tid) {
+                                                nxt.push(mid.clone());
+                                            }
+                                        } else {
+                                            for e in world.entities() {
+                                                if rel_map.get(&e.name).is_some_and(|mid| mid == tid) {
+                                                    nxt.push(e.name.clone());
+                                                }
+                                            }
+                                            let mut extra: Vec<String> = rel_map
+                                                .iter()
+                                                .filter(|(sid, mid)| {
+                                                    mid.as_str() == tid.as_str()
+                                                        && !nxt.iter().any(|x| x == *sid)
+                                                })
+                                                .map(|(sid, _)| sid.clone())
+                                                .collect();
+                                            extra.sort();
+                                            nxt.extend(extra);
+                                        }
+                                    }
+                                }
+                                cur = dedup_preserve(nxt);
                             }
                             "RPG.GameCore.TargetMapTeamFormation" => {}
                             "RPG.GameCore.TargetMapAllTeamMember" => {
