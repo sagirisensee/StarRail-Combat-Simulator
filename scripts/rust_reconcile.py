@@ -34,6 +34,7 @@ from simulator.vm.reconcile.metadata import extract_log_metadata, extract_relic_
 from simulator.vm.reconcile.auto_rng import (
     attach_retarget_shuffle_provider,
     attach_v2_rng_truth_providers,
+    infer_card_buff_oracle_observations,
 )
 from simulator.vm.reconcile.runner import build_stage_for_id
 from simulator.vm.rust_bridge import export_sim_to_rust
@@ -526,19 +527,7 @@ def reconcile_rust_case(
                         _ph_t,
                     )
     if hasattr(rust_sim, "set_card_buff_selection_oracle"):
-        confirmed_light: List[Tuple[float, int]] = [
-            (float(a), 700027) for a in (getattr(meta, "player_shield_avs", ()) or ())
-        ]
-        observed_dark: List[Tuple[float, int]] = [
-            (float(a), 700028) for a in (getattr(meta, "enemy_shield_avs", ()) or ())
-        ]
-        shake_by_av: Dict[float, Set[str]] = defaultdict(set)
-        for m_ev in getattr(meta, "v2_modifier_events", ()) or ():
-            if str(m_ev[3] or "") == "MMonster_W5_AsatPramad_00_Shake":
-                shake_by_av[round(float(m_ev[0]), 2)].add(str(m_ev[2] or ""))
-        for s_av, owners in shake_by_av.items():
-            if len(owners) >= 2:
-                observed_dark.append((float(s_av), 700030))
+        confirmed_light, observed_dark = infer_card_buff_oracle_observations(loader, meta)
         if confirmed_light or observed_dark:
             rust_sim.set_card_buff_selection_oracle(confirmed_light, observed_dark)
     if hasattr(rust_sim, "set_action_delay_chance_oracle") and getattr(meta, "enemy_action_delay_deltas", ()):

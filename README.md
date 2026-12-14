@@ -4,12 +4,11 @@
 
 > **架构主线**：角色、伴生忆灵、光锥、遗器、怪物与关卡波次/AI **100% 由官方 `data/TurnBasedGameData/` 配置与 `ExcelOutput` 数值表驱动**，零手写角色/光锥/遗器/关卡代码。实机日志全量逐动达成总伤与每动误差 **`< 0.0001%`**。
 >
-> 📘 **核心规范导航**：
+> 📘 **核心文档导航**：
 > - **全仓研发与日志对账总纲**：[《开发与实机日志对账规范 (AGENTS.md)》](AGENTS.md)（含五大红线、五步法 SOP、四层边界、`PriorityConfig` 全序表、三条阶段栅栏与纯 V2 规范）
-> - **微内核统一执行管线与阶段栅栏蓝图**：[《微内核统一执行管线架构蓝图 (docs/KERNEL_EXECUTION_PIPELINE.md)》](docs/KERNEL_EXECUTION_PIPELINE.md)
+> - **微内核统一执行管线蓝图**：[《微内核统一执行管线架构蓝图 (docs/KERNEL_EXECUTION_PIPELINE.md)》](docs/KERNEL_EXECUTION_PIPELINE.md)
+> - **Rust 独立内核架构与路线图**：[《纯 Rust 独立战斗引擎架构与脱 Python 推进指南 (docs/RUST_STANDALONE_ARCHITECTURE.md)》](docs/RUST_STANDALONE_ARCHITECTURE.md)（当前基线：**27/27 V2 日志严格零钉齐 `< 0.0001%` PASS**）
 > - **代码索引与架构速查表**：[《代码索引与架构速查表 (CODEBASE_INDEX.md)》](CODEBASE_INDEX.md)
-> - **V2 迁移与当前对齐台账**：[《新版 V2 Veritas DLL 与模拟器改造进度台账 (docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)》](docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)
-> - **引擎补全里程碑与全量归零进度台账**：[《引擎补全里程碑与全量归零进度台账 (docs/ENGINE_COMPLETION_PROGRESS_20261206.md)》](docs/ENGINE_COMPLETION_PROGRESS_20261206.md)
 
 ---
 
@@ -121,16 +120,18 @@ flowchart LR
 
 ## 🚀 常用命令速查
 
-### 1. 运行测试套件
+### 1. 运行测试与对账套件
 
 ```bash
-# 1. 1 秒级调度器与阶段栅栏构造单测 (改动调度器/turn_ops/stage_director 时必先秒跑)
+# 1. Rust 内核单测 + 全量 27 份 V2 实机日志严格零钉齐对账
+cargo test --manifest-path rust/Cargo.toml -p hsr_kernel -p hsr_data -p hsr_reconcile --lib
+python scripts/rust_reconcile.py --all
+
+# 2. Python 1 秒级调度器与阶段栅栏构造单测
 pytest simulator/test_scheduler_mechanics.py -v
 
-# 2. 快速回归核心单测 (~10s)
+# 3. Python 快速回归核心单测 (~10s) / 全量对账用例
 pytest -v
-
-# 3. 全量对账用例回归 (含慢速关卡)
 pytest -m "slow or not slow" simulator/vm/test_vm_*.py -v
 ```
 
@@ -200,12 +201,17 @@ StarRail-Combat-Simulator/
 │   ├── damage.py                       # 8 大乘区纯连乘伤害计算
 │   └── db/                             # 官方 ExcelOutput 数值直读 (tables.py) 与面板编译
 │
+├── rust/
+│   ├── hsr_kernel/                     # 纯 Rust 微内核与 ConfigAbility VM（零 Python 依赖）
+│   ├── hsr_data/                       # 原生 TurnBasedGameData 读取器（M3 推进中）
+│   ├── hsr_reconcile/                  # 原生 V2 日志解析与分流器（M3 推进中）
+│   └── hsr_py/                         # PyO3 过渡期绑定（M3 完成后退役）
 ├── data/
 │   ├── TurnBasedGameData/              # 【Git Submodule】官方游戏配置与 Excel 数值表（唯一真相源）
 │   └── character_db_export.json        # 实机导出的账号角色配置与遗器词条库
-├── docs/                               # 活跃关卡对账进度台账
-├── battle_logs/                        # 官方实机录制 Veritas JSONL 日志
-├── scripts/                            # diff_log_turn.py & inspect_ability.py 官方秒查工具
-├── AGENTS.md                           # 研发工程规范、对账四大铁律与五步法 SOP 总纲
+├── docs/                               # 核心架构蓝图（KERNEL_EXECUTION_PIPELINE & RUST_STANDALONE_ARCHITECTURE）
+├── battle_logs/                        # 官方实机录制 Veritas V2 JSONL 日志
+├── scripts/                            # rust_reconcile.py / diff_log_turn.py / inspect_ability.py 等工具
+├── AGENTS.md                           # 研发工程规范、五大铁律与五步法 SOP 总纲
 └── CODEBASE_INDEX.md                   # 全仓代码索引与速查表
 ```

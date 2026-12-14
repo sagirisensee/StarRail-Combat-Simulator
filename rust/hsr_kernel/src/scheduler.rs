@@ -283,9 +283,11 @@ impl ActionScheduler {
     }
 
     pub fn has_pending_non_limbo_insert(&self, actor_id: &str) -> bool {
-        self.staging_intents
+        // Only check committed queues (immediate/followup). `staging_intents` holds
+        // inserts emitted during the current attack/event (e.g. `OnAfterBeingAttacked`),
+        // which must NOT defer kill finalization for the killing attack itself.
+        self.immediate_queue
             .iter()
-            .chain(self.immediate_queue.iter())
             .chain(self.followup_queue.iter())
             .any(|it| it.actor_id == actor_id && !it.allow_limbo && it.has_dead_abort)
     }

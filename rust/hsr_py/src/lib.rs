@@ -928,7 +928,7 @@ impl PyModifierEngine {
     }
 }
 
-#[pyclass(name = "BattleWorld")]
+#[pyclass(name = "BattleWorld", unsendable)]
 struct PyBattleWorld {
     inner: BattleWorld,
     next_eid: u32,
@@ -1112,7 +1112,7 @@ impl PyBattleWorld {
     }
 }
 
-#[pyclass(name = "TurnSimulator")]
+#[pyclass(name = "TurnSimulator", unsendable)]
 #[derive(Clone)]
 struct PyTurnSimulator {
     inner: TurnSimulator,
@@ -1591,10 +1591,10 @@ impl PyTurnSimulator {
             self.inner.world.invasion_monster_rules = rules.into_iter().collect();
         }
         if let Some(counts) = spawn_counts {
-            *self.inner.world.invasion_spawn_counts.lock().unwrap() = counts.into_iter().collect();
+            *self.inner.world.invasion_spawn_counts.borrow_mut() = counts.into_iter().collect();
         }
         if let Some(dec) = decided {
-            *self.inner.world.invasion_target_cache.lock().unwrap() = dec.into_iter().collect();
+            *self.inner.world.invasion_target_cache.borrow_mut() = dec.into_iter().collect();
         }
     }
 
@@ -2057,13 +2057,8 @@ impl PyTurnSimulator {
             ("elation_points".to_string(), format!("{}", w.elation_points)),
             ("in_elation_time".to_string(), format!("{}", w.in_elation_time)),
             (
-                "pending_elation_starts".to_string(),
-                w.pending_elation_starts.len().to_string(),
-            ),
-            ("pending_inserts".to_string(), w.pending_inserts.len().to_string()),
-            (
-                "pending_insert_actions".to_string(),
-                w.pending_insert_actions.len().to_string(),
+                "staging_intents".to_string(),
+                w.scheduler.staging_intents.len().to_string(),
             ),
             (
                 "one_more".to_string(),
@@ -2240,8 +2235,7 @@ impl PyTurnSimulator {
         };
         self.inner
             .world
-            .pending_insert_actions
-            .push(PendingInsertAction {
+            .enqueue_insert_action(PendingInsertAction {
                 actor_id: actor_id.to_string(),
                 name: name.to_string(),
                 action_kind: kind,
@@ -2254,7 +2248,6 @@ impl PyTurnSimulator {
                 abort_on_wave_clear: false,
                 emit_insert_events: false,
             });
-        self.inner.flush_pending_inserts();
     }
 
     fn drain_scheduler(&mut self) -> PyResult<usize> {
@@ -2378,6 +2371,8 @@ impl PyTurnSimulator {
             weak_resistance_deltas: weak_resistance_deltas.unwrap_or_default().into_iter().collect(),
             stacked_status_resistance: stacked_status_resistance.unwrap_or_default().into_iter().collect(),
             disabled_skill_types: disabled_skill_types.unwrap_or_default().into_iter().collect(),
+            allowed_insert_custom_tags: FxHashSet::default(),
+            attached_crazy_ai_behaviors: FxHashMap::default(),
             stacked_red_stance: (0.0, 0),
             destroyed: false,
             stats_detached: false,
@@ -2590,11 +2585,12 @@ impl PyTurnSimulator {
     }
 
     fn set_crit_oracle(&mut self, entries: Vec<(f64, String, String, String, bool)>) {
-        self.inner.world.crit_oracle_queues.clear();
+        self.inner.world.oracle.crit_oracle_queues.clear();
         for (av, atk_base, ab_nm, tgt_nm, is_crit) in entries {
             let av_cents = (av * 100.0).round() as i64;
             self.inner
                 .world
+                .oracle
                 .crit_oracle_queues
                 .entry((av_cents, atk_base))
                 .or_default()
@@ -2603,41 +2599,41 @@ impl PyTurnSimulator {
     }
 
     fn set_enemy_target_plan(&mut self, entries: Vec<(f64, String, Vec<Vec<String>>)>) {
-        self.inner.world.enemy_target_plan = entries.clone();
+        self.inner.world.oracle.enemy_target_plan = entries.clone();
         self.inner.enemy_target_plan = entries;
     }
 
     fn set_enemy_retarget_oracle(&mut self, entries: Vec<(f64, String, String, bool)>) {
-        *self.inner.world.enemy_retarget_oracle.lock().unwrap() = entries
+        *self.inner.world.oracle.enemy_retarget_oracle.borrow_mut() = entries
             .into_iter()
             .map(|(av, c, v, sv)| (av, c, v, sv, false))
             .collect();
     }
 
     fn set_battle_event_retarget_oracle(&mut self, entries: Vec<(f64, String)>) {
-        *self.inner.world.battle_event_retarget_oracle.lock().unwrap() = entries
+        *self.inner.world.oracle.battle_event_retarget_oracle.borrow_mut() = entries
             .into_iter()
             .map(|(av, v)| (av, v, false))
             .collect();
     }
 
     fn set_mod_add_retarget_oracle(&mut self, entries: Vec<(f64, String, String, String)>) {
-        *self.inner.world.mod_add_retarget_oracle.lock().unwrap() = entries
+        *self.inner.world.oracle.mod_add_retarget_oracle.borrow_mut() = entries
             .into_iter()
             .map(|(av, c, o, m)| (av, c, o, m, false))
             .collect();
     }
 
     fn set_enemy_death_order_oracle(&mut self, entries: Vec<(f64, String)>) {
-        self.inner.world.enemy_death_order_oracle = entries;
+        self.inner.world.oracle.enemy_death_order_oracle = entries;
     }
 
     fn set_ally_retarget_oracle(&mut self, entries: Vec<(f64, i32, i32)>, enemy_uids: Vec<i32>) {
-        *self.inner.world.ally_retarget_oracle.lock().unwrap() = entries
+        *self.inner.world.oracle.ally_retarget_oracle.borrow_mut() = entries
             .into_iter()
             .map(|(av, cuid, auid)| (av, cuid, auid, false))
             .collect();
-        self.inner.world.ally_retarget_enemy_uids = enemy_uids.into_iter().collect();
+        self.inner.world.oracle.ally_retarget_enemy_uids = enemy_uids.into_iter().collect();
     }
 
     fn set_battle_event_action_plan(&mut self, entries: Vec<(f64, i32, i32, String)>) {
@@ -2679,24 +2675,24 @@ impl PyTurnSimulator {
         entries: Vec<(f64, i32, usize)>,
         enemy_uid_by_name: Vec<(String, i32)>,
     ) {
-        *self.inner.world.random_config_oracle.lock().unwrap() = entries
+        *self.inner.world.oracle.random_config_oracle.borrow_mut() = entries
             .into_iter()
             .map(|(av, uid, br)| (av, uid, br, false))
             .collect();
-        self.inner.world.enemy_uid_by_name = enemy_uid_by_name.into_iter().collect();
+        self.inner.world.oracle.enemy_uid_by_name = enemy_uid_by_name.into_iter().collect();
     }
 
     fn set_random_chance_oracle(&mut self, enabled: bool, entries: Vec<(f64, i32)>) {
-        self.inner.world.random_chance_oracle_enabled = enabled;
-        *self.inner.world.random_chance_oracle.lock().unwrap() = entries
+        self.inner.world.oracle.random_chance_oracle_enabled = enabled;
+        *self.inner.world.oracle.random_chance_oracle.borrow_mut() = entries
             .into_iter()
             .map(|(av, uid)| (av, uid, false))
             .collect();
     }
 
     fn set_v2_modifier_oracle(&mut self, enabled: bool, events: Vec<(f64, String, String, String)>) {
-        self.inner.world.v2_modifier_oracle_enabled = enabled;
-        self.inner.world.v2_modifier_oracle_events = events
+        self.inner.world.oracle.v2_modifier_oracle_enabled = enabled;
+        self.inner.world.oracle.v2_modifier_oracle_events = events
             .into_iter()
             .map(|(av, c, o, m)| (av, c, o, m, false))
             .collect();
@@ -2706,7 +2702,7 @@ impl PyTurnSimulator {
         &mut self,
         timeline: Vec<(f64, bool, String, String, String, i32, Vec<String>)>,
     ) {
-        *self.inner.world.v2_modifier_timeline.lock().unwrap() = timeline
+        *self.inner.world.oracle.v2_modifier_timeline.borrow_mut() = timeline
             .into_iter()
             .map(|(av, is_resist, c, o, m, layer, flags)| {
                 (av, is_resist, c, o, m, layer, flags, false)
@@ -2715,17 +2711,18 @@ impl PyTurnSimulator {
     }
 
     fn set_v2_enemy_advance_avs(&mut self, avs: Vec<f64>) {
-        self.inner.world.v2_enemy_advance_avs = avs;
+        self.inner.world.oracle.v2_enemy_advance_avs = avs;
     }
 
     fn set_v2_enemy_spawns(&mut self, spawns: Vec<(f64, i32, String)>) {
-        self.inner.world.v2_enemy_spawns = spawns;
-        self.inner.world.used_v2_spawn_indices.clear();
+        self.inner.world.oracle.v2_enemy_spawns = spawns;
+        self.inner.world.oracle.used_v2_spawn_indices.clear();
     }
 
     fn infinite_spawn_diag(&self, target_av: f64, av_window: f64) -> Vec<(f64, String, usize, Vec<i32>)> {
         self.inner
             .world
+            .diag
             .infinite_spawn_diag
             .iter()
             .filter(|(av, _, _, _)| (*av - target_av).abs() <= av_window)
@@ -2736,6 +2733,7 @@ impl PyTurnSimulator {
     fn defer_kill_diag(&self, target_av: f64, av_window: f64) -> Vec<(f64, String, String, bool, bool, String)> {
         self.inner
             .world
+            .diag
             .defer_kill_diag
             .iter()
             .filter(|(av, _, _, _, _, _)| (*av - target_av).abs() <= av_window)
@@ -2746,6 +2744,7 @@ impl PyTurnSimulator {
     fn debuff_stack_diag(&self, target_av: f64, av_window: f64) -> Vec<(f64, String, String, String)> {
         self.inner
             .world
+            .diag
             .debuff_stack_diag
             .iter()
             .filter(|(av, _, _, _)| (*av - target_av).abs() <= av_window)
@@ -2754,7 +2753,7 @@ impl PyTurnSimulator {
     }
 
     fn set_diag_trace_enabled(&mut self, enabled: bool) {
-        self.inner.world.diag_trace_enabled = enabled;
+        self.inner.world.diag.trace_enabled = enabled;
     }
 
     fn delay_diag(
@@ -2764,6 +2763,7 @@ impl PyTurnSimulator {
     ) -> Vec<(f64, String, f64, f64, String, String, Vec<String>)> {
         self.inner
             .world
+            .diag
             .delay_diag
             .iter()
             .filter(|(av, _, _, _, _, _, _)| (*av - target_av).abs() <= av_window)
@@ -2788,12 +2788,12 @@ impl PyTurnSimulator {
         confirmed_light: Vec<(f64, i64)>,
         observed_dark: Vec<(f64, i64)>,
     ) {
-        self.inner.world.card_buff_confirmed_light = confirmed_light;
-        self.inner.world.card_buff_observed_dark = observed_dark;
+        self.inner.world.oracle.card_buff_confirmed_light = confirmed_light;
+        self.inner.world.oracle.card_buff_observed_dark = observed_dark;
     }
 
     fn set_action_delay_chance_oracle(&mut self, entries: Vec<(f64, i32, f64)>) {
-        self.inner.world.enemy_action_delay_deltas = entries
+        self.inner.world.oracle.enemy_action_delay_deltas = entries
             .into_iter()
             .map(|(av, uid, val)| (av, uid, val, false))
             .collect();

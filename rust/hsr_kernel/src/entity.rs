@@ -9,6 +9,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EntityId(pub u32);
 
+/// Derived lifecycle state summarizing an entity's liveness, phase-transition limbo,
+/// deathrattle limbo, and deferred-insert-death flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeathState {
+    Alive,
+    PhaseLimbo,
+    DeathrattleLimbo,
+    DeferredInsertDeath,
+    Dead,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
     pub id: EntityId,
@@ -127,7 +138,6 @@ pub struct Entity {
     pub hp_explicitly_set: bool,
     pub vm_limbo_pending: bool,
     pub vm_phase_change_pending: bool,
-    pub limbo_pending: bool,
     pub deathrattle_stripped: bool,
     pub pending_deathrattle_actions: i32,
     pub die_immediately_after_deathrattle: bool,
@@ -267,7 +277,6 @@ impl Entity {
             hp_explicitly_set: false,
             vm_limbo_pending: false,
             vm_phase_change_pending: false,
-            limbo_pending: false,
             deathrattle_stripped: false,
             pending_deathrattle_actions: 0,
             die_immediately_after_deathrattle: false,
@@ -306,8 +315,36 @@ impl Entity {
     }
 
     #[inline]
+    pub fn death_state(&self) -> DeathState {
+        if self.current_hp > 0.0 || self.is_infinite_hp {
+            if self.vm_limbo_pending || self.vm_phase_change_pending {
+                DeathState::PhaseLimbo
+            } else {
+                DeathState::Alive
+            }
+        } else if self.in_deathrattle_limbo {
+            DeathState::DeathrattleLimbo
+        } else if !self.deferred_insert_death_killer.is_empty() {
+            DeathState::DeferredInsertDeath
+        } else {
+            DeathState::Dead
+        }
+    }
+
+    #[inline]
+    pub fn clear_limbo_flags(&mut self) {
+        self.in_deathrattle_limbo = false;
+        self.elation_insert_limbo = false;
+        self.die_immediately_after_deathrattle = false;
+        self.pending_deathrattle_actions = 0;
+    }
+
+    #[inline]
     pub fn is_alive_or_limbo(&self) -> bool {
-        self.current_hp > 0.0 || self.is_infinite_hp || self.in_deathrattle_limbo
+        matches!(
+            self.death_state(),
+            DeathState::Alive | DeathState::PhaseLimbo | DeathState::DeathrattleLimbo
+        )
     }
 
     #[inline]
@@ -364,5 +401,36 @@ impl Entity {
         } else {
             self.distance_remaining = base_distance;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_entity_death_state_transitions() {
+        let mut e = Entity::new(EntityId(1), "Mob", 100.0, 1000.0, true);
+        assert_eq!(e.death_state(), DeathState::Alive);
+        assert!(e.is_alive_or_limbo());
+
+        e.vm_limbo_pending = true;
+        assert_eq!(e.death_state(), DeathState::PhaseLimbo);
+        assert!(e.is_alive_or_limbo());
+
+        e.vm_limbo_pending = false;
+        e.current_hp = 0.0;
+        e.in_deathrattle_limbo = true;
+        assert_eq!(e.death_state(), DeathState::DeathrattleLimbo);
+        assert!(e.is_alive_or_limbo());
+
+        e.clear_limbo_flags();
+        e.deferred_insert_death_killer = "Hero".to_string();
+        assert_eq!(e.death_state(), DeathState::DeferredInsertDeath);
+        assert!(!e.is_alive_or_limbo());
+
+        e.deferred_insert_death_killer.clear();
+        assert_eq!(e.death_state(), DeathState::Dead);
+        assert!(!e.is_alive_or_limbo());
     }
 }

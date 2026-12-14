@@ -103,6 +103,16 @@ pub fn sorted_unhandled_tasks(counts: &BTreeMap<String, usize>) -> Vec<(String, 
     items
 }
 
+/// Diagnostic trace buffers for `BattleWorld` (all guarded by `trace_enabled` for zero-cost normal runs).
+#[derive(Debug, Clone, Default)]
+pub struct BattleDiagState {
+    pub trace_enabled: bool,
+    pub infinite_spawn_diag: Vec<(f64, String, usize, Vec<i32>)>,
+    pub defer_kill_diag: Vec<(f64, String, String, bool, bool, String)>,
+    pub debuff_stack_diag: Vec<(f64, String, String, String)>,
+    pub delay_diag: Vec<(f64, String, f64, f64, String, String, Vec<String>)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

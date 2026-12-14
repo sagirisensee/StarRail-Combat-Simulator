@@ -40,6 +40,229 @@ def attach_retarget_shuffle_provider(
     sim.retarget_shuffle_provider = _retarget_shuffle_provider
 
 
+def _iter_task_dicts(node: Any):
+    """递归遍历 Ability/Modifier JSON 中的所有 dict 节点。"""
+    if isinstance(node, Mapping):
+        yield node
+        for v in node.values():
+            if isinstance(v, (Mapping, list, tuple)):
+                yield from _iter_task_dicts(v)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            if isinstance(item, (Mapping, list, tuple)):
+                yield from _iter_task_dicts(item)
+
+
+def _extract_str(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, Mapping):
+        for k in ("Value", "RawString"):
+            v = val.get(k)
+            if isinstance(v, str) and v:
+                return v
+    return ""
+
+
+def _target_type_is_dark_team(tt: Any) -> bool:
+    if isinstance(tt, str):
+        return "DarkTeam" in tt or "Enemy" in tt
+    if isinstance(tt, Mapping):
+        alias = str(tt.get("Alias") or tt.get("TargetType") or tt.get("$type") or "")
+        return "DarkTeam" in alias or "AllEnemy" in alias or "EnemyTeam" in alias
+    return False
+
+
+def _build_card_buff_signatures(loader: Any) -> Dict[str, Any]:
+    """从官方 MazeBuff / Ability / Modifier 配置通用推导卡牌选 Buff 的可观测信号签名。"""
+    cached = getattr(loader, "_card_buff_signature_cache", None)
+    if isinstance(cached, dict):
+        return cached
+
+    sig: Dict[str, Any] = {
+        "light_shield_ids": set(),
+        "dark_shield_ids": set(),
+        "dark_mod_to_ids": {},
+    }
+    if loader is None:
+        return sig
+
+    if hasattr(loader, "ensure_ability_index"):
+        loader.ensure_ability_index()
+
+    maze_buff_key: Dict[int, str] = {}
+    try:
+        mb_rows = loader._read_excel("MazeBuff.json") if hasattr(loader, "_read_excel") else []
+    except Exception:
+        mb_rows = []
+    if isinstance(mb_rows, list):
+        for row in mb_rows:
+            if not isinstance(row, Mapping):
+                continue
+            bid = int(row.get("ID") or 0)
+            bkey = str(row.get("InBattleBindingKey") or "")
+            if bid > 0 and bkey and bid not in maze_buff_key:
+                maze_buff_key[bid] = bkey
+
+    abilities = getattr(loader, "_ability_by_name", None) or getattr(loader, "_abilities", {}) or {}
+    global_mods = getattr(loader, "_global_mod_by_name", None) or getattr(loader, "_global_modifiers", {}) or {}
+
+    # 收集所有 Modifier 的 OnListenModifierOnStack 触发链：watched_mod -> {added_mod}
+    listener_edges: Dict[str, Set[str]] = {}
+    all_mod_defs: Dict[str, Mapping[str, Any]] = {}
+    for mname, mdef in global_mods.items():
+        if isinstance(mdef, Mapping):
+            all_mod_defs[str(mname)] = mdef
+    for ab_doc in abilities.values():
+        if not isinstance(ab_doc, Mapping):
+            continue
+        for mname, mdef in (ab_doc.get("Modifiers") or {}).items():
+            if isinstance(mdef, Mapping) and str(mname) not in all_mod_defs:
+                all_mod_defs[str(mname)] = mdef
+
+    for mdef in all_mod_defs.values():
+        cbs = mdef.get("_CallbackList") or ()
+        if not isinstance(cbs, (list, tuple)):
+            continue
+        for cb in cbs:
+            if not isinstance(cb, Mapping):
+                continue
+            if cb.get("Event") != "OnListenModifierOnStack":
+                continue
+            watched: Set[str] = set()
+            added: Set[str] = set()
+            for d in _iter_task_dicts(cb):
+                dt = d.get("$type")
+                if dt == "RPG.GameCore.ByCheckModifierCallBackName":
+                    mn = _extract_str(d.get("ModifierName"))
+                    if mn:
+                        watched.add(mn)
+                elif dt == "RPG.GameCore.AddModifier":
+                    mn = _extract_str(d.get("ModifierName"))
+                    if mn:
+                        added.add(mn)
+            for w in watched:
+                listener_edges.setdefault(w, set()).update(added)
+
+    def _lookup_mdef(mname: str, ab_doc: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+        local_m = (ab_doc.get("Modifiers") or {}).get(mname)
+        if isinstance(local_m, Mapping):
+            return local_m
+        return all_mod_defs.get(mname)
+
+    def _is_shield_mod(mdef: Optional[Mapping[str, Any]]) -> bool:
+        if not isinstance(mdef, Mapping):
+            return False
+        flags = mdef.get("BehaviorFlagList") or ()
+        if any(str(f) == "Shield" for f in flags):
+            return True
+        for d in _iter_task_dicts(mdef):
+            if d.get("$type") in ("RPG.GameCore.InitShield", "RPG.GameCore.AddShield"):
+                return True
+        return False
+
+    mod_side_to_entries: Dict[Tuple[str, str], List[Tuple[int, str]]] = {}
+    for mb_id, ab_name in maze_buff_key.items():
+        ab_doc = abilities.get(ab_name)
+        if not isinstance(ab_doc, Mapping):
+            continue
+        direct_entries: List[Tuple[str, bool]] = []
+        for d in _iter_task_dicts(ab_doc):
+            if d.get("$type") == "RPG.GameCore.AddModifier":
+                mn = _extract_str(d.get("ModifierName"))
+                if mn:
+                    direct_entries.append((mn, _target_type_is_dark_team(d.get("TargetType"))))
+        if not direct_entries:
+            continue
+        any_dark_shield = False
+        any_light_shield = False
+        # 追踪每个展开修饰器所作用的阵营 ("enemy" 或 "ally")
+        expanded_sides: Dict[str, Set[str]] = {}
+        queue: List[Tuple[str, str]] = []
+        for mn, is_dark in direct_entries:
+            side = "enemy" if is_dark else "ally"
+            if _is_shield_mod(_lookup_mdef(mn, ab_doc)):
+                if is_dark:
+                    any_dark_shield = True
+                else:
+                    any_light_shield = True
+            if side not in expanded_sides.setdefault(mn, set()):
+                expanded_sides[mn].add(side)
+                queue.append((mn, side))
+        while queue:
+            cur, cur_side = queue.pop()
+            for nxt in listener_edges.get(cur, ()):
+                if cur_side not in expanded_sides.setdefault(nxt, set()):
+                    expanded_sides[nxt].add(cur_side)
+                    queue.append((nxt, cur_side))
+        if any_dark_shield:
+            sig["dark_shield_ids"].add(mb_id)
+        if any_light_shield:
+            sig["light_shield_ids"].add(mb_id)
+        base_ab = ab_name.removesuffix("_PeakBattle")
+        for mn, sides in expanded_sides.items():
+            if not _is_shield_mod(_lookup_mdef(mn, ab_doc)):
+                for side in sides:
+                    mod_side_to_entries.setdefault((mn, side), []).append((mb_id, base_ab))
+
+    # 仅保留无歧义签名：若多个不同能力在同阵营施加同一修饰器（如亮面/暗面共用 ParamEntity 修饰器），不可用于反向判别
+    mod_side_to_ids: Dict[Tuple[str, str], Set[int]] = {}
+    for key, entries in mod_side_to_entries.items():
+        distinct_bases = {b for _, b in entries}
+        if len(distinct_bases) == 1:
+            mod_side_to_ids[key] = {bid for bid, _ in entries}
+    sig["mod_side_to_ids"] = mod_side_to_ids
+
+    try:
+        setattr(loader, "_card_buff_signature_cache", sig)
+    except Exception:
+        pass
+    return sig
+
+
+def infer_card_buff_oracle_observations(
+    loader: Any,
+    meta: LogMetadata,
+) -> Tuple[List[Tuple[float, int]], List[Tuple[float, int]]]:
+    """根据官方配置签名与 V2 日志观测事件，通用生成 (confirmed_light, observed_dark) 先知列表。"""
+    sig = _build_card_buff_signatures(loader)
+    light_shield_ids: Set[int] = sig.get("light_shield_ids") or set()
+    dark_shield_ids: Set[int] = sig.get("dark_shield_ids") or set()
+    mod_side_to_ids: Dict[Tuple[str, str], Set[int]] = sig.get("mod_side_to_ids") or {}
+
+    confirmed_light: List[Tuple[float, int]] = []
+    for a in sorted({round(float(x), 4) for x in (getattr(meta, "player_shield_avs", ()) or ())}):
+        for lid in sorted(light_shield_ids):
+            confirmed_light.append((a, int(lid)))
+
+    observed_dark: List[Tuple[float, int]] = []
+    for a in sorted({round(float(x), 4) for x in (getattr(meta, "enemy_shield_avs", ()) or ())}):
+        for did in sorted(dark_shield_ids):
+            observed_dark.append((a, int(did)))
+
+    if mod_side_to_ids:
+        enemy_names: Set[str] = set((getattr(meta, "enemy_uid_map", None) or {}).values())
+        mod_owners_by_key: Dict[Tuple[float, str, str], Set[str]] = {}
+        for m_ev in getattr(meta, "v2_modifier_events", ()) or ():
+            m_name = str(m_ev[3] or "")
+            m_owner = str(m_ev[2] or "")
+            if not m_name or not m_owner:
+                continue
+            obs_side = "enemy" if m_owner in enemy_names else "ally"
+            if (m_name, obs_side) in mod_side_to_ids:
+                key = (round(float(m_ev[0]), 2), m_name, obs_side)
+                mod_owners_by_key.setdefault(key, set()).add(m_owner)
+        for (m_av, m_name, obs_side), owners in mod_owners_by_key.items():
+            if len(owners) >= 2:
+                for bid in sorted(mod_side_to_ids[(m_name, obs_side)]):
+                    if obs_side == "enemy":
+                        confirmed_light.append((float(m_av), int(bid)))
+                    else:
+                        observed_dark.append((float(m_av), int(bid)))
+
+    return confirmed_light, observed_dark
+
+
 def attach_auto_rng_plugin(
     sim: Any,
     meta: LogMetadata,
@@ -159,34 +382,20 @@ def attach_auto_rng_plugin(
 
     sim.enemy_debuff_hit_provider = _enemy_debuff_hit_provider
 
+    _cb_rt = getattr(sim, "vm_runtime", None)
+    _cb_loader = getattr(_cb_rt, "loader", None) if _cb_rt is not None else getattr(sim, "loader", None)
+    _cb_confirmed_light, _cb_observed_dark = infer_card_buff_oracle_observations(_cb_loader, meta)
+
     def _card_buff_selection_provider(caster_id: str, candidates: List[Dict[str, Any]], ctx: Any) -> Optional[int]:
         av = float(getattr(sim, "current_av", 0.0) or 0.0)
-        has_enemy_shield = any(abs(a - av) <= 0.5 for a in getattr(meta, "enemy_shield_avs", ()))
-        has_player_shield = any(abs(a - av) <= 0.5 for a in getattr(meta, "player_shield_avs", ()))
-        has_shake_aoe = (
-            len(
-                {
-                    m_owner
-                    for m_av, _mc, m_owner, m_name, _ml, _ms, _mf in meta.v2_modifier_events
-                    if abs(m_av - av) <= 0.5 and m_name == "MMonster_W5_AsatPramad_00_Shake"
-                }
-            )
-            >= 2
-        )
 
         def _is_dark_eliminated(c: Dict[str, Any]) -> bool:
             d_id = int(c.get("dark_buff_id", 0) or 0)
-            if d_id == 700028 and has_enemy_shield:
-                return True
-            if d_id == 700030 and has_shake_aoe:
-                return True
-            return False
+            return any(did == d_id and abs(obs_av - av) <= 0.5 for obs_av, did in _cb_observed_dark)
 
         def _is_light_confirmed(c: Dict[str, Any]) -> bool:
             l_id = int(c.get("light_buff_id", 0) or 0)
-            if l_id == 700027 and has_player_shield:
-                return True
-            return False
+            return any(lid == l_id and abs(obs_av - av) <= 0.5 for obs_av, lid in _cb_confirmed_light)
 
         surviving = [c for c in candidates if not _is_dark_eliminated(c)]
         for c in surviving:
