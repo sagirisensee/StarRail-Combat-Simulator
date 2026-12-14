@@ -280,6 +280,9 @@ pub struct AddModifierOutcome {
     /// True when `Unique` / `EntityUnique` / `RetainGlobalLatestUnique` hit an existing instance
     /// and returned early without refreshing, stacking, or firing callbacks.
     pub skipped_unique: bool,
+    /// True when `ReplaceByCaster` re-applies a single-layer non-MaxHP modifier that already had
+    /// properties (1-to-1 with `modifier_engine.py::add_modifier::is_transient_replace_dip`).
+    pub is_transient_replace_dip: bool,
 }
 
 /// A single scheduled callback entry returned by `collect_event_callbacks`, already sorted
@@ -312,6 +315,7 @@ pub struct ModifierEngine {
     skip_turn_end_uids: FxHashSet<u64>,
     turn_end_ticked_turn_key: Option<(String, i64)>,
     pub one_more_per_turn_owners: FxHashSet<String>,
+    pub active_hit_order_cutoff: Option<u64>,
 }
 
 impl ModifierEngine {
@@ -639,6 +643,7 @@ impl ModifierEngine {
                             is_new: false,
                             replaced_existing: false,
                             skipped_unique: true,
+                            is_transient_replace_dip: false,
                         });
                     }
                 }
@@ -677,6 +682,7 @@ impl ModifierEngine {
                         is_new: false,
                         replaced_existing: false,
                         skipped_unique: true,
+                        is_transient_replace_dip: false,
                     });
                 }
             }
@@ -823,7 +829,9 @@ impl ModifierEngine {
                 dvals.insert(h, v);
             }
 
-            let status_type = bundle.get_modifier_status_type(def).to_string();
+            let status_type = bundle
+                .get_modifier_status_type_for_name(eff_mod_name, def)
+                .to_string();
             let inst = VmModifierInstance {
                 uid: new_uid,
                 spawn_order: order,
@@ -907,6 +915,18 @@ impl ModifierEngine {
                 .insert(params.owner_id.to_string());
         }
 
+        let is_transient_replace_dip = !is_new
+            && matches!(stacking, StackingType::ReplaceByCaster)
+            && eff_max_layer == 1
+            && def.layer_add_when_stack.is_none()
+            && !params.is_layer_add
+            && params.owner_id != "__LEVEL__"
+            && params.owner_id != "__LIGHT_TEAM__"
+            && self.by_uid.get(&uid).is_some_and(|m| {
+                !m.properties.is_empty()
+                    && !m.properties.keys().any(|p| is_max_hp_affecting_prop(p))
+            });
+
         // Apply static Properties from ModifierDef
         if !def.static_properties.is_empty() {
             let mut static_vals = Vec::with_capacity(def.static_properties.len());
@@ -967,7 +987,44 @@ impl ModifierEngine {
             is_new,
             replaced_existing,
             skipped_unique: false,
+            is_transient_replace_dip,
         })
+    }
+
+    /// Temporarily clear a modifier's properties during a `ReplaceByCaster` transient dip
+    /// so `OnAbilityPropertyChange` observes the momentary drop (1-to-1 with Python).
+    pub fn take_modifier_props_for_transient_dip(
+        &mut self,
+        uid: u64,
+    ) -> Option<(String, FxHashMap<String, f64>, FxHashMap<String, f64>)> {
+        let m = self.by_uid.get_mut(&uid)?;
+        if m.destroyed {
+            return None;
+        }
+        let owner_id = m.owner_id.clone();
+        let props = std::mem::take(&mut m.properties);
+        let conv = std::mem::take(&mut m.convert_properties);
+        self.invalidate_stat_cache(&owner_id);
+        Some((owner_id, props, conv))
+    }
+
+    /// Restore a modifier's properties after a `ReplaceByCaster` transient dip check.
+    pub fn restore_modifier_props_after_transient_dip(
+        &mut self,
+        uid: u64,
+        props: FxHashMap<String, f64>,
+        conv: FxHashMap<String, f64>,
+    ) {
+        let owner_id = if let Some(m) = self.by_uid.get_mut(&uid) {
+            m.properties = props;
+            m.convert_properties = conv;
+            Some(m.owner_id.clone())
+        } else {
+            None
+        };
+        if let Some(oid) = owner_id {
+            self.invalidate_stat_cache(&oid);
+        }
     }
 
     /// Clear dynamic `properties` & `convert_properties` before `OnStack` and re-apply static
@@ -1549,6 +1606,13 @@ impl ModifierEngine {
             {
                 continue;
             }
+            if event_name == "OnBeforeHitAll" {
+                if let Some(cutoff) = self.active_hit_order_cutoff {
+                    if m.spawn_order >= cutoff {
+                        continue;
+                    }
+                }
+            }
             if event_name == "OnTriggerBreak" && m.name == "TriggerStanceCountDown_Test" {
                 continue;
             }
@@ -1678,7 +1742,9 @@ impl ModifierEngine {
 
         if let Some(def) = bundle.lookup_modifier_with_ref(&inst.name, &inst.reference_mod_name, &inst.ability_name) {
             if inst.status_type.is_empty() {
-                inst.status_type = bundle.get_modifier_status_type(def).to_string();
+                inst.status_type = bundle
+                    .get_modifier_status_type_for_name(&inst.name, def)
+                    .to_string();
             }
             if inst.value_binds.is_empty() {
                 inst.value_binds = def.value_binds.clone();

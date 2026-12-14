@@ -383,6 +383,7 @@ pub struct ReplayPlan {
     pub turns_matched: usize,
     pub sp_granted: i32,
     pub ult_energy_granted: f64,
+    pub popped_turns: Vec<(String, String, usize, f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -919,6 +920,13 @@ impl TurnSimulator {
         self.replay_plan.as_ref().map_or(0, |p| p.turns_matched)
     }
 
+    pub fn drain_replay_popped_turns(&mut self) -> Vec<(String, String, usize, f64, f64)> {
+        self.replay_plan
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.popped_turns))
+            .unwrap_or_default()
+    }
+
     pub fn pop_replay_actor_decision(
         &mut self,
         actor_name: &str,
@@ -930,6 +938,16 @@ impl TurnSimulator {
             .is_some_and(|e| e.is_battle_event)
         {
             return self.pop_replay_battle_event_decision(actor_name);
+        }
+        if self
+            .world
+            .modifier_engine
+            .has_behavior_flag(actor_name, "DisableAction", None)
+            || self.world.get_entity(actor_name).is_some_and(|e| {
+                e.skip_current_turn || (e.current_hp <= 0.0 && !e.is_infinite_hp)
+            })
+        {
+            return None;
         }
         let now_av = self.world.current_av;
         let plan = self.replay_plan.as_mut()?;
@@ -946,6 +964,13 @@ impl TurnSimulator {
             let head = sq.pop_front()?;
             let static_s2_id = plan.servant_skill02_ids.get(actor_name).copied().unwrap_or(0);
             plan.fired_master.insert(head.master_idx);
+            plan.popped_turns.push((
+                actor_name.to_string(),
+                head.kind.clone(),
+                plan.turns_matched,
+                head.av,
+                now_av,
+            ));
             let cur_s2_key = self
                 .world
                 .control_skill_mapping
@@ -985,6 +1010,13 @@ impl TurnSimulator {
         let head = q.pop_front()?;
         plan.fired_master.insert(head.master_idx);
         plan.turns_matched += 1;
+        plan.popped_turns.push((
+            actor_name.to_string(),
+            head.kind.clone(),
+            plan.turns_matched,
+            head.av,
+            now_av,
+        ));
         let is_skill = head.kind == "skill";
         let tgts = head.target_ids;
         if is_skill {
@@ -2637,6 +2669,9 @@ impl TurnSimulator {
                 e.red_stance_active = false;
                 e.current_red_stance = 0.0;
                 e.red_stance_count = e.base_red_stance_count;
+                if let Some(saved_tdr) = e.phase_saved_toughness_dmg_reduction.take() {
+                    e.toughness_dmg_reduction = saved_tdr;
+                }
             }
             self.turn_began_broken = false;
             let mut br_ctx = ExecutionContext::new(actor_name.clone(), "");
@@ -6013,6 +6048,10 @@ impl TurnSimulator {
                 self.replay_on_turn_action_completed(&actor_name, false)?;
                 self.drain_scheduler()?;
             }
+            if !self.world.scheduler.continuous_action_hold() {
+                self.trigger_auto_use_ultra_skills()?;
+                self.drain_scheduler()?;
+            }
         } else if self.replay_plan.is_some() {
             self.replay_on_turn_action_completed(&actor_name, false)?;
             self.drain_scheduler()?;
@@ -6024,6 +6063,191 @@ impl TurnSimulator {
         }
 
         Ok(Some(actor_name))
+    }
+
+    /// Trigger automatic Ultra skills registered via `RPG.GameCore.AutoUseUltraSkill`
+    /// for non-player entities (e.g., BattleEvent 60044) when energy reaches `max_energy`
+    /// (1-to-1 with `simulator/vm/runtime.py::VMRuntime::trigger_auto_use_ultra_skills`).
+    fn trigger_auto_use_ultra_skills(&mut self) -> Result<(), String> {
+        if self.world.auto_use_entity_ultra_skills.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<(String, Option<serde_json::Value>)> = self
+            .world
+            .auto_use_entity_ultra_skills
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (tid, tgt_spec) in entries {
+            if self.world.in_auto_ultra.contains(&tid) {
+                continue;
+            }
+            let eligible = self.world.get_entity(&tid).is_some_and(|e| {
+                let is_non_player_avatar = e.is_enemy
+                    || e.is_battle_event
+                    || e.is_countdown
+                    || e.is_dummy
+                    || e.is_memosprite;
+                let alive = e.is_countdown || e.current_hp > 0.0 || e.is_infinite_hp;
+                is_non_player_avatar
+                    && alive
+                    && e.max_energy > 0.0
+                    && e.energy >= e.max_energy - 1e-6
+            });
+            if !eligible {
+                continue;
+            }
+            let dis_ultra = self
+                .world
+                .direct_skill_type_disables
+                .get(&tid)
+                .is_some_and(|s| s.contains("Ultra"))
+                || self
+                    .world
+                    .modifier_engine
+                    .get_owner_modifier_uids(&tid, None)
+                    .into_iter()
+                    .any(|u| {
+                        self.world
+                            .modifier_engine
+                            .get_modifier(u)
+                            .is_some_and(|m| !m.destroyed && m.disabled_skill_types.contains("Ultra"))
+                    });
+            if dis_ultra
+                || self
+                    .world
+                    .modifier_engine
+                    .has_behavior_flag(&tid, "STAT_CTRL", None)
+            {
+                continue;
+            }
+            let ultra_skill = self.world.battle_event_skills.get(&tid).and_then(|smap| {
+                smap.iter()
+                    .find(|(_, meta)| meta.skill_type == "Ultra" && !meta.entry_ability.is_empty())
+                    .or_else(|| {
+                        smap.iter().find(|(_, meta)| {
+                            meta.attack_type == "Ultra" && !meta.entry_ability.is_empty()
+                        })
+                    })
+                    .or_else(|| {
+                        smap.get_key_value("Skill03")
+                            .filter(|(_, meta)| !meta.entry_ability.is_empty())
+                    })
+                    .map(|(k, meta)| (k.clone(), meta.entry_ability.clone()))
+            });
+            let Some((sk_name, entry_ab)) = ultra_skill else {
+                continue;
+            };
+            self.world.in_auto_ultra.insert(tid.clone());
+            let run_res = (|| -> Result<(), String> {
+                if let Some(e) = self.world.get_entity_mut(&tid) {
+                    e.energy = 0.0;
+                }
+                let mut prep_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                prep_ctx.param_entity_id = Some(tid.clone());
+                self.world
+                    .dispatch_event("OnUltraSkillPrepare", Some(&tid), &mut prep_ctx)?;
+
+                self.world.sync_views();
+                let mut resolve_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                resolve_ctx.modifier_owner_id = Some(tid.clone());
+                let mut eff_tgts = if let Some(ref spec) = tgt_spec {
+                    crate::vm::target_alias::resolve_target_type(
+                        &self.world,
+                        Some(spec),
+                        &resolve_ctx,
+                    )
+                } else {
+                    Vec::new()
+                };
+                if eff_tgts.is_empty() {
+                    eff_tgts = self
+                        .world
+                        .entities
+                        .iter()
+                        .filter(|e| {
+                            e.is_enemy
+                                && !e.is_countdown
+                                && !e.is_unselectable
+                                && (e.current_hp > 0.0 || e.is_infinite_hp)
+                        })
+                        .map(|e| e.name.clone())
+                        .collect();
+                }
+
+                let prev_skill_name =
+                    std::mem::replace(&mut self.world.current_skill_name, sk_name.clone());
+                let prev_sp_base = self.world.active_skill_sp_base.replace(0.0);
+                let prev_sp_ratio = std::mem::replace(&mut self.world.skill_sp_ratio_granted, false);
+                let prev_sp_explicit =
+                    std::mem::replace(&mut self.world.skill_sp_explicit_modify_granted, false);
+
+                let frame_res = (|| -> Result<(), String> {
+                    let mut pre_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                    pre_ctx.skill_target_ids = eff_tgts.clone();
+                    pre_ctx.param_skill_targets = eff_tgts.clone();
+                    pre_ctx.current_skill_type = "Ultra".to_string();
+                    self.world
+                        .dispatch_event("OnBeforeSkillUse", Some(&tid), &mut pre_ctx)?;
+                    let mut lpre_ctx = pre_ctx.clone();
+                    lpre_ctx.param_entity_id = Some(tid.clone());
+                    self.world
+                        .dispatch_event("OnListenBeforeSkillUse", None, &mut lpre_ctx)?;
+
+                    let mut exec_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                    exec_ctx.ability_target_ids = eff_tgts.clone();
+                    exec_ctx.skill_target_ids = eff_tgts.clone();
+                    exec_ctx.param_skill_targets = eff_tgts.clone();
+                    exec_ctx.current_skill_type = "Ultra".to_string();
+                    exec_ctx.current_attack_type = "Ultra".to_string();
+                    self.world.execute_ability(&entry_ab, exec_ctx, "OnStart")?;
+
+                    let mut post_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                    post_ctx.skill_target_ids = eff_tgts.clone();
+                    post_ctx.param_skill_targets = eff_tgts.clone();
+                    post_ctx.current_skill_type = "Ultra".to_string();
+                    self.world
+                        .dispatch_event("OnAfterSkillUse", Some(&tid), &mut post_ctx)?;
+                    let mut lpost_ctx = post_ctx.clone();
+                    lpost_ctx.param_entity_id = Some(tid.clone());
+                    self.world
+                        .dispatch_event("OnListenAfterSkillUse", None, &mut lpost_ctx)?;
+
+                    let mut ae_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                    self.world
+                        .dispatch_event("OnActionEnd", Some(&tid), &mut ae_ctx)?;
+                    let mut lae_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                    lae_ctx.param_entity_id = Some(tid.clone());
+                    self.world
+                        .dispatch_event("OnListenActionEnd", None, &mut lae_ctx)?;
+
+                    let mut settle_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                    settle_ctx.param_entity_id = Some(tid.clone());
+                    settle_ctx.param_flags =
+                        vec!["CallBack_SettleSkillOrInsertAbility".to_string()];
+                    self.world
+                        .dispatch_event("CheckParamFlagCallBack", None, &mut settle_ctx)?;
+
+                    let mut aa_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                    self.world
+                        .dispatch_event("OnAfterAction", Some(&tid), &mut aa_ctx)?;
+                    let mut laa_ctx = ExecutionContext::new(tid.clone(), entry_ab.clone());
+                    laa_ctx.param_entity_id = Some(tid.clone());
+                    self.world
+                        .dispatch_event("OnListenAfterAction", None, &mut laa_ctx)?;
+                    Ok(())
+                })();
+
+                self.world.current_skill_name = prev_skill_name;
+                self.world.active_skill_sp_base = prev_sp_base;
+                self.world.skill_sp_ratio_granted = prev_sp_ratio;
+                self.world.skill_sp_explicit_modify_granted = prev_sp_explicit;
+                frame_res
+            })();
+            self.world.in_auto_ultra.remove(&tid);
+            run_res?;
+        }
+        Ok(())
     }
 
     fn end_current_turn(&mut self, actor_name: &str) -> Result<(), String> {

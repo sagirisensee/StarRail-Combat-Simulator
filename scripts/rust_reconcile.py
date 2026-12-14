@@ -183,6 +183,21 @@ def _resolve_turn_owner(raw_owner: str, enemy_uid_map: Dict[int, str]) -> str:
     return raw_owner
 
 
+class AVDriftError(AssertionError):
+    """Raised when Rust simulator turn AV drifts from Veritas V2 GT beyond tolerance."""
+
+    def __init__(self, log_filename: str, drift: Dict[str, Any]) -> None:
+        self.log_filename = log_filename
+        self.drift = drift
+        msg = (
+            f"AV drift in {log_filename}: actor={drift['actor']} ({drift['kind']}) "
+            f"turn#{drift['turn_idx']} GT_av={drift['gt_av']:.2f} vs "
+            f"RS_av={drift['rs_av']:.4f} (delta={drift['delta_av']:+.4f}, "
+            f"tol={drift['tol']:.4f})"
+        )
+        super().__init__(msg)
+
+
 def reconcile_rust_case(
     log_filename: str,
     *,
@@ -192,10 +207,13 @@ def reconcile_rust_case(
     inspect_av: Optional[float] = None,
     av_window: float = 0.05,
     show_timeline: bool = False,
+    stop_on_av_drift: bool = True,
+    av_drift_tol: float = 0.015,
+    raise_on_av_drift: bool = True,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     log_path = os.path.join(ROOT_DIR, "battle_logs", log_filename)
-    db = CharacterDB().load(os.path.join(ROOT_DIR, "data", "character_db_export.json"))
+    db = CharacterDB()
     loader = GameDataLoader()
     case = get_golden_case(log_filename)
     meta = extract_log_metadata(log_path, db=db)
@@ -393,6 +411,15 @@ def reconcile_rust_case(
             be_rt_entries.append((float(h_av), str(v_nm)))
     if be_rt_entries and hasattr(rust_sim, "set_battle_event_retarget_oracle"):
         rust_sim.set_battle_event_retarget_oracle(be_rt_entries)
+    ally_rt_entries: List[Tuple[float, int, int]] = [
+        (float(p_av), int(p_cuid), int(p_auid))
+        for (p_av, p_cuid, p_auid) in (getattr(meta, "ally_retarget_picks", ()) or ())
+    ]
+    if ally_rt_entries and hasattr(rust_sim, "set_ally_retarget_oracle"):
+        rust_sim.set_ally_retarget_oracle(
+            ally_rt_entries,
+            [int(k) for k in (enemy_uid_map or {}).keys()],
+        )
     mod_rt_entries: List[Tuple[float, str, str, str]] = [
         (float(m_av), str(m_caster or ""), str(m_owner or ""), str(m_name or ""))
         for (_seq, m_av, m_kind, m_caster, m_owner, m_name, _m_layer, _m_flags) in (
@@ -402,6 +429,13 @@ def reconcile_rust_case(
     ]
     if mod_rt_entries and hasattr(rust_sim, "set_mod_add_retarget_oracle"):
         rust_sim.set_mod_add_retarget_oracle(mod_rt_entries)
+    death_order_entries: List[Tuple[float, str]] = [
+        (float(d_av), enemy_uid_map[int(d_uid)])
+        for (d_av, d_uid) in (getattr(meta, "enemy_death_order", ()) or ())
+        if int(d_uid) in enemy_uid_map
+    ]
+    if death_order_entries and hasattr(rust_sim, "set_enemy_death_order_oracle"):
+        rust_sim.set_enemy_death_order_oracle(death_order_entries)
     be_act_entries: List[Tuple[float, int, int, str]] = [
         (float(b_av), int(b_id), int(b_sid), str(b_tgt or ""))
         for (b_av, b_id, b_sid, b_tgt) in (getattr(meta, "battle_event_actions", ()) or ())
@@ -513,7 +547,7 @@ def reconcile_rust_case(
             for (d_av, d_uid, d_val) in meta.enemy_action_delay_deltas
         ]
         rust_sim.set_action_delay_chance_oracle(ad_entries)
-    if inspect_av is not None and hasattr(rust_sim, "set_diag_trace_enabled"):
+    if (inspect_av is not None or verbose) and hasattr(rust_sim, "set_diag_trace_enabled"):
         rust_sim.set_diag_trace_enabled(True)
 
     av_budget = float(getattr(golden, "final_av", 0.0) or 0.0)
@@ -683,8 +717,45 @@ def reconcile_rust_case(
     if head_u is not None and head_u[1] <= 1e-4 and head_u[3] == "环境/插队":
         rust_sim.replay_fire_due_ults(False)
 
+    av_drift: Optional[Dict[str, Any]] = None
+
+    def _capture_drift_delays(actor_nm: str, rs_av_val: float, gt_av_val: float) -> List[Tuple[Any, ...]]:
+        if not hasattr(rust_sim, "delay_diag"):
+            return []
+        span = max(abs(rs_av_val - gt_av_val) + 25.0, 30.0)
+        raw = list(rust_sim.delay_diag(float(rs_av_val), float(span)))
+        actor_rows = [row for row in raw if str(row[1]) == actor_nm and float(row[0]) <= rs_av_val + 0.05]
+        return actor_rows[-12:] if actor_rows else raw[-12:]
+
+    def _check_av_drift() -> bool:
+        nonlocal av_drift
+        if not hasattr(rust_sim, "drain_replay_popped_turns"):
+            return False
+        popped = rust_sim.drain_replay_popped_turns()
+        if not popped or av_drift is not None:
+            return av_drift is not None
+        for p_actor, p_kind, p_turn_idx, p_gt_av, p_rs_av in popped:
+            delta_av = float(p_rs_av) - float(p_gt_av)
+            if abs(delta_av) > av_drift_tol:
+                av_drift = {
+                    "actor": str(p_actor),
+                    "kind": str(p_kind),
+                    "turn_idx": int(p_turn_idx),
+                    "gt_av": float(p_gt_av),
+                    "rs_av": float(p_rs_av),
+                    "delta_av": delta_av,
+                    "tol": av_drift_tol,
+                    "delays": _capture_drift_delays(str(p_actor), float(p_rs_av), float(p_gt_av)),
+                }
+                if raise_on_av_drift:
+                    raise AVDriftError(log_filename, av_drift)
+                return True
+        return False
+
     steps = 0
     idle_steps = 0
+    if _check_av_drift() and stop_on_av_drift:
+        steps = max_steps
     while steps < max_steps:
         cur_av_now = float(rust_sim.current_av)
         head_u = rust_sim.peek_replay_ult()
@@ -835,14 +906,18 @@ def reconcile_rust_case(
         target_ids: Optional[List[str]] = None
         if not _is_enemy_name(actor_name) and actor_name not in countdown_names:
             dec = rust_sim.pop_replay_actor_decision(actor_name, False)
+            if _check_av_drift() and stop_on_av_drift:
+                break
             if dec is not None:
                 override, target_ids = dec
-            elif (
-                actor_name in player_actors
-                and float(rust_sim.current_av) >= av_budget - 1e-4
-                and int(rust_sim.replay_turns_matched()) >= len(turn_indices)
-            ):
-                break
+            elif actor_name in player_actors:
+                if (
+                    float(rust_sim.current_av) >= av_budget - 1e-4
+                    and int(rust_sim.replay_turns_matched()) >= len(turn_indices)
+                ):
+                    break
+                # 玩家角色在日志中已无剩余记录的普攻/战技回合时，跳过 AI 兜底普攻（不改动行动条）
+                override = "Skip"
             if target_ids is None and player_enemy_targets:
                 key_av = round(float(rust_sim.current_av), 2)
                 for (p_av, p_name), enames in player_enemy_targets.items():
@@ -860,9 +935,12 @@ def reconcile_rust_case(
         if hasattr(rust_sim, "fire_due_aha_turns"):
             rust_sim.fire_due_aha_turns()
         rust_sim.replay_fire_due_ults(False)
+        if _check_av_drift() and stop_on_av_drift:
+            break
 
-    # Drain any remaining due ults at end of budget
-    rust_sim.replay_drain_remaining_ults(av_budget)
+    # Drain any remaining due ults at end of budget (skip when stopped early on AV drift)
+    if not (stop_on_av_drift and av_drift is not None):
+        rust_sim.replay_drain_remaining_ults(av_budget)
     ults_matched = int(rust_sim.replay_ults_matched())
     turns_matched = int(rust_sim.replay_turns_matched())
 
@@ -1075,6 +1153,7 @@ def reconcile_rust_case(
         "inspect_debuffs": inspect_debuffs,
         "inspect_be_hits": inspect_be_hits,
         "inspect_delays": inspect_delays,
+        "av_drift": av_drift,
     }
     if verbose:
         res["rs_records"] = all_rs_records
@@ -1089,6 +1168,8 @@ def main() -> int:
     parser.add_argument("--av", type=float, default=None, help="Inspect per-hit multiplier breakdown & GT/RS ratio at this AV")
     parser.add_argument("--av-window", type=float, default=0.05, help="AV tolerance window for --av inspection (default: 0.05)")
     parser.add_argument("--timeline", action="store_true", help="Print Rust turn timeline (filtered by --av/--av-window if given)")
+    parser.add_argument("--no-stop-on-drift", action="store_true", help="Continue simulating even after detecting turn AV drift")
+    parser.add_argument("--av-drift-tol", type=float, default=0.015, help="Max allowed |RS_av - GT_av| per player turn before aborting (default: 0.015)")
     args = parser.parse_args()
 
     if args.all:
@@ -1111,29 +1192,61 @@ def main() -> int:
                 inspect_av=args.av,
                 av_window=args.av_window,
                 show_timeline=args.timeline,
+                stop_on_av_drift=not args.no_stop_on_drift,
+                av_drift_tol=args.av_drift_tol,
+                raise_on_av_drift=not args.no_stop_on_drift,
             )
+        except AVDriftError as exc:
+            drift = exc.drift
+            print(
+                f"[{idx:02d}/{len(targets):02d}] DRIFT {short:<26} "
+                f"actor={drift['actor']} ({drift['kind']}) turn#{drift['turn_idx']} "
+                f"GT={drift['gt_av']:.2f} RS={drift['rs_av']:.4f} delta={drift['delta_av']:+.4f} "
+                f"(aborted)"
+            )
+            if not args.all or args.verbose:
+                for dl_av, dl_tid, _dl_old, _dl_new, dl_op, dl_cur, dl_rq in (drift.get("delays") or []):
+                    print(f"   DELAY av={float(dl_av):7.4f} {dl_tid} op={dl_op} cur={dl_cur} rq={dl_rq}")
+            continue
         except Exception as exc:
             print(f"[{idx:02d}/{len(targets):02d}] ERR  {short:<26} {type(exc).__name__}: {exc}")
             continue
-        ok = r["tot_err"] < 1e-6 and r["max_turn_err"] < 1e-6
+        drift = r.get("av_drift")
+        ok = (drift is None) and r["tot_err"] < 1e-6 and r["max_turn_err"] < 1e-6
         if ok:
             passed += 1
-        tag = "PASS" if ok else "DIFF"
+        tag = "PASS" if ok else ("DRIFT" if drift is not None else "DIFF")
         unhandled = r.get("unhandled_tasks") or []
         unhandled_total = sum(c for _, c in unhandled)
         for k, c in unhandled:
             total_unhandled_types[k] = total_unhandled_types.get(k, 0) + c
-        print(
-            f"[{idx:02d}/{len(targets):02d}] {tag:<4} {short:<26} "
-            f"tot_err={r['tot_err']*100:.6f}% max_turn={r['max_turn_err']*100:.6f}% "
-            f"turns={r['turns_matched']}/{r['turns_total']} ults={r['ults_matched']}/{r['ults_total']} "
-            f"unhandled={len(unhandled)}({unhandled_total}) sim={r['sim_ms']:.1f}ms"
-        )
+        if drift is not None and not args.no_stop_on_drift:
+            print(
+                f"[{idx:02d}/{len(targets):02d}] {tag:<5} {short:<26} "
+                f"actor={drift['actor']} ({drift['kind']}) turn#{drift['turn_idx']} "
+                f"GT={drift['gt_av']:.2f} RS={drift['rs_av']:.4f} delta={drift['delta_av']:+.4f} "
+                f"(stopped early) sim={r['sim_ms']:.1f}ms"
+            )
+        else:
+            drift_s = (
+                f" DRIFT({drift['actor']} GT={drift['gt_av']:.2f} RS={drift['rs_av']:.4f} {drift['delta_av']:+.4f})"
+                if drift is not None
+                else ""
+            )
+            print(
+                f"[{idx:02d}/{len(targets):02d}] {tag:<5} {short:<26} "
+                f"tot_err={r['tot_err']*100:.6f}% max_turn={r['max_turn_err']*100:.6f}% "
+                f"turns={r['turns_matched']}/{r['turns_total']} ults={r['ults_matched']}/{r['ults_total']} "
+                f"unhandled={len(unhandled)}({unhandled_total}) sim={r['sim_ms']:.1f}ms{drift_s}"
+            )
+        if drift is not None and (not args.all or args.verbose):
+            for dl_av, dl_tid, _dl_old, _dl_new, dl_op, dl_cur, dl_rq in (drift.get("delays") or []):
+                print(f"   DELAY av={float(dl_av):7.4f} {dl_tid} op={dl_op} cur={dl_cur} rq={dl_rq}")
         if unhandled and (not args.all or args.verbose):
             top_u = ", ".join(f"{k}:{c}" for k, c in unhandled[:12])
             extra = f" (+{len(unhandled) - 12} more)" if len(unhandled) > 12 else ""
             print(f"   [unhandled] {top_u}{extra}")
-        if (not ok or args.verbose) and r["diff_rows"]:
+        if (not ok or args.verbose) and r["diff_rows"] and not (drift is not None and not args.no_stop_on_drift):
             for av_k, gd, sd, err in r["diff_rows"][:15]:
                 mark = "OK" if err <= 1e-6 else "!!"
                 ratio_s = f" R={gd/sd:.6f}" if sd > 0.0 and gd > 0.0 and err > 1e-6 else ""

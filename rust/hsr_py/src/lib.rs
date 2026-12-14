@@ -1563,6 +1563,15 @@ impl PyTurnSimulator {
         }
     }
 
+    fn set_non_negative_dynamics(&mut self, entity_name: &str, hashes: Vec<i32>) {
+        for h in hashes {
+            self.inner
+                .world
+                .non_negative_dynamics
+                .insert((entity_name.to_string(), h));
+        }
+    }
+
     #[pyo3(signature = (stage_type="", elation_points=0.0, invasion_params=vec![], stage_id=0))]
     fn set_stage_meta(&mut self, stage_type: &str, elation_points: f64, invasion_params: Vec<f64>, stage_id: i32) {
         self.inner.world.stage_type = stage_type.to_string();
@@ -2534,6 +2543,14 @@ impl PyTurnSimulator {
         target_ids: Option<Vec<String>>,
     ) -> PyResult<Option<String>> {
         let act = match action_override {
+            Some("Skip") => {
+                if let Some(cur) = self.inner.world.current_turn_entity.clone() {
+                    if let Some(e) = self.inner.world.get_entity_mut(&cur) {
+                        e.skip_current_turn = true;
+                    }
+                }
+                None
+            }
             Some("Basic") | Some("Normal") | Some("A") => Some(ActionKind::Basic),
             Some("Skill") | Some("BPSkill") | Some("E") => Some(ActionKind::Skill),
             Some("MEMOSPRITE_SKILL") | Some("MemospriteSkill") | Some("Servant") => Some(ActionKind::MemospriteSkill),
@@ -2609,6 +2626,18 @@ impl PyTurnSimulator {
             .into_iter()
             .map(|(av, c, o, m)| (av, c, o, m, false))
             .collect();
+    }
+
+    fn set_enemy_death_order_oracle(&mut self, entries: Vec<(f64, String)>) {
+        self.inner.world.enemy_death_order_oracle = entries;
+    }
+
+    fn set_ally_retarget_oracle(&mut self, entries: Vec<(f64, i32, i32)>, enemy_uids: Vec<i32>) {
+        *self.inner.world.ally_retarget_oracle.lock().unwrap() = entries
+            .into_iter()
+            .map(|(av, cuid, auid)| (av, cuid, auid, false))
+            .collect();
+        self.inner.world.ally_retarget_enemy_uids = enemy_uids.into_iter().collect();
     }
 
     fn set_battle_event_action_plan(&mut self, entries: Vec<(f64, i32, i32, String)>) {
@@ -2865,6 +2894,7 @@ impl PyTurnSimulator {
             turns_matched: 0,
             sp_granted: 0,
             ult_energy_granted: 0.0,
+            popped_turns: Vec::new(),
         };
         self.inner.set_replay_plan(plan);
     }
@@ -2917,6 +2947,10 @@ impl PyTurnSimulator {
 
     fn replay_turns_matched(&self) -> usize {
         self.inner.replay_turns_matched()
+    }
+
+    fn drain_replay_popped_turns(&mut self) -> Vec<(String, String, usize, f64, f64)> {
+        self.inner.drain_replay_popped_turns()
     }
 
     fn entity_stat(&mut self, name: &str, stat_type: &str) -> PyResult<f64> {

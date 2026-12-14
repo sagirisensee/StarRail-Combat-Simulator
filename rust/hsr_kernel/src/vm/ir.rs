@@ -846,6 +846,19 @@ impl CompiledAbilityBundle {
     }
 
     pub fn get_modifier_status_type<'a>(&'a self, def: &'a ModifierDef) -> &'a str {
+        self.get_modifier_status_type_for_name(&def.name, def)
+    }
+
+    pub fn get_modifier_status_type_for_name<'a>(
+        &'a self,
+        mod_name: &str,
+        def: &'a ModifierDef,
+    ) -> &'a str {
+        if !mod_name.is_empty() {
+            if let Some(st) = self.modifier_status_types.get(mod_name) {
+                return st.as_str();
+            }
+        }
         if !def.status_type.is_empty() {
             return &def.status_type;
         }
@@ -856,13 +869,30 @@ impl CompiledAbilityBundle {
     }
 
     pub fn can_dispel_modifier(&self, def: &ModifierDef, flags: &FxHashSet<String>) -> bool {
+        self.can_dispel_modifier_for_name(&def.name, Some(def), flags)
+    }
+
+    pub fn can_dispel_modifier_for_name(
+        &self,
+        mod_name: &str,
+        def: Option<&ModifierDef>,
+        flags: &FxHashSet<String>,
+    ) -> bool {
         if flags.contains("UnDispellable") {
             return false;
         }
-        if let Some(&official) = self.modifier_can_dispel.get(&def.name) {
-            return official;
+        if !mod_name.is_empty() {
+            if let Some(&official) = self.modifier_can_dispel.get(mod_name) {
+                return official;
+            }
         }
-        def.can_dispel.unwrap_or(true)
+        if let Some(d) = def {
+            if let Some(&official) = self.modifier_can_dispel.get(&d.name) {
+                return official;
+            }
+            return d.can_dispel.unwrap_or(true);
+        }
+        true
     }
 }
 
@@ -904,5 +934,76 @@ mod tests {
         let after_cbs = mdef.callbacks_by_event.get("OnAfterAttack").unwrap();
         assert_eq!(after_cbs[0].priority, 100);
         assert!(after_cbs[0].has_attack_damage);
+    }
+
+    #[test]
+    fn test_modifier_status_and_dispel_lookup_prefers_instance_name() {
+        let raw = r#"{
+            "Modifiers": {
+                "MReference_Empty": {},
+                "MReference_DefaultBuff": {
+                    "StatusType": "Buff",
+                    "CanDispel": false
+                }
+            }
+        }"#;
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle.load_ability_json("Ab_Ref", raw).unwrap();
+        bundle
+            .modifier_status_types
+            .insert("MInst_Debuff".to_string(), "Debuff".to_string());
+        bundle
+            .modifier_status_types
+            .insert("MReference_Empty".to_string(), "Other".to_string());
+        bundle
+            .modifier_can_dispel
+            .insert("MInst_Debuff".to_string(), true);
+        bundle
+            .modifier_can_dispel
+            .insert("MReference_DefaultBuff".to_string(), false);
+
+        let empty_def = bundle.lookup_modifier("MReference_Empty", "Ab_Ref").unwrap();
+        let default_def = bundle
+            .lookup_modifier("MReference_DefaultBuff", "Ab_Ref")
+            .unwrap();
+        let no_flags = FxHashSet::default();
+        let mut undispellable = FxHashSet::default();
+        undispellable.insert("UnDispellable".to_string());
+
+        // Instance official table beats template def.status_type and template official table
+        assert_eq!(
+            bundle.get_modifier_status_type_for_name("MInst_Debuff", empty_def),
+            "Debuff"
+        );
+        assert_eq!(
+            bundle.get_modifier_status_type_for_name("MInst_Debuff", default_def),
+            "Debuff"
+        );
+        // Unregistered instance falls back to template def.status_type, then template official table
+        assert_eq!(
+            bundle.get_modifier_status_type_for_name("MInst_Unknown", default_def),
+            "Buff"
+        );
+        assert_eq!(
+            bundle.get_modifier_status_type_for_name("MInst_Unknown", empty_def),
+            "Other"
+        );
+
+        // can_dispel_modifier_for_name: UnDispellable flag always wins, then instance table, then template
+        assert!(!bundle.can_dispel_modifier_for_name(
+            "MInst_Debuff",
+            Some(default_def),
+            &undispellable
+        ));
+        assert!(bundle.can_dispel_modifier_for_name(
+            "MInst_Debuff",
+            Some(default_def),
+            &no_flags
+        ));
+        assert!(!bundle.can_dispel_modifier_for_name(
+            "MInst_Unknown",
+            Some(default_def),
+            &no_flags
+        ));
     }
 }
