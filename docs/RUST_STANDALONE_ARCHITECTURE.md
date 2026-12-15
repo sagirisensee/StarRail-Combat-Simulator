@@ -112,9 +112,10 @@ rust/
 - [x] **搭建 `rust/hsr_reconcile` 与 `rust/hsr_cli`**：原生 V2 JSONL 解析、`oracle/{mod,enemy,replay,rng}.rs` 模块化拆分与 `hsr reconcile --all` 27 场并行对账。
 - [x] **纯 Rust 27/27 零误差对齐与热路径提速**：零 Python 环境下 `hsr reconcile --all` 达成 **27/27 PASS (`< 0.0001%`)**、`unhandled=0(0)`、严格零钉齐；引入 O(1) `modifier_index`/`template_index`、零监听事件 fast-path、`Arc<[Value]>` 任务列表共享与进程级 Excel JSON 缓存，8 核全量耗时由 `138.46s` 降至 **`8.09s`**（提速 **17.1x**），Rust 单元测试 **45/45 PASS**（零告警）。
 
-### M4：并行排轴搜索、WASM/B站 Toy 接入与退役 Python（进行中 🚧）
+### M4：并行排轴搜索、纯 Rust Web 后端、WASM/B站 Toy 与退役 Python（进行中 🚧）
 - [x] **纯 Rust 自由模拟、多核并行排轴搜索与吞吐量基准（`hsr freerun` / `hsr bench`）**：在 `hsr_reconcile` 导出 `build_freerun_spec_from_v2_log`，在 `hsr_cli` 实现单跑/时间线/JSON 导出、基于 `t=0` `TurnSimulator::clone()` 的多核笛卡尔积排轴搜索（`--search --policies --top --policy Name=X` 固定局部角色）以及 `hsr bench` 吞吐量与 clone 确定性基准测试。
 - [x] **清理过渡期桥接层**：已移除 `rust/hsr_py`、`simulator/vm/rust_bridge.py`、`simulator/test_rust_kernel_parity.py` 及过渡期 Python 对账脚本（`rust_reconcile.py` / `rust_parity_matrix.py` / `rust_distance_probe.py`），并将 `scripts/rust_check.ps1` 切换为纯 Rust `cargo test` + `hsr reconcile --all`。
+- [x] **纯 Rust HTTP Web 服务（`hsr serve`）**：在 `rust/hsr_cli/src/server.rs` 完整实现前端所需的全部 9 个 API 端点（`/api/health`、`/api/samples`、`/api/logs/analyze`、`/api/logs/reconcile`、`/api/simulate`、`/api/export`、`/api/optimize` SSE、`/api/sensitivity`、`/api/manual/step`）以及 `web/dist` 静态托管，全面替代 Python FastAPI 后端。
 - [ ] **Rust `freerun` 排轴与搜索防死锁规范（严禁复刻旧 Python `plan.py` 死锚坑）**：
   - **禁止严格等值死锚**：大招延大锚点不得采用 `wave == anchor.wave && action == anchor.action` 的永久拦截逻辑（旧 Python `plan.py` 中一旦受击回能/行动顺序错开 1 动，首大错过窗口便永久卡死并连带锁死后续全部大招，导致导入轴伤害跌 3 倍）；凡带波次/行动序号约束的锚点必须具备**过期自动放行（`>` 自动解锁）**保底。
   - **状态分支搜索优先**：搜轴与大招时机优化统一基于 `TurnSimulator::clone()` + 多核并行做决策点分支搜索（Beam Search：满能即开 vs 捏到下个关键窗口），导入实机轴仅作基线对照或软窗口参考，严禁死绑脆弱的 `(actor, action_count, wave)` 元组做局部微调。
@@ -122,41 +123,36 @@ rust/
   - `hsr_data` 支持从内存字节 / 分块 JSON 加载（解耦 `std::fs`，满足 `wasm32-unknown-unknown` 编译）。
   - 在 `hsr_cli` 新增 `pack-web-data`：离线将 `TurnBasedGameData` 裁剪剪枝并按角色/光锥/关卡拆分为精简静态 chunk + `manifest.json`（整包压在 15MB 以内，同时支持 B站 Toy 内置 `./data` 相对路径与外链 CDN + `IndexedDB` 缓存按需拉取）。
   - 新增 `rust/hsr_wasm`（`wasm-bindgen`），在浏览器 Web Worker 中运行无日志自由模拟与单步手操（支持基于 `TurnSimulator::clone()` 的任意步回退/悔棋），使 `web/` 彻底脱 Python、零后端可打包上线 B站 Toy。
-- [ ] **退役 Python 与切换 CI（收尾）**：待 `hsr_wasm` 与 `hsr freerun` 稳定后，统一退役 `rust/hsr_py`、`simulator/vm/rust_bridge.py` 及旧 `simulator/`，CI / `scripts/rust_check.ps1` 全面切至 `cargo test` + `hsr reconcile --all`。
+- [ ] **退役旧 Python 引擎与后端（收尾）**：待 `hsr_wasm` 与 `hsr freerun` Beam Search 稳定后，统一归档/退役旧 `simulator/` 与 Python Web 后端。
 
 ---
 
-## 4. 构建与对账命令速查
+## 4. 构建与对账命令速查（纯 Rust）
 
-### macOS（Apple Silicon / Python 3.13）
+### macOS / Linux
 ```bash
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-export PYO3_PYTHON=/usr/local/bin/python3
-export RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup"
 
-# 1) Rust 单元测试
-cargo test --manifest-path rust/Cargo.toml -p hsr_kernel -p hsr_data -p hsr_reconcile --lib
+# 1) Rust 全工作区单元测试
+cargo test --manifest-path rust/Cargo.toml --workspace
 
-# 2) 编译 release 并部署扩展
-cargo build --release --manifest-path rust/Cargo.toml -p hsr_py && \
-  cp rust/target/release/libhsr_kernel.dylib \
-  "$HOME/Library/Python/3.13/lib/python/site-packages/hsr_kernel/hsr_kernel.cpython-313-darwin.so"
+# 2) 编译纯 Rust release CLI
+cargo build --release --manifest-path rust/Cargo.toml -p hsr_cli
 
-# 3) 单关聚焦调试 / 全量 27 条严格零钉齐回归
-/usr/local/bin/python3 scripts/rust_reconcile.py <log_substr> --av <av> --av-budget <av+1>
-/usr/local/bin/python3 scripts/rust_reconcile.py --all
+# 3) 全量 27 条 V2 实机日志严格零钉齐对账（8 核 ~8s）
+./rust/target/release/hsr reconcile --all
+
+# 4) 自由模拟 / 并行排轴搜索 / 吞吐基准 / 启动 Web 服务
+./rust/target/release/hsr freerun battle_logs/<log>.jsonl --search --top 5
+./rust/target/release/hsr bench battle_logs/<log>.jsonl --runs 16
+./rust/target/release/hsr serve --port 8000
 ```
 
 ### Windows PowerShell
 ```powershell
-# 1) Rust 单元测试
-cargo test --manifest-path rust/Cargo.toml -p hsr_kernel -p hsr_data -p hsr_reconcile --lib
+# 一键全量回归（cargo test + release build + 27/27 reconcile）
+.\scripts\rust_check.ps1
 
-# 2) 编译并安装新版 hsr_py release wheel
-maturin build --release --manifest-path rust/hsr_py/Cargo.toml --interpreter python
-if ($LASTEXITCODE -eq 0) { pip install --force-reinstall --no-deps rust\target\wheels\hsr_kernel-0.1.0-cp312-cp312-win_amd64.whl }
-
-# 3) 单关聚焦调试 / 全量 27 条严格零钉齐回归
-python scripts/rust_reconcile.py <log_substr> --av <av> --av-budget <av+1>
-python scripts/rust_reconcile.py --all
+# 启动纯 Rust Web 服务（托管 web/dist + 全量 API）
+.\rust\target\release\hsr.exe serve --port 8000
 ```
