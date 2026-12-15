@@ -1148,7 +1148,8 @@ export function parseV2LogOffline(
         if (effMap[dmgEff]) timeline[idx].target_scope = effMap[dmgEff];
       }
 
-      if (attacker.team !== 'Player') {
+      const isFriendlyStageDmg = attacker.team === 'Neutral' && tgtRef?.team === 'Enemy';
+      if (attacker.team !== 'Player' && !isFriendlyStageDmg) {
         if (idx !== undefined && tgtName && !timeline[idx].targets.includes(tgtName)) {
           timeline[idx].targets.push(tgtName);
         }
