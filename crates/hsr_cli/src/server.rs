@@ -228,6 +228,55 @@ fn handle_health(ability_index: &AbilityIndex) -> Value {
     })
 }
 
+fn peek_sample_metadata(path: &Path) -> (i64, Vec<String>) {
+    let mut stage_id = 0i64;
+    let mut team_names: Vec<String> = Vec::new();
+    let Ok(file) = fs::File::open(path) else {
+        return (stage_id, team_names);
+    };
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(64).map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if stage_id == 0 {
+            if let Some(sid) = v.get("stage_id").and_then(Value::as_i64) {
+                if sid > 0 {
+                    stage_id = sid;
+                }
+            }
+        }
+        if team_names.is_empty() {
+            for key in ["team_pre_battle", "pre_battle_team", "lineup", "team"] {
+                if let Some(arr) = v.get(key).and_then(Value::as_array) {
+                    let names: Vec<String> = arr
+                        .iter()
+                        .filter_map(|m| {
+                            m.get("name")
+                                .or_else(|| m.get("avatar_name"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    if !names.is_empty() {
+                        team_names = names;
+                        break;
+                    }
+                }
+            }
+        }
+        if stage_id > 0 && !team_names.is_empty() {
+            break;
+        }
+    }
+    (stage_id, team_names)
+}
+
 fn handle_samples(repo_root: &Path) -> Value {
     let logs_dir = repo_root.join("battle_logs");
     let mut samples = Vec::new();
@@ -244,12 +293,23 @@ fn handle_samples(repo_root: &Path) -> Value {
                 .unwrap_or("")
                 .to_string();
             let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let size_kb = ((size_bytes as f64) / 1024.0).round() as u64;
             let golden = GOLDEN_CASES.iter().find(|c| c.log_file == fname);
+            let (peek_sid, team_names) = peek_sample_metadata(&p);
+            let stage_id = golden.map(|g| g.stage_id).unwrap_or(peek_sid);
+            let stage_name = match golden {
+                Some(g) => format!("关卡 {} ({})", g.stage_id, g.suite),
+                None if stage_id > 0 => format!("关卡 {stage_id}"),
+                None => fname.clone(),
+            };
             samples.push(json!({
                 "filename": fname,
                 "size_bytes": size_bytes,
+                "size_kb": size_kb,
                 "is_golden": golden.is_some(),
-                "stage_id": golden.map(|g| g.stage_id),
+                "stage_id": stage_id,
+                "stage_name": stage_name,
+                "team_names": team_names,
                 "label": golden.map(|g| g.suite).unwrap_or(fname.as_str()),
             }));
         }
