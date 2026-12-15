@@ -1,6 +1,7 @@
 //! `hsr` — Pure-Rust Star Rail Combat Simulator & V2 Log Reconciliation CLI.
 
 mod freerun;
+mod server;
 
 use hsr_data::{AbilityIndex, GameDataLoader};
 use hsr_reconcile::{
@@ -33,6 +34,7 @@ fn print_usage() {
   hsr inspect <case> [--av <val>] [--av-window <w>]
   hsr freerun [--from-log <case> | --config <path.json>] [--av <val>] [--max-turns <n>] [--crit <expected|always|never>] [--policy <Name=EA,...>] [--no-auto-ult] [--timeline] [--dump-config <path.json>] [--json <out.json>] [--search] [--policies <E,EA,EAA,A>] [--top <k>] [--jobs <n>]
   hsr bench [--from-log <case> | --all] [--iters <n>] [--av <val>] [--max-turns <n>] [--jobs <n>]
+  hsr serve [--host <127.0.0.1>] [--port <8765>]
 "
     );
 }
@@ -442,6 +444,16 @@ fn main() {
             },
             "bench" => match freerun::parse_bench_args(&raw_all[1..]) {
                 Ok(ba) => std::process::exit(freerun::run_bench(&repo_root, &ba)),
+                Err(msg) => {
+                    if !msg.is_empty() {
+                        eprintln!("Error: {msg}");
+                    }
+                    print_usage();
+                    std::process::exit(if msg.is_empty() { 0 } else { 2 });
+                }
+            },
+            "serve" => match server::parse_serve_args(&raw_all[1..]) {
+                Ok(sa) => std::process::exit(server::run_serve(&repo_root, &sa)),
                 Err(msg) => {
                     if !msg.is_empty() {
                         eprintln!("Error: {msg}");
