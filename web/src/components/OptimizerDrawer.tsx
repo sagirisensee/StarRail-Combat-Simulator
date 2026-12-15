@@ -86,14 +86,20 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
 
   const cpuTiers = useMemo(() => {
     const c = Math.max(1, cpuCount || 8);
-    const light = Math.max(1, Math.floor(c / 4));
-    const balanced = Math.max(light, Math.min(c, Math.round((c * 3) / 4)));
-    const full = c;
-    return [
-      { key: 'light', label: '轻负载', workers: light, desc: `${light} 线程 · 不影响前台使用` },
-      { key: 'balanced', label: '均衡（推荐）', workers: balanced, desc: `${balanced} 线程 · 速度与流畅兼顾` },
-      { key: 'full', label: '全速拉满', workers: full, desc: `${full} 线程 · 满核最快出轴` },
+    const raw = [
+      { key: 'light', label: '轻负载', workers: Math.max(1, Math.floor(c / 4)), desc: '约 1/4 核 · 不影响前台使用' },
+      { key: 'medium', label: '半核', workers: Math.max(1, Math.floor(c / 2)), desc: '约 1/2 核 · 温度与速度折中' },
+      { key: 'balanced', label: '均衡（推荐）', workers: Math.max(1, Math.min(c, Math.round((c * 3) / 4))), desc: '约 3/4 核 · 速度与流畅兼顾' },
+      { key: 'full', label: '全速拉满', workers: c, desc: '满核 · 最快出轴' },
     ];
+    const seen = new Set<number>();
+    return raw
+      .filter((t) => {
+        if (seen.has(t.workers)) return false;
+        seen.add(t.workers);
+        return true;
+      })
+      .map((t) => ({ ...t, desc: `${t.workers} 线程 · ${t.desc}` }));
   }, [cpuCount]);
 
   const recommendedPreset: Exclude<DepthPresetKey, 'custom'> =
