@@ -810,6 +810,181 @@ fn friend_select_allies(sim: &TurnSimulator, actor: &str) -> Vec<String> {
         .collect()
 }
 
+pub struct JointTargetSweepResult {
+    pub best_targets: FxHashMap<String, String>,
+    pub best_metrics: RolloutMetrics,
+    pub evaluations: usize,
+    pub elapsed_ms: f64,
+}
+
+/// Fast Phase 1.5: parallel Cartesian sweep of `default_ally_target` across all `FriendSelect`
+/// supports (e.g. 3x3 = 9 combos, capped at 27) BEFORE Beam Search so ult timing optimization
+/// runs on the strongest support-target pairing instead of stale default targets.
+pub fn sweep_joint_ally_targets(
+    base_sim: &TurnSimulator,
+    policies: &[(String, String)],
+    baseline: &RolloutMetrics,
+    cfg: &BeamConfig,
+) -> Result<JointTargetSweepResult, String> {
+    let t0 = Instant::now();
+    let mut prep_sim = base_sim.clone();
+    for (name, pol) in policies {
+        if let Some(e) = prep_sim.world.get_entity_mut(name) {
+            e.policy = pol.clone();
+            e.policy_index = 0;
+        }
+    }
+    if !prep_sim.battle_started {
+        prep_sim.start_battle(false)?;
+    }
+
+    let support_actors: Vec<String> = prep_sim
+        .world
+        .entities
+        .iter()
+        .filter(|e| {
+            is_controllable_player_avatar(&prep_sim, &e.name)
+                && has_friend_select_skill(&prep_sim, &e.name)
+        })
+        .map(|e| e.name.clone())
+        .collect();
+
+    if support_actors.is_empty() {
+        return Ok(JointTargetSweepResult {
+            best_targets: FxHashMap::default(),
+            best_metrics: baseline.clone(),
+            evaluations: 0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let mut combos: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    for sup in &support_actors {
+        let allies = friend_select_allies(&prep_sim, sup);
+        if allies.len() <= 1 {
+            continue;
+        }
+        let mut next = Vec::with_capacity((combos.len() * allies.len()).min(27));
+        'outer: for base in &combos {
+            for ally in &allies {
+                let mut item = base.clone();
+                item.push((sup.clone(), ally.clone()));
+                next.push(item);
+                if next.len() >= 27 {
+                    break 'outer;
+                }
+            }
+        }
+        combos = next;
+    }
+
+    if combos.is_empty() || combos[0].is_empty() {
+        return Ok(JointTargetSweepResult {
+            best_targets: FxHashMap::default(),
+            best_metrics: baseline.clone(),
+            evaluations: 0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let total_evals = combos.len();
+    let init_cut = if baseline.victory {
+        (baseline.final_av + 0.05).min(cfg.av_budget)
+    } else {
+        cfg.av_budget
+    };
+    let cutoff_bits = AtomicU64::new(init_cut.to_bits());
+    let work_queue: Mutex<Vec<Vec<(String, String)>>> = Mutex::new(combos);
+    let scored: Mutex<Vec<(Vec<(String, String)>, RolloutMetrics)>> = Mutex::new(Vec::new());
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let n_jobs = cfg.workers.max(1).min(total_evals);
+
+    std::thread::scope(|s| {
+        for _ in 0..n_jobs {
+            let work_queue = &work_queue;
+            let scored = &scored;
+            let first_err = &first_err;
+            let cutoff_bits = &cutoff_bits;
+            let worker_base = prep_sim.clone();
+            std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(s, move || loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let Some(assign) = ({ work_queue.lock().unwrap().pop() }) else {
+                        break;
+                    };
+                    let t_s = Instant::now();
+                    let mut csim = worker_base.clone();
+                    for (sup, ally) in &assign {
+                        if let Some(e) = csim.world.get_entity_mut(sup) {
+                            e.default_ally_target = Some(ally.clone());
+                        }
+                    }
+                    csim.auto_ult = true;
+                    csim.world.auto_ult = true;
+                    let dyn_budget =
+                        f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed))
+                            .min(cfg.av_budget);
+                    match csim.run_until_av(dyn_budget, cfg.max_turns) {
+                        Ok(summary) => {
+                            let m = collect_metrics(
+                                &csim,
+                                &summary,
+                                policies.to_vec(),
+                                t_s.elapsed().as_secs_f64() * 1000.0,
+                            );
+                            if m.victory {
+                                let cand_cut = (m.final_av + 0.05).min(cfg.av_budget);
+                                let mut cur = cutoff_bits.load(AtomicOrdering::Relaxed);
+                                while cand_cut < f64::from_bits(cur) {
+                                    match cutoff_bits.compare_exchange_weak(
+                                        cur,
+                                        cand_cut.to_bits(),
+                                        AtomicOrdering::Relaxed,
+                                        AtomicOrdering::Relaxed,
+                                    ) {
+                                        Ok(_) => break,
+                                        Err(prev) => cur = prev,
+                                    }
+                                }
+                            }
+                            scored.lock().unwrap().push((assign, m));
+                        }
+                        Err(e) => {
+                            let mut err = first_err.lock().unwrap();
+                            if err.is_none() {
+                                *err = Some(e);
+                            }
+                        }
+                    }
+                })
+                .expect("spawn joint target sweep worker");
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let mut best_metrics = baseline.clone();
+    let mut best_targets: FxHashMap<String, String> = FxHashMap::default();
+    for (assign, m) in scored.into_inner().unwrap() {
+        if compare_rollouts_desc(&m, &best_metrics) == std::cmp::Ordering::Less {
+            best_metrics = m;
+            best_targets = assign.into_iter().collect();
+        }
+    }
+
+    Ok(JointTargetSweepResult {
+        best_targets,
+        best_metrics,
+        evaluations: total_evals,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 /// Parallel refinement of `FriendSelect` single-ally targeting:
 /// 1) Global `default_ally_target` sweep for every support avatar with a `FriendSelect` skill/ult;
 /// 2) Per-ult target override sweep (cloning right before each `FriendSelect` ultimate cast,
@@ -919,7 +1094,9 @@ pub fn refine_ally_targets(
                             }
                             csim.auto_ult = false;
                             csim.world.auto_ult = false;
-                            while dec_cursor < ult_decisions.len() {
+                            let mut ult_guard = 0usize;
+                            while dec_cursor < ult_decisions.len() && ult_guard < 32 {
+                                ult_guard += 1;
                                 let Some(ready_actor) = first_ready_unheld_ult(&csim, &held_here) else {
                                     break;
                                 };
@@ -927,20 +1104,30 @@ pub fn refine_ally_targets(
                                 if d.actor == ready_actor {
                                     dec_cursor += 1;
                                     if d.choice == UltChoice::Cast {
-                                        if let Err(e) = csim.cast_ultimate(&ready_actor, None) {
-                                            err_opt = Some(e);
-                                            break;
+                                        match csim.cast_ultimate(&ready_actor, None) {
+                                            Ok(true) => held_here.clear(),
+                                            Ok(false) => {
+                                                held_here.insert(ready_actor);
+                                            }
+                                            Err(e) => {
+                                                err_opt = Some(e);
+                                                break;
+                                            }
                                         }
-                                        held_here.clear();
                                     } else {
                                         held_here.insert(ready_actor);
                                     }
                                 } else {
-                                    if let Err(e) = csim.cast_ultimate(&ready_actor, None) {
-                                        err_opt = Some(e);
-                                        break;
+                                    match csim.cast_ultimate(&ready_actor, None) {
+                                        Ok(true) => held_here.clear(),
+                                        Ok(false) => {
+                                            held_here.insert(ready_actor);
+                                        }
+                                        Err(e) => {
+                                            err_opt = Some(e);
+                                            break;
+                                        }
                                     }
-                                    held_here.clear();
                                 }
                             }
                             if err_opt.is_some()
@@ -1054,7 +1241,12 @@ pub fn refine_ally_targets(
             if !has_living_side(&sim, true) || !has_living_side(&sim, false) {
                 break;
             }
-            while let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_here) {
+            let mut ult_guard = 0usize;
+            while ult_guard < 32 {
+                ult_guard += 1;
+                let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_here) else {
+                    break;
+                };
                 let mut should_cast = true;
                 if dec_cursor < ult_decisions.len() && ult_decisions[dec_cursor].actor == ready_actor
                 {
@@ -1088,8 +1280,11 @@ pub fn refine_ally_targets(
                             }
                         }
                     }
-                    let _ = sim.cast_ultimate(&ready_actor, None)?;
-                    held_here.clear();
+                    if sim.cast_ultimate(&ready_actor, None)? {
+                        held_here.clear();
+                    } else {
+                        held_here.insert(ready_actor);
+                    }
                 } else {
                     held_here.insert(ready_actor);
                 }

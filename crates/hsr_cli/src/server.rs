@@ -1796,9 +1796,38 @@ fn handle_optimize_sse(
     };
 
     let mut beam_hold_diffs: Vec<Value> = Vec::new();
+    let mut joint_target_diffs: Vec<Value> = Vec::new();
     let mut best_beam_decisions: Vec<crate::beam::UltDecision> = Vec::new();
     let mut best_beam_pair: Option<(TurnSimulator, hsr_kernel::simulator::BattleSummary)> = None;
     let mut beam_cancelled = false;
+
+    // Phase 1.5: Fast joint FriendSelect support-target sweep BEFORE Beam Search.
+    let mut targeted_base_sim = base_sim.clone();
+    if let Ok(js) = crate::beam::sweep_joint_ally_targets(
+        &base_sim,
+        &best.policies,
+        &best,
+        &beam_cfg,
+    ) {
+        total_evals += js.evaluations;
+        if !js.best_targets.is_empty() {
+            best = js.best_metrics;
+            best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
+            for (sup, ally) in &js.best_targets {
+                if let Some(e) = targeted_base_sim.world.get_entity_mut(sup) {
+                    e.default_ally_target = Some(ally.clone());
+                }
+                joint_target_diffs.push(json!({
+                    "member": sup,
+                    "field": "ally_target",
+                    "label": format!("{sup} 默认单体目标"),
+                    "before": "默认目标",
+                    "after": format!("指向 {ally}"),
+                    "kind": "changed",
+                }));
+            }
+        }
+    }
 
     for s_idx in 0..seed_count {
         if beam_cancelled {
@@ -1850,7 +1879,7 @@ fn handle_optimize_sse(
         };
 
         if let Ok(bres) = crate::beam::beam_search_ult_timing_with_progress(
-            &base_sim,
+            &targeted_base_sim,
             seed_pol,
             &beam_cfg,
             Some(&mut on_win),
@@ -1889,7 +1918,7 @@ fn handle_optimize_sse(
     let (mut opt_sim, mut opt_summary) = match best_beam_pair {
         Some(pair) => pair,
         None => {
-            let mut sim = base_sim.clone();
+            let mut sim = targeted_base_sim.clone();
             for (name, pol) in &best.policies {
                 if let Some(e) = sim.world.get_entity_mut(name) {
                     e.policy = pol.clone();
@@ -1932,7 +1961,7 @@ fn handle_optimize_sse(
         }),
     );
     if let Ok(rres) = crate::beam::refine_per_action_ea(
-        &base_sim,
+        &targeted_base_sim,
         &best.policies,
         &best_beam_decisions,
         (best.clone(), opt_summary.clone(), opt_sim.clone()),
@@ -1960,7 +1989,7 @@ fn handle_optimize_sse(
 
     // Phase 4: Single-ally FriendSelect target refinement (global & per-ult).
     if let Ok(tres) = crate::beam::refine_ally_targets(
-        &base_sim,
+        &targeted_base_sim,
         &best.policies,
         &best_beam_decisions,
         (best.clone(), opt_summary.clone(), opt_sim.clone()),
@@ -1985,6 +2014,9 @@ fn handle_optimize_sse(
         }
     }
 
+    if !joint_target_diffs.is_empty() {
+        beam_hold_diffs.splice(0..0, joint_target_diffs);
+    }
     best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
     let best_plan_json = plan_from_policies(&best.policies, aim);
     let opt_resp = build_simulate_response(
