@@ -332,6 +332,14 @@ impl PredicateWorld for BattleWorld {
         false
     }
 
+    fn is_skill_point_activated(&self, caster_id: &str, point_trigger_key: &str) -> bool {
+        if let Some(disabled) = self.disabled_traces.get(caster_id) {
+            !disabled.contains(point_trigger_key)
+        } else {
+            true
+        }
+    }
+
     fn stage_type(&self) -> &str {
         &self.stage_type
     }

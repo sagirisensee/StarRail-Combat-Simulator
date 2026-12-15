@@ -263,6 +263,7 @@ pub fn reconcile_case_with_loader(
         team_leader: oracles.team_leader.clone(),
         entry_element: oracles.entry_element.clone(),
         entry_toughness: oracles.entry_toughness,
+        defer_opening_drain: true,
     };
 
     let mut sim = build_battle(loader, &spec)?;

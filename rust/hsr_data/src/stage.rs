@@ -822,11 +822,16 @@ pub fn compile_monster(
             }
         }
     }
-    for (k, v) in &custom_values {
-        if k.contains("SummonID") {
-            if let Some(sid) = v.as_i64() {
-                if sid > 0 && !summon_ids.contains(&sid) {
-                    summon_ids.push(sid);
+    // Preserve CustomValues array order (matching Python's insertion-ordered dict)
+    if let Some(arr) = mrow.get("CustomValues").and_then(Value::as_array) {
+        for cv in arr {
+            if let Some(k) = cv.get("BFLIFKBEOPJ").and_then(Value::as_str) {
+                if k.contains("SummonID") {
+                    if let Some(sid) = cv.get("MNDFOPKBHKP").and_then(Value::as_i64) {
+                        if sid > 0 && !summon_ids.contains(&sid) {
+                            summon_ids.push(sid);
+                        }
+                    }
                 }
             }
         }
@@ -2123,6 +2128,15 @@ pub fn collect_monster_blueprint_extras(
             let ki = ck.parse::<i32>().unwrap_or_else(|_| dotnet_hash(ck));
             init_dyns.insert(ki, n);
         }
+    }
+    for (idx, &sid) in monster.summon_ids.iter().enumerate() {
+        let one_based = idx + 1;
+        init_dyns
+            .entry(dotnet_hash(&format!("SummonID{one_based:02}")))
+            .or_insert(sid as f64);
+        init_dyns
+            .entry(dotnet_hash(&format!("_SummonID{one_based:02}")))
+            .or_insert(sid as f64);
     }
 
     Ok((char_cfg, passive_starts, init_dyns))

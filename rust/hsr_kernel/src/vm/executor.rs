@@ -299,6 +299,7 @@ pub struct BattleWorld {
     pub named_targets_map: FxHashMap<String, Vec<String>>,
     pub dynamic_entity_params: FxHashMap<(String, String), Vec<String>>,
     pub rank_activated: FxHashSet<(String, i32)>,
+    pub disabled_traces: FxHashMap<String, FxHashSet<String>>,
     pub non_negative_dynamics: FxHashSet<(String, i32)>,
 
     pub ready_queue: Vec<String>,
@@ -485,6 +486,7 @@ impl BattleWorld {
             named_targets_map: FxHashMap::default(),
             dynamic_entity_params: FxHashMap::default(),
             rank_activated: FxHashSet::default(),
+            disabled_traces: FxHashMap::default(),
             non_negative_dynamics: FxHashSet::default(),
             ready_queue: Vec::new(),
             natural_due_names: FxHashSet::default(),

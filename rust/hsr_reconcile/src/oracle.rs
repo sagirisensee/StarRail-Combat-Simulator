@@ -153,7 +153,7 @@ pub fn build_enemy_uid_map(
         .map(|s| s.seq)
         .unwrap_or(u64::MAX);
     for sc in &log.stat_changes {
-        if !sc.battle_started && sc.seq < first_init_seq && sc.entity.team == "Enemy" {
+        if sc.seq < first_init_seq && sc.entity.team == "Enemy" {
             let u = sc.entity.uid;
             if u != 0 && seen_init.insert(u) {
                 initial_enemy_uids.push(u);
@@ -1485,22 +1485,26 @@ pub fn extract_full_oracles(
         if sk.skill_config_id <= 0 || matches!(sk.skill_type.as_str(), "Maze" | "MazeNormal") {
             continue;
         }
-        if matches!(
-            sk.caster_entity_type.as_str(),
-            "BattleEvent" | "LevelEntity"
-        ) {
-            let be_id = if sk.caster_uid > 0 {
-                sk.caster_uid as i32
-            } else {
-                sk.actor_uid as i32
-            };
-            let tgt_name = sk
-                .selected_target
-                .as_ref()
-                .or_else(|| sk.targets.first())
-                .map(resolve_ref_name)
-                .unwrap_or_default();
-            battle_event_action_plan.push((sk.av, be_id, sk.skill_config_id as i32, tgt_name));
+        if (sk.actor_uid == 0 && sk.skill_config_id >= 1_000_000)
+            || matches!(
+                sk.caster_entity_type.as_str(),
+                "BattleEvent" | "LevelEntity"
+            )
+        {
+            if sk.actor_uid == 0 && sk.skill_config_id >= 1_000_000 {
+                let sel_enemy = sk
+                    .selected_target
+                    .as_ref()
+                    .filter(|st| st.team == "Enemy" && st.uid > 0);
+                if sk.skill_type != "Unknown" || sel_enemy.is_some() {
+                    let be_id = (sk.skill_config_id / 100) as i32;
+                    let tgt_name = sel_enemy
+                        .and_then(|st| enemy_uid_map.get(&st.uid).cloned())
+                        .unwrap_or_default();
+                    let av_r = (sk.av * 100.0).round() / 100.0;
+                    battle_event_action_plan.push((av_r, be_id, sk.skill_config_id as i32, tgt_name));
+                }
+            }
             continue;
         }
         if sk.actor_team != "Player" {
@@ -2005,10 +2009,15 @@ pub fn extract_full_oracles(
                 let s = &log.skill_uses[si];
                 si += 1;
                 if let Some(ci) = cur_idx {
-                    if !enemy_turns_build[ci].closed {
-                        if s.actor_team == "Player" {
-                            enemy_turns_build[ci].closed = true;
-                        } else if s.actor_team == "Enemy" {
+                    if s.actor_team == "Player" {
+                        enemy_turns_build[ci].closed = true;
+                    } else if s.actor_team == "Enemy" {
+                        if enemy_turns_build[ci].closed
+                            && s.actor_uid == enemy_turns_build[ci].enemy_uid
+                        {
+                            enemy_turns_build[ci].closed = false;
+                        }
+                        if !enemy_turns_build[ci].closed {
                             let mut sel_name = None;
                             if let Some(ref st) = s.selected_target {
                                 if st.team == "Player" {
