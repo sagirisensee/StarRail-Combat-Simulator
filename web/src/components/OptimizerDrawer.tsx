@@ -84,6 +84,18 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
 
   const maxAllowedWorkers = Math.max(1, cpuCount || 16);
 
+  const cpuTiers = useMemo(() => {
+    const c = Math.max(1, cpuCount || 8);
+    const light = Math.max(1, Math.floor(c / 4));
+    const balanced = Math.max(light, Math.min(c, Math.round((c * 3) / 4)));
+    const full = c;
+    return [
+      { key: 'light', label: '轻负载', workers: light, desc: `${light} 线程 · 不影响前台使用` },
+      { key: 'balanced', label: '均衡（推荐）', workers: balanced, desc: `${balanced} 线程 · 速度与流畅兼顾` },
+      { key: 'full', label: '全速拉满', workers: full, desc: `${full} 线程 · 满核最快出轴` },
+    ];
+  }, [cpuCount]);
+
   const recommendedPreset: Exclude<DepthPresetKey, 'custom'> =
     cpuCount > 0 && cpuCount <= 4 ? 'fast' : 'standard';
 
@@ -386,6 +398,36 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
           <div style={{ fontSize: 11.5, color: 'var(--ax-ink-muted)' }}>
             {SCORING_MODE_DESCRIPTIONS[activeScoringMode]}
           </div>
+        </div>
+
+        {/* CPU 并发档位（按本机核数自动生成） */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>
+              CPU 并发（本机 {cpuCount || '?'} 核）:
+            </span>
+            {cpuTiers.map((t) => {
+              const active = workers === t.workers;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  disabled={running}
+                  className={`ax-btn is-sm ${active ? 'is-primary' : ''}`}
+                  onClick={() => {
+                    setWorkersTouched(true);
+                    setWorkers(t.workers);
+                  }}
+                  title={t.desc}
+                >
+                  {t.label} ({t.workers} 线程)
+                </button>
+              );
+            })}
+          </div>
+          <span style={{ fontSize: 11.5, color: 'var(--ax-ink-muted)' }}>
+            {cpuTiers.find((t) => t.workers === workers)?.desc ?? `自定义 ${workers} 线程`}
+          </span>
         </div>
 
         {/* 一键搜轴档位 */}
