@@ -185,9 +185,31 @@ impl TurnSimulator {
                 }
             }
         }
-        let targets = explicit_targets.unwrap_or_else(|| {
-            self.resolve_skill_targets(actor_id, &cur_sk_key, &ability_name, is_enemy, false)
-        });
+        let targets = match explicit_targets {
+            Some(mut exp) if exp.len() == 1 => {
+                let default_tgts = self.resolve_skill_targets(
+                    actor_id,
+                    &cur_sk_key,
+                    &ability_name,
+                    is_enemy,
+                    false,
+                );
+                if default_tgts.len() > 1 {
+                    let primary = exp.remove(0);
+                    let mut expanded = vec![primary.clone()];
+                    for t in default_tgts {
+                        if t != primary {
+                            expanded.push(t);
+                        }
+                    }
+                    expanded
+                } else {
+                    exp
+                }
+            }
+            Some(exp) => exp,
+            None => self.resolve_skill_targets(actor_id, &cur_sk_key, &ability_name, is_enemy, false),
+        };
         let dmg_before = self.world.damage_log.len();
         let eff_attack_type = be_attack_type_override.as_deref().unwrap_or(&skill_type_str);
         self.execute_skill_frame(
