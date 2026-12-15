@@ -95,6 +95,7 @@ pub struct TurnEventRecord {
     pub ability_name: String,
     pub sp_after: i32,
     pub damage_dealt: f64,
+    pub targets: Vec<String>,
 }
 
 /// Summary returned by `TurnSimulator::run_until_av`.
@@ -1576,6 +1577,12 @@ impl TurnSimulator {
                                 .iter()
                                 .map(|r| r.breakdown.final_damage)
                                 .sum();
+                            let mut logged_targets: Vec<String> = Vec::new();
+                            for r in &self.world.damage_log[dmg_before..] {
+                                if !logged_targets.contains(&r.target_id) {
+                                    logged_targets.push(r.target_id.clone());
+                                }
+                            }
                             self.turn_log.push(TurnEventRecord {
                                 turn_id: self.world.current_turn_id,
                                 action_seq: self.action_seq,
@@ -1587,6 +1594,7 @@ impl TurnSimulator {
                                 ability_name,
                                 sp_after: self.world.sp.current_sp,
                                 damage_dealt: dmg_dealt,
+                                targets: logged_targets,
                             });
                             executed += 1;
                         }
@@ -1664,6 +1672,12 @@ impl TurnSimulator {
                                         .iter()
                                         .map(|r| r.breakdown.final_damage)
                                         .sum();
+                                    let mut logged_targets: Vec<String> = Vec::new();
+                                    for r in &self.world.damage_log[dmg_before..] {
+                                        if !logged_targets.contains(&r.target_id) {
+                                            logged_targets.push(r.target_id.clone());
+                                        }
+                                    }
                                     self.turn_log.push(TurnEventRecord {
                                         turn_id: self.world.current_turn_id,
                                         action_seq: self.action_seq,
@@ -1675,6 +1689,7 @@ impl TurnSimulator {
                                         ability_name: unit.entry_ab,
                                         sp_after: self.world.sp.current_sp,
                                         damage_dealt: dmg_dealt,
+                                        targets: logged_targets,
                                     });
                                     executed += 1;
                                 }
@@ -1797,6 +1812,75 @@ impl TurnSimulator {
                                 } else if action.category == ActionScheduleCategory::AutoSkill {
                                     self.replay_on_auto_chained_skill(&action.actor_id, 0);
                                 }
+                            } else if !is_enemy
+                                && !is_memosprite_actor
+                                && action.emit_insert_events
+                                && action.category != ActionScheduleCategory::AutoSkill
+                            {
+                                // Free-run extra turn (e.g. Sparxie E2 / Seele Resurgence): respect actor policy + SP.
+                                if let Some((pol, pidx)) = self
+                                    .world
+                                    .get_entity(&action.actor_id)
+                                    .map(|e| (e.policy.clone(), e.policy_index))
+                                {
+                                    let trimmed = pol.trim().to_ascii_uppercase();
+                                    let want_skill = if trimmed.is_empty()
+                                        || trimmed == "ALWAYS_SKILL"
+                                        || trimmed == "E"
+                                    {
+                                        true
+                                    } else if trimmed == "ALWAYS_BASIC" || trimmed == "A" {
+                                        false
+                                    } else {
+                                        let bytes = trimmed.as_bytes();
+                                        bytes[pidx % bytes.len()] as char == 'E'
+                                    };
+                                    let skill_sk_key = self
+                                        .world
+                                        .control_skill_mapping
+                                        .get(&(action.actor_id.clone(), "ControlSkill02".to_string()))
+                                        .cloned()
+                                        .unwrap_or_else(|| "Skill02".to_string());
+                                    let default_delta = self
+                                        .skill_sets
+                                        .get(&action.actor_id)
+                                        .map(|s| s.skill_sp_delta)
+                                        .unwrap_or(-1);
+                                    let eff_skill_sp = self.resolve_sp_delta(
+                                        &action.actor_id,
+                                        &skill_sk_key,
+                                        default_delta,
+                                    );
+                                    let cost = (-eff_skill_sp).max(0);
+                                    let has_skill = self.skill_sets.get(&action.actor_id).is_some_and(
+                                        |ss| {
+                                            !ss.skill_ability.is_empty()
+                                                || ss
+                                                    .skill_abilities_by_key
+                                                    .get(&skill_sk_key)
+                                                    .is_some_and(|a| !a.is_empty())
+                                        },
+                                    );
+                                    let can_use_skill = want_skill
+                                        && has_skill
+                                        && !self.world.modifier_engine.has_behavior_flag(
+                                            &action.actor_id,
+                                            "DisableBPSkill",
+                                            None,
+                                        )
+                                        && (cost == 0
+                                            || self
+                                                .world
+                                                .can_consume_sp_with_boost(&action.actor_id, cost));
+                                    if let Some(e) = self.world.get_entity_mut(&action.actor_id) {
+                                        e.policy_index += 1;
+                                    }
+                                    eff_kind = if can_use_skill {
+                                        ActionKind::Skill
+                                    } else {
+                                        ActionKind::Basic
+                                    };
+                                }
                             }
                             let exec_res: Result<(), String> = (|| {
                                 if self.execute_insert_single_action(
@@ -1831,6 +1915,52 @@ impl TurnSimulator {
                                     }
                                     let nxt = if self.replay_plan.is_some() {
                                         self.pop_replay_actor_decision(&action.actor_id, true)
+                                    } else if !is_enemy {
+                                        // Free-run continuous action hold (e.g. Sparxie Skill02 -> Skill21* -> Skill11):
+                                        // keep casting Skill while SP permits & not disabled, then finish with Basic.
+                                        let skill_sk_key = self
+                                            .world
+                                            .control_skill_mapping
+                                            .get(&(
+                                                action.actor_id.clone(),
+                                                "ControlSkill02".to_string(),
+                                            ))
+                                            .cloned()
+                                            .unwrap_or_else(|| "Skill02".to_string());
+                                        let default_delta = self
+                                            .skill_sets
+                                            .get(&action.actor_id)
+                                            .map(|s| s.skill_sp_delta)
+                                            .unwrap_or(-1);
+                                        let eff_skill_sp = self.resolve_sp_delta(
+                                            &action.actor_id,
+                                            &skill_sk_key,
+                                            default_delta,
+                                        );
+                                        let cost = (-eff_skill_sp).max(0);
+                                        let skill_disabled = self
+                                            .world
+                                            .modifier_engine
+                                            .has_behavior_flag(
+                                                &action.actor_id,
+                                                "DisableBPSkill",
+                                                None,
+                                            );
+                                        let can_continue_skill = hold_guard <= 16
+                                            && !skill_disabled
+                                            && (cost == 0
+                                                || self.world.can_consume_sp_with_boost(
+                                                    &action.actor_id,
+                                                    cost,
+                                                ));
+                                        Some((
+                                            if can_continue_skill {
+                                                ActionKind::Skill
+                                            } else {
+                                                ActionKind::Basic
+                                            },
+                                            None,
+                                        ))
                                     } else {
                                         None
                                     };
