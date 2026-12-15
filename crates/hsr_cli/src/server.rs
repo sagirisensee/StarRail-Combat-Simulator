@@ -1491,18 +1491,30 @@ fn handle_optimize_sse(
     let next_idx = Mutex::new(0usize);
     let results: Mutex<Vec<RolloutMetrics>> = Mutex::new(Vec::with_capacity(total_combos));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let completed = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let best_so_far: Mutex<RolloutMetrics> = Mutex::new(baseline_metrics.clone());
+    let stream_mtx: Mutex<&mut TcpStream> = Mutex::new(stream);
+    let last_emit: Mutex<Instant> = Mutex::new(Instant::now());
 
     std::thread::scope(|s| {
         for _ in 0..n_jobs {
             let next_idx = &next_idx;
             let results = &results;
             let first_err = &first_err;
+            let completed = &completed;
+            let cancelled = &cancelled;
+            let best_so_far = &best_so_far;
+            let stream_mtx = &stream_mtx;
+            let last_emit = &last_emit;
             let grid = &grid;
             let worker_base = base_sim.clone();
             std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
                 .spawn_scoped(s, move || loop {
-                    if first_err.lock().unwrap().is_some() {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                        || first_err.lock().unwrap().is_some()
+                    {
                         break;
                     }
                     let idx = {
@@ -1563,7 +1575,61 @@ fn handle_optimize_sse(
                                 by_actor_damage: BTreeMap::new(),
                                 elapsed_ms: t_sim.elapsed().as_secs_f64() * 1000.0,
                             };
+                            {
+                                let mut bg = best_so_far.lock().unwrap();
+                                if compare_rollouts_desc(&m, &bg) == std::cmp::Ordering::Less {
+                                    *bg = m.clone();
+                                }
+                            }
                             results.lock().unwrap().push(m);
+                            let done =
+                                completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            let should_emit = done == total_combos || {
+                                if let Ok(mut lg) = last_emit.try_lock() {
+                                    if lg.elapsed().as_millis() >= 250 {
+                                        *lg = Instant::now();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_emit {
+                                let elapsed = t0.elapsed().as_secs_f64();
+                                let rate = if elapsed > 1e-3 {
+                                    done as f64 / elapsed
+                                } else {
+                                    0.0
+                                };
+                                let prog = 0.15 + 0.52 * (done as f64 / total_combos.max(1) as f64);
+                                let best_snap = best_so_far.lock().unwrap().clone();
+                                let ev = json!({
+                                    "phase": "search",
+                                    "progress": (prog * 1000.0).round() / 1000.0,
+                                    "message": format!(
+                                        "轮转网格并行搜索: {done}/{total_combos} ({rate:.1} 局/s)..."
+                                    ),
+                                    "evaluations": done,
+                                    "workers_used": n_jobs,
+                                    "elapsed_s": (elapsed * 10.0).round() / 10.0,
+                                    "best": {
+                                        "cleared": best_snap.victory,
+                                        "final_cycle": best_snap.final_cycle,
+                                        "final_av": (best_snap.final_av * 100.0).round() / 100.0,
+                                        "total_damage": (best_snap.player_damage * 100.0).round() / 100.0,
+                                        "downed_count": if best_snap.defeat { 1 } else { 0 },
+                                        "override_count": 0,
+                                    },
+                                });
+                                if let Ok(mut sg) = stream_mtx.lock() {
+                                    if send_sse_event(&mut sg, "progress", &ev).is_err() {
+                                        cancelled
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             let mut eg = first_err.lock().unwrap();
@@ -1577,6 +1643,10 @@ fn handle_optimize_sse(
                 .expect("spawn optimize worker");
         }
     });
+
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
 
     if let Some(e) = first_err.into_inner().unwrap() {
         return send_sse_event(
