@@ -5,6 +5,10 @@ use serde_json::Value;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+
+static GLOBAL_EXCEL_ROWS: OnceLock<RwLock<FxHashMap<PathBuf, Arc<[Value]>>>> = OnceLock::new();
+static GLOBAL_REL_JSON: OnceLock<RwLock<FxHashMap<PathBuf, Arc<Value>>>> = OnceLock::new();
 
 /// Exact `.NET` 32-bit interleaved 5381 string hash (matches `hsr_kernel::expr::dotnet_hash`).
 #[inline]
@@ -145,8 +149,8 @@ pub struct CommonSkillDef {
 #[derive(Debug)]
 pub struct ExcelTables {
     root: PathBuf,
-    raw_excel_cache: FxHashMap<String, Vec<Value>>,
-    json_cache: FxHashMap<String, Value>,
+    raw_excel_cache: FxHashMap<String, Arc<[Value]>>,
+    json_cache: FxHashMap<String, Arc<Value>>,
 
     pub avatars: Option<FxHashMap<i64, Value>>,
     pub enhanced_avatars: Option<FxHashMap<i64, Value>>,
@@ -242,45 +246,67 @@ impl ExcelTables {
     pub fn read_excel_rows(&mut self, filename: &str) -> io::Result<&[Value]> {
         if !self.raw_excel_cache.contains_key(filename) {
             let path = self.root.join("ExcelOutput").join(filename);
-            let raw = fs::read_to_string(&path)?;
-            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("{filename}: {e}"))
-            })?;
-            let rows = match parsed {
-                Value::Array(arr) => arr,
-                Value::Object(map) => map.into_values().collect(),
-                _ => Vec::new(),
+            let cache = GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
+            let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
+            let rows = if let Some(r) = cached {
+                r
+            } else {
+                let raw = fs::read_to_string(&path)?;
+                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{filename}: {e}"))
+                })?;
+                let vec = match parsed {
+                    Value::Array(arr) => arr,
+                    Value::Object(map) => map.into_values().collect(),
+                    _ => Vec::new(),
+                };
+                let arc: Arc<[Value]> = Arc::from(vec);
+                if let Ok(mut w) = cache.write() {
+                    w.insert(path, Arc::clone(&arc));
+                }
+                arc
             };
             self.raw_excel_cache.insert(filename.to_string(), rows);
         }
         Ok(self
             .raw_excel_cache
             .get(filename)
-            .map(Vec::as_slice)
+            .map(Arc::as_ref)
             .unwrap_or(&[]))
     }
 
     pub fn try_read_excel_rows(&mut self, filename: &str) -> &[Value] {
         if !self.raw_excel_cache.contains_key(filename) {
             let path = self.root.join("ExcelOutput").join(filename);
-            if !path.is_file() {
-                self.raw_excel_cache
-                    .insert(filename.to_string(), Vec::new());
+            let cache = GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
+            let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
+            let rows = if let Some(r) = cached {
+                r
+            } else if !path.is_file() {
+                let arc: Arc<[Value]> = Arc::from([]);
+                if let Ok(mut w) = cache.write() {
+                    w.insert(path, Arc::clone(&arc));
+                }
+                arc
             } else if let Ok(raw) = fs::read_to_string(&path) {
-                let rows = match serde_json::from_str::<Value>(&raw) {
+                let vec = match serde_json::from_str::<Value>(&raw) {
                     Ok(Value::Array(arr)) => arr,
                     Ok(Value::Object(map)) => map.into_values().collect(),
                     _ => Vec::new(),
                 };
-                self.raw_excel_cache.insert(filename.to_string(), rows);
+                let arc: Arc<[Value]> = Arc::from(vec);
+                if let Ok(mut w) = cache.write() {
+                    w.insert(path, Arc::clone(&arc));
+                }
+                arc
             } else {
-                self.raw_excel_cache
-                    .insert(filename.to_string(), Vec::new());
-            }
+                Arc::from([])
+            };
+            self.raw_excel_cache.insert(filename.to_string(), rows);
         }
         self.raw_excel_cache
             .get(filename)
-            .map(Vec::as_slice)
+            .map(Arc::as_ref)
             .unwrap_or(&[])
     }
 
@@ -288,12 +314,24 @@ impl ExcelTables {
         let key = rel_path.replace('\\', "/");
         if !self.json_cache.contains_key(&key) {
             let path = self.root.join(&key);
-            let raw = fs::read_to_string(&path)?;
-            let val: Value = serde_json::from_str(&raw)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {e}")))?;
+            let cache = GLOBAL_REL_JSON.get_or_init(|| RwLock::new(FxHashMap::default()));
+            let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
+            let val = if let Some(v) = cached {
+                v
+            } else {
+                let raw = fs::read_to_string(&path)?;
+                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {e}"))
+                })?;
+                let arc = Arc::new(parsed);
+                if let Ok(mut w) = cache.write() {
+                    w.insert(path, Arc::clone(&arc));
+                }
+                arc
+            };
             self.json_cache.insert(key.clone(), val);
         }
-        Ok(self.json_cache.get(&key).unwrap())
+        Ok(self.json_cache.get(&key).unwrap().as_ref())
     }
 
     pub fn ensure_avatars(&mut self) -> io::Result<()> {

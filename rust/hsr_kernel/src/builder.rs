@@ -2479,7 +2479,9 @@ where
             }
         }
         for (tname, tval) in &ab_idx.global_templates {
-            bundle.global_templates.insert(tname.clone(), tval.clone());
+            bundle
+                .global_templates
+                .insert(tname.clone(), std::sync::Arc::from(tval.as_slice()));
         }
         for (aname, aval) in &ab_idx.global_target_aliases {
             bundle.load_global_target_alias_value(aname, aval);
@@ -3323,48 +3325,55 @@ mod tests {
 
     #[test]
     fn test_native_build_battle_stage_and_team() {
-        let Some(root) = find_game_data_root() else {
-            return;
-        };
-        let mut loader = GameDataLoader::new(&root);
-        let spec = BattleSetupSpec {
-            stage_id: 30019011,
-            team: vec![
-                TeamMemberSetup {
-                    avatar_id: 1005, // Kafka
-                    level: 80,
-                    eidolon: 0,
-                    light_cone_id: Some(23006),
-                    light_cone_superimposition: 1,
-                    relic_sets: vec![(109, 4), (302, 2)],
-                    policy: "E".to_string(),
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let Some(root) = find_game_data_root() else {
+                    return;
+                };
+                let mut loader = GameDataLoader::new(&root);
+                let spec = BattleSetupSpec {
+                    stage_id: 30019011,
+                    team: vec![
+                        TeamMemberSetup {
+                            avatar_id: 1005, // Kafka
+                            level: 80,
+                            eidolon: 0,
+                            light_cone_id: Some(23006),
+                            light_cone_superimposition: 1,
+                            relic_sets: vec![(109, 4), (302, 2)],
+                            policy: "E".to_string(),
+                            ..Default::default()
+                        },
+                        TeamMemberSetup {
+                            avatar_id: 1307, // Black Swan
+                            level: 80,
+                            eidolon: 0,
+                            policy: "E".to_string(),
+                            ..Default::default()
+                        },
+                    ],
+                    technique_users: vec!["UID_1005".to_string()],
+                    initial_sp: 3,
+                    auto_ult: true,
+                    crit_mode: Some(CritMode::Expected),
                     ..Default::default()
-                },
-                TeamMemberSetup {
-                    avatar_id: 1307, // Black Swan
-                    level: 80,
-                    eidolon: 0,
-                    policy: "E".to_string(),
-                    ..Default::default()
-                },
-            ],
-            technique_users: vec!["UID_1005".to_string()],
-            initial_sp: 3,
-            auto_ult: true,
-            crit_mode: Some(CritMode::Expected),
-            ..Default::default()
-        };
+                };
 
-        let mut sim = build_battle(&mut loader, &spec).expect("build_battle should succeed");
-        assert!(sim.battle_started);
-        assert!(sim.world.get_entity("UID_1005").is_some());
-        assert!(sim.world.get_entity("UID_1307").is_some());
-        assert!(sim.world.entities.iter().any(|e| e.is_enemy));
+                let mut sim = build_battle(&mut loader, &spec).expect("build_battle should succeed");
+                assert!(sim.battle_started);
+                assert!(sim.world.get_entity("UID_1005").is_some());
+                assert!(sim.world.get_entity("UID_1307").is_some());
+                assert!(sim.world.entities.iter().any(|e| e.is_enemy));
 
-        let summary = sim
-            .run_until_av(150.0, 30)
-            .expect("native battle simulation should run cleanly");
-        assert!(summary.total_turns >= 2);
-        assert!(summary.total_damage > 0.0);
+                let summary = sim
+                    .run_until_av(150.0, 30)
+                    .expect("native battle simulation should run cleanly");
+                assert!(summary.total_turns >= 2);
+                assert!(summary.total_damage > 0.0);
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
     }
 }

@@ -155,10 +155,10 @@ impl BattleWorld {
             wake_time: f64,
             ab_name: String,
             tid: String,
-            on_add: Vec<Value>,
-            on_start: Vec<Value>,
+            on_add: std::sync::Arc<[Value]>,
+            on_start: std::sync::Arc<[Value]>,
             branch_ctx: ExecutionContext,
-            frames: Vec<(Vec<Value>, usize, ExecutionContext)>,
+            frames: Vec<(std::sync::Arc<[Value]>, usize, ExecutionContext)>,
             started: bool,
         }
 
@@ -254,7 +254,7 @@ impl BattleWorld {
                     if let Some(Value::Array(arr)) = sub_list {
                         if !arr.is_empty() {
                             let f_ctx_clone = frame.2.clone();
-                            br.frames.push((arr.clone(), 0, f_ctx_clone));
+                            br.frames.push((std::sync::Arc::from(arr.as_slice()), 0, f_ctx_clone));
                         }
                     }
                     continue;
@@ -270,7 +270,6 @@ impl BattleWorld {
                         if let Some(tpl_tasks) = self
                             .bundle
                             .find_template(&tpl_name, &frame.2.ability_name, mod_name_opt.as_deref())
-                            .map(|s| s.to_vec())
                         {
                             if Self::tasks_have_wait_timestamp(&tpl_tasks) {
                                 let f_ctx_clone = frame.2.clone();
@@ -355,7 +354,6 @@ impl BattleWorld {
         let Some(tasks) = self
             .bundle
             .find_template(&tpl_name, &ctx.ability_name, mod_name_opt.as_deref())
-            .map(|s| s.to_vec())
         else {
             return Ok(());
         };
@@ -959,12 +957,12 @@ impl BattleWorld {
                             init_dyn.insert(dotnet_hash(dk), val);
                         }
                     }
-                    let on_add: Vec<Value> = self
+                    let on_add: std::sync::Arc<[Value]> = self
                         .bundle
                         .abilities
                         .get(&ab_name)
                         .map(|a| a.on_add.clone())
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| std::sync::Arc::from([]));
                     for tid in targets {
                         if tid.is_empty() {
                             continue;
@@ -1016,12 +1014,12 @@ impl BattleWorld {
                             }
                         }
                     }
-                    let on_add: Vec<Value> = self
+                    let on_add: std::sync::Arc<[Value]> = self
                         .bundle
                         .abilities
                         .get(&ab_name)
                         .map(|a| a.on_add.clone())
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| std::sync::Arc::from([]));
                     if !on_add.is_empty() {
                         let add_key = (owner.to_string(), ab_name.clone());
                         if can_replace || !self.added_abilities.contains(&add_key) {
@@ -2086,7 +2084,7 @@ impl BattleWorld {
                         else {
                             continue;
                         };
-                        let cb_tasks: Vec<Vec<Value>> = self
+                        let cb_tasks: Vec<std::sync::Arc<[Value]>> = self
                             .bundle
                             .lookup_modifier(&m_name, &m_ab)
                             .and_then(|d| d.callbacks_by_event.get("OnCustomEvent"))
