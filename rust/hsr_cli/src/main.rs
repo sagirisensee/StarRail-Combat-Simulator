@@ -1,5 +1,6 @@
 //! `hsr` — Pure-Rust Star Rail Combat Simulator & V2 Log Reconciliation CLI.
 
+mod beam;
 mod freerun;
 mod server;
 
@@ -32,7 +33,7 @@ fn print_usage() {
   hsr reconcile [--all | <case>] [-v] [--av <val>] [--av-window <w>] [--timeline] [--av-budget <val>] [--no-stop-on-drift] [--av-drift-tol <tol>] [--jobs <n>] [--dump-snapshot <path>]
   hsr triage [--all | <case>] [--jobs <n>]
   hsr inspect <case> [--av <val>] [--av-window <w>]
-  hsr freerun [--from-log <case> | --config <path.json>] [--av <val>] [--max-turns <n>] [--crit <expected|always|never>] [--policy <Name=EA,...>] [--no-auto-ult] [--timeline] [--dump-config <path.json>] [--json <out.json>] [--search] [--policies <E,EA,EAA,A>] [--top <k>] [--jobs <n>]
+  hsr freerun [--from-log <case> | --config <path.json>] [--av <val>] [--max-turns <n>] [--crit <expected|always|never>] [--policy <Name=EA,...>] [--no-auto-ult] [--timeline] [--dump-config <path.json>] [--json <out.json>] [--search] [--beam] [--beam-width <w>] [--max-windows <m>] [--policies <E,EA,EAA,A>] [--top <k>] [--jobs <n>]
   hsr bench [--from-log <case> | --all] [--iters <n>] [--av <val>] [--max-turns <n>] [--jobs <n>]
   hsr serve [--host <127.0.0.1>] [--port <8765>]
 "

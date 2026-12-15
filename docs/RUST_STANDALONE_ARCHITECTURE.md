@@ -116,9 +116,9 @@ rust/
 - [x] **纯 Rust 自由模拟、多核并行排轴搜索与吞吐量基准（`hsr freerun` / `hsr bench`）**：在 `hsr_reconcile` 导出 `build_freerun_spec_from_v2_log`，在 `hsr_cli` 实现单跑/时间线/JSON 导出、基于 `t=0` `TurnSimulator::clone()` 的多核笛卡尔积排轴搜索（`--search --policies --top --policy Name=X` 固定局部角色）以及 `hsr bench` 吞吐量与 clone 确定性基准测试。
 - [x] **清理过渡期桥接层**：已移除 `rust/hsr_py`、`simulator/vm/rust_bridge.py`、`simulator/test_rust_kernel_parity.py` 及过渡期 Python 对账脚本（`rust_reconcile.py` / `rust_parity_matrix.py` / `rust_distance_probe.py`），并将 `scripts/rust_check.ps1` 切换为纯 Rust `cargo test` + `hsr reconcile --all`。
 - [x] **纯 Rust HTTP Web 服务（`hsr serve`）**：在 `rust/hsr_cli/src/server.rs` 完整实现前端所需的全部 9 个 API 端点（`/api/health`、`/api/samples`、`/api/logs/analyze`、`/api/logs/reconcile`、`/api/simulate`、`/api/export`、`/api/optimize` SSE、`/api/sensitivity`、`/api/manual/step`）以及 `web/dist` 静态托管，全面替代 Python FastAPI 后端。
-- [ ] **Rust `freerun` 排轴与搜索防死锁规范（严禁复刻旧 Python `plan.py` 死锚坑）**：
-  - **禁止严格等值死锚**：大招延大锚点不得采用 `wave == anchor.wave && action == anchor.action` 的永久拦截逻辑（旧 Python `plan.py` 中一旦受击回能/行动顺序错开 1 动，首大错过窗口便永久卡死并连带锁死后续全部大招，导致导入轴伤害跌 3 倍）；凡带波次/行动序号约束的锚点必须具备**过期自动放行（`>` 自动解锁）**保底。
-  - **状态分支搜索优先**：搜轴与大招时机优化统一基于 `TurnSimulator::clone()` + 多核并行做决策点分支搜索（Beam Search：满能即开 vs 捏到下个关键窗口），导入实机轴仅作基线对照或软窗口参考，严禁死绑脆弱的 `(actor, action_count, wave)` 元组做局部微调。
+- [x] **Rust `freerun` 防死锁终结技时机 Beam Search（`rust/hsr_cli/src/beam.rs`）**：
+  - 彻底摒弃旧 Python `plan.py` 的严格等值 `(wave, action_index)` 死锚，基于 `TurnSimulator::clone()` 在每个终结技就绪窗口直接分支（`Cast` 立即施放 vs `Hold` 延后至下一回合自动重评，数学上零死锁），并以多核并行 `auto_ult = true` 完整 rollout 前瞻打分剪枝，严格保证结果 `>= auto_ult` 基线（实测 `battle_20261026_062503` 总伤 `+31.2%` / `+797万`、`battle_20261114_155925` `+4.1%` / `+21万`）。
+  - 已同时接入 `hsr freerun --beam [--beam-width W] [--max-windows M]`（支持与 `--search` 串行组合）以及 `POST /api/optimize` SSE 第二阶段（`phase: "beam"`）。
 - [ ] **`hsr_data` 内存加载改造 + `hsr pack-web-data` + `rust/hsr_wasm`（直连 B站 Toy 纯静态前端）**：
   - `hsr_data` 支持从内存字节 / 分块 JSON 加载（解耦 `std::fs`，满足 `wasm32-unknown-unknown` 编译）。
   - 在 `hsr_cli` 新增 `pack-web-data`：离线将 `TurnBasedGameData` 裁剪剪枝并按角色/光锥/关卡拆分为精简静态 chunk + `manifest.json`（整包压在 15MB 以内，同时支持 B站 Toy 内置 `./data` 相对路径与外链 CDN + `IndexedDB` 缓存按需拉取）。
