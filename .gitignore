@@ -35,6 +35,8 @@ scratch/
 .agent-tmp/
 web/node_modules/
 web/dist/
+web/public/wasm/
+web/public/data/
 *.tsbuildinfo
 
 # Rust build artifacts

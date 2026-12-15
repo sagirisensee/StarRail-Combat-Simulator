@@ -67,7 +67,15 @@ export class WasmEngineClient {
   }
 
   init(dataBaseUrl = './data', wasmJsUrl = './wasm/hsr_wasm.js'): Promise<WasmEngineStats> {
-    return this.call<WasmEngineStats>({ type: 'init', dataBaseUrl, wasmJsUrl });
+    const resolvedData =
+      typeof window !== 'undefined' ? new URL(dataBaseUrl, window.location.href).href : dataBaseUrl;
+    const resolvedWasm =
+      typeof window !== 'undefined' ? new URL(wasmJsUrl, window.location.href).href : wasmJsUrl;
+    return this.call<WasmEngineStats>({
+      type: 'init',
+      dataBaseUrl: resolvedData,
+      wasmJsUrl: resolvedWasm,
+    });
   }
 
   stats(): Promise<WasmEngineStats> {
