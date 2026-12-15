@@ -48,6 +48,7 @@ pub struct ActorSkillSet {
     pub skill_sp_bases: FxHashMap<String, f64>,
     pub skill_sp_needs: FxHashMap<String, f64>,
     pub skill_target_infos: FxHashMap<String, Value>,
+    pub skill_usable_conditions: FxHashMap<String, Vec<Value>>,
 }
 
 impl ActorSkillSet {
@@ -69,6 +70,7 @@ impl ActorSkillSet {
             skill_sp_bases: FxHashMap::default(),
             skill_sp_needs: FxHashMap::default(),
             skill_target_infos: FxHashMap::default(),
+            skill_usable_conditions: FxHashMap::default(),
         }
     }
 
@@ -214,6 +216,30 @@ impl TurnSimulator {
             enemy_windwalk_events: Vec::new(),
             has_windwalk_events: false,
         }
+    }
+
+    /// Evaluate official `ConfigCharacter.SkillList[].UsableConditions` predicates for a skill key.
+    pub fn is_skill_usable(&mut self, actor_name: &str, skill_key: &str) -> bool {
+        let Some(conds) = self
+            .skill_sets
+            .get(actor_name)
+            .and_then(|ss| ss.skill_usable_conditions.get(skill_key))
+            .filter(|v| !v.is_empty())
+            .cloned()
+        else {
+            return true;
+        };
+        self.world.sync_views();
+        let mut ctx = ExecutionContext::new(actor_name.to_string(), "");
+        ctx.modifier_owner_id = Some(actor_name.to_string());
+        ctx.param_entity_id = Some(actor_name.to_string());
+        for pred in &conds {
+            if !crate::vm::predicates::eval_predicate(&self.world, Some(pred), &ctx).unwrap_or(true)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn resolve_battle_event_skill(
@@ -1863,6 +1889,7 @@ impl TurnSimulator {
                                     );
                                     let can_use_skill = want_skill
                                         && has_skill
+                                        && self.is_skill_usable(&action.actor_id, &skill_sk_key)
                                         && !self.world.modifier_engine.has_behavior_flag(
                                             &action.actor_id,
                                             "DisableBPSkill",
@@ -1948,6 +1975,7 @@ impl TurnSimulator {
                                             );
                                         let can_continue_skill = hold_guard <= 16
                                             && !skill_disabled
+                                            && self.is_skill_usable(&action.actor_id, &skill_sk_key)
                                             && (cost == 0
                                                 || self.world.can_consume_sp_with_boost(
                                                     &action.actor_id,
