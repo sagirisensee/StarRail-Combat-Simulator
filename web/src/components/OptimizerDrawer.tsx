@@ -39,19 +39,19 @@ const DEPTH_PRESETS: Record<Exclude<DepthPresetKey, 'custom'>, {
   },
   standard: {
     label: '标准（推荐）',
-    desc: '约 1 分钟 · 256 轮转 + 大招时机压榨',
+    desc: '约 1–2 分钟 · 256 轮转 + 大招时机压榨',
     policies: ['E', 'EA', 'EAA', 'A'],
-    beamSeeds: 2,
+    beamSeeds: 1,
     beamWidth: 6,
-    maxWindows: 28,
+    maxWindows: 24,
   },
   deep: {
     label: '深度',
     desc: '约 2–3 分钟 · 256 轮转 + 深度大招 Beam',
     policies: ['E', 'EA', 'EAA', 'A'],
-    beamSeeds: 3,
-    beamWidth: 10,
-    maxWindows: 36,
+    beamSeeds: 2,
+    beamWidth: 8,
+    maxWindows: 28,
   },
 };
 
