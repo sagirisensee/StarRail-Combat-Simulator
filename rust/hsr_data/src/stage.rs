@@ -885,18 +885,33 @@ pub fn compile_monster(
 
     let seq_raw = mrow
         .get("OverrideAISkillSequence")
-        .or_else(|| trow.get("AISkillSequence"))
-        .and_then(Value::as_array);
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .or_else(|| trow.get("AISkillSequence").and_then(Value::as_array));
     let mut override_seq = Vec::new();
     if let Some(arr) = seq_raw {
         for x in arr {
             if let Some(n) = x.as_i64() {
                 override_seq.push(n as i32);
+            } else if let Some(n) = x.as_f64() {
+                override_seq.push(n as i32);
+            } else if let Some(s) = x.as_str() {
+                if let Ok(n) = s.trim().parse::<i32>() {
+                    override_seq.push(n);
+                }
             } else if let Some(obj) = x.as_object() {
                 for v in obj.values() {
                     if let Some(n) = v.as_i64() {
                         override_seq.push(n as i32);
                         break;
+                    } else if let Some(n) = v.as_f64() {
+                        override_seq.push(n as i32);
+                        break;
+                    } else if let Some(s) = v.as_str() {
+                        if let Ok(n) = s.trim().parse::<i32>() {
+                            override_seq.push(n);
+                            break;
+                        }
                     }
                 }
             }

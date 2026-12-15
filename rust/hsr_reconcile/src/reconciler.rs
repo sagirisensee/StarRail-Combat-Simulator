@@ -112,29 +112,39 @@ fn build_team_member_setup(
     if !panel_map.contains_key("Speed") && av.speed > 0.0 {
         panel_map.insert("Speed".to_string(), av.speed);
     }
-    if !panel_map.contains_key("CriticalChanceBase") && av.crit_rate > 0.0 {
-        panel_map.insert("CriticalChanceBase".to_string(), av.crit_rate);
+    if !panel_map.contains_key("CriticalChance") && av.crit_rate > 0.0 {
+        panel_map.insert("CriticalChance".to_string(), av.crit_rate);
     }
-    if !panel_map.contains_key("CriticalDamageBase") && av.crit_dmg > 0.0 {
-        panel_map.insert("CriticalDamageBase".to_string(), av.crit_dmg);
+    if !panel_map.contains_key("CriticalDamage") && av.crit_dmg > 0.0 {
+        panel_map.insert("CriticalDamage".to_string(), av.crit_dmg);
     }
-    if !panel_map.contains_key("BreakDamageAddedRatioBase") && av.break_effect > 0.0 {
-        panel_map.insert("BreakDamageAddedRatioBase".to_string(), av.break_effect);
+    if let (Some(&be_raw), Some(&be_disp)) = (
+        panel_map.get("BreakDamageAddedRatioBase"),
+        panel_map.get("BreakDamageAddedRatio"),
+    ) {
+        if (be_raw - be_disp).abs() >= 1e-3 {
+            panel_map.insert("BreakDamageAddedRatioBase".to_string(), be_disp);
+        }
+    } else if !panel_map.contains_key("BreakDamageAddedRatioBase")
+        && !panel_map.contains_key("BreakDamageAddedRatio")
+        && av.break_effect > 0.0
+    {
+        panel_map.insert("BreakDamageAddedRatio".to_string(), av.break_effect);
     }
-    if !panel_map.contains_key("SPRatioBase") && av.energy_regen_rate > 0.0 {
-        panel_map.insert("SPRatioBase".to_string(), av.energy_regen_rate);
+    if !panel_map.contains_key("SPRatio") && av.energy_regen_rate > 0.0 {
+        panel_map.insert("SPRatio".to_string(), av.energy_regen_rate);
     }
-    if !panel_map.contains_key("StatusProbabilityBase") && av.effect_hit_rate > 0.0 {
-        panel_map.insert("StatusProbabilityBase".to_string(), av.effect_hit_rate);
+    if !panel_map.contains_key("StatusProbability") && av.effect_hit_rate > 0.0 {
+        panel_map.insert("StatusProbability".to_string(), av.effect_hit_rate);
     }
-    if !panel_map.contains_key("StatusResistanceBase") && av.effect_res > 0.0 {
-        panel_map.insert("StatusResistanceBase".to_string(), av.effect_res);
+    if !panel_map.contains_key("StatusResistance") && av.effect_res > 0.0 {
+        panel_map.insert("StatusResistance".to_string(), av.effect_res);
     }
-    if !panel_map.contains_key("HealRatioBase") && av.outgoing_healing > 0.0 {
-        panel_map.insert("HealRatioBase".to_string(), av.outgoing_healing);
+    if !panel_map.contains_key("HealRatio") && av.outgoing_healing > 0.0 {
+        panel_map.insert("HealRatio".to_string(), av.outgoing_healing);
     }
-    if !panel_map.contains_key("Elation") && av.elation > 0.0 {
-        panel_map.insert("Elation".to_string(), av.elation);
+    if !panel_map.contains_key("ElationDamageAddedRatio") && av.elation > 0.0 {
+        panel_map.insert("ElationDamageAddedRatio".to_string(), av.elation);
     }
 
     let enhanced = av.enhanced_id > 0 || oracles.enhanced_avatars.contains(&av.uid);
@@ -144,9 +154,15 @@ fn build_team_member_setup(
         .cloned()
         .unwrap_or_else(|| av.name.clone());
 
+    let initial_energy = oracles
+        .initial_energies
+        .get(&display_name)
+        .or_else(|| oracles.initial_energies.get(&av.name))
+        .copied();
+
     TeamMemberSetup {
         avatar_id: av.uid,
-        name: display_name,
+        name: display_name.clone(),
         level: if av.level > 0 { av.level as i64 } else { 80 },
         promotion: Some(if av.promotion > 0 {
             av.promotion as i64
@@ -184,7 +200,7 @@ fn build_team_member_setup(
         } else {
             Some(PreBattlePanelStats::from_map(panel_map))
         },
-        initial_energy: oracles.initial_energies.get(&av.name).copied(),
+        initial_energy,
         initial_hp: None,
         policy: "E".to_string(),
     }
@@ -263,7 +279,11 @@ pub fn reconcile_case_with_loader(
             countdown_names.insert(e.name.clone());
         } else if e.is_battle_event {
             battle_event_names.insert(e.name.clone());
-        } else if !e.is_memosprite {
+        } else if e.is_memosprite {
+            if let Some(m) = e.master_name.as_ref() {
+                servant_to_master.insert(e.name.clone(), m.clone());
+            }
+        } else {
             player_actors.insert(e.name.clone());
         }
     }
@@ -298,6 +318,46 @@ pub fn reconcile_case_with_loader(
 
     if opts.inspect_av.is_some() || opts.verbose || opts.stop_on_av_drift {
         sim.world.diag.trace_enabled = true;
+    // Fallback target map keyed by (av_2dp_i64, actor_name) -> ordered list of enemy targets
+    // observed in OnUseSkill (mirrors scripts/rust_reconcile.py player_enemy_targets fallback).
+    let mut fallback_targets_by_av_actor: FxHashMap<(i64, String), Vec<String>> =
+        FxHashMap::default();
+    let mut fallback_target_cursor: FxHashMap<(i64, String), usize> = FxHashMap::default();
+    for su in &log.skill_uses {
+        if !su.battle_started || su.actor_team != "Player" {
+            continue;
+        }
+        if !matches!(su.skill_type.as_str(), "Normal" | "BPSkill" | "Servant") {
+            continue;
+        }
+        let Some(actor_nm) = oracles.player_uid_to_name.get(&su.actor_uid) else {
+            continue;
+        };
+        let mut tgt_name: Option<String> = None;
+        if let Some(sel) = su.selected_target.as_ref() {
+            if sel.team == "Enemy" {
+                if let Some(enm) = oracles.enemy_uid_map.get(&sel.uid) {
+                    tgt_name = Some(enm.clone());
+                }
+            }
+        }
+        if tgt_name.is_none() {
+            for t in &su.targets {
+                if t.team == "Enemy" {
+                    if let Some(enm) = oracles.enemy_uid_map.get(&t.uid) {
+                        tgt_name = Some(enm.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(enm) = tgt_name {
+            let av_k = (su.av * 100.0).round() as i64;
+            fallback_targets_by_av_actor
+                .entry((av_k, actor_nm.clone()))
+                .or_default()
+                .push(enm);
+        }
     }
 
     let mut av_budget = oracles.final_av;
@@ -503,6 +563,32 @@ pub fn reconcile_case_with_loader(
                 }
                 skip_turn = true;
             }
+            if target_ids.is_none() && !skip_turn && !fallback_targets_by_av_actor.is_empty() {
+                let lookup_actor = servant_to_master
+                    .get(&actor_name)
+                    .map(String::as_str)
+                    .unwrap_or(actor_name.as_str());
+                let cur_k = (sim.world.current_av * 100.0).round() as i64;
+                let mut matched_key: Option<(i64, String)> = None;
+                for delta in [0i64, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5] {
+                    let cand = (cur_k + delta, lookup_actor.to_string());
+                    if fallback_targets_by_av_actor
+                        .get(&cand)
+                        .is_some_and(|v| !v.is_empty())
+                    {
+                        matched_key = Some(cand);
+                        break;
+                    }
+                }
+                if let Some(mk) = matched_key {
+                    if let Some(enames) = fallback_targets_by_av_actor.get(&mk) {
+                        let cur_idx = fallback_target_cursor.get(&mk).copied().unwrap_or(0);
+                        fallback_target_cursor.insert(mk, cur_idx + 1);
+                        let pick = &enames[cur_idx.min(enames.len() - 1)];
+                        target_ids = Some(vec![pick.clone()]);
+                    }
+                }
+            }
         }
 
         if opts.show_timeline
@@ -550,7 +636,10 @@ pub fn reconcile_case_with_loader(
     let mut gt_by_av: BTreeMap<i64, f64> = BTreeMap::new();
     let mut gt_total = 0.0_f64;
     for d in &log.damages {
-        if !d.battle_started || d.av > av_budget + 1e-4 {
+        if !d.battle_started {
+            continue;
+        }
+        if opts.av_budget_override.is_some() && d.av > av_budget + 1e-4 {
             continue;
         }
         if d.attacker_team != "Player"

@@ -177,7 +177,7 @@ pub fn parse_skill_tree_overrides(
     skill_tree: &FxHashMap<i64, i64>,
     enhanced: bool,
 ) -> io::Result<(FxHashMap<String, i64>, Vec<String>)> {
-    if skill_tree.is_empty() {
+    if !skill_tree.values().any(|&lv| lv > 0) {
         return Ok((FxHashMap::default(), Vec::new()));
     }
     tables.ensure_avatars()?;

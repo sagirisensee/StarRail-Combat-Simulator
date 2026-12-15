@@ -310,7 +310,7 @@ fn parse_pre_battle_team(arr: &[Value]) -> Vec<PreBattleAvatar> {
                         .or_else(|| rs.get("count"))
                         .and_then(Value::as_i64)
                         .unwrap_or(0);
-                    if rs_sid > 0 && rs_req > 0 {
+                    if rs_sid > 0 && rs_req > 0 && !relic_sets_raw.contains(&(rs_sid, rs_req)) {
                         relic_sets_raw.push((rs_sid, rs_req));
                     }
                     if let Some(Value::Array(effs)) = rs.get("effects") {
@@ -320,7 +320,7 @@ fn parse_pre_battle_team(arr: &[Value]) -> Vec<PreBattleAvatar> {
                                 .get("require_num")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0) as u32;
-                            if sid > 0 && req > 0 {
+                            if sid > 0 && req > 0 && !relic_sets_raw.contains(&(sid, req as i64)) {
                                 relic_sets_raw.push((sid, req as i64));
                             }
                             relic_set_effects.push(RelicSetEffect {
@@ -445,6 +445,23 @@ fn collect_avatar_names(ev: &str, data: &serde_json::Map<String, Value>, out: &m
     }
 }
 
+fn merge_maze_buff_ids(val: Option<&Value>, out: &mut Vec<i64>) {
+    if let Some(Value::Array(ids)) = val {
+        for raw in ids {
+            let bid = raw.as_i64().unwrap_or(0);
+            if bid > 0 && !out.contains(&bid) {
+                out.push(bid);
+            }
+        }
+    }
+}
+
+fn parse_pre_battle_team_sorted(arr: &[Value]) -> Vec<PreBattleAvatar> {
+    let mut team = parse_pre_battle_team(arr);
+    team.sort_by_key(|a| a.slot);
+    team
+}
+
 /// Parse a Veritas V2 JSONL battle log from disk.
 ///
 /// Enforces the V2 contract: `schema_version == 2` and non-empty pre-battle team stats.
@@ -455,6 +472,7 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
     let mut battle_begun = false;
     let mut current_av = 0.0_f64;
     let mut current_wave = 0_u32;
+    let mut enhanced_by_uid: FxHashMap<i64, i64> = FxHashMap::default();
 
     for (line_no, line_res) in reader.lines().enumerate() {
         let line = line_res?;
@@ -484,12 +502,19 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
         match ev {
             "OnSetBattleLineup" => {
                 collect_avatar_names(ev, data, &mut log.meta.lineup_avatar_names);
-                if let Some(Value::Array(ids)) = data.get("maze_buff_ids") {
-                    log.meta.maze_buff_ids = ids.iter().filter_map(Value::as_i64).collect();
+                if let Some(Value::Object(enh_map)) = data.get("enhanced_ids") {
+                    for (k, v) in enh_map {
+                        if let (Ok(u), Some(ev_id)) = (k.parse::<i64>(), v.as_i64()) {
+                            if u > 0 && ev_id > 0 {
+                                enhanced_by_uid.insert(u, ev_id);
+                            }
+                        }
+                    }
                 }
+                merge_maze_buff_ids(data.get("maze_buff_ids"), &mut log.meta.maze_buff_ids);
                 if let Some(Value::Array(team)) = data.get("team_pre_battle") {
                     if !team.is_empty() {
-                        log.pre_battle_team = parse_pre_battle_team(team);
+                        log.pre_battle_team = parse_pre_battle_team_sorted(team);
                     }
                 }
             }
@@ -514,12 +539,31 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
                     .get("max_waves")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as u32;
-                if let Some(Value::Array(ids)) = data.get("maze_buff_ids") {
-                    log.meta.maze_buff_ids = ids.iter().filter_map(Value::as_i64).collect();
+                merge_maze_buff_ids(data.get("maze_buff_ids"), &mut log.meta.maze_buff_ids);
+                if let Some(Value::Array(team_snap)) = data.get("team") {
+                    for m in team_snap {
+                        let u = m.get("uid").and_then(Value::as_i64).unwrap_or(0);
+                        let eid = m.get("enhanced_id").and_then(Value::as_i64).unwrap_or(0);
+                        if u > 0 && eid > 0 {
+                            enhanced_by_uid.insert(u, eid);
+                        }
+                    }
+                }
+                if let Some(Value::Array(team)) = data.get("pre_battle_team") {
+                    if !team.is_empty() {
+                        log.pre_battle_team = parse_pre_battle_team_sorted(team);
+                    }
                 }
                 if log.pre_battle_team.is_empty() {
-                    if let Some(Value::Array(team)) = data.get("pre_battle_team") {
-                        log.pre_battle_team = parse_pre_battle_team(team);
+                    if let Some(Value::Array(team_snap)) = data.get("team") {
+                        let has_panel = team_snap.iter().any(|t| {
+                            t.get("panel_stats")
+                                .and_then(Value::as_object)
+                                .is_some_and(|m| !m.is_empty())
+                        });
+                        if has_panel {
+                            log.pre_battle_team = parse_pre_battle_team_sorted(team_snap);
+                        }
                     }
                 }
                 if let Some(Value::Array(w0s)) = data.get("wave0_enemies") {
@@ -531,6 +575,16 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
                                 .unwrap_or("")
                                 .to_string();
                             log.meta.wave0_enemies.push((wuid, wname));
+                            if let Some(ms) = w0
+                                .get("base_stats")
+                                .and_then(|b| b.get("properties"))
+                                .and_then(|p| p.get("MaxStance"))
+                                .and_then(Value::as_f64)
+                            {
+                                if ms > 0.0 {
+                                    log.meta.wave0_max_stance.entry(wuid).or_insert(ms);
+                                }
+                            }
                         }
                     }
                 }
@@ -893,6 +947,16 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
                     .unwrap_or(current_av);
             }
             _ => {}
+        }
+    }
+
+    if !enhanced_by_uid.is_empty() {
+        for av in &mut log.pre_battle_team {
+            if av.enhanced_id <= 0 {
+                if let Some(&eid) = enhanced_by_uid.get(&av.uid) {
+                    av.enhanced_id = eid;
+                }
+            }
         }
     }
 
