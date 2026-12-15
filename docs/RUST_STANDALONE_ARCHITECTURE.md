@@ -119,11 +119,12 @@ rust/
 - [x] **Rust `freerun` 防死锁终结技时机 Beam Search（`rust/hsr_cli/src/beam.rs`）**：
   - 彻底摒弃旧 Python `plan.py` 的严格等值 `(wave, action_index)` 死锚，基于 `TurnSimulator::clone()` 在每个终结技就绪窗口直接分支（`Cast` 立即施放 vs `Hold` 延后至下一回合自动重评，数学上零死锁），并以多核并行 `auto_ult = true` 完整 rollout 前瞻打分剪枝，严格保证结果 `>= auto_ult` 基线（实测 `battle_20261026_062503` 总伤 `+31.2%` / `+797万`、`battle_20261114_155925` `+4.1%` / `+21万`）。
   - 已同时接入 `hsr freerun --beam [--beam-width W] [--max-windows M]`（支持与 `--search` 串行组合）以及 `POST /api/optimize` SSE 第二阶段（`phase: "beam"`）。
-- [ ] **`hsr_data` 内存加载改造 + `hsr pack-web-data` + `rust/hsr_wasm`（直连 B站 Toy 纯静态前端）**：
+- [x] **纯 Rust 官方查表 CLI（`hsr query`）**：在 `rust/hsr_cli/src/query.rs` 替代原 `scripts/inspect_ability.py`，支持 Ability/Modifier/Template 符号检索、`--hash` 反查 `.NET` Hash 以及 `--buff`/`--equip`/`--monster`/`--battle-event` 官方表秒查。
+- [x] **正式退役旧 Python 引擎与后端**：已移除 `simulator/`、`server/`、`sync_from_hoyolab.py`、`pytest.ini`、`requirements.txt` 及全部旧 Python 对账/分析脚本（仅保留独立的 Windows 实机录包脚本 `record_battle.py` 与 `scripts/rust_check.ps1`），实现本地开发、对账、搜轴与 Web 服务 **100% 脱 Python**。
+- [ ] **（后续可选 / M5）`hsr_data` 内存加载改造 + `hsr pack-web-data` + `rust/hsr_wasm`（面向 B站 Toy 纯静态零后端上线）**：
   - `hsr_data` 支持从内存字节 / 分块 JSON 加载（解耦 `std::fs`，满足 `wasm32-unknown-unknown` 编译）。
   - 在 `hsr_cli` 新增 `pack-web-data`：离线将 `TurnBasedGameData` 裁剪剪枝并按角色/光锥/关卡拆分为精简静态 chunk + `manifest.json`（整包压在 15MB 以内，同时支持 B站 Toy 内置 `./data` 相对路径与外链 CDN + `IndexedDB` 缓存按需拉取）。
-  - 新增 `rust/hsr_wasm`（`wasm-bindgen`），在浏览器 Web Worker 中运行无日志自由模拟与单步手操（支持基于 `TurnSimulator::clone()` 的任意步回退/悔棋），使 `web/` 彻底脱 Python、零后端可打包上线 B站 Toy。
-- [ ] **退役旧 Python 引擎与后端（收尾）**：待 `hsr_wasm` 与 `hsr freerun` Beam Search 稳定后，统一归档/退役旧 `simulator/` 与 Python Web 后端。
+  - 新增 `rust/hsr_wasm`（`wasm-bindgen`），在浏览器 Web Worker 中运行无日志自由模拟与单步手操（支持基于 `TurnSimulator::clone()` 的任意步回退/悔棋），使 `web/` 零后端可打包上线 B站 Toy。
 
 ---
 
