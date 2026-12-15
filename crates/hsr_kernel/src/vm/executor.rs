@@ -284,6 +284,8 @@ pub struct CommonSkillDef {
 pub struct BattleWorld {
     pub entities: Vec<Entity>,
     pub(crate) entity_views: Vec<TargetEntityView>,
+    pub(crate) view_base_snaps: Vec<(f64, f64, bool)>,
+    pub(crate) last_view_stat_epoch: (u64, u64),
     pub next_spawn_seq: usize,
     pub status_mgr: StatusManager,
     pub modifier_engine: ModifierEngine,
@@ -473,6 +475,8 @@ impl BattleWorld {
         Self {
             entities: Vec::new(),
             entity_views: Vec::new(),
+            view_base_snaps: Vec::new(),
+            last_view_stat_epoch: (u64::MAX, u64::MAX),
             next_spawn_seq: 0,
             status_mgr: StatusManager::new(),
             modifier_engine: ModifierEngine::new(),
@@ -876,76 +880,78 @@ impl BattleWorld {
     }
 
     /// Synchronize lightweight `TargetEntityView` snapshots used by `TargetWorld` & `PredicateWorld`.
+    /// Updates `self.entity_views` in-place to avoid per-call Vec/String/HashSet allocations.
     pub fn sync_views(&mut self) {
         let count = self.entities.len();
-        let mut views = Vec::with_capacity(count);
+        self.entity_views.truncate(count);
+        self.view_base_snaps.truncate(count);
+        let cur_epoch = (self.modifier_engine.stat_epoch, self.status_mgr.stat_epoch);
+        let epoch_unchanged = cur_epoch == self.last_view_stat_epoch;
+
         for idx in 0..count {
-            let (
-                name,
-                is_enemy,
-                is_stage_controller,
-                have_action_delay,
-                base_spd,
-                white_spd,
-                base_hp,
-                white_hp,
-            ) = {
-                let e = &self.entities[idx];
-                (
-                    e.name.clone(),
-                    e.is_enemy,
-                    e.is_stage_controller,
-                    e.have_action_delay,
-                    e.base_speed,
-                    e.base_white_speed,
-                    e.base_max_hp,
-                    e.base_white_hp,
-                )
-            };
-            let cur_spd = if is_stage_controller
-                || !have_action_delay
-                || self
-                    .modifier_engine
-                    .has_behavior_flag(&name, "MuteSpeed", None)
-            {
-                0.0
+            let e = &self.entities[idx];
+            let same_slot = idx < self.entity_views.len()
+                && self.entity_views[idx].spawn_seq == e.spawn_seq
+                && self.entity_views[idx].name == e.name;
+
+            let reuse_stats = same_slot
+                && epoch_unchanged
+                && idx < self.view_base_snaps.len()
+                && self.view_base_snaps[idx]
+                    == (e.base_speed, e.base_max_hp, e.have_action_delay);
+
+            let (cur_spd, cur_max_hp) = if reuse_stats {
+                let v = &self.entity_views[idx];
+                (v.speed, v.max_hp)
             } else {
-                let vm_spd = self.modifier_engine.get_stat_sums(
-                    &name,
-                    StatType::Speed,
+                let name = e.name.as_str();
+                let is_enemy = e.is_enemy;
+                let spd = if e.is_stage_controller
+                    || !e.have_action_delay
+                    || self
+                        .modifier_engine
+                        .has_behavior_flag(name, "MuteSpeed", None)
+                {
+                    0.0
+                } else {
+                    let vm_spd = self.modifier_engine.get_stat_sums(
+                        name,
+                        StatType::Speed,
+                        false,
+                        None,
+                        is_enemy,
+                    );
+                    self.status_mgr.calculate_stat(
+                        name,
+                        e.base_speed,
+                        StatType::Speed,
+                        e.base_white_speed,
+                        StatusTagMask::NONE,
+                        None,
+                        true,
+                        vm_spd,
+                    )
+                };
+                let vm_hp = self.modifier_engine.get_stat_sums(
+                    name,
+                    StatType::MaxHpPercent,
                     false,
                     None,
                     is_enemy,
                 );
-                self.status_mgr.calculate_stat(
-                    &name,
-                    base_spd,
-                    StatType::Speed,
-                    white_spd,
+                let hp = self.status_mgr.calculate_stat(
+                    name,
+                    e.base_max_hp,
+                    StatType::MaxHpPercent,
+                    e.base_white_hp,
                     StatusTagMask::NONE,
                     None,
                     true,
-                    vm_spd,
-                )
+                    vm_hp,
+                );
+                (spd, hp)
             };
-            let vm_hp = self.modifier_engine.get_stat_sums(
-                &name,
-                StatType::MaxHpPercent,
-                false,
-                None,
-                is_enemy,
-            );
-            let cur_max_hp = self.status_mgr.calculate_stat(
-                &name,
-                base_hp,
-                StatType::MaxHpPercent,
-                white_hp,
-                StatusTagMask::NONE,
-                None,
-                true,
-                vm_hp,
-            );
-            let e = &self.entities[idx];
+            let rem_av = e.remaining_av(cur_spd);
             let mid = if e.monster_id > 0 {
                 e.monster_id
             } else if e.is_enemy {
@@ -953,64 +959,166 @@ impl BattleWorld {
             } else {
                 0
             };
-            views.push(TargetEntityView {
-                name: e.name.clone(),
-                avatar_id: e.avatar_id as i32,
-                monster_id: mid,
-                monster_template_id: e.monster_template_id,
-                monster_rank: e.monster_rank.clone(),
-                monster_phase: e.monster_phase,
-                max_phase: e.max_phase,
-                avatar_base_type: e.avatar_base_type.clone(),
-                damaging_control_skills: e.damaging_control_skills.clone(),
-                is_enemy: e.is_enemy,
-                is_memosprite: e.is_memosprite,
-                is_countdown: e.is_countdown,
-                is_battle_event: e.is_battle_event,
-                is_unselectable: e.is_unselectable,
-                not_in_formation: e.not_in_formation,
-                is_departed: e.is_departed,
-                negative_hp_enabled: e.negative_hp_enabled,
-                is_proxy: false,
-                is_dummy: e.is_dummy,
-                is_backup: false,
-                is_avatar_change_target: e.is_avatar_change_target,
-                avatar_change_source_id: e.avatar_change_source_id.clone(),
-                avatar_change_target_id: e.avatar_change_target_id.clone(),
-                is_infinite_hp: e.is_infinite_hp,
-                is_boss: e.is_boss,
-                current_hp: e.current_hp,
-                max_hp: cur_max_hp,
-                current_toughness: e.current_toughness,
-                max_toughness: e.max_toughness,
-                is_broken: e.is_broken,
-                current_stance_count: e.current_stance_count,
-                max_red_stance: e.max_red_stance,
-                current_red_stance: e.current_red_stance,
-                red_stance_count: e.red_stance_count,
-                red_stance_active: e.red_stance_active,
-                energy: e.energy,
-                max_energy: e.max_energy,
-                remaining_av: e.remaining_av(cur_spd),
-                speed: cur_spd,
-                element: e.element.clone(),
-                weaknesses: e.weaknesses.clone(),
-                protected_weaknesses: e.protected_weaknesses.iter().cloned().collect(),
-                master_name: e.master_name.clone(),
-                summoner_name: e.master_name.clone(),
-                in_deathrattle_limbo: e.in_deathrattle_limbo,
-                in_servant_init: e.in_servant_init,
-                vm_limbo_pending: e.vm_limbo_pending,
-                spawn_seq: e.spawn_seq,
-                formation_index: Some(idx as f64),
-                custom_value_tags: Vec::new(),
-                custom_value_tag_hashes: e.custom_value_tag_hashes.clone(),
-                skill_tags: e.skill_tags.clone(),
-                unique_name: e.name.clone(),
-                unselectable_by_teams: e.unselectable_by_teams.iter().cloned().collect(),
-            });
+
+            let base_snap = (e.base_speed, e.base_max_hp, e.have_action_delay);
+            if idx < self.view_base_snaps.len() {
+                self.view_base_snaps[idx] = base_snap;
+            } else {
+                self.view_base_snaps.push(base_snap);
+            }
+
+            if same_slot {
+                let v = &mut self.entity_views[idx];
+                v.avatar_id = e.avatar_id as i32;
+                v.monster_id = mid;
+                v.monster_template_id = e.monster_template_id;
+                v.monster_phase = e.monster_phase;
+                v.max_phase = e.max_phase;
+                v.is_enemy = e.is_enemy;
+                v.is_memosprite = e.is_memosprite;
+                v.is_countdown = e.is_countdown;
+                v.is_battle_event = e.is_battle_event;
+                v.is_unselectable = e.is_unselectable;
+                v.not_in_formation = e.not_in_formation;
+                v.is_departed = e.is_departed;
+                v.negative_hp_enabled = e.negative_hp_enabled;
+                v.is_dummy = e.is_dummy;
+                v.is_avatar_change_target = e.is_avatar_change_target;
+                v.is_infinite_hp = e.is_infinite_hp;
+                v.is_boss = e.is_boss;
+                v.current_hp = e.current_hp;
+                v.max_hp = cur_max_hp;
+                v.current_toughness = e.current_toughness;
+                v.max_toughness = e.max_toughness;
+                v.is_broken = e.is_broken;
+                v.current_stance_count = e.current_stance_count;
+                v.max_red_stance = e.max_red_stance;
+                v.current_red_stance = e.current_red_stance;
+                v.red_stance_count = e.red_stance_count;
+                v.red_stance_active = e.red_stance_active;
+                v.energy = e.energy;
+                v.max_energy = e.max_energy;
+                v.remaining_av = rem_av;
+                v.speed = cur_spd;
+                v.in_deathrattle_limbo = e.in_deathrattle_limbo;
+                v.in_servant_init = e.in_servant_init;
+                v.vm_limbo_pending = e.vm_limbo_pending;
+                v.formation_index = Some(idx as f64);
+
+                if v.weaknesses != e.weaknesses {
+                    v.weaknesses.clone_from(&e.weaknesses);
+                }
+                if v.protected_weaknesses.len() != e.protected_weaknesses.len()
+                    || !v
+                        .protected_weaknesses
+                        .iter()
+                        .all(|w| e.protected_weaknesses.contains(w))
+                {
+                    v.protected_weaknesses.clear();
+                    v.protected_weaknesses
+                        .extend(e.protected_weaknesses.iter().cloned());
+                }
+                if v.custom_value_tag_hashes != e.custom_value_tag_hashes {
+                    v.custom_value_tag_hashes
+                        .clone_from(&e.custom_value_tag_hashes);
+                }
+                if v.skill_tags != e.skill_tags {
+                    v.skill_tags.clone_from(&e.skill_tags);
+                }
+                if v.unselectable_by_teams.len() != e.unselectable_by_teams.len()
+                    || !v
+                        .unselectable_by_teams
+                        .iter()
+                        .all(|t| e.unselectable_by_teams.contains(t))
+                {
+                    v.unselectable_by_teams.clear();
+                    v.unselectable_by_teams
+                        .extend(e.unselectable_by_teams.iter().cloned());
+                }
+                if v.avatar_change_source_id != e.avatar_change_source_id {
+                    v.avatar_change_source_id
+                        .clone_from(&e.avatar_change_source_id);
+                }
+                if v.avatar_change_target_id != e.avatar_change_target_id {
+                    v.avatar_change_target_id
+                        .clone_from(&e.avatar_change_target_id);
+                }
+                if v.master_name != e.master_name {
+                    v.master_name.clone_from(&e.master_name);
+                    v.summoner_name.clone_from(&e.master_name);
+                }
+                if v.element != e.element {
+                    v.element.clone_from(&e.element);
+                }
+                if v.damaging_control_skills.len() != e.damaging_control_skills.len() {
+                    v.damaging_control_skills
+                        .clone_from(&e.damaging_control_skills);
+                }
+            } else {
+                let view = TargetEntityView {
+                    name: e.name.clone(),
+                    avatar_id: e.avatar_id as i32,
+                    monster_id: mid,
+                    monster_template_id: e.monster_template_id,
+                    monster_rank: e.monster_rank.clone(),
+                    monster_phase: e.monster_phase,
+                    max_phase: e.max_phase,
+                    avatar_base_type: e.avatar_base_type.clone(),
+                    damaging_control_skills: e.damaging_control_skills.clone(),
+                    is_enemy: e.is_enemy,
+                    is_memosprite: e.is_memosprite,
+                    is_countdown: e.is_countdown,
+                    is_battle_event: e.is_battle_event,
+                    is_unselectable: e.is_unselectable,
+                    not_in_formation: e.not_in_formation,
+                    is_departed: e.is_departed,
+                    negative_hp_enabled: e.negative_hp_enabled,
+                    is_proxy: false,
+                    is_dummy: e.is_dummy,
+                    is_backup: false,
+                    is_avatar_change_target: e.is_avatar_change_target,
+                    avatar_change_source_id: e.avatar_change_source_id.clone(),
+                    avatar_change_target_id: e.avatar_change_target_id.clone(),
+                    is_infinite_hp: e.is_infinite_hp,
+                    is_boss: e.is_boss,
+                    current_hp: e.current_hp,
+                    max_hp: cur_max_hp,
+                    current_toughness: e.current_toughness,
+                    max_toughness: e.max_toughness,
+                    is_broken: e.is_broken,
+                    current_stance_count: e.current_stance_count,
+                    max_red_stance: e.max_red_stance,
+                    current_red_stance: e.current_red_stance,
+                    red_stance_count: e.red_stance_count,
+                    red_stance_active: e.red_stance_active,
+                    energy: e.energy,
+                    max_energy: e.max_energy,
+                    remaining_av: rem_av,
+                    speed: cur_spd,
+                    element: e.element.clone(),
+                    weaknesses: e.weaknesses.clone(),
+                    protected_weaknesses: e.protected_weaknesses.iter().cloned().collect(),
+                    master_name: e.master_name.clone(),
+                    summoner_name: e.master_name.clone(),
+                    in_deathrattle_limbo: e.in_deathrattle_limbo,
+                    in_servant_init: e.in_servant_init,
+                    vm_limbo_pending: e.vm_limbo_pending,
+                    spawn_seq: e.spawn_seq,
+                    formation_index: Some(idx as f64),
+                    custom_value_tags: Vec::new(),
+                    custom_value_tag_hashes: e.custom_value_tag_hashes.clone(),
+                    skill_tags: e.skill_tags.clone(),
+                    unique_name: e.name.clone(),
+                    unselectable_by_teams: e.unselectable_by_teams.iter().cloned().collect(),
+                };
+                if idx < self.entity_views.len() {
+                    self.entity_views[idx] = view;
+                } else {
+                    self.entity_views.push(view);
+                }
+            }
         }
-        self.entity_views = views;
+        self.last_view_stat_epoch = cur_epoch;
     }
 
     /// Unified single-ledger stat calculation combining `StatusManager` and `ModifierEngine`.
@@ -1362,12 +1470,17 @@ impl BattleWorld {
             return Ok(());
         }
         self.sync_views();
-        let entity_positions: FxHashMap<String, usize> = self
-            .entities
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.name.clone(), i))
-            .collect();
+        let entity_positions: Option<FxHashMap<String, usize>> = if event_name == "OnEnterBattle" {
+            Some(
+                self.entities
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.name.clone(), i))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let propagate_newly_added = matches!(
             event_name,
             "OnBeforeHitAll" | "OnBeforeBeingHitAll" | "OnBeforeHit" | "OnBeforeBeingHit"
@@ -1402,7 +1515,7 @@ impl BattleWorld {
                 ctx.param_entity_id.as_deref(),
                 exclude_uid,
                 None,
-                Some(&entity_positions),
+                entity_positions.as_ref(),
                 Some(&self.entities),
             );
             let batch: Vec<_> = if pass == 0 {
@@ -1416,11 +1529,18 @@ impl BattleWorld {
                 break;
             }
             for cb_ref in batch {
-                dispatched_cbs.insert((cb_ref.mod_uid, cb_ref.cb_idx));
-                let guard_key = (cb_ref.mod_uid, event_name.to_string());
-                if is_mod_lifecycle_listen && self.active_listener_events.contains(&guard_key) {
-                    continue;
+                if propagate_newly_added {
+                    dispatched_cbs.insert((cb_ref.mod_uid, cb_ref.cb_idx));
                 }
+                let guard_key = if is_mod_lifecycle_listen {
+                    let gk = (cb_ref.mod_uid, event_name.to_string());
+                    if self.active_listener_events.contains(&gk) {
+                        continue;
+                    }
+                    Some(gk)
+                } else {
+                    None
+                };
                 // Re-check liveness before executing each callback
                 let Some((m_caster, m_ref)) = self
                     .modifier_engine
@@ -1449,8 +1569,8 @@ impl BattleWorld {
                 sub_ctx.modifier_owner_id = Some(cb_ref.owner_id.clone());
                 sub_ctx.modifier_uid = Some(cb_ref.mod_uid);
                 sub_ctx.ability_name = cb_ref.ability_name.clone();
-                if is_mod_lifecycle_listen {
-                    self.active_listener_events.insert(guard_key.clone());
+                if let Some(ref gk) = guard_key {
+                    self.active_listener_events.insert(gk.clone());
                 }
                 let is_on_phase1 = event_name == "OnPhase1";
                 let phase1_top_level = is_on_phase1 && self.attack_scope_depth == 0;
@@ -1466,8 +1586,8 @@ impl BattleWorld {
                     }
                     self.in_modifier_phase1_depth = self.in_modifier_phase1_depth.saturating_sub(1);
                 }
-                if is_mod_lifecycle_listen {
-                    self.active_listener_events.remove(&guard_key);
+                if let Some(ref gk) = guard_key {
+                    self.active_listener_events.remove(gk);
                 }
                 exec_res?;
 

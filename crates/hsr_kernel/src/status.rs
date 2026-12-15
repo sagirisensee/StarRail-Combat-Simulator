@@ -273,6 +273,7 @@ pub struct StatusManager {
     by_key: FxHashMap<(String, String), FxHashSet<u64>>,
     parent_of: FxHashMap<u64, u64>,
     children_of: FxHashMap<u64, FxHashSet<u64>>,
+    pub stat_epoch: u64,
 }
 
 impl StatusManager {
@@ -284,6 +285,7 @@ impl StatusManager {
             by_key: FxHashMap::default(),
             parent_of: FxHashMap::default(),
             children_of: FxHashMap::default(),
+            stat_epoch: 0,
         }
     }
 
@@ -368,6 +370,7 @@ impl StatusManager {
                 }
                 StackPolicy::Independent => {}
             }
+            self.stat_epoch = self.stat_epoch.wrapping_add(1);
             return Ok(Some(uid));
         }
 
@@ -385,6 +388,7 @@ impl StatusManager {
             self.children_of.entry(puid).or_default().insert(uid);
         }
         self.statuses.entry(target_name).or_default().push(uid);
+        self.stat_epoch = self.stat_epoch.wrapping_add(1);
         Ok(Some(uid))
     }
 
@@ -435,6 +439,9 @@ impl StatusManager {
             if let Some(list) = self.statuses.get_mut(&tgt) {
                 list.retain(|u| !closure.contains(u));
             }
+        }
+        if !removed.is_empty() {
+            self.stat_epoch = self.stat_epoch.wrapping_add(1);
         }
         removed
     }
