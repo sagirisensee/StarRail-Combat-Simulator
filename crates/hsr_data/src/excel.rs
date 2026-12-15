@@ -1,5 +1,6 @@
 //! Official `ExcelOutput/*.json` & GlobalConfig loaders and helpers.
 
+use crate::store::{normalize_rel_path, DataSource, MemoryDataStore};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::fs;
@@ -148,7 +149,7 @@ pub struct CommonSkillDef {
 /// Cached ExcelOutput & GlobalConfig tables under `TurnBasedGameData`.
 #[derive(Debug)]
 pub struct ExcelTables {
-    root: PathBuf,
+    source: DataSource,
     raw_excel_cache: FxHashMap<String, Arc<[Value]>>,
     json_cache: FxHashMap<String, Arc<Value>>,
 
@@ -195,8 +196,16 @@ pub struct ExcelTables {
 
 impl ExcelTables {
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_source(DataSource::FileSystem(root.into()))
+    }
+
+    pub fn from_memory(store: MemoryDataStore) -> Self {
+        Self::with_source(DataSource::Memory(store))
+    }
+
+    pub fn with_source(source: DataSource) -> Self {
         Self {
-            root: root.into(),
+            source,
             raw_excel_cache: FxHashMap::default(),
             json_cache: FxHashMap::default(),
             avatars: None,
@@ -240,31 +249,121 @@ impl ExcelTables {
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        match &self.source {
+            DataSource::FileSystem(root) => root.as_path(),
+            DataSource::Memory(_) => Path::new(""),
+        }
+    }
+
+    #[inline]
+    pub fn is_memory(&self) -> bool {
+        self.source.is_memory()
+    }
+
+    pub fn memory_store(&self) -> Option<&MemoryDataStore> {
+        match &self.source {
+            DataSource::Memory(store) => Some(store),
+            DataSource::FileSystem(_) => None,
+        }
+    }
+
+    pub fn memory_store_mut(&mut self) -> Option<&mut MemoryDataStore> {
+        match &mut self.source {
+            DataSource::Memory(store) => Some(store),
+            DataSource::FileSystem(_) => None,
+        }
+    }
+
+    /// Clear all lazily-indexed table caches (call after merging new web chunks into memory).
+    pub fn invalidate_caches(&mut self) {
+        self.raw_excel_cache.clear();
+        self.json_cache.clear();
+        self.avatars = None;
+        self.enhanced_avatars = None;
+        self.avatar_promotions = None;
+        self.avatar_skills = None;
+        self.avatar_skill_max_lv = None;
+        self.avatar_trees = None;
+        self.avatar_tree_points = None;
+        self.ranks = None;
+        self.servants = None;
+        self.servant_skills = None;
+        self.servant_skill_max_lv = None;
+        self.equipments = None;
+        self.equipment_promotions = None;
+        self.equipment_skills = None;
+        self.relic_skills = None;
+        self.status_type_by_mod = None;
+        self.can_dispel_by_mod = None;
+        self.elation_level_dmg = None;
+        self.elation_skill_priority = None;
+        self.break_base_dmg = None;
+        self.character_id_groups = None;
+        self.common_skill_pools = None;
+        self.stages = None;
+        self.monsters = None;
+        self.monster_templates = None;
+        self.monster_skills = None;
+        self.hard_level_groups = None;
+        self.elite_groups = None;
+        self.infinite_elite_groups = None;
+        self.battle_events = None;
+        self.battle_event_data = None;
+        self.infinite_groups = None;
+        self.infinite_waves = None;
+        self.infinite_monster_groups = None;
+        self.maze_buffs = None;
+        self.avatar_maze_buffs = None;
+        self.challenge_mode_by_stage = None;
+    }
+
+    /// Check whether a relative file path exists in the backing data source.
+    pub fn has_rel_file(&self, rel_path: &str) -> bool {
+        if rel_path.is_empty() {
+            return false;
+        }
+        match &self.source {
+            DataSource::FileSystem(root) => root.join(rel_path).is_file(),
+            DataSource::Memory(store) => store.has_file(rel_path),
+        }
     }
 
     pub fn read_excel_rows(&mut self, filename: &str) -> io::Result<&[Value]> {
         if !self.raw_excel_cache.contains_key(filename) {
-            let path = self.root.join("ExcelOutput").join(filename);
-            let cache = GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
-            let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
-            let rows = if let Some(r) = cached {
-                r
-            } else {
-                let raw = fs::read_to_string(&path)?;
-                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("{filename}: {e}"))
-                })?;
-                let vec = match parsed {
-                    Value::Array(arr) => arr,
-                    Value::Object(map) => map.into_values().collect(),
-                    _ => Vec::new(),
-                };
-                let arc: Arc<[Value]> = Arc::from(vec);
-                if let Ok(mut w) = cache.write() {
-                    w.insert(path, Arc::clone(&arc));
+            let rows = match &self.source {
+                DataSource::Memory(store) => {
+                    let vec = store.get_excel_rows(filename).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("ExcelOutput/{filename} not found in memory store"),
+                        )
+                    })?;
+                    Arc::from(vec)
                 }
-                arc
+                DataSource::FileSystem(root) => {
+                    let path = root.join("ExcelOutput").join(filename);
+                    let cache =
+                        GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
+                    let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
+                    if let Some(r) = cached {
+                        r
+                    } else {
+                        let raw = fs::read_to_string(&path)?;
+                        let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                            io::Error::new(io::ErrorKind::InvalidData, format!("{filename}: {e}"))
+                        })?;
+                        let vec = match parsed {
+                            Value::Array(arr) => arr,
+                            Value::Object(map) => map.into_values().collect(),
+                            _ => Vec::new(),
+                        };
+                        let arc: Arc<[Value]> = Arc::from(vec);
+                        if let Ok(mut w) = cache.write() {
+                            w.insert(path, Arc::clone(&arc));
+                        }
+                        arc
+                    }
+                }
             };
             self.raw_excel_cache.insert(filename.to_string(), rows);
         }
@@ -277,30 +376,39 @@ impl ExcelTables {
 
     pub fn try_read_excel_rows(&mut self, filename: &str) -> &[Value] {
         if !self.raw_excel_cache.contains_key(filename) {
-            let path = self.root.join("ExcelOutput").join(filename);
-            let cache = GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
-            let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
-            let rows = if let Some(r) = cached {
-                r
-            } else if !path.is_file() {
-                let arc: Arc<[Value]> = Arc::from([]);
-                if let Ok(mut w) = cache.write() {
-                    w.insert(path, Arc::clone(&arc));
+            let rows = match &self.source {
+                DataSource::Memory(store) => match store.get_excel_rows(filename) {
+                    Some(vec) => Arc::from(vec),
+                    None => Arc::from([]),
+                },
+                DataSource::FileSystem(root) => {
+                    let path = root.join("ExcelOutput").join(filename);
+                    let cache =
+                        GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
+                    let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
+                    if let Some(r) = cached {
+                        r
+                    } else if !path.is_file() {
+                        let arc: Arc<[Value]> = Arc::from([]);
+                        if let Ok(mut w) = cache.write() {
+                            w.insert(path, Arc::clone(&arc));
+                        }
+                        arc
+                    } else if let Ok(raw) = fs::read_to_string(&path) {
+                        let vec = match serde_json::from_str::<Value>(&raw) {
+                            Ok(Value::Array(arr)) => arr,
+                            Ok(Value::Object(map)) => map.into_values().collect(),
+                            _ => Vec::new(),
+                        };
+                        let arc: Arc<[Value]> = Arc::from(vec);
+                        if let Ok(mut w) = cache.write() {
+                            w.insert(path, Arc::clone(&arc));
+                        }
+                        arc
+                    } else {
+                        Arc::from([])
+                    }
                 }
-                arc
-            } else if let Ok(raw) = fs::read_to_string(&path) {
-                let vec = match serde_json::from_str::<Value>(&raw) {
-                    Ok(Value::Array(arr)) => arr,
-                    Ok(Value::Object(map)) => map.into_values().collect(),
-                    _ => Vec::new(),
-                };
-                let arc: Arc<[Value]> = Arc::from(vec);
-                if let Ok(mut w) = cache.write() {
-                    w.insert(path, Arc::clone(&arc));
-                }
-                arc
-            } else {
-                Arc::from([])
             };
             self.raw_excel_cache.insert(filename.to_string(), rows);
         }
@@ -311,23 +419,33 @@ impl ExcelTables {
     }
 
     pub fn read_rel_json(&mut self, rel_path: &str) -> io::Result<&Value> {
-        let key = rel_path.replace('\\', "/");
+        let key = normalize_rel_path(rel_path);
         if !self.json_cache.contains_key(&key) {
-            let path = self.root.join(&key);
-            let cache = GLOBAL_REL_JSON.get_or_init(|| RwLock::new(FxHashMap::default()));
-            let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
-            let val = if let Some(v) = cached {
-                v
-            } else {
-                let raw = fs::read_to_string(&path)?;
-                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {e}"))
-                })?;
-                let arc = Arc::new(parsed);
-                if let Ok(mut w) = cache.write() {
-                    w.insert(path, Arc::clone(&arc));
+            let val = match &self.source {
+                DataSource::Memory(store) => store.get_file(&key).cloned().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("{key} not found in memory store"),
+                    )
+                })?,
+                DataSource::FileSystem(root) => {
+                    let path = root.join(&key);
+                    let cache = GLOBAL_REL_JSON.get_or_init(|| RwLock::new(FxHashMap::default()));
+                    let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
+                    if let Some(v) = cached {
+                        v
+                    } else {
+                        let raw = fs::read_to_string(&path)?;
+                        let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                            io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {e}"))
+                        })?;
+                        let arc = Arc::new(parsed);
+                        if let Ok(mut w) = cache.write() {
+                            w.insert(path, Arc::clone(&arc));
+                        }
+                        arc
+                    }
                 }
-                arc
             };
             self.json_cache.insert(key.clone(), val);
         }
@@ -693,37 +811,56 @@ impl ExcelTables {
             return;
         }
         let mut pools: FxHashMap<String, Vec<CommonSkillDef>> = FxHashMap::default();
-        let pool_dir = self.root.join("Config").join("ConfigCommonSkillPool");
-        if pool_dir.is_dir() {
-            let mut paths = Vec::new();
-            let mut stack = vec![pool_dir];
-            while let Some(cur) = stack.pop() {
-                if let Ok(entries) = fs::read_dir(&cur) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.is_dir() {
-                            stack.push(p);
-                        } else if p.is_file() {
-                            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                                if n.ends_with(".json") && !n.ends_with(".layout.json") {
-                                    paths.push(p);
+        let mut docs: Vec<Value> = Vec::new();
+        match &self.source {
+            DataSource::Memory(store) => {
+                for key in store.list_prefix("Config/ConfigCommonSkillPool") {
+                    if key.ends_with(".json") && !key.ends_with(".layout.json") {
+                        if let Some(v) = store.get_file(&key) {
+                            docs.push((**v).clone());
+                        }
+                    }
+                }
+            }
+            DataSource::FileSystem(root) => {
+                let pool_dir = root.join("Config").join("ConfigCommonSkillPool");
+                if pool_dir.is_dir() {
+                    let mut paths = Vec::new();
+                    let mut stack = vec![pool_dir];
+                    while let Some(cur) = stack.pop() {
+                        if let Ok(entries) = fs::read_dir(&cur) {
+                            for entry in entries.flatten() {
+                                let p = entry.path();
+                                if p.is_dir() {
+                                    stack.push(p);
+                                } else if p.is_file() {
+                                    if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                                        if n.ends_with(".json") && !n.ends_with(".layout.json") {
+                                            paths.push(p);
+                                        }
+                                    }
                                 }
+                            }
+                        }
+                    }
+                    paths.sort();
+                    for p in paths {
+                        if let Ok(raw) = fs::read_to_string(&p) {
+                            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                                docs.push(v);
                             }
                         }
                     }
                 }
             }
-            paths.sort();
-            for p in paths {
-                let Ok(raw) = fs::read_to_string(&p) else {
-                    continue;
-                };
-                let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                let Some(Value::Array(plist)) = doc.get("PoolList") else {
-                    continue;
-                };
+        }
+        for doc_val in docs {
+            let Some(doc) = doc_val.as_object() else {
+                continue;
+            };
+            let Some(Value::Array(plist)) = doc.get("PoolList") else {
+                continue;
+            };
                 for item in plist {
                     let uname = item
                         .get("UniqueName")
@@ -803,7 +940,6 @@ impl ExcelTables {
                     }
                     pools.insert(uname.to_string(), defs);
                 }
-            }
         }
         self.common_skill_pools = Some(pools);
     }
@@ -1078,10 +1214,18 @@ impl ExcelTables {
     /// Resolve a servant's localized display name from `AvatarServantConfig.json` + `TextMap/TextMapCHS.json`.
     /// Cached process-wide via `OnceLock` and streamed line-by-line to avoid loading the full 54MB TextMap into memory.
     pub fn get_servant_name(&self, servant_id: i64) -> String {
+        if let DataSource::Memory(store) = &self.source {
+            return store
+                .servant_names
+                .get(&servant_id)
+                .cloned()
+                .unwrap_or_else(|| format!("Servant_{servant_id}"));
+        }
+        let root = self.root();
         static SERVANT_NAMES: std::sync::OnceLock<FxHashMap<i64, String>> = std::sync::OnceLock::new();
         let map = SERVANT_NAMES.get_or_init(|| {
             let mut hash_to_sid: FxHashMap<String, Vec<i64>> = FxHashMap::default();
-            let sv_path = self.root.join("ExcelOutput").join("AvatarServantConfig.json");
+            let sv_path = root.join("ExcelOutput").join("AvatarServantConfig.json");
             if let Ok(raw) = std::fs::read_to_string(&sv_path) {
                 if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                     let rows: Vec<&Value> = match &val {
@@ -1111,7 +1255,7 @@ impl ExcelTables {
             if hash_to_sid.is_empty() {
                 return out;
             }
-            let tm_path = self.root.join("TextMap").join("TextMapCHS.json");
+            let tm_path = root.join("TextMap").join("TextMapCHS.json");
             let Ok(file) = std::fs::File::open(&tm_path) else {
                 return out;
             };
@@ -1149,11 +1293,19 @@ impl ExcelTables {
     /// Resolve a monster's localized display name from `MonsterConfig.json` + `MonsterTemplateConfig.json` + `TextMap/TextMapCHS.json`.
     /// Cached process-wide via `OnceLock` and streamed line-by-line to avoid loading the full 54MB TextMap into memory.
     pub fn get_monster_name(&self, monster_id: i64) -> String {
+        if let DataSource::Memory(store) = &self.source {
+            return store
+                .monster_names
+                .get(&monster_id)
+                .cloned()
+                .unwrap_or_else(|| format!("Monster_{monster_id}"));
+        }
+        let root = self.root();
         static MONSTER_NAMES: std::sync::OnceLock<FxHashMap<i64, String>> =
             std::sync::OnceLock::new();
         let map = MONSTER_NAMES.get_or_init(|| {
             let mut template_hashes: FxHashMap<i64, String> = FxHashMap::default();
-            let mt_path = self.root.join("ExcelOutput").join("MonsterTemplateConfig.json");
+            let mt_path = root.join("ExcelOutput").join("MonsterTemplateConfig.json");
             if let Ok(raw) = std::fs::read_to_string(&mt_path) {
                 if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                     let rows: Vec<&Value> = match &val {
@@ -1181,7 +1333,7 @@ impl ExcelTables {
             }
 
             let mut hash_to_mid: FxHashMap<String, Vec<i64>> = FxHashMap::default();
-            let m_path = self.root.join("ExcelOutput").join("MonsterConfig.json");
+            let m_path = root.join("ExcelOutput").join("MonsterConfig.json");
             if let Ok(raw) = std::fs::read_to_string(&m_path) {
                 if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                     let rows: Vec<&Value> = match &val {
@@ -1218,7 +1370,7 @@ impl ExcelTables {
             if hash_to_mid.is_empty() {
                 return out;
             }
-            let tm_path = self.root.join("TextMap").join("TextMapCHS.json");
+            let tm_path = root.join("TextMap").join("TextMapCHS.json");
             let Ok(file) = std::fs::File::open(&tm_path) else {
                 return out;
             };

@@ -121,10 +121,11 @@ rust/
   - 已同时接入 `hsr freerun --beam [--beam-width W] [--max-windows M]`（支持与 `--search` 串行组合）以及 `POST /api/optimize` SSE 第二阶段（`phase: "beam"`）。
 - [x] **纯 Rust 官方查表 CLI（`hsr query`）**：在 `rust/hsr_cli/src/query.rs` 替代原 `scripts/inspect_ability.py`，支持 Ability/Modifier/Template 符号检索、`--hash` 反查 `.NET` Hash 以及 `--buff`/`--equip`/`--monster`/`--battle-event` 官方表秒查。
 - [x] **正式退役旧 Python 引擎与后端**：已移除 `simulator/`、`server/`、`sync_from_hoyolab.py`、`pytest.ini`、`requirements.txt` 及全部旧 Python 对账/分析脚本（仅保留独立的 Windows 实机录包脚本 `record_battle.py` 与 `scripts/rust_check.ps1`），实现本地开发、对账、搜轴与 Web 服务 **100% 脱 Python**。
-- [ ] **（后续可选 / M5）`hsr_data` 内存加载改造 + `hsr pack-web-data` + `rust/hsr_wasm`（面向 B站 Toy 纯静态零后端上线）**：
-  - `hsr_data` 支持从内存字节 / 分块 JSON 加载（解耦 `std::fs`，满足 `wasm32-unknown-unknown` 编译）。
-  - 在 `hsr_cli` 新增 `pack-web-data`：离线将 `TurnBasedGameData` 裁剪剪枝并按角色/光锥/关卡拆分为精简静态 chunk + `manifest.json`（整包压在 15MB 以内，同时支持 B站 Toy 内置 `./data` 相对路径与外链 CDN + `IndexedDB` 缓存按需拉取）。
-  - 新增 `rust/hsr_wasm`（`wasm-bindgen`），在浏览器 Web Worker 中运行无日志自由模拟与单步手操（支持基于 `TurnSimulator::clone()` 的任意步回退/悔棋），使 `web/` 零后端可打包上线 B站 Toy。
+- [x] **M5 第一阶段：`hsr_data` 内存加载解耦、`wasm32` 编译打通与 `hsr pack-web-data` 离线分包**：
+  - 在 `crates/hsr_data/src/store.rs` 引入 `DataSource::{FileSystem, Memory}` 与 `MemoryDataStore`（支持增量合并 `excel_rows` / `files` / `servant_names` / `monster_names`），`ExcelTables` / `AbilityIndex` / `GameDataLoader` 全链路支持零文件系统内存加载（`GameDataLoader::new_memory()` + `load_web_chunk_bytes()`），`hsr_data` 与 `hsr_kernel` 通过 `cargo check --target wasm32-unknown-unknown` 零告警编译。
+  - 在 `crates/hsr_cli/src/pack_web_data.rs` 实现 `hsr pack-web-data [--out <dir>] [--avatars ...] [--stages ...] [--verify]`，离线将 `TurnBasedGameData` 裁剪剪枝并拆分为 `manifest.json` + `core.json` + `equipment.json` + `relics.json` + `avatars/<id>.json` + `stages/<id>.json`（支持动态 `CreateBattleEvent` 发现与 `--verify` 内存 vs 文件系统逐 bit 对账校验）。
+- [ ] **（M5 第二阶段）新增 `crates/hsr_wasm`（`wasm-bindgen`）与 `web/` Web Worker 纯静态零后端集成**：
+  - 封装 `hsr_wasm` 在浏览器 Web Worker 中运行无日志自由模拟与单步手操（支持基于 `TurnSimulator::clone()` 的任意步回退/悔棋），并接入 B站 Toy 内置 `./data` 相对路径与外链 CDN + `IndexedDB` 缓存按需拉取。
 
 ---
 

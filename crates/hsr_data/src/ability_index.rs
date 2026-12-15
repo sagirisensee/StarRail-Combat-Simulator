@@ -64,8 +64,23 @@ impl AbilityIndex {
 
     fn ingest_file(&mut self, rel_path: &str, path: &Path) -> io::Result<()> {
         let raw = fs::read_to_string(path)?;
-        let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&raw) else {
+        self.ingest_json_str(rel_path, &raw)
+    }
+
+    /// Parse a raw ConfigAbility / GlobalModifier / GlobalTemplate JSON string and ingest it.
+    pub fn ingest_json_str(&mut self, rel_path: &str, raw: &str) -> io::Result<()> {
+        let Ok(val) = serde_json::from_str::<Value>(raw) else {
             return Ok(());
+        };
+        self.ingest_json_value(rel_path, &val);
+        Ok(())
+    }
+
+    /// Ingest an already-parsed ConfigAbility / GlobalModifier / GlobalTemplate JSON value
+    /// (performing presentation pruning).
+    pub fn ingest_json_value(&mut self, rel_path: &str, val: &Value) {
+        let Some(data) = val.as_object() else {
+            return;
         };
 
         if let Some(Value::Array(list)) = data.get("AbilityList") {
@@ -189,8 +204,100 @@ impl AbilityIndex {
                 }
             }
         }
+    }
+
+    /// Merge another `AbilityIndex` into `self` (existing keys are preserved).
+    pub fn merge(&mut self, other: AbilityIndex) {
+        for (k, v) in other.abilities {
+            self.abilities.entry(k).or_insert(v);
+        }
+        for (k, v) in other.global_modifiers {
+            self.global_modifiers.entry(k).or_insert(v);
+        }
+        for (k, v) in other.global_target_aliases {
+            self.global_target_aliases.entry(k).or_insert(v);
+        }
+        for (k, v) in other.global_templates {
+            self.global_templates.entry(k).or_insert(v);
+        }
+        for (k, v) in other.ability_modifier_sources {
+            self.ability_modifier_sources.entry(k).or_insert(v);
+        }
+        for (k, v) in other.symbol_sources {
+            self.symbol_sources.entry(k).or_insert(v);
+        }
+    }
+
+    /// Merge pre-pruned ability / modifier / alias / template entries from a web data chunk JSON.
+    pub fn merge_web_chunk(&mut self, chunk: &Value) -> io::Result<()> {
+        let Some(obj) = chunk.as_object() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "web chunk must be a JSON object",
+            ));
+        };
+
+        if let Some(Value::Object(abs)) = obj.get("abilities") {
+            for (name, ab) in abs {
+                if name.is_empty() || self.abilities.contains_key(name) {
+                    continue;
+                }
+                if let Some(Value::Object(mods)) = ab.get("Modifiers") {
+                    for inner_name in mods.keys() {
+                        if !inner_name.is_empty()
+                            && !self.ability_modifier_sources.contains_key(inner_name)
+                        {
+                            self.ability_modifier_sources.insert(
+                                inner_name.clone(),
+                                (name.clone(), "web_chunk".to_string()),
+                            );
+                        }
+                    }
+                }
+                self.abilities.insert(name.clone(), ab.clone());
+            }
+        }
+
+        if let Some(Value::Object(gmods)) = obj.get("global_modifiers") {
+            for (name, mval) in gmods {
+                if !name.is_empty() && !self.global_modifiers.contains_key(name) {
+                    self.global_modifiers.insert(name.clone(), mval.clone());
+                }
+            }
+        }
+
+        if let Some(Value::Object(aliases)) = obj.get("global_target_aliases") {
+            for (name, aval) in aliases {
+                if !name.is_empty() && !self.global_target_aliases.contains_key(name) {
+                    self.global_target_aliases.insert(name.clone(), aval.clone());
+                }
+            }
+        }
+
+        if let Some(Value::Object(tpls)) = obj.get("global_templates") {
+            for (name, tval) in tpls {
+                if !name.is_empty() && !self.global_templates.contains_key(name) {
+                    if let Some(arr) = tval.as_array() {
+                        self.global_templates.insert(name.clone(), arr.clone());
+                    }
+                }
+            }
+        }
 
         Ok(())
+    }
+
+    /// Serialize this `AbilityIndex` to an in-memory binary blob (`HSRABI01` format).
+    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        write_index_payload(&mut buf, "", 0, 0, self)?;
+        Ok(buf)
+    }
+
+    /// Deserialize an `AbilityIndex` from an in-memory binary blob (`HSRABI01` format).
+    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let mut cursor = io::Cursor::new(bytes);
+        read_index_payload(&mut cursor, None)
     }
 
     #[inline]
@@ -532,66 +639,51 @@ fn read_value_map<R: Read>(r: &mut R) -> io::Result<FxHashMap<String, Value>> {
     Ok(map)
 }
 
-fn write_binary_cache_atomic(
-    cache_path: &Path,
+fn write_index_payload<W: Write>(
+    w: &mut W,
     abs_root: &str,
     file_count: u64,
     max_mtime_ns: u64,
     idx: &AbilityIndex,
 ) -> io::Result<()> {
-    if let Some(parent) = cache_path.parent() {
-        fs::create_dir_all(parent)?;
+    w.write_all(CACHE_MAGIC)?;
+    w.write_all(&CACHE_VERSION.to_le_bytes())?;
+    write_str(w, abs_root)?;
+    w.write_all(&file_count.to_le_bytes())?;
+    w.write_all(&max_mtime_ns.to_le_bytes())?;
+
+    write_value_map(w, &idx.abilities)?;
+    write_value_map(w, &idx.global_modifiers)?;
+    write_value_map(w, &idx.global_target_aliases)?;
+
+    w.write_all(&(idx.global_templates.len() as u32).to_le_bytes())?;
+    for (k, tasks) in &idx.global_templates {
+        write_str(w, k)?;
+        let json_bytes = serde_json::to_vec(tasks)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        w.write_all(&(json_bytes.len() as u32).to_le_bytes())?;
+        w.write_all(&json_bytes)?;
     }
-    let tmp_path = cache_path.with_extension(format!("tmp.{}", std::process::id()));
-    {
-        let file = File::create(&tmp_path)?;
-        let mut w = BufWriter::with_capacity(256 * 1024, file);
-        w.write_all(CACHE_MAGIC)?;
-        w.write_all(&CACHE_VERSION.to_le_bytes())?;
-        write_str(&mut w, abs_root)?;
-        w.write_all(&file_count.to_le_bytes())?;
-        w.write_all(&max_mtime_ns.to_le_bytes())?;
 
-        write_value_map(&mut w, &idx.abilities)?;
-        write_value_map(&mut w, &idx.global_modifiers)?;
-        write_value_map(&mut w, &idx.global_target_aliases)?;
-
-        w.write_all(&(idx.global_templates.len() as u32).to_le_bytes())?;
-        for (k, tasks) in &idx.global_templates {
-            write_str(&mut w, k)?;
-            let json_bytes = serde_json::to_vec(tasks)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            w.write_all(&(json_bytes.len() as u32).to_le_bytes())?;
-            w.write_all(&json_bytes)?;
-        }
-
-        w.write_all(&(idx.ability_modifier_sources.len() as u32).to_le_bytes())?;
-        for (k, (ab, rel)) in &idx.ability_modifier_sources {
-            write_str(&mut w, k)?;
-            write_str(&mut w, ab)?;
-            write_str(&mut w, rel)?;
-        }
-
-        w.write_all(&(idx.symbol_sources.len() as u32).to_le_bytes())?;
-        for (k, rel) in &idx.symbol_sources {
-            write_str(&mut w, k)?;
-            write_str(&mut w, rel)?;
-        }
-        w.flush()?;
+    w.write_all(&(idx.ability_modifier_sources.len() as u32).to_le_bytes())?;
+    for (k, (ab, rel)) in &idx.ability_modifier_sources {
+        write_str(w, k)?;
+        write_str(w, ab)?;
+        write_str(w, rel)?;
     }
-    fs::rename(&tmp_path, cache_path)?;
+
+    w.write_all(&(idx.symbol_sources.len() as u32).to_le_bytes())?;
+    for (k, rel) in &idx.symbol_sources {
+        write_str(w, k)?;
+        write_str(w, rel)?;
+    }
     Ok(())
 }
 
-fn read_binary_cache(
-    cache_path: &Path,
-    expected_root: &str,
-    expected_count: u64,
-    expected_mtime: u64,
+fn read_index_payload<R: Read>(
+    r: &mut R,
+    expected: Option<(&str, u64, u64)>,
 ) -> io::Result<AbilityIndex> {
-    let file = File::open(cache_path)?;
-    let mut r = BufReader::with_capacity(256 * 1024, file);
-
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     if &magic != CACHE_MAGIC {
@@ -602,29 +694,33 @@ fn read_binary_cache(
     if u32::from_le_bytes(u32_buf) != CACHE_VERSION {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad version"));
     }
-    let root = read_str(&mut r)?;
-    if root != expected_root {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "root mismatch"));
-    }
+    let root = read_str(r)?;
     let mut u64_buf = [0u8; 8];
     r.read_exact(&mut u64_buf)?;
-    if u64::from_le_bytes(u64_buf) != expected_count {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "count mismatch"));
-    }
+    let count = u64::from_le_bytes(u64_buf);
     r.read_exact(&mut u64_buf)?;
-    if u64::from_le_bytes(u64_buf) != expected_mtime {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "mtime mismatch"));
+    let mtime = u64::from_le_bytes(u64_buf);
+    if let Some((expected_root, expected_count, expected_mtime)) = expected {
+        if root != expected_root {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "root mismatch"));
+        }
+        if count != expected_count {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "count mismatch"));
+        }
+        if mtime != expected_mtime {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "mtime mismatch"));
+        }
     }
 
-    let abilities = read_value_map(&mut r)?;
-    let global_modifiers = read_value_map(&mut r)?;
-    let global_target_aliases = read_value_map(&mut r)?;
+    let abilities = read_value_map(r)?;
+    let global_modifiers = read_value_map(r)?;
+    let global_target_aliases = read_value_map(r)?;
 
     r.read_exact(&mut u32_buf)?;
     let tpl_cnt = u32::from_le_bytes(u32_buf) as usize;
     let mut global_templates = FxHashMap::with_capacity_and_hasher(tpl_cnt, Default::default());
     for _ in 0..tpl_cnt {
-        let k = read_str(&mut r)?;
+        let k = read_str(r)?;
         r.read_exact(&mut u32_buf)?;
         let vlen = u32::from_le_bytes(u32_buf) as usize;
         let mut vbuf = vec![0u8; vlen];
@@ -639,9 +735,9 @@ fn read_binary_cache(
     let mut ability_modifier_sources =
         FxHashMap::with_capacity_and_hasher(am_cnt, Default::default());
     for _ in 0..am_cnt {
-        let k = read_str(&mut r)?;
-        let ab = read_str(&mut r)?;
-        let rel = read_str(&mut r)?;
+        let k = read_str(r)?;
+        let ab = read_str(r)?;
+        let rel = read_str(r)?;
         ability_modifier_sources.insert(k, (ab, rel));
     }
 
@@ -649,8 +745,8 @@ fn read_binary_cache(
     let sym_cnt = u32::from_le_bytes(u32_buf) as usize;
     let mut symbol_sources = FxHashMap::with_capacity_and_hasher(sym_cnt, Default::default());
     for _ in 0..sym_cnt {
-        let k = read_str(&mut r)?;
-        let rel = read_str(&mut r)?;
+        let k = read_str(r)?;
+        let rel = read_str(r)?;
         symbol_sources.insert(k, rel);
     }
 
@@ -664,4 +760,40 @@ fn read_binary_cache(
         files_scanned: 0,
         loaded_from_cache: true,
     })
+}
+
+fn write_binary_cache_atomic(
+    cache_path: &Path,
+    abs_root: &str,
+    file_count: u64,
+    max_mtime_ns: u64,
+    idx: &AbilityIndex,
+) -> io::Result<()> {
+    if let Some(parent) = cache_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let pid = std::process::id();
+    #[cfg(target_arch = "wasm32")]
+    let pid = 0u32;
+    let tmp_path = cache_path.with_extension(format!("tmp.{pid}"));
+    {
+        let file = File::create(&tmp_path)?;
+        let mut w = BufWriter::with_capacity(256 * 1024, file);
+        write_index_payload(&mut w, abs_root, file_count, max_mtime_ns, idx)?;
+        w.flush()?;
+    }
+    fs::rename(&tmp_path, cache_path)?;
+    Ok(())
+}
+
+fn read_binary_cache(
+    cache_path: &Path,
+    expected_root: &str,
+    expected_count: u64,
+    expected_mtime: u64,
+) -> io::Result<AbilityIndex> {
+    let file = File::open(cache_path)?;
+    let mut r = BufReader::with_capacity(256 * 1024, file);
+    read_index_payload(&mut r, Some((expected_root, expected_count, expected_mtime)))
 }

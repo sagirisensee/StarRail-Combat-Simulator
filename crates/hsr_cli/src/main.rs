@@ -2,6 +2,7 @@
 
 mod beam;
 mod freerun;
+mod pack_web_data;
 mod query;
 mod server;
 
@@ -38,6 +39,7 @@ fn print_usage() {
   hsr bench [--from-log <case> | --all] [--iters <n>] [--av <val>] [--max-turns <n>] [--jobs <n>]
   hsr serve [--host <127.0.0.1>] [--port <8765>]
   hsr query [<SymbolOrSubstr> [--list] | --hash <int...> | --buff <id> | --equip <id> | --monster <id> | --battle-event <id>]
+  hsr pack-web-data [--out <dir>] [--avatars <id,id,...>] [--stages <id,id,...>] [--golden-stages] [--verify]
 "
     );
 }
@@ -466,6 +468,16 @@ fn main() {
                 }
             },
             "query" => std::process::exit(query::run_query(&repo_root, &raw_all[1..])),
+            "pack-web-data" => match pack_web_data::parse_pack_web_data_args(&raw_all[1..]) {
+                Ok(pa) => std::process::exit(pack_web_data::run_pack_web_data(&repo_root, &pa)),
+                Err(msg) => {
+                    if !msg.is_empty() {
+                        eprintln!("Error: {msg}");
+                    }
+                    print_usage();
+                    std::process::exit(if msg.is_empty() { 0 } else { 2 });
+                }
+            },
             _ => {}
         }
     }
