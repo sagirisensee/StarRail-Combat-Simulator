@@ -243,6 +243,17 @@ pub fn beam_search_ult_timing(
     policies: Vec<(String, String)>,
     cfg: &BeamConfig,
 ) -> Result<BeamSearchResult, String> {
+    beam_search_ult_timing_with_progress(base_sim, policies, cfg, None)
+}
+
+/// Same as `beam_search_ult_timing`, with an optional per-window progress callback
+/// `cb(window_explored, max_windows, evaluations, &best_metrics) -> bool` (return `false` to cancel).
+pub fn beam_search_ult_timing_with_progress(
+    base_sim: &TurnSimulator,
+    policies: Vec<(String, String)>,
+    cfg: &BeamConfig,
+    mut on_window: Option<&mut dyn FnMut(usize, usize, usize, &RolloutMetrics) -> bool>,
+) -> Result<BeamSearchResult, String> {
     let t0 = Instant::now();
     let beam_width = cfg.beam_width.max(1);
 
@@ -348,6 +359,12 @@ pub fn beam_search_ult_timing(
                 best_summary = sum.clone();
                 best_sim = sim.clone();
                 best_decisions = next_candidates[*best_idx].decisions.clone();
+            }
+        }
+
+        if let Some(cb) = on_window.as_deref_mut() {
+            if !cb(windows_explored, cfg.max_windows, evaluations, &best_metrics) {
+                break;
             }
         }
 

@@ -1754,30 +1754,63 @@ fn handle_optimize_sse(
 
     let mut beam_hold_diffs: Vec<Value> = Vec::new();
     let mut best_beam_pair: Option<(TurnSimulator, hsr_kernel::simulator::BattleSummary)> = None;
+    let mut beam_cancelled = false;
 
     for s_idx in 0..seed_count {
+        if beam_cancelled {
+            break;
+        }
         let seed_pol = ranked
             .get(s_idx)
             .map(|m| m.policies.clone())
             .unwrap_or_else(|| best.policies.clone());
-        let frac = 0.68 + 0.27 * ((s_idx as f64) / (seed_count.max(1) as f64));
-        send_sse_event(
-            stream,
-            "progress",
-            &json!({
+        let seed_base_frac = 0.68 + 0.28 * ((s_idx as f64) / (seed_count.max(1) as f64));
+        let seed_span = 0.28 / (seed_count.max(1) as f64);
+        let cm_str = challenge_mode.as_str();
+        let best_before_seed = best.clone();
+
+        let mut on_win = |win_idx: usize, win_max: usize, b_evals: usize, cur_best: &RolloutMetrics| -> bool {
+            let live_best = if compare_rollouts_desc(cur_best, &best_before_seed)
+                == std::cmp::Ordering::Less
+            {
+                cur_best
+            } else {
+                &best_before_seed
+            };
+            let frac = seed_base_frac + seed_span * ((win_idx as f64) / (win_max.max(1) as f64));
+            let elapsed = t0.elapsed().as_secs_f64();
+            let ev = json!({
                 "phase": "beam",
                 "progress": (frac * 1000.0).round() / 1000.0,
                 "message": format!(
-                    "正在执行终结技时机 Beam Search（种子 {}/{seed_count}，宽 {beam_width}，窗 {max_windows}）...",
+                    "大招时机 Beam Search（种子 {}/{seed_count} · 窗口 {win_idx}/{win_max}）...",
                     s_idx + 1
                 ),
-                "evaluations": total_evals,
+                "evaluations": total_evals + b_evals,
                 "workers_used": n_jobs,
-                "elapsed_s": (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-            }),
-        )?;
+                "elapsed_s": (elapsed * 10.0).round() / 10.0,
+                "best": {
+                    "cleared": live_best.victory,
+                    "final_cycle": cycle_for_mode(live_best.final_av, cm_str),
+                    "final_av": (live_best.final_av * 100.0).round() / 100.0,
+                    "total_damage": (live_best.player_damage * 100.0).round() / 100.0,
+                    "downed_count": if live_best.defeat { 1 } else { 0 },
+                    "override_count": 0,
+                },
+            });
+            if send_sse_event(stream, "progress", &ev).is_err() {
+                beam_cancelled = true;
+                return false;
+            }
+            true
+        };
 
-        if let Ok(bres) = crate::beam::beam_search_ult_timing(&base_sim, seed_pol, &beam_cfg) {
+        if let Ok(bres) = crate::beam::beam_search_ult_timing_with_progress(
+            &base_sim,
+            seed_pol,
+            &beam_cfg,
+            Some(&mut on_win),
+        ) {
             total_evals += bres.evaluations;
             if compare_rollouts_desc(&bres.best_metrics, &best) == std::cmp::Ordering::Less
                 || best_beam_pair.is_none()
@@ -1785,6 +1818,7 @@ fn handle_optimize_sse(
                         == std::cmp::Ordering::Equal
             {
                 best = bres.best_metrics;
+                best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
                 beam_hold_diffs.clear();
                 for d in &bres.best_decisions {
                     if d.choice == crate::beam::UltChoice::Hold {
@@ -1801,6 +1835,10 @@ fn handle_optimize_sse(
                 best_beam_pair = Some((bres.best_sim, bres.best_summary));
             }
         }
+    }
+
+    if beam_cancelled {
+        return Ok(());
     }
 
     let (opt_sim, opt_summary) = match best_beam_pair {
