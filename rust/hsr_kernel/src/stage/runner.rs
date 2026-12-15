@@ -780,20 +780,6 @@ impl TurnSimulator {
                     };
                     (sk_key, ab)
                 };
-                let sv_avatar_id = self
-                    .world
-                    .get_entity(&actor_name)
-                    .map(|e| e.avatar_id)
-                    .unwrap_or(0);
-                if sv_avatar_id == 11512 && eff_sk_key_owned == "Skill01" {
-                    let gained = self.world.sp.generate(
-                        1,
-                        &actor_name,
-                        "Servant",
-                        self.world.current_av,
-                    );
-                    let _ = self.world.dispatch_listen_bp_change(&actor_name, gained);
-                }
                 servant_sk_key_override = Some(eff_sk_key_owned);
                 ("Servant".to_string(), ab, "Servant".to_string())
             } else if is_countdown {

@@ -2373,6 +2373,7 @@ impl PyTurnSimulator {
             disabled_skill_types: disabled_skill_types.unwrap_or_default().into_iter().collect(),
             allowed_insert_custom_tags: FxHashSet::default(),
             attached_crazy_ai_behaviors: FxHashMap::default(),
+            attached_blocked_commands: FxHashMap::default(),
             stacked_red_stance: (0.0, 0),
             destroyed: false,
             stats_detached: false,

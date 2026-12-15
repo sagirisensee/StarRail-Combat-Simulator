@@ -241,6 +241,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.SetIronTombInfinityHPUI",
     "RPG.GameCore.SetIronTombProgress",
     "RPG.GameCore.SetLayerWeight",
+    "RPG.GameCore.SetLevelChallengeTurnLimit",
     "RPG.GameCore.SetLocalOffsetAsMoveTarget",
     "RPG.GameCore.SetModifierEffectVisible",
     "RPG.GameCore.SetModifierOverrideNameForStatus",

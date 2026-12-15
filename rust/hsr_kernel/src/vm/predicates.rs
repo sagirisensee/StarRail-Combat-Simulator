@@ -451,7 +451,12 @@ fn eval_predicate_raw(
         }
 
         "RPG.GameCore.ByRankActivated" => {
-            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let targets = if pred.get("TargetType").is_some_and(|v| !v.is_null()) {
+                resolve_target_type(world, pred.get("TargetType"), ctx)
+            } else {
+                let caster_alias = serde_json::json!({"Alias": "Caster"});
+                resolve_target_type(world, Some(&caster_alias), ctx)
+            };
             let th = pred
                 .get("TriggerKey")
                 .and_then(|v| v.get("Hash"))

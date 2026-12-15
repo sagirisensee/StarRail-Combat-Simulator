@@ -335,6 +335,7 @@ impl TurnSimulator {
         ent.damage_res = bp.damage_res.clone();
         ent.monster_id = bp.monster_id;
         ent.monster_template_id = bp.monster_template_id;
+        ent.summon_ids = bp.summon_ids.clone();
         ent.monster_rank = bp.rank.clone();
         ent.custom_value_tag_hashes = bp.custom_value_tag_hashes.clone();
         ent.max_phase = bp.max_phase.max(bp.phase_max_hps.len() as i32).max(1);
@@ -594,11 +595,10 @@ impl TurnSimulator {
             while self.world.infinite_wave_cursor < limit && formation_count < max_field {
                 let (bp, _eg) = self.world.infinite_wave_pool[self.world.infinite_wave_cursor].clone();
                 self.world.infinite_wave_cursor += 1;
-                let is_controller = bp.monster_id == 8003060
-                    || bp
-                        .ability_list
-                        .iter()
-                        .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
+                let is_controller = bp
+                    .ability_list
+                    .iter()
+                    .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
                 let ename = self.spawn_wave_enemy_from_blueprint(&bp, is_controller);
                 if !is_controller {
                     if let Some(e) = self.world.get_entity_mut(&ename) {
@@ -616,11 +616,10 @@ impl TurnSimulator {
             self.world.recorded_formation_slots.clear();
 
             for (bp, _eg) in &next_wave.enemy_blueprints {
-                let is_controller = bp.monster_id == 8003060
-                    || bp
-                        .ability_list
-                        .iter()
-                        .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
+                let is_controller = bp
+                    .ability_list
+                    .iter()
+                    .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
                 let ename = self.spawn_wave_enemy_from_blueprint(bp, is_controller);
                 spawned_entries.push((ename, bp.clone()));
             }

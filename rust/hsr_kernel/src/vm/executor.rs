@@ -194,6 +194,7 @@ pub struct SummonMonsterBlueprint {
     pub phase_max_hps: Vec<f64>,
     pub phase_max_toughnesses: Vec<f64>,
     pub stance_count: i32,
+    pub summon_ids: Vec<i32>,
 }
 
 /// Skill metadata for a `DummyCharacter` / `BattleEvent` entity.
@@ -360,6 +361,8 @@ pub struct BattleWorld {
     pub character_id_groups: FxHashMap<String, FxHashSet<i32>>,
     /// Generic MazeBuff ID -> `[(ability_name, params)]` table for `ShowBattleCardBuffSelection`.
     pub maze_buff_abilities: FxHashMap<i64, Vec<(String, Vec<f64>)>>,
+    /// Generic MazeBuff ID -> `ParamList` table for `SetDynamicValueByMazeBuffConfig`.
+    pub maze_buff_params: FxHashMap<i64, Vec<f64>>,
     /// Generic `ConfigCommonSkillPool` registry: `pool_name -> Vec<CommonSkillDef>`.
     pub common_skill_pools: FxHashMap<String, Vec<CommonSkillDef>>,
     /// Per-entity registered common skills `(entity_name, skill_name) -> CommonSkillDef`.
@@ -435,6 +438,9 @@ pub struct BattleWorld {
     /// (entity, SkillTriggerKey) -> {属性名: 数值}，供 `SetDynamicValueBySkillProperty` 读取。
     /// 由 Python 桥在导出单位时填充；缺失该项时该任务按 0 处理（与 Python 无 spec 时一致）。
     pub entity_skill_props: FxHashMap<(String, String), FxHashMap<String, f64>>,
+    pub character_row_sp_need_overrides: FxHashMap<String, f64>,
+    pub skill_row_sp_need_overrides: FxHashMap<(String, String), f64>,
+    pub skill_param_dyn_bindings: FxHashMap<(String, String), Vec<(usize, i32)>>,
 
     pub static_crazy_ai_behaviors: FxHashMap<String, Vec<(String, Vec<String>)>>,
     pub damage_log: Vec<DamageEventRecord>,
@@ -537,6 +543,7 @@ impl BattleWorld {
             pending_chance_hint_mods: Vec::new(),
             character_id_groups: FxHashMap::default(),
             maze_buff_abilities: FxHashMap::default(),
+            maze_buff_params: FxHashMap::default(),
             common_skill_pools: FxHashMap::default(),
             common_skills: FxHashMap::default(),
             auto_use_bound_ultra_skills: FxHashMap::default(),
@@ -599,6 +606,9 @@ impl BattleWorld {
             triggered_custom_strings: Vec::new(),
             skill_property_overrides: FxHashMap::default(),
             entity_skill_props: FxHashMap::default(),
+            character_row_sp_need_overrides: FxHashMap::default(),
+            skill_row_sp_need_overrides: FxHashMap::default(),
+            skill_param_dyn_bindings: FxHashMap::default(),
             static_crazy_ai_behaviors: FxHashMap::default(),
             damage_log: Vec::new(),
             record_break_damage: false,
@@ -2587,8 +2597,18 @@ impl BattleWorld {
                 if matches!(prop_type.as_str(), "BPNeed" | "BPAdd" | "SPBase") && val < 0.0 {
                     val = 0.0;
                 }
-                // NOTE: Python 另有 `rt.get_skill_sp_need_override` 覆盖 SPNeed；
-                // Rust 侧暂无该通道，遇到需要它的用例再补。
+                if prop_type == "SPNeed" {
+                    if let Some(&ov_sp) = self
+                        .skill_row_sp_need_overrides
+                        .get(&(read_tid.clone(), sk_key.clone()))
+                    {
+                        val = ov_sp;
+                    } else if sk_key == "Skill03" {
+                        if let Some(&ov_sp) = self.character_row_sp_need_overrides.get(&read_tid) {
+                            val = ov_sp;
+                        }
+                    }
+                }
                 if let Some(ovs) = self.skill_property_overrides.get(&read_tid) {
                     for ov in ovs {
                         if ov.property_type == prop_type
@@ -3661,10 +3681,14 @@ impl BattleWorld {
                         Some(_) => tid.clone(),
                         None => continue,
                     };
-                    let uses_special = self
+                    let (uses_special, is_blocked) = self
                         .get_entity(&ep_tid)
-                        .is_some_and(|e| e.uses_special_sp);
-                    if !ignore_block && uses_special && !(mfunc == "Set" && ep_tid == ctx.caster_id) {
+                        .map(|e| (e.uses_special_sp, e.blocked_command_types.contains("ModifySP")))
+                        .unwrap_or((false, false));
+                    if !ignore_block
+                        && (is_blocked
+                            || (uses_special && !(mfunc == "Set" && ep_tid == ctx.caster_id)))
+                    {
                         continue;
                     }
                     if let Some(e) = self.get_entity_mut(&ep_tid) {
@@ -3715,10 +3739,11 @@ impl BattleWorld {
                         Some(_) => tid.clone(),
                         None => continue,
                     };
-                    let uses_special = self
+                    let (uses_special, is_blocked) = self
                         .get_entity(&ep_tid)
-                        .is_some_and(|e| e.uses_special_sp);
-                    if !ignore_block && uses_special {
+                        .map(|e| (e.uses_special_sp, e.blocked_command_types.contains("ModifySP")))
+                        .unwrap_or((false, false));
+                    if !ignore_block && (is_blocked || uses_special) {
                         continue;
                     }
                     let err = self.calculate_entity_stat(&ep_tid, StatType::Err, false, None);
@@ -7026,6 +7051,192 @@ impl BattleWorld {
                     self.named_targets_map.remove(&uniq);
                 }
             }
+            "RPG.GameCore.SetDynamicValueByMazeBuffConfig" => {
+                if let Some(Value::Object(qlist)) = map.get("QueryList") {
+                    for (dk, qspec) in qlist {
+                        let Some(Value::Object(qm)) = Some(qspec) else {
+                            continue;
+                        };
+                        let mb_id = qm
+                            .get("MazeBuffID")
+                            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                            .unwrap_or(0);
+                        let idx = qm
+                            .get("Index")
+                            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                            .unwrap_or(1);
+                        let val = self
+                            .maze_buff_params
+                            .get(&mb_id)
+                            .and_then(|pl| {
+                                if idx >= 1 && (idx as usize) <= pl.len() {
+                                    Some(pl[(idx - 1) as usize])
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0.0);
+                        let kh = dotnet_hash(dk);
+                        if let Some(muid) = ctx.modifier_uid {
+                            if let Some(m) = self.modifier_engine.get_modifier_mut(muid) {
+                                m.dynamic_values.insert(kh, val);
+                            }
+                        }
+                        self.write_dynamic_scoped(map, ctx, kh, val)?;
+                    }
+                }
+            }
+            "RPG.GameCore.SwitchByCommandType" => {
+                self.sync_views();
+                let targets = if map.get("TargetType").is_some_and(|v| !v.is_null()) {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    let fallback = ctx
+                        .modifier_owner_id
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| ctx.caster_id.clone());
+                    vec![fallback]
+                };
+                let cmd_type = map
+                    .get("CommandType")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ModifySP")
+                    .to_string();
+                let is_block = !map.get("Enable").and_then(Value::as_bool).unwrap_or(false);
+                for tid in targets {
+                    if tid.is_empty() || tid == "__LEVEL__" || self.get_entity(&tid).is_none() {
+                        continue;
+                    }
+                    if let Some(muid) = ctx.modifier_uid {
+                        if let Some(m) = self.modifier_engine.get_modifier_mut(muid) {
+                            let cmd_set = m
+                                .attached_blocked_commands
+                                .entry(tid.clone())
+                                .or_default();
+                            if is_block {
+                                cmd_set.insert(cmd_type.clone());
+                            } else {
+                                cmd_set.remove(&cmd_type);
+                            }
+                        }
+                    } else if let Some(e) = self.get_entity_mut(&tid) {
+                        if is_block {
+                            e.static_blocked_command_types.insert(cmd_type.clone());
+                        } else {
+                            e.static_blocked_command_types.remove(&cmd_type);
+                        }
+                    }
+                    self.recompute_entity_blocked_commands(&tid);
+                }
+            }
+            "RPG.GameCore.SetDynamicValueByWorldLevel" => {
+                let key = crate::vm::predicates::str_val(
+                    map.get("DynamicKey").or_else(|| map.get("Key")),
+                );
+                let kh = dotnet_hash(&key);
+                self.write_dynamic_scoped(map, ctx, kh, 6.0)?;
+            }
+            "RPG.GameCore.ChangeCharacterRowData" => {
+                self.sync_views();
+                let targets = if map.get("TargetType").is_some_and(|v| !v.is_null()) {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    let fallback = ctx
+                        .modifier_owner_id
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| ctx.caster_id.clone());
+                    vec![fallback]
+                };
+                let sp_need_set = map
+                    .get("SPNeedSet")
+                    .filter(|v| !v.is_null())
+                    .map(|v| self.eval_dynamic_value(Some(v), ctx, 0.0));
+                let mut skill_overrides: Vec<(String, Option<f64>, Vec<(usize, f64)>)> = Vec::new();
+                if let Some(Value::Array(skills)) = map.get("Skills") {
+                    for sk in skills {
+                        let Some(skm) = sk.as_object() else {
+                            continue;
+                        };
+                        let tkey = skm
+                            .get("TriggerKey")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if tkey.is_empty() {
+                            continue;
+                        }
+                        let sk_sp = skm
+                            .get("SPNeedSet")
+                            .filter(|v| !v.is_null())
+                            .map(|v| self.eval_dynamic_value(Some(v), ctx, 0.0));
+                        let mut pmap: Vec<(usize, f64)> = Vec::new();
+                        if let Some(Value::Object(raw_plist)) = skm.get("ParamList") {
+                            for (raw_k, raw_v) in raw_plist {
+                                let Ok(raw_i) = raw_k.parse::<i64>() else {
+                                    continue;
+                                };
+                                let zero_idx = if raw_i >= 1 { (raw_i - 1) as usize } else { 0 };
+                                let val = self.eval_dynamic_value(Some(raw_v), ctx, 0.0);
+                                pmap.push((zero_idx, val));
+                            }
+                        }
+                        skill_overrides.push((tkey, sk_sp, pmap));
+                    }
+                }
+                for tid in targets {
+                    if tid.is_empty() {
+                        continue;
+                    }
+                    if let Some(sp_val) = sp_need_set {
+                        self.character_row_sp_need_overrides
+                            .insert(tid.clone(), sp_val);
+                        if let Some(e) = self.get_entity_mut(&tid) {
+                            e.max_energy = sp_val;
+                        }
+                    }
+                    let servant_names: Vec<String> = self
+                        .entities
+                        .iter()
+                        .filter(|e| e.master_name.as_deref() == Some(tid.as_str()) && e.name != tid)
+                        .map(|e| e.name.clone())
+                        .collect();
+                    for (tkey, sk_sp, pmap) in &skill_overrides {
+                        if let Some(sk_val) = *sk_sp {
+                            self.skill_row_sp_need_overrides
+                                .insert((tid.clone(), tkey.clone()), sk_val);
+                            self.entity_skill_props
+                                .entry((tid.clone(), tkey.clone()))
+                                .or_default()
+                                .insert("SPNeed".to_string(), sk_val);
+                            if tkey == "Skill03" && sp_need_set.is_none() {
+                                if let Some(e) = self.get_entity_mut(&tid) {
+                                    e.max_energy = sk_val;
+                                }
+                            }
+                        }
+                        if !pmap.is_empty() {
+                            let mut sync_targets = vec![tid.clone()];
+                            sync_targets.extend(servant_names.iter().cloned());
+                            for st in sync_targets {
+                                if let Some(bindings) = self
+                                    .skill_param_dyn_bindings
+                                    .get(&(st.clone(), tkey.clone()))
+                                    .cloned()
+                                {
+                                    for (b_idx, h) in bindings {
+                                        if let Some((_, v)) = pmap.iter().find(|(pi, _)| *pi == b_idx) {
+                                            self.set_entity_dynamic_and_notify(&st, h, *v)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             "GBCBJOBGHNO" | "GIFBHKAGPEG" | "MHJOIIOMENF" => {}
 
             // Known presentation / audited obfuscated no-op tasks vs. truly unhandled tasks.
@@ -7541,6 +7752,7 @@ mod tests {
                 phase_max_hps: Vec::new(),
                 phase_max_toughnesses: Vec::new(),
                 stance_count: 1,
+                summon_ids: Vec::new(),
             },
         );
 
@@ -8037,6 +8249,7 @@ mod tests {
                 phase_max_hps: vec![10000.0, 12000.0, 16500.0],
                 phase_max_toughnesses: vec![1200.0, 1320.0, 2040.0],
                 stance_count: 1,
+                summon_ids: Vec::new(),
             },
         );
 

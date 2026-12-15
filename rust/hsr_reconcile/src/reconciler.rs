@@ -564,6 +564,17 @@ pub fn reconcile_case_with_loader(
         gt_total += d.damage;
     }
 
+    if opts.show_timeline && opts.inspect_av.is_some() {
+        for row in &sim.world.diag.delay_diag {
+            if opts.inspect_av.is_none_or(|iav| (row.0 - iav).abs() <= opts.av_window) {
+                println!(
+                    "  [DELAY] av={:7.4} ent={} old={:.1} new={:.1} tag={} cur={} rq={:?}",
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6
+                );
+            }
+        }
+    }
+
     // Aggregate Rust non-DoT player-side damage.
     let mut rs_by_av: BTreeMap<i64, f64> = BTreeMap::new();
     let mut sim_total = 0.0_f64;
@@ -710,3 +721,4 @@ pub fn reconcile_case(
     let mut loader = GameDataLoader::new(data_root);
     reconcile_case_with_loader(&mut loader, log_path, opts)
 }
+

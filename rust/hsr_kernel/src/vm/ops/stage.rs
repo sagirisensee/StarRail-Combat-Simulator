@@ -322,6 +322,7 @@ impl BattleWorld {
                 ent.damage_res = bp.damage_res.clone();
                 ent.monster_id = bp.monster_id;
                 ent.monster_template_id = bp.monster_template_id;
+                ent.summon_ids = bp.summon_ids.clone();
                 ent.monster_rank = bp.rank.clone();
                 ent.custom_value_tag_hashes = bp.custom_value_tag_hashes.clone();
 
@@ -456,7 +457,16 @@ impl BattleWorld {
                     }
                 }
             }
+            let caster_summon_ids: Vec<i32> = self
+                .get_entity(&caster_id)
+                .map(|e| e.summon_ids.clone())
+                .unwrap_or_default();
             let explicit_mid = mid > 0;
+            if mid <= 0 {
+                if let Some(&first_caster_sid) = caster_summon_ids.first() {
+                    mid = first_caster_sid;
+                }
+            }
             if mid <= 0 && !self.summon_blueprints.is_empty() {
                 // Match Python stage_runner.py:721-722 fallback when MonsterID hash (e.g. SummonID01) is unset:
                 // prefer v2_enemy_spawns near current_av if available, else first deterministic wave summon blueprint.
@@ -608,6 +618,7 @@ impl BattleWorld {
             ent.damage_res = bp.damage_res.clone();
             ent.monster_id = bp.monster_id;
             ent.monster_template_id = bp.monster_template_id;
+            ent.summon_ids = bp.summon_ids.clone();
             ent.monster_rank = bp.rank.clone();
             ent.master_name = Some(caster_id.clone());
             ent.custom_value_tag_hashes = bp.custom_value_tag_hashes.clone();

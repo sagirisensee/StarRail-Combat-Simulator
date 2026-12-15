@@ -36,19 +36,6 @@ use serde_json::Value;
 const MAZE_BUFF_PARAM_HASHES: [i32; 5] = [462955996, 59671469, 1625755410, 866240523, -1862642832];
 const BUILTIN_STANCE_HASHES: [i32; 3] = [1659254037, 1182064154, -1315627076];
 
-fn canonical_servant_name(servant_id: i64) -> String {
-    match servant_id {
-        11402 => "衣匠".to_string(),
-        11407 => "死龙•玻吕刻斯".to_string(),
-        11409 => "小伊卡".to_string(),
-        11413 => "长夜".to_string(),
-        11415 => "德谬歌".to_string(),
-        11512 => "晴空乐手".to_string(),
-        18007 => "迷迷".to_string(),
-        _ => format!("Servant_{servant_id}"),
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PreBattlePanelStats {
     pub raw: FxHashMap<String, f64>,
@@ -588,6 +575,20 @@ fn collect_passive_abilities(char_spec: &CompiledCharacterSpec) -> Vec<String> {
             }
         }
     }
+    let mut entry_by_skill: FxHashMap<String, String> = FxHashMap::default();
+    if let Some(slist) = char_spec.config.get("SkillList").and_then(Value::as_array) {
+        for sk in slist {
+            let sk_name = sk.get("Name").and_then(Value::as_str).unwrap_or("");
+            let ea = sk
+                .get("EntryAbility")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !sk_name.is_empty() && !ea.is_empty() {
+                entry_by_skill.insert(sk_name.to_string(), ea.to_string());
+            }
+        }
+    }
     if let Some(sa_list) = char_spec
         .config
         .get("SkillAbilityList")
@@ -596,10 +597,20 @@ fn collect_passive_abilities(char_spec: &CompiledCharacterSpec) -> Vec<String> {
         for item in sa_list {
             let sk = item.get("Skill").and_then(Value::as_str).unwrap_or("");
             if sk.starts_with("SkillP") {
-                if let Some(abs) = item.get("AbilityList").and_then(Value::as_array) {
+                if let Some(ea) = entry_by_skill.get(sk) {
+                    push(ea);
+                } else if let Some(abs) = item.get("AbilityList").and_then(Value::as_array) {
                     for ab_v in abs {
                         if let Some(s) = ab_v.as_str() {
-                            push(s);
+                            if (s.contains("Passive")
+                                || s.contains("BattleCry")
+                                || s.contains("DeathRattle"))
+                                && !s.contains("Insert")
+                                && !s.contains("Resummon")
+                                && !s.contains("Camera")
+                            {
+                                push(s);
+                            }
                         }
                     }
                 }
@@ -608,7 +619,9 @@ fn collect_passive_abilities(char_spec: &CompiledCharacterSpec) -> Vec<String> {
     }
     if let Some(slist) = char_spec.config.get("SkillList").and_then(Value::as_array) {
         for sk in slist {
-            if sk.get("SkillType").and_then(Value::as_str) == Some("Passive") {
+            let st = sk.get("SkillType").and_then(Value::as_str);
+            let ut = sk.get("UseType").and_then(Value::as_str);
+            if st == Some("Passive") || ut == Some("Passive") {
                 if let Some(ea) = sk.get("EntryAbility").and_then(Value::as_str) {
                     push(ea);
                 }
@@ -1011,6 +1024,7 @@ fn monster_to_blueprint(
         phase_max_hps,
         phase_max_toughnesses,
         stance_count: m.stance_count.max(1) as i32,
+        summon_ids: m.summon_ids.iter().map(|&id| id as i32).collect(),
     })
 }
 
@@ -1158,7 +1172,7 @@ fn register_member_equipment_and_passives(
             ctx.ability_target_ids = vec![name.clone()];
             ctx.modifier_owner_id = Some(name.clone());
             ctx.local_dynamics = lc_dyn.clone();
-            sim.world.execute_ability(lc_ab, ctx, "OnAdd")?;
+            sim.world.execute_ability(lc_ab, ctx, "OnStart")?;
         }
     }
 
@@ -1174,7 +1188,7 @@ fn register_member_equipment_and_passives(
             ctx.ability_target_ids = vec![name.clone()];
             ctx.modifier_owner_id = Some(name.clone());
             ctx.local_dynamics = rel_dyn.clone();
-            sim.world.execute_ability(rel_ab, ctx, "OnAdd")?;
+            sim.world.execute_ability(rel_ab, ctx, "OnStart")?;
         }
     }
 
@@ -1402,11 +1416,23 @@ pub fn build_battle(
                 .insert(pname.clone(), converted);
         }
     }
-    // Populate MazeBuff ability lookup table for ShowBattleCardBuffSelection
+    // Populate MazeBuff ability & param lookup tables
     let mut mb_abilities: FxHashMap<i64, Vec<(String, Vec<f64>)>> = FxHashMap::default();
-    for map_opt in [&loader.tables.maze_buffs, &loader.tables.avatar_maze_buffs] {
+    let mut mb_params: FxHashMap<i64, Vec<f64>> = FxHashMap::default();
+    for (idx_map, map_opt) in [&loader.tables.maze_buffs, &loader.tables.avatar_maze_buffs]
+        .iter()
+        .enumerate()
+    {
         if let Some(mb) = map_opt {
             for (&tid, row) in mb {
+                let params: Vec<f64> = row
+                    .get("ParamList")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().map(|p| unwrap_excel_f64(Some(p), 0.0)).collect())
+                    .unwrap_or_default();
+                if idx_map == 0 {
+                    mb_params.entry(tid).or_insert_with(|| params.clone());
+                }
                 let ab_key = row
                     .get("InBattleBindingKey")
                     .and_then(Value::as_str)
@@ -1414,11 +1440,6 @@ pub fn build_battle(
                 if ab_key.is_empty() {
                     continue;
                 }
-                let params = row
-                    .get("ParamList")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().map(|p| unwrap_excel_f64(Some(p), 0.0)).collect())
-                    .unwrap_or_default();
                 mb_abilities
                     .entry(tid)
                     .or_default()
@@ -1427,6 +1448,7 @@ pub fn build_battle(
         }
     }
     sim.world.maze_buff_abilities = mb_abilities;
+    sim.world.maze_buff_params = mb_params;
 
     // Compile stage
     let stage: CompiledStageSpec = {
@@ -1636,7 +1658,7 @@ pub fn build_battle(
             servant_ability_stance_lists = sv_spec.ability_stance_lists.clone();
             Some(ServantBlueprint {
                 servant_id: sv_id as i32,
-                name: canonical_servant_name(sv_id),
+                name: loader.tables.get_servant_name(sv_id),
                 hp_base: inh.hp_base,
                 hp_inherit: inh.hp_inherit,
                 speed_base: inh.speed_base,
@@ -1676,16 +1698,40 @@ pub fn build_battle(
         });
     }
 
-    // Compile stage battle events
+    // Compile stage and monster-referenced battle events
     let mut compiled_be_bps: Vec<BattleEventBlueprint> = Vec::new();
+    let mut seen_be_ids: FxHashSet<i64> = FxHashSet::default();
+    let mut push_be = |be: &CompiledBattleEventSpec| -> Result<(), String> {
+        if seen_be_ids.insert(be.battle_event_id) {
+            let ab_idx = loader.ability_index.as_ref().unwrap();
+            compiled_be_bps.push(compile_battle_event_blueprint(
+                &mut loader.tables,
+                ab_idx,
+                be,
+                stage.level,
+            )?);
+        }
+        Ok(())
+    };
     for be in &stage.battle_events {
-        let ab_idx = loader.ability_index.as_ref().unwrap();
-        compiled_be_bps.push(compile_battle_event_blueprint(
-            &mut loader.tables,
-            ab_idx,
-            be,
-            stage.level,
-        )?);
+        push_be(be)?;
+    }
+    for w in &stage.waves {
+        for mon in &w.monsters {
+            for be in &mon.battle_events {
+                push_be(be)?;
+            }
+        }
+        for sm in w.summon_monsters.values() {
+            for be in &sm.battle_events {
+                push_be(be)?;
+            }
+        }
+    }
+    for sm in stage.summon_monsters.values() {
+        for be in &sm.battle_events {
+            push_be(be)?;
+        }
     }
 
     // Collect seed ability names for transitive compilation
@@ -1838,7 +1884,7 @@ pub fn build_battle(
         }
     }
 
-    let (final_abs, final_has_gmod) = {
+    let (final_abs, _final_has_gmod) = {
         let ab_idx = loader.ability_index.as_ref().unwrap();
         let (abs, hg, _) =
             ab_idx.collect_transitive_abilities(seed_abilities.iter().map(String::as_str));
@@ -1865,10 +1911,8 @@ pub fn build_battle(
         for (aname, aval) in &ab_idx.global_target_aliases {
             bundle.load_global_target_alias_value(aname, aval);
         }
-        if final_has_gmod {
-            for (gname, gval) in &ab_idx.global_modifiers {
-                bundle.load_global_modifier_value(gname, gval);
-            }
+        for (gname, gval) in &ab_idx.global_modifiers {
+            bundle.load_global_modifier_value(gname, gval);
         }
     }
 
@@ -1973,6 +2017,20 @@ pub fn build_battle(
             sim.world
                 .rank_activated
                 .insert((m.entity_name.clone(), rk as i32));
+            if (1..=6).contains(&rk) {
+                if let Ok(hashes) = loader.tables.get_rank_trigger_hashes(rk) {
+                    for rh in hashes {
+                        sim.world
+                            .rank_activated
+                            .insert((m.entity_name.clone(), rh));
+                    }
+                }
+                for rname in [format!("Rank0{rk}"), format!("Rank{rk}")] {
+                    sim.world
+                        .rank_activated
+                        .insert((m.entity_name.clone(), crate::expr::dotnet_hash(&rname)));
+                }
+            }
         }
         for (sk_key, props) in &m.skill_props {
             sim.world
@@ -2129,7 +2187,9 @@ pub fn build_battle(
         }
     }
     for be in &stage.battle_events {
-        if be.event_sub_type == "SummonMonsterInfinite" {
+        if be.event_sub_type == "SummonMonsterInfinite"
+            || be.ability_list.iter().any(|a| a.starts_with("BattleEventAbility_SummonMonsterInfinite"))
+        {
             for ab_n in &be.ability_list {
                 execute_maze_buff_ability(&mut sim, ab_n, &be.param_list)?;
             }
@@ -2192,11 +2252,10 @@ pub fn build_battle(
             while sim.world.infinite_wave_cursor < limit && fmt_cnt < max_f {
                 let (bp, _) = sim.world.infinite_wave_pool[sim.world.infinite_wave_cursor].clone();
                 sim.world.infinite_wave_cursor += 1;
-                let is_ctrl = bp.monster_id == 8003060
-                    || bp
-                        .ability_list
-                        .iter()
-                        .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
+                let is_ctrl = bp
+                    .ability_list
+                    .iter()
+                    .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
                 let ename = sim.spawn_wave_enemy_from_blueprint(&bp, is_ctrl);
                 if !is_ctrl {
                     if let Some(e) = sim.world.get_entity_mut(&ename) {
@@ -2208,11 +2267,10 @@ pub fn build_battle(
             }
         } else {
             for bp in wave0_bps {
-                let is_ctrl = bp.monster_id == 8003060
-                    || bp
-                        .ability_list
-                        .iter()
-                        .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
+                let is_ctrl = bp
+                    .ability_list
+                    .iter()
+                    .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
                 let ename = sim.spawn_wave_enemy_from_blueprint(&bp, is_ctrl);
                 wave0_spawned.push((ename, bp));
             }

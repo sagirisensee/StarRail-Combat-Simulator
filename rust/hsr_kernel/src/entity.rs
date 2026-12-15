@@ -27,6 +27,7 @@ pub struct Entity {
     pub avatar_id: u32,
     pub monster_id: i32,
     pub monster_template_id: i32,
+    pub summon_ids: Vec<i32>,
     pub monster_rank: String,
     pub monster_phase: i32,
     pub max_phase: i32,
@@ -125,6 +126,8 @@ pub struct Entity {
     pub toughness_dmg_reduction: f64,
     pub uses_special_sp: bool,
     pub extra_special_sp: f64,
+    pub blocked_command_types: FxHashSet<String>,
+    pub static_blocked_command_types: FxHashSet<String>,
 
     // Scheduling & deathrattle state
     pub master_name: Option<String>,
@@ -176,6 +179,7 @@ impl Entity {
             avatar_id: 0,
             monster_id: 0,
             monster_template_id: 0,
+            summon_ids: Vec::new(),
             monster_rank: String::new(),
             monster_phase: 1,
             max_phase: 1,
@@ -266,6 +270,8 @@ impl Entity {
             toughness_dmg_reduction: 0.10,
             uses_special_sp: false,
             extra_special_sp: 0.0,
+            blocked_command_types: FxHashSet::default(),
+            static_blocked_command_types: FxHashSet::default(),
             master_name: None,
             follow_up_phase: None,
             extra_immediate_action: false,

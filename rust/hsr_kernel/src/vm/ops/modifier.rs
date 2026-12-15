@@ -436,6 +436,31 @@ impl BattleWorld {
         Ok(Some(out.uid))
     }
 
+    pub(crate) fn recompute_entity_blocked_commands(&mut self, entity_id: &str) {
+        if entity_id.is_empty() || entity_id == "__LEVEL__" {
+            return;
+        }
+        let Some(mut blocked) = self
+            .get_entity(entity_id)
+            .map(|e| e.static_blocked_command_types.clone())
+        else {
+            return;
+        };
+        let live_uids = self.modifier_engine.all_active_uids();
+        for luid in live_uids {
+            if let Some(m) = self.modifier_engine.get_modifier(luid) {
+                if !m.destroyed {
+                    if let Some(cmds) = m.attached_blocked_commands.get(entity_id) {
+                        blocked.extend(cmds.iter().cloned());
+                    }
+                }
+            }
+        }
+        if let Some(e) = self.get_entity_mut(entity_id) {
+            e.blocked_command_types = blocked;
+        }
+    }
+
     pub fn destroy_modifier_with_lifecycle(&mut self, uid: u64) -> Result<(), String> {
         let Some((
             owner_id,
@@ -459,6 +484,7 @@ impl BattleWorld {
             had_shield,
             has_res_delta_prop,
             stacked_red_stance,
+            attached_blocked_command_targets,
         )) = self.modifier_engine.get_modifier(uid).map(|m| {
             (
                 m.owner_id.clone(),
@@ -490,6 +516,7 @@ impl BattleWorld {
                     .keys()
                     .any(|k| crate::vm::modifier_engine::element_resistance_delta_prop(k).is_some()),
                 m.stacked_red_stance,
+                m.attached_blocked_commands.keys().cloned().collect::<Vec<_>>(),
             )
         })
         else {
@@ -660,6 +687,11 @@ impl BattleWorld {
                         }
                     }
                 }
+            }
+        }
+        if !attached_blocked_command_targets.is_empty() {
+            for tid in attached_blocked_command_targets {
+                self.recompute_entity_blocked_commands(&tid);
             }
         }
         if enabled_negative_hp && !enabled_negative_hp_targets.is_empty() {
