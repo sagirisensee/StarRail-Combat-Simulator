@@ -135,18 +135,18 @@ rust/
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 # 1) Rust 全工作区单元测试
-cargo test --manifest-path rust/Cargo.toml --workspace
+cargo test --workspace
 
 # 2) 编译纯 Rust release CLI
-cargo build --release --manifest-path rust/Cargo.toml -p hsr_cli
+cargo build --release -p hsr_cli
 
 # 3) 全量 27 条 V2 实机日志严格零钉齐对账（8 核 ~8s）
-./rust/target/release/hsr reconcile --all
+./target/release/hsr reconcile --all
 
 # 4) 自由模拟 / 并行排轴搜索 / 吞吐基准 / 启动 Web 服务
-./rust/target/release/hsr freerun battle_logs/<log>.jsonl --search --top 5
-./rust/target/release/hsr bench battle_logs/<log>.jsonl --runs 16
-./rust/target/release/hsr serve --port 8000
+./target/release/hsr freerun battle_logs/<log>.jsonl --search --beam --top 5
+./target/release/hsr bench battle_logs/<log>.jsonl --iters 16
+./target/release/hsr serve --port 8000
 ```
 
 ### Windows PowerShell
@@ -155,5 +155,5 @@ cargo build --release --manifest-path rust/Cargo.toml -p hsr_cli
 .\scripts\rust_check.ps1
 
 # 启动纯 Rust Web 服务（托管 web/dist + 全量 API）
-.\rust\target\release\hsr.exe serve --port 8000
+.\target\release\hsr.exe serve --port 8000
 ```

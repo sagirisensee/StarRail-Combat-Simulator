@@ -37,8 +37,8 @@ web/node_modules/
 web/dist/
 *.tsbuildinfo
 
-# Rust kernel build artifacts
-rust/target/
+# Rust build artifacts
+target/
 *.whl
 
 
