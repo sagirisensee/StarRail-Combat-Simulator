@@ -1036,4 +1036,75 @@ impl ExcelTables {
         }
         Ok(out)
     }
+
+    /// Resolve a servant's localized display name from `AvatarServantConfig.json` + `TextMap/TextMapCHS.json`.
+    /// Cached process-wide via `OnceLock` and streamed line-by-line to avoid loading the full 54MB TextMap into memory.
+    pub fn get_servant_name(&self, servant_id: i64) -> String {
+        static SERVANT_NAMES: std::sync::OnceLock<FxHashMap<i64, String>> = std::sync::OnceLock::new();
+        let map = SERVANT_NAMES.get_or_init(|| {
+            let mut hash_to_sid: FxHashMap<String, Vec<i64>> = FxHashMap::default();
+            let sv_path = self.root.join("ExcelOutput").join("AvatarServantConfig.json");
+            if let Ok(raw) = std::fs::read_to_string(&sv_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let rows: Vec<&Value> = match &val {
+                        Value::Array(arr) => arr.iter().collect(),
+                        Value::Object(obj) => obj.values().collect(),
+                        _ => Vec::new(),
+                    };
+                    for row in rows {
+                        let sid = unwrap_excel_i64(row.get("ServantID"), 0);
+                        if sid <= 0 {
+                            continue;
+                        }
+                        if let Some(hv) = row.get("ServantName").and_then(|v| v.get("Hash")) {
+                            let hstr = hv
+                                .as_u64()
+                                .map(|u| u.to_string())
+                                .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                                .or_else(|| hv.as_str().map(str::to_string));
+                            if let Some(hs) = hstr {
+                                hash_to_sid.entry(hs).or_default().push(sid);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out: FxHashMap<i64, String> = FxHashMap::default();
+            if hash_to_sid.is_empty() {
+                return out;
+            }
+            let tm_path = self.root.join("TextMap").join("TextMapCHS.json");
+            let Ok(file) = std::fs::File::open(&tm_path) else {
+                return out;
+            };
+            let mut remaining = hash_to_sid.len();
+            let reader = std::io::BufReader::new(file);
+            for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('"') {
+                    continue;
+                }
+                let Some(colon_idx) = trimmed.find("\":") else {
+                    continue;
+                };
+                let key = &trimmed[1..colon_idx];
+                if let Some(sids) = hash_to_sid.get(key) {
+                    let val_part = trimmed[colon_idx + 2..].trim().trim_end_matches(',');
+                    if let Ok(text) = serde_json::from_str::<String>(val_part) {
+                        for &sid in sids {
+                            out.insert(sid, text.clone());
+                        }
+                        remaining = remaining.saturating_sub(1);
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        });
+        map.get(&servant_id)
+            .cloned()
+            .unwrap_or_else(|| format!("Servant_{servant_id}"))
+    }
 }

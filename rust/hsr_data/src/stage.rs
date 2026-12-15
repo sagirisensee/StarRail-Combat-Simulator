@@ -953,30 +953,37 @@ pub fn compile_monster(
     })
 }
 
-fn collect_monster_be_ids(ab: &Value, out: &mut Vec<i64>) {
-    for hook in ["OnStart", "OnAdd"] {
-        if let Some(arr) = ab.get(hook).and_then(Value::as_array) {
-            for task in arr {
-                let t = task.get("$type").and_then(Value::as_str).unwrap_or("");
-                if t == "RPG.GameCore.PreloadBattleEventByID" {
-                    if let Some(ids) = task.get("BattleEventID").and_then(Value::as_array) {
-                        for id_v in ids {
-                            let bid = unwrap_excel_i64(Some(id_v), 0);
-                            if bid > 0 && !out.contains(&bid) {
-                                out.push(bid);
-                            }
-                        }
-                    }
-                } else if t == "RPG.GameCore.CreateBattleEvent" {
-                    if let Some(ev) = task.get("EventID") {
-                        let bid = unwrap_excel_i64(ev.get("FixedValue").or(Some(ev)), 0);
+fn collect_monster_be_ids(node: &Value, out: &mut Vec<i64>) {
+    match node {
+        Value::Object(obj) => {
+            let t = obj.get("$type").and_then(Value::as_str).unwrap_or("");
+            if t == "RPG.GameCore.PreloadBattleEventByID" {
+                if let Some(ids) = obj.get("BattleEventID").and_then(Value::as_array) {
+                    for id_v in ids {
+                        let bid = unwrap_excel_i64(Some(id_v), 0);
                         if bid > 0 && !out.contains(&bid) {
                             out.push(bid);
                         }
                     }
                 }
+            } else if t == "RPG.GameCore.CreateBattleEvent" {
+                if let Some(ev) = obj.get("EventID") {
+                    let bid = unwrap_excel_i64(ev.get("FixedValue").or(Some(ev)), 0);
+                    if bid > 0 && !out.contains(&bid) {
+                        out.push(bid);
+                    }
+                }
+            }
+            for v in obj.values() {
+                collect_monster_be_ids(v, out);
             }
         }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_monster_be_ids(v, out);
+            }
+        }
+        _ => {}
     }
 }
 

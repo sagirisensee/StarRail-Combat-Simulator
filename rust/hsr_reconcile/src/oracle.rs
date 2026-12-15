@@ -106,19 +106,6 @@ pub struct FullV2Oracles {
     pub final_av: f64,
 }
 
-pub fn canonical_servant_name(servant_id: i64) -> String {
-    match servant_id {
-        11402 => "衣匠".to_string(),
-        11407 => "死龙•玻吕刻斯".to_string(),
-        11409 => "小伊卡".to_string(),
-        11413 => "长夜".to_string(),
-        11415 => "德谬歌".to_string(),
-        11512 => "晴空乐手".to_string(),
-        18007 => "迷迷".to_string(),
-        _ => format!("Servant_{servant_id}"),
-    }
-}
-
 pub fn base_enemy_name(nm: &str) -> &str {
     if let Some((prefix, suffix)) = nm.rsplit_once('_') {
         if !prefix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
@@ -204,7 +191,12 @@ pub fn build_enemy_uid_map(
         let mut sorted_init = filtered_init_uids.clone();
         sorted_init.sort_unstable();
         let max_field = w0.max_teammate_count.unwrap_or(5).max(1) as usize;
-        let formation_init_uids: Vec<i64> = if w0.monsters.first().is_some_and(|m| m.monster_id == 8003060) {
+        let is_ctrl_monster = |m: &hsr_data::stage::CompiledMonsterSpec| {
+            m.ability_list
+                .iter()
+                .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate")
+        };
+        let formation_init_uids: Vec<i64> = if w0.monsters.first().is_some_and(is_ctrl_monster) {
             if sorted_init.len() > max_field {
                 enemy_uid_map
                     .entry(sorted_init[0])
@@ -222,7 +214,7 @@ pub fn build_enemy_uid_map(
         let w0_formation: Vec<_> = w0
             .monsters
             .iter()
-            .filter(|m| m.monster_id != 8003060)
+            .filter(|m| !is_ctrl_monster(m))
             .take(max_field)
             .collect();
         let mut inf_seen_cnt: FxHashMap<String, usize> = FxHashMap::default();
@@ -615,7 +607,7 @@ fn collect_skill_classification(
                     if !passive_sv_triggers.contains(&(sv_id, tkey)) {
                         servant_trajectory_skills
                             .entry(sid)
-                            .or_insert_with(|| canonical_servant_name(sv_id));
+                            .or_insert_with(|| loader.tables.get_servant_name(sv_id));
                     }
                 }
             }
@@ -1843,7 +1835,7 @@ pub fn extract_full_oracles(
     plan.enemy_names = enemy_uid_map.values().cloned().collect();
     if let Some(svs) = &loader.tables.servants {
         for &sv_id in svs.keys() {
-            let sv_nm = canonical_servant_name(sv_id);
+            let sv_nm = loader.tables.get_servant_name(sv_id);
             if let Some(sids) = svs.get(&sv_id).and_then(|r| r.get("SkillIDList")).and_then(Value::as_array) {
                 if let Some(sv_skills) = &loader.tables.servant_skills {
                     for sid_v in sids {
