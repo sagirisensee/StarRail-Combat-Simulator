@@ -1,5 +1,7 @@
 //! `hsr` — Pure-Rust Star Rail Combat Simulator & V2 Log Reconciliation CLI.
 
+mod freerun;
+
 use hsr_data::{AbilityIndex, GameDataLoader};
 use hsr_reconcile::{
     find_golden_case, parse_v2_log, reconcile_case_with_loader, resolve_case_path,
@@ -29,6 +31,8 @@ fn print_usage() {
   hsr reconcile [--all | <case>] [-v] [--av <val>] [--av-window <w>] [--timeline] [--av-budget <val>] [--no-stop-on-drift] [--av-drift-tol <tol>] [--jobs <n>] [--dump-snapshot <path>]
   hsr triage [--all | <case>] [--jobs <n>]
   hsr inspect <case> [--av <val>] [--av-window <w>]
+  hsr freerun [--from-log <case> | --config <path.json>] [--av <val>] [--max-turns <n>] [--crit <expected|always|never>] [--policy <Name=EA,...>] [--no-auto-ult] [--timeline] [--dump-config <path.json>] [--json <out.json>] [--search] [--policies <E,EA,EAA,A>] [--top <k>] [--jobs <n>]
+  hsr bench [--from-log <case> | --all] [--iters <n>] [--av <val>] [--max-turns <n>] [--jobs <n>]
 "
     );
 }
@@ -422,6 +426,33 @@ fn run_inspect_log(repo_root: &Path, args: &CliArgs) -> i32 {
 }
 
 fn main() {
+    let raw_all: Vec<String> = env::args().skip(1).collect();
+    let repo_root = detect_repo_root();
+    if let Some(first) = raw_all.first().map(String::as_str) {
+        match first {
+            "freerun" => match freerun::parse_freerun_args(&raw_all[1..]) {
+                Ok(fa) => std::process::exit(freerun::run_freerun(&repo_root, &fa)),
+                Err(msg) => {
+                    if !msg.is_empty() {
+                        eprintln!("Error: {msg}");
+                    }
+                    print_usage();
+                    std::process::exit(if msg.is_empty() { 0 } else { 2 });
+                }
+            },
+            "bench" => match freerun::parse_bench_args(&raw_all[1..]) {
+                Ok(ba) => std::process::exit(freerun::run_bench(&repo_root, &ba)),
+                Err(msg) => {
+                    if !msg.is_empty() {
+                        eprintln!("Error: {msg}");
+                    }
+                    print_usage();
+                    std::process::exit(if msg.is_empty() { 0 } else { 2 });
+                }
+            },
+            _ => {}
+        }
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(msg) => {
@@ -432,7 +463,6 @@ fn main() {
             std::process::exit(if msg.is_empty() { 0 } else { 2 });
         }
     };
-    let repo_root = detect_repo_root();
     let code = match args.cmd.as_str() {
         "reconcile" | "triage" => run_reconcile(&repo_root, &args),
         "inspect" => run_inspect_log(&repo_root, &args),

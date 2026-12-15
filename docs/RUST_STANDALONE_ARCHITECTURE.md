@@ -5,7 +5,8 @@
 > **当前基线（2026-12-15）**：
 > - `rust/target/release/hsr reconcile --all`（纯 Rust 原生管线）：**27/27 PASS (`< 0.0001%`)**，**严格零钉齐**（禁用 `replay_pin_next_player_turn`，零 AV 漂移；最大总伤误差 `0.000008%`，最大单回合误差 `0.000072%`），`strict_unknown_tasks = true` 且全量 **`unhandled=0(0)`**，零角色/怪物 ID 硬编码；8 核并行全量耗时 **`8.09s`**（`index=227.1ms`，较初版 `138.46s` 提速 **17.1x**）。
 > - `python scripts/rust_reconcile.py --all`（Python 桥接回归）：**27/27 PASS (`< 0.0001%`)**，与纯 Rust 管线完全对齐。
-> - `cargo test --manifest-path rust/Cargo.toml -p hsr_kernel -p hsr_data -p hsr_reconcile --lib`：**45/45 PASS**，零编译告警。
+> - `hsr freerun` / `hsr bench`（M4 纯 Rust 自由模拟与并行排轴搜索）：支持 `--from-log` / `--config` / `--dump-config` / `--timeline` / `--json` / `--search`，实测 256 组合并行排轴搜索耗时 **`6.26s`**（`24.44ms/sim`，**`40.9 sims/s`**，8 核），clone 确定性校验 `det=OK`。
+> - `cargo test --manifest-path rust/Cargo.toml -p hsr_kernel -p hsr_data -p hsr_reconcile -p hsr_cli`：**48/48 PASS**，零编译告警。
 
 ---
 
@@ -111,9 +112,10 @@ rust/
 - [x] **搭建 `rust/hsr_reconcile` 与 `rust/hsr_cli`**：原生 V2 JSONL 解析、`oracle/{mod,enemy,replay,rng}.rs` 模块化拆分与 `hsr reconcile --all` 27 场并行对账。
 - [x] **纯 Rust 27/27 零误差对齐与热路径提速**：零 Python 环境下 `hsr reconcile --all` 达成 **27/27 PASS (`< 0.0001%`)**、`unhandled=0(0)`、严格零钉齐；引入 O(1) `modifier_index`/`template_index`、零监听事件 fast-path、`Arc<[Value]>` 任务列表共享与进程级 Excel JSON 缓存，8 核全量耗时由 `138.46s` 降至 **`8.09s`**（提速 **17.1x**），Rust 单元测试 **45/45 PASS**（零告警）。
 
-### M4：退役 Python 与上层接入
-- [ ] 删除 `rust/hsr_py`、`simulator/vm/rust_bridge.py` 及退役 Python 模拟器，CI 全面切至 `cargo test` + `hsr_cli reconcile --all`。
-- [ ] 基于 `hsr_kernel` + `rayon` 实现原生多核并行排轴搜索（`hsr freerun`），并为 `web/` 提供 `hsr_wasm` 或轻量 Rust HTTP 服务。
+### M4：并行排轴搜索、基准测试与退役 Python（进行中 🚧）
+- [x] **纯 Rust 自由模拟、多核并行排轴搜索与吞吐量基准（`hsr freerun` / `hsr bench`）**：在 `hsr_reconcile` 导出 `build_freerun_spec_from_v2_log`，在 `hsr_cli` 实现单跑/时间线/JSON 导出、基于 `t=0` `TurnSimulator::clone()` 的多核笛卡尔积排轴搜索（`--search --policies --top --policy Name=X` 固定局部角色）以及 `hsr bench` 吞吐量与 clone 确定性基准测试。
+- [ ] 退役 `rust/hsr_py`、`simulator/vm/rust_bridge.py` 与过渡期桥接脚本，并将 CI / `scripts/rust_check.ps1` 切至 `cargo test` + `hsr reconcile --all`（注：`server/` 与 `web/` 当前仍引用 `simulator/freerun/`，待替换为纯 Rust HTTP 服务或 `hsr_wasm` 后再整体退役 `simulator/`）。
+- [ ] 为 `web/` 提供纯 Rust HTTP 服务或 `hsr_wasm`，最终退役 `simulator/`。
 
 ---
 

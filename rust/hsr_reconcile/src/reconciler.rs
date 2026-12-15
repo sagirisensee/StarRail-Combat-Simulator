@@ -224,6 +224,50 @@ fn is_enemy_entity_name(sim: &TurnSimulator, enemy_names: &mut FxHashSet<String>
     false
 }
 
+/// Build a pure-Rust free-run `BattleSetupSpec` (plus the log's `final_av`)
+/// directly from a Veritas V2 JSONL battle log.
+///
+/// Reuses the exact pre-battle team, panels, relics, light cones, skill trees,
+/// stage, technique users, and maze buffs observed in the log, configured for
+/// autonomous free-run simulation (`auto_ult: true`, `defer_opening_drain: false`,
+/// `crit_mode: Some(CritMode::Expected)`).
+pub fn build_freerun_spec_from_v2_log(
+    loader: &mut GameDataLoader,
+    log_path: &Path,
+) -> Result<(BattleSetupSpec, f64), String> {
+    let log_name = log_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown.jsonl");
+    let log: V2BattleLog =
+        parse_v2_log(log_path).map_err(|e| format!("parse_v2_log({log_name}): {e}"))?;
+    let oracles = extract_full_oracles(loader, &log)?;
+
+    let team: Vec<TeamMemberSetup> = log
+        .pre_battle_team
+        .iter()
+        .map(|av| build_team_member_setup(av, &oracles, loader))
+        .collect();
+
+    let spec = BattleSetupSpec {
+        stage_id: log.meta.stage_id,
+        team,
+        technique_users: oracles.technique_users.clone(),
+        extra_maze_buff_ids: oracles.auto_extra_maze_buff_ids.clone(),
+        initial_sp: 3,
+        initial_energies: oracles.initial_energies.clone(),
+        override_initial_hps: FxHashMap::default(),
+        auto_ult: true,
+        crit_mode: Some(CritMode::Expected),
+        team_leader: oracles.team_leader.clone(),
+        entry_element: oracles.entry_element.clone(),
+        entry_toughness: oracles.entry_toughness,
+        defer_opening_drain: false,
+    };
+
+    Ok((spec, oracles.final_av))
+}
+
 /// Reconcile a single Veritas V2 JSONL battle log using a pre-loaded `GameDataLoader`.
 pub fn reconcile_case_with_loader(
     loader: &mut GameDataLoader,
