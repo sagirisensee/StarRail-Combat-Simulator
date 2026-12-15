@@ -2,6 +2,7 @@
 
 mod beam;
 mod freerun;
+mod query;
 mod server;
 
 use hsr_data::{AbilityIndex, GameDataLoader};
@@ -36,6 +37,7 @@ fn print_usage() {
   hsr freerun [--from-log <case> | --config <path.json>] [--av <val>] [--max-turns <n>] [--crit <expected|always|never>] [--policy <Name=EA,...>] [--no-auto-ult] [--timeline] [--dump-config <path.json>] [--json <out.json>] [--search] [--beam] [--beam-width <w>] [--max-windows <m>] [--policies <E,EA,EAA,A>] [--top <k>] [--jobs <n>]
   hsr bench [--from-log <case> | --all] [--iters <n>] [--av <val>] [--max-turns <n>] [--jobs <n>]
   hsr serve [--host <127.0.0.1>] [--port <8765>]
+  hsr query [<SymbolOrSubstr> [--list] | --hash <int...> | --buff <id> | --equip <id> | --monster <id> | --battle-event <id>]
 "
     );
 }
@@ -463,6 +465,7 @@ fn main() {
                     std::process::exit(if msg.is_empty() { 0 } else { 2 });
                 }
             },
+            "query" => std::process::exit(query::run_query(&repo_root, &raw_all[1..])),
             _ => {}
         }
     }
