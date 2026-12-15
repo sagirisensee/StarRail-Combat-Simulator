@@ -878,7 +878,10 @@ impl TurnSimulator {
                 let eff_skill_sp = self.resolve_sp_delta(&actor_name, &skill_sk_key, ss.skill_sp_delta);
                 let eff_basic_sp = self.resolve_sp_delta(&actor_name, &basic_sk_key, ss.basic_sp_delta);
                 let cost = (-eff_skill_sp).max(0);
+                let skill_usable =
+                    self.replay_plan.is_some() || self.is_skill_usable(&actor_name, &skill_sk_key);
                 let use_skill = want_skill
+                    && skill_usable
                     && !resolved_skill_ab.is_empty()
                     && (cost == 0 || self.world.can_consume_sp_with_boost(&actor_name, cost));
 
