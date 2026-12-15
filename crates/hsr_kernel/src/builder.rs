@@ -792,7 +792,7 @@ fn compile_battle_event_blueprint(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let cfg = if !cfg_path.is_empty() && tables.root().join(&cfg_path).is_file() {
+    let cfg = if !cfg_path.is_empty() && tables.has_rel_file(&cfg_path) {
         tables
             .read_rel_json(&cfg_path)
             .map_err(|e| e.to_string())?
@@ -1333,7 +1333,7 @@ fn build_avatar_change_blueprint(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let ac_char_cfg = if !jp.is_empty() && tables.root().join(&jp).is_file() {
+        let ac_char_cfg = if !jp.is_empty() && tables.has_rel_file(&jp) {
             tables.read_rel_json(&jp).ok().cloned().unwrap_or(Value::Null)
         } else {
             Value::Null

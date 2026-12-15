@@ -245,7 +245,7 @@ pub fn resolve_monster_json_config_path(tables: &ExcelTables, trow: &Value) -> S
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if !json_path.is_empty() && tables.root().join(&json_path).is_file() {
+    if !json_path.is_empty() && tables.has_rel_file(&json_path) {
         return json_path;
     }
     let group_id = unwrap_excel_i64(trow.get("TemplateGroupID"), 0);
@@ -257,7 +257,7 @@ pub fn resolve_monster_json_config_path(tables: &ExcelTables, trow: &Value) -> S
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if !fb.is_empty() && tables.root().join(&fb).is_file() {
+                if !fb.is_empty() && tables.has_rel_file(&fb) {
                     return fb;
                 }
             }
@@ -270,11 +270,7 @@ pub fn load_char_config_with_parent(
     tables: &mut ExcelTables,
     rel_path: &str,
 ) -> io::Result<Value> {
-    if rel_path.is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
-    let full = tables.root().join(rel_path);
-    if !full.is_file() {
+    if rel_path.is_empty() || !tables.has_rel_file(rel_path) {
         return Ok(Value::Object(Map::new()));
     }
     let raw = tables.read_rel_json(rel_path)?.clone();
@@ -1523,51 +1519,15 @@ pub fn load_stage(
 
     let stage_affix_abilities = load_stage_affix_abilities(tables, stage_id, &srow)?;
     let challenge_mode = tables.detect_challenge_mode(stage_id);
-    let has_cycle_aha_extra_turn = {
-        let ab_names: FxHashSet<&str> = compiled_bes
-            .iter()
-            .flat_map(|be| be.ability_list.iter().map(String::as_str))
-            .collect();
-        let mut found = false;
-        if !ab_names.is_empty() {
-            let ab_dir = tables.root().join("Config/ConfigAbility");
-            if let Ok(entries) = std::fs::read_dir(&ab_dir) {
-                for entry in entries.flatten() {
-                    let fname = entry.file_name();
-                    let Some(fname_s) = fname.to_str() else {
-                        continue;
-                    };
-                    if !fname_s.starts_with("BattleEventAbility")
-                        || !fname_s.ends_with(".json")
-                        || fname_s.ends_with(".layout.json")
-                    {
-                        continue;
-                    }
-                    let Ok(raw) = std::fs::read_to_string(entry.path()) else {
-                        continue;
-                    };
-                    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-                        continue;
-                    };
-                    if let Some(alist) = doc.get("AbilityList").and_then(Value::as_array) {
-                        for ab in alist {
-                            let nm = ab.get("Name").and_then(Value::as_str).unwrap_or("");
-                            if ab_names.contains(nm)
-                                && value_contains_str(ab, "Elation_StartElationTime")
-                            {
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                    if found {
-                        break;
-                    }
-                }
-            }
-        }
-        found
-    };
+    let has_cycle_aha_extra_turn = compiled_bes.iter().any(|be| {
+        be.ability_list.iter().any(|ab_name| {
+            ability_index
+                .abilities
+                .get(ab_name)
+                .map(|ab| value_contains_str(ab, "Elation_StartElationTime"))
+                .unwrap_or(false)
+        })
+    });
 
     Ok(CompiledStageSpec {
         stage_id,
@@ -1608,9 +1568,7 @@ pub fn compile_monster_ai_json(
     ability_index: &AbilityIndex,
     monster: &CompiledMonsterSpec,
 ) -> io::Result<String> {
-    let ai_doc = if monster.ai_path.is_empty()
-        || !tables.root().join(&monster.ai_path).is_file()
-    {
+    let ai_doc = if monster.ai_path.is_empty() || !tables.has_rel_file(&monster.ai_path) {
         Value::Object(Map::new())
     } else {
         tables.read_rel_json(&monster.ai_path)?.clone()

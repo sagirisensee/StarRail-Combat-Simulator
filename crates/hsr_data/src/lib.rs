@@ -8,6 +8,7 @@ pub mod character;
 pub mod excel;
 pub mod prunable;
 pub mod stage;
+pub mod store;
 
 pub use ability_index::AbilityIndex;
 pub use character::{
@@ -32,6 +33,7 @@ pub use stage::{
     CompiledMonsterPhaseSpec, CompiledMonsterSkillSpec, CompiledMonsterSpec, CompiledStageSpec,
     CompiledWaveSpec, EliteGroupSpec, HardLevelCurveSpec, StageInvasionInfo,
 };
+pub use store::{normalize_rel_path, DataSource, MemoryDataStore};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
@@ -61,14 +63,70 @@ impl GameDataLoader {
         }
     }
 
+    /// Construct an empty in-memory `GameDataLoader` (zero filesystem access, WASM-ready).
+    /// Call `load_web_chunk` / `load_web_chunk_bytes` to populate core + entity chunks.
+    pub fn new_memory() -> Self {
+        Self::from_memory(MemoryDataStore::new(), AbilityIndex::default())
+    }
+
+    /// Construct an in-memory `GameDataLoader` from pre-populated `MemoryDataStore` + `AbilityIndex`.
+    pub fn from_memory(store: MemoryDataStore, ability_index: AbilityIndex) -> Self {
+        Self {
+            tables: ExcelTables::from_memory(store),
+            ability_index: Some(Arc::new(ability_index)),
+        }
+    }
+
+    /// Merge a parsed web data chunk JSON object (produced by `hsr pack-web-data`) into this
+    /// in-memory loader, updating both `MemoryDataStore` and `AbilityIndex`.
+    pub fn load_web_chunk(&mut self, chunk: &Value) -> io::Result<()> {
+        if let Some(store) = self.tables.memory_store_mut() {
+            store.merge_web_chunk(chunk)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "load_web_chunk requires an in-memory GameDataLoader",
+            ));
+        }
+        self.tables.invalidate_caches();
+
+        let mut idx = match self.ability_index.take() {
+            Some(arc) => Arc::try_unwrap(arc).unwrap_or_else(|a| {
+                let mut cloned = AbilityIndex::default();
+                cloned.abilities = a.abilities.clone();
+                cloned.global_modifiers = a.global_modifiers.clone();
+                cloned.global_target_aliases = a.global_target_aliases.clone();
+                cloned.global_templates = a.global_templates.clone();
+                cloned.ability_modifier_sources = a.ability_modifier_sources.clone();
+                cloned.symbol_sources = a.symbol_sources.clone();
+                cloned
+            }),
+            None => AbilityIndex::default(),
+        };
+        idx.merge_web_chunk(chunk)?;
+        self.ability_index = Some(Arc::new(idx));
+        Ok(())
+    }
+
+    /// Parse and merge a raw UTF-8 JSON web data chunk byte slice into this in-memory loader.
+    pub fn load_web_chunk_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let chunk: Value = serde_json::from_slice(bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.load_web_chunk(&chunk)
+    }
+
     pub fn root(&self) -> &Path {
         self.tables.root()
     }
 
     pub fn ensure_ability_index(&mut self) -> io::Result<&AbilityIndex> {
         if self.ability_index.is_none() {
-            let idx = AbilityIndex::load_from_root(self.tables.root())?;
-            self.ability_index = Some(Arc::new(idx));
+            if self.tables.is_memory() {
+                self.ability_index = Some(Arc::new(AbilityIndex::default()));
+            } else {
+                let idx = AbilityIndex::load_from_root(self.tables.root())?;
+                self.ability_index = Some(Arc::new(idx));
+            }
         }
         Ok(self.ability_index.as_deref().unwrap())
     }
@@ -86,8 +144,12 @@ impl GameDataLoader {
         disabled_traces: &[String],
     ) -> io::Result<CompiledCharacterSpec> {
         if self.ability_index.is_none() {
-            let idx = AbilityIndex::load_from_root(self.tables.root())?;
-            self.ability_index = Some(Arc::new(idx));
+            if self.tables.is_memory() {
+                self.ability_index = Some(Arc::new(AbilityIndex::default()));
+            } else {
+                let idx = AbilityIndex::load_from_root(self.tables.root())?;
+                self.ability_index = Some(Arc::new(idx));
+            }
         }
         let idx = self.ability_index.as_deref().unwrap();
         load_character(
@@ -103,8 +165,12 @@ impl GameDataLoader {
 
     pub fn load_stage(&mut self, stage_id: i64) -> io::Result<CompiledStageSpec> {
         if self.ability_index.is_none() {
-            let idx = AbilityIndex::load_from_root(self.tables.root())?;
-            self.ability_index = Some(Arc::new(idx));
+            if self.tables.is_memory() {
+                self.ability_index = Some(Arc::new(AbilityIndex::default()));
+            } else {
+                let idx = AbilityIndex::load_from_root(self.tables.root())?;
+                self.ability_index = Some(Arc::new(idx));
+            }
         }
         let idx = self.ability_index.as_deref().unwrap();
         load_stage(&mut self.tables, idx, stage_id)
@@ -148,10 +214,11 @@ mod tests {
         if !root.join("Config").join("ConfigAbility").is_dir() {
             return;
         }
-        let tmp_cache = std::env::temp_dir().join(format!(
-            "hsr_data_test_abi_{}.bin",
-            std::process::id()
-        ));
+        let tmp_cache = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!("hsr_data_test_abi_{}.bin", std::process::id()));
         let _ = std::fs::remove_file(&tmp_cache);
 
         let idx1 = AbilityIndex::load_with_cache(&root, Some(&tmp_cache))
@@ -215,5 +282,65 @@ mod tests {
         assert_eq!(st.element, "Lightning");
         assert_eq!(st.path, "Nihility");
         assert!((st.base_spd - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_memory_data_store_and_ability_bytes_roundtrip() {
+        let mut loader = GameDataLoader::new_memory();
+        assert!(loader.tables.is_memory());
+
+        let core_chunk = serde_json::json!({
+            "excel_rows": {
+                "AvatarBreakDamage.json": [
+                    {"Level": 80, "BreakBaseDamage": {"Value": 3767.5535}}
+                ]
+            },
+            "files": {
+                "Config/GlobalConfig/GameCoreConstValue.json": {
+                    "CharacterIDGroupList": [
+                        {"GroupName": "TestGroup", "CharacterIDList": [1005]}
+                    ]
+                }
+            },
+            "servant_names": {
+                "11402": "忆灵测试"
+            },
+            "monster_names": {
+                "1001010": "测试怪物"
+            },
+            "abilities": {
+                "Test_Ability_A": {
+                    "Name": "Test_Ability_A",
+                    "OnStart": []
+                }
+            },
+            "global_modifiers": {
+                "Test_Global_Mod": {
+                    "Stacking": "Unique"
+                }
+            }
+        });
+        loader
+            .load_web_chunk(&core_chunk)
+            .expect("load core web chunk");
+
+        let break_tbl = loader
+            .load_break_base_damage_table()
+            .expect("load break table from memory");
+        assert!((break_tbl[&80] - 3767.5535).abs() < 1e-6);
+        assert!(loader
+            .tables
+            .has_rel_file("Config/GlobalConfig/GameCoreConstValue.json"));
+        assert_eq!(loader.tables.get_servant_name(11402), "忆灵测试");
+        assert_eq!(loader.tables.get_monster_name(1001010), "测试怪物");
+
+        // Binary roundtrip of AbilityIndex in memory (zero fs)
+        let idx = loader.ensure_ability_index().expect("ability index");
+        assert!(idx.get_ability("Test_Ability_A").is_some());
+        assert!(idx.get_global_modifier("Test_Global_Mod").is_some());
+        let bytes = idx.to_bytes().expect("serialize AbilityIndex to bytes");
+        let restored = AbilityIndex::from_bytes(&bytes).expect("deserialize AbilityIndex");
+        assert!(restored.get_ability("Test_Ability_A").is_some());
+        assert!(restored.get_global_modifier("Test_Global_Mod").is_some());
     }
 }
