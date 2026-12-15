@@ -1,6 +1,5 @@
 param(
-    [string]$Filter = "",
-    [switch]$VerboseOutput
+    [string]$Filter = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,15 +13,15 @@ $env:RUSTFLAGS = '-L native=D:\Downloads\veritas-toolchain\xwin-cache\xwin\crt\l
 cargo test --manifest-path rust/Cargo.toml
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-maturin build --manifest-path rust/hsr_py/Cargo.toml --release -i python
+cargo build --release --manifest-path rust/Cargo.toml -p hsr_cli
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-pip install --force-reinstall --no-deps rust\target\wheels\hsr_kernel-0.1.0-cp312-cp312-win_amd64.whl
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$cliArgs = @('reconcile')
+if ($Filter -ne "") {
+    $cliArgs += $Filter
+} else {
+    $cliArgs += '--all'
+}
 
-$pyArgs = @('-B', 'scripts/rust_parity_matrix.py')
-if ($Filter -ne "") { $pyArgs += @('--filter', $Filter) }
-if ($VerboseOutput) { $pyArgs += '--verbose' }
-
-python @pyArgs
+& .\rust\target\release\hsr.exe @cliArgs
 exit $LASTEXITCODE
