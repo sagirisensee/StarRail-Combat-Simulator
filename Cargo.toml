@@ -5,6 +5,7 @@ members = [
     "crates/hsr_data",
     "crates/hsr_reconcile",
     "crates/hsr_cli",
+    "crates/hsr_wasm",
 ]
 
 [workspace.package]
