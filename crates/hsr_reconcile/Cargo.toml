@@ -1,0 +1,13 @@
+[package]
+name = "hsr_reconcile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Rust V2 Veritas battle-log parser, AutoRng oracle extractor, and triage classifier"
+
+[dependencies]
+hsr_kernel = { path = "../hsr_kernel" }
+hsr_data = { path = "../hsr_data" }
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
