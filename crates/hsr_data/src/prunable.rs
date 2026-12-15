@@ -173,6 +173,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.SetAttachEffectTimeSlow",
     "RPG.GameCore.SetAttachmentScale",
     "RPG.GameCore.SetAttachmentVisibility",
+    "RPG.GameCore.SetAvatarGlobalBuffState",
     "RPG.GameCore.SetBaseHitStateSpeed",
     "RPG.GameCore.SetBattleAchievement",
     "RPG.GameCore.SetBattleBGMState",
