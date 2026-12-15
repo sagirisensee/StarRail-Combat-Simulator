@@ -1958,6 +1958,33 @@ fn handle_optimize_sse(
         }
     }
 
+    // Phase 4: Single-ally FriendSelect target refinement (global & per-ult).
+    if let Ok(tres) = crate::beam::refine_ally_targets(
+        &base_sim,
+        &best.policies,
+        &best_beam_decisions,
+        (best.clone(), opt_summary.clone(), opt_sim.clone()),
+        &beam_cfg,
+    ) {
+        total_evals += tres.evaluations;
+        if !tres.changes.is_empty() {
+            best = tres.best_metrics;
+            best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
+            opt_sim = tres.best_sim;
+            opt_summary = tres.best_summary;
+            for ch in &tres.changes {
+                beam_hold_diffs.push(json!({
+                    "member": ch.actor,
+                    "field": "ally_target",
+                    "label": format!("{} {} (W{} AV {:.1})", ch.actor, ch.scope, ch.wave, ch.av),
+                    "before": "默认目标",
+                    "after": format!("指向 {}", ch.target),
+                    "kind": "changed",
+                }));
+            }
+        }
+    }
+
     best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
     let best_plan_json = plan_from_policies(&best.policies, aim);
     let opt_resp = build_simulate_response(

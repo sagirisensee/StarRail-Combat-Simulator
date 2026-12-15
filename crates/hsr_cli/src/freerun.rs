@@ -874,6 +874,31 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             rb.victory,
                             flips.join(", ")
                         );
+                        if let Ok(tres) = crate::beam::refine_ally_targets(
+                            &base_sim,
+                            &winner.policies,
+                            &bres.best_decisions,
+                            (rres.best_metrics.clone(), rres.best_summary, rres.best_sim),
+                            &cfg,
+                        ) {
+                            let tb = &tres.best_metrics;
+                            let chs: Vec<String> = tres
+                                .changes
+                                .iter()
+                                .map(|c| format!("{}:{}->{}", c.actor, c.scope, c.target))
+                                .collect();
+                            println!(
+                                "  FriendSelect Target Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | targets=[{}]",
+                                tres.evaluations,
+                                tres.elapsed_ms,
+                                tb.player_damage,
+                                tb.player_damage - rb.player_damage,
+                                tb.final_av,
+                                tb.final_av - rb.final_av,
+                                tb.victory,
+                                chs.join(", ")
+                            );
+                        }
                     }
                 }
                 Err(e) => eprintln!("  Beam Ult Polish failed: {e}"),
