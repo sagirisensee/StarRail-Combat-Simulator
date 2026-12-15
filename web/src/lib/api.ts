@@ -11,6 +11,9 @@ import type {
   SimulateResponse,
   WorkspaceSession,
 } from '../types';
+import { getSharedWasmClient, probeStaticWasmAvailable } from './wasmEngine';
+
+export const WASM_BASE_URL = 'wasm://local';
 
 const API_URL_STORAGE_KEY = 'astral_axis_api_url';
 
@@ -49,34 +52,57 @@ export async function probeBackendHealth(explicitBase?: string): Promise<{
     ? [explicitBase]
     : Array.from(new Set([getStoredApiUrl(), '', 'http://127.0.0.1:8765']));
 
-  for (const base of candidates) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 1600);
-      const url = resolveUrl(base, '/api/health');
-      const res = await fetch(url, { signal: controller.signal });
-      clearTimeout(timer);
-      if (res.ok) {
-        const data = (await res.json()) as {
-          status?: string;
-          abilities_indexed?: number;
-          cpu_count?: number;
-          default_workers?: number;
-        };
-        if (data.status === 'ok') {
-          return {
-            ok: true,
-            baseUrl: base,
-            abilitiesIndexed: data.abilities_indexed,
-            cpuCount: data.cpu_count,
-            defaultWorkers: data.default_workers,
+  if (explicitBase !== WASM_BASE_URL) {
+    for (const base of candidates) {
+      if (base === WASM_BASE_URL) continue;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1600);
+        const url = resolveUrl(base, '/api/health');
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(timer);
+        if (res.ok) {
+          const data = (await res.json()) as {
+            status?: string;
+            abilities_indexed?: number;
+            cpu_count?: number;
+            default_workers?: number;
           };
+          if (data.status === 'ok') {
+            return {
+              ok: true,
+              baseUrl: base,
+              abilitiesIndexed: data.abilities_indexed,
+              cpuCount: data.cpu_count,
+              defaultWorkers: data.default_workers,
+            };
+          }
         }
+      } catch {
+        // try next candidate
       }
-    } catch {
-      // try next candidate
     }
   }
+
+  // Zero-backend static WASM fallback (e.g. Bilibili Toy / vite preview)
+  if (explicitBase === undefined || explicitBase === '' || explicitBase === WASM_BASE_URL) {
+    try {
+      const hasStaticData = await probeStaticWasmAvailable('./data');
+      if (hasStaticData) {
+        const stats = await getSharedWasmClient().init('./data', './wasm/hsr_wasm.js');
+        return {
+          ok: true,
+          baseUrl: WASM_BASE_URL,
+          abilitiesIndexed: stats.abilities_indexed,
+          cpuCount: 1,
+          defaultWorkers: 1,
+        };
+      }
+    } catch {
+      // fall through to offline
+    }
+  }
+
   return { ok: false, baseUrl: explicitBase ?? (getStoredApiUrl() || 'http://127.0.0.1:8765') };
 }
 
@@ -139,6 +165,11 @@ export async function simulateOnServer(
     max_cycles?: number | null;
   },
 ): Promise<SimulateResponse> {
+  if (baseUrl === WASM_BASE_URL) {
+    const client = getSharedWasmClient();
+    await client.init('./data', './wasm/hsr_wasm.js');
+    return client.simulate(payload as unknown as Record<string, unknown>);
+  }
   return postJson<SimulateResponse>(baseUrl, '/api/simulate', payload);
 }
 
@@ -181,6 +212,19 @@ export async function stepManualOnServer(
     av_budget?: number;
   },
 ): Promise<ManualStepResponse> {
+  if (baseUrl === WASM_BASE_URL) {
+    const client = getSharedWasmClient();
+    await client.init('./data', './wasm/hsr_wasm.js');
+    let resp = await client.manualStart(payload as unknown as Record<string, unknown>);
+    for (const dec of payload.decisions ?? []) {
+      if (resp.status === 'finished') break;
+      resp = await client.manualStep(dec);
+    }
+    if (payload.auto_finish && resp.status !== 'finished') {
+      resp = await client.manualStep({ kind: 'auto_finish' });
+    }
+    return resp;
+  }
   return postJson<ManualStepResponse>(baseUrl, '/api/manual/step', payload);
 }
 
