@@ -218,7 +218,7 @@ fn handle_health(ability_index: &AbilityIndex) -> Value {
     let cpu_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let default_workers = (cpu_count / 2).clamp(1, 8);
+    let default_workers = ((cpu_count * 3) / 4).clamp(1, cpu_count);
     json!({
         "status": "ok",
         "service": "astral-axis-rust",
@@ -1333,13 +1333,57 @@ fn handle_optimize_sse(
     let cpu_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let workers_req = body
-        .get("search_params")
+    let sp_obj = body.get("search_params");
+    let workers_req = sp_obj
         .and_then(|sp| sp.get("workers"))
         .and_then(Value::as_u64)
         .map(|w| w as usize)
-        .unwrap_or_else(|| (cpu_count / 2).clamp(1, 8));
-    let workers = workers_req.clamp(1, 16);
+        .unwrap_or_else(|| ((cpu_count * 3) / 4).clamp(1, cpu_count));
+    let workers = workers_req.clamp(1, cpu_count.max(1));
+    let beam_seeds = sp_obj
+        .and_then(|sp| sp.get("beam_seeds"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(3)
+        .clamp(1, 16);
+    let beam_width = sp_obj
+        .and_then(|sp| sp.get("beam_width"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(8)
+        .clamp(1, 32);
+    let max_windows = sp_obj
+        .and_then(|sp| sp.get("max_windows"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(24)
+        .clamp(4, 64);
+    let mut candidates: Vec<String> = sp_obj
+        .and_then(|sp| sp.get("policies"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut out = Vec::new();
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    if let Ok(norm) = crate::freerun::normalize_policy(raw) {
+                        if !out.contains(&norm) {
+                            out.push(norm);
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    if candidates.is_empty() {
+        candidates = vec![
+            "E".to_string(),
+            "EA".to_string(),
+            "EAA".to_string(),
+            "EEA".to_string(),
+            "A".to_string(),
+        ];
+    }
 
     send_sse_event(
         stream,
@@ -1428,12 +1472,6 @@ fn handle_optimize_sse(
         elapsed_ms: 0.0,
     };
 
-    let candidates = vec![
-        "E".to_string(),
-        "EA".to_string(),
-        "EAA".to_string(),
-        "A".to_string(),
-    ];
     let grid = generate_policy_grid(&team_names, &candidates, &BTreeMap::new());
     let total_combos = grid.len();
     let n_jobs = workers.min(total_combos.max(1)).max(1);
@@ -1553,88 +1591,89 @@ fn handle_optimize_sse(
     let mut best = ranked.first().cloned().unwrap_or_else(|| baseline_metrics.clone());
     let mut total_evals = ranked.len();
 
-    send_sse_event(
-        stream,
-        "progress",
-        &json!({
-            "phase": "beam",
-            "progress": 0.72,
-            "message": "正在执行终结技时机 Beam Search（状态克隆分支搜索）...",
-            "evaluations": total_evals,
-            "workers_used": n_jobs,
-            "elapsed_s": (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-        }),
-    )?;
-
+    let seed_count = beam_seeds.min(ranked.len().max(1));
     let beam_cfg = crate::beam::BeamConfig {
-        beam_width: 4,
-        max_windows: 20,
+        beam_width,
+        max_windows,
         av_budget,
         max_turns: max_steps,
         workers: n_jobs,
     };
+
     let mut beam_hold_diffs: Vec<Value> = Vec::new();
-    let (opt_sim, opt_summary) =
-        match crate::beam::beam_search_ult_timing(&base_sim, best.policies.clone(), &beam_cfg) {
-            Ok(bres) => {
-                total_evals += bres.evaluations;
-                if compare_rollouts_desc(&bres.best_metrics, &best) == std::cmp::Ordering::Less {
-                    best = bres.best_metrics;
-                    for d in &bres.best_decisions {
-                        if d.choice == crate::beam::UltChoice::Hold {
-                            beam_hold_diffs.push(json!({
-                                "member": d.actor,
-                                "field": "ult_timing",
-                                "label": format!("{} 大招延后 (W{} AV {:.1})", d.actor, d.wave, d.av),
-                                "before": "满能即开",
-                                "after": "延后至下一窗口",
-                                "kind": "changed",
-                            }));
-                        }
-                    }
-                    (bres.best_sim, bres.best_summary)
-                } else {
-                    let mut sim = base_sim;
-                    for (name, pol) in &best.policies {
-                        if let Some(e) = sim.world.get_entity_mut(name) {
-                            e.policy = pol.clone();
-                            e.policy_index = 0;
-                        }
-                    }
-                    let sum = match sim.run_until_av(av_budget, max_steps) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            return send_sse_event(
-                                stream,
-                                "error",
-                                &json!({ "detail": format!("复现最优轴失败: {e}") }),
-                            )
-                        }
-                    };
-                    (sim, sum)
-                }
-            }
-            Err(_) => {
-                let mut sim = base_sim;
-                for (name, pol) in &best.policies {
-                    if let Some(e) = sim.world.get_entity_mut(name) {
-                        e.policy = pol.clone();
-                        e.policy_index = 0;
+    let mut best_beam_pair: Option<(TurnSimulator, hsr_kernel::simulator::BattleSummary)> = None;
+
+    for s_idx in 0..seed_count {
+        let seed_pol = ranked
+            .get(s_idx)
+            .map(|m| m.policies.clone())
+            .unwrap_or_else(|| best.policies.clone());
+        let frac = 0.68 + 0.27 * ((s_idx as f64) / (seed_count.max(1) as f64));
+        send_sse_event(
+            stream,
+            "progress",
+            &json!({
+                "phase": "beam",
+                "progress": (frac * 1000.0).round() / 1000.0,
+                "message": format!(
+                    "正在执行终结技时机 Beam Search（种子 {}/{seed_count}，宽 {beam_width}，窗 {max_windows}）...",
+                    s_idx + 1
+                ),
+                "evaluations": total_evals,
+                "workers_used": n_jobs,
+                "elapsed_s": (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+            }),
+        )?;
+
+        if let Ok(bres) = crate::beam::beam_search_ult_timing(&base_sim, seed_pol, &beam_cfg) {
+            total_evals += bres.evaluations;
+            if compare_rollouts_desc(&bres.best_metrics, &best) == std::cmp::Ordering::Less
+                || best_beam_pair.is_none()
+                    && compare_rollouts_desc(&bres.best_metrics, &best)
+                        == std::cmp::Ordering::Equal
+            {
+                best = bres.best_metrics;
+                beam_hold_diffs.clear();
+                for d in &bres.best_decisions {
+                    if d.choice == crate::beam::UltChoice::Hold {
+                        beam_hold_diffs.push(json!({
+                            "member": d.actor,
+                            "field": "ult_timing",
+                            "label": format!("{} 大招延后 (W{} AV {:.1})", d.actor, d.wave, d.av),
+                            "before": "满能即开",
+                            "after": "延后至下一窗口",
+                            "kind": "changed",
+                        }));
                     }
                 }
-                let sum = match sim.run_until_av(av_budget, max_steps) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return send_sse_event(
-                            stream,
-                            "error",
-                            &json!({ "detail": format!("复现最优轴失败: {e}") }),
-                        )
-                    }
-                };
-                (sim, sum)
+                best_beam_pair = Some((bres.best_sim, bres.best_summary));
             }
-        };
+        }
+    }
+
+    let (opt_sim, opt_summary) = match best_beam_pair {
+        Some(pair) => pair,
+        None => {
+            let mut sim = base_sim;
+            for (name, pol) in &best.policies {
+                if let Some(e) = sim.world.get_entity_mut(name) {
+                    e.policy = pol.clone();
+                    e.policy_index = 0;
+                }
+            }
+            let sum = match sim.run_until_av(av_budget, max_steps) {
+                Ok(s) => s,
+                Err(e) => {
+                    return send_sse_event(
+                        stream,
+                        "error",
+                        &json!({ "detail": format!("复现最优轴失败: {e}") }),
+                    )
+                }
+            };
+            (sim, sum)
+        }
+    };
 
     let best_plan_json = plan_from_policies(&best.policies, aim);
     let opt_resp = build_simulate_response(&opt_sim, &opt_summary, stage_id, Some(&best_plan_json));
