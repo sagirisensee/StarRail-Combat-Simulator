@@ -31,27 +31,27 @@ const DEPTH_PRESETS: Record<Exclude<DepthPresetKey, 'custom'>, {
 }> = {
   fast: {
     label: '快速',
-    desc: '约 20–40 秒 · 81 轮转 + 轻量大招时机',
+    desc: '约 1 分钟 · 81 轮转 + 全程大招时机 (Beam 4)',
     policies: ['E', 'EA', 'A'],
     beamSeeds: 1,
     beamWidth: 4,
-    maxWindows: 20,
+    maxWindows: 48,
   },
   standard: {
     label: '标准（推荐）',
-    desc: '约 1–2 分钟 · 256 轮转 + 大招时机压榨',
+    desc: '约 2 分钟 · 256 轮转 + 全程大招时机 (Beam 6)',
     policies: ['E', 'EA', 'EAA', 'A'],
     beamSeeds: 1,
     beamWidth: 6,
-    maxWindows: 24,
+    maxWindows: 56,
   },
   deep: {
     label: '深度',
-    desc: '约 2–3 分钟 · 256 轮转 + 深度大招 Beam',
+    desc: '约 3–4 分钟 · 256 轮转 + 双起点深度 Beam 8',
     policies: ['E', 'EA', 'EAA', 'A'],
     beamSeeds: 2,
     beamWidth: 8,
-    maxWindows: 28,
+    maxWindows: 64,
   },
 };
 
