@@ -1796,6 +1796,7 @@ fn handle_optimize_sse(
     };
 
     let mut beam_hold_diffs: Vec<Value> = Vec::new();
+    let mut best_beam_decisions: Vec<crate::beam::UltDecision> = Vec::new();
     let mut best_beam_pair: Option<(TurnSimulator, hsr_kernel::simulator::BattleSummary)> = None;
     let mut beam_cancelled = false;
 
@@ -1875,6 +1876,7 @@ fn handle_optimize_sse(
                         }));
                     }
                 }
+                best_beam_decisions = bres.best_decisions.clone();
                 best_beam_pair = Some((bres.best_sim, bres.best_summary));
             }
         }
@@ -1884,10 +1886,10 @@ fn handle_optimize_sse(
         return Ok(());
     }
 
-    let (opt_sim, opt_summary) = match best_beam_pair {
+    let (mut opt_sim, mut opt_summary) = match best_beam_pair {
         Some(pair) => pair,
         None => {
-            let mut sim = base_sim;
+            let mut sim = base_sim.clone();
             for (name, pol) in &best.policies {
                 if let Some(e) = sim.world.get_entity_mut(name) {
                     e.policy = pol.clone();
@@ -1907,6 +1909,54 @@ fn handle_optimize_sse(
             (sim, sum)
         }
     };
+
+    // Phase 3: Per-action E <-> A local refinement (coordinate descent on the winning line).
+    let _ = send_sse_event(
+        stream,
+        "progress",
+        &json!({
+            "phase": "refine",
+            "progress": 0.96,
+            "message": "逐动战技/普攻局部精炼 (E↔A 坐标微调)...",
+            "evaluations": total_evals,
+            "workers_used": n_jobs,
+            "elapsed_s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            "best": {
+                "cleared": best.victory,
+                "final_cycle": cycle_for_mode(best.final_av, &challenge_mode),
+                "final_av": (best.final_av * 100.0).round() / 100.0,
+                "total_damage": (best.player_damage * 100.0).round() / 100.0,
+                "downed_count": if best.defeat { 1 } else { 0 },
+                "override_count": beam_hold_diffs.len(),
+            },
+        }),
+    );
+    if let Ok(rres) = crate::beam::refine_per_action_ea(
+        &base_sim,
+        &best.policies,
+        &best_beam_decisions,
+        (best.clone(), opt_summary.clone(), opt_sim.clone()),
+        &beam_cfg,
+        2,
+    ) {
+        total_evals += rres.evaluations;
+        if !rres.flips.is_empty() {
+            best = rres.best_metrics;
+            best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
+            opt_sim = rres.best_sim;
+            opt_summary = rres.best_summary;
+            for fl in &rres.flips {
+                beam_hold_diffs.push(json!({
+                    "member": fl.actor,
+                    "field": "action_override",
+                    "label": format!("{} 第{}动微调 (W{} AV {:.1})", fl.actor, fl.turn_idx + 1, fl.wave, fl.av),
+                    "before": fl.from,
+                    "after": fl.to,
+                    "kind": "changed",
+                }));
+            }
+        }
+    }
 
     best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
     let best_plan_json = plan_from_policies(&best.policies, aim);

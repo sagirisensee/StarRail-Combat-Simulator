@@ -849,6 +849,32 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         b.victory,
                         holds.join(", ")
                     );
+                    if let Ok(rres) = crate::beam::refine_per_action_ea(
+                        &base_sim,
+                        &winner.policies,
+                        &bres.best_decisions,
+                        (bres.best_metrics.clone(), bres.best_summary, bres.best_sim),
+                        &cfg,
+                        2,
+                    ) {
+                        let rb = &rres.best_metrics;
+                        let flips: Vec<String> = rres
+                            .flips
+                            .iter()
+                            .map(|f| format!("{}#{}({}->{},av={:.1})", f.actor, f.turn_idx + 1, f.from, f.to, f.av))
+                            .collect();
+                        println!(
+                            "  Per-Action E<->A Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
+                            rres.evaluations,
+                            rres.elapsed_ms,
+                            rb.player_damage,
+                            rb.player_damage - b.player_damage,
+                            rb.final_av,
+                            rb.final_av - b.final_av,
+                            rb.victory,
+                            flips.join(", ")
+                        );
+                    }
                 }
                 Err(e) => eprintln!("  Beam Ult Polish failed: {e}"),
             }
