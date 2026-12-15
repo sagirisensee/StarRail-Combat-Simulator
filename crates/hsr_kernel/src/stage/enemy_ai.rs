@@ -1162,6 +1162,12 @@ impl TurnSimulator {
                 .iter()
                 .map(|r| r.breakdown.final_damage)
                 .sum();
+            let mut logged_targets: Vec<String> = Vec::new();
+            for r in &self.world.damage_log[dmg_before..] {
+                if !logged_targets.contains(&r.target_id) {
+                    logged_targets.push(r.target_id.clone());
+                }
+            }
             self.turn_log.push(TurnEventRecord {
                 turn_id: self.world.current_turn_id,
                 action_seq: self.action_seq,
@@ -1173,6 +1179,7 @@ impl TurnSimulator {
                 ability_name: sk_meta.entry_ability,
                 sp_after: self.world.sp.current_sp,
                 damage_dealt: dmg_dealt,
+                targets: logged_targets,
             });
 
             if state.vm_manages_one_more

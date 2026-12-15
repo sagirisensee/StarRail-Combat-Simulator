@@ -210,6 +210,7 @@ impl TurnSimulator {
             Some(exp) => exp,
             None => self.resolve_skill_targets(actor_id, &cur_sk_key, &ability_name, is_enemy, false),
         };
+        let logged_targets = targets.clone();
         let dmg_before = self.world.damage_log.len();
         let eff_attack_type = be_attack_type_override.as_deref().unwrap_or(&skill_type_str);
         self.execute_skill_frame(
@@ -342,6 +343,7 @@ impl TurnSimulator {
             ability_name,
             sp_after: self.world.sp.current_sp,
             damage_dealt: dmg_dealt,
+            targets: logged_targets,
         });
         Ok(true)
     }
@@ -529,6 +531,7 @@ impl TurnSimulator {
         let targets = target_ids.unwrap_or_else(|| {
             self.resolve_skill_targets(actor_name, &ult_sk_key, &ult_ab, false, false)
         });
+        let logged_targets = targets.clone();
         let dmg_before = self.world.damage_log.len();
         self.execute_skill_frame(actor_name, &ult_ab, &ult_sk_key, targets, "Ultra", "Ultra", true)?;
         let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
@@ -546,6 +549,7 @@ impl TurnSimulator {
             ability_name: ult_ab,
             sp_after: self.world.sp.current_sp,
             damage_dealt: dmg_dealt,
+            targets: logged_targets,
         });
         Ok(true)
     }
@@ -992,6 +996,7 @@ impl TurnSimulator {
                 )
             });
             let attack_type_str = attack_type_override.as_deref().unwrap_or(&skill_type_str);
+            let logged_targets = targets.clone();
             let dmg_before = self.world.damage_log.len();
             self.execute_skill_frame(
                 &actor_name,
@@ -1184,6 +1189,7 @@ impl TurnSimulator {
                 ability_name,
                 sp_after: self.world.sp.current_sp,
                 damage_dealt: dmg_dealt,
+                targets: logged_targets,
             });
             }
         }
