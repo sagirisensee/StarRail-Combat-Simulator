@@ -100,7 +100,7 @@ impl TurnSimulator {
 
         let export_entity_dyns = |owner: &str| -> BTreeMap<String, f64> {
             let mut m = BTreeMap::new();
-            for ((en, h), &v) in &self.world.entity_dynamics {
+            for (en, h, v) in self.world.entity_dynamics.entries_iter() {
                 if en == owner {
                     m.insert(h.to_string(), round6(v));
                 }
@@ -110,9 +110,11 @@ impl TurnSimulator {
 
         let export_equip_dyns = |owner: &str| -> BTreeMap<String, f64> {
             let mut m = BTreeMap::new();
-            for ((en, ab, h), &v) in &self.world.equip_dynamics {
-                if en == owner {
-                    m.insert(format!("{ab}:{h}"), round6(v));
+            for (&h, entries) in &self.world.equip_dynamics {
+                for (en, ab, v) in entries {
+                    if en == owner {
+                        m.insert(format!("{ab}:{h}"), round6(*v));
+                    }
                 }
             }
             m

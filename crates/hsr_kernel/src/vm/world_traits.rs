@@ -191,21 +191,23 @@ impl PredicateWorld for BattleWorld {
             mod_ability.unwrap_or("")
         };
         if !eff_ab.is_empty() {
-            if let Some(&v) = self.equip_dynamics.get(&(entity_id.to_string(), eff_ab.to_string(), key_hash)) {
+            if let Some(v) = self.get_equip_dynamic(entity_id, eff_ab, key_hash) {
                 return v;
             }
             if let Some(master) = self.get_entity(entity_id).and_then(|e| e.master_name.as_deref()) {
-                if let Some(&v) = self.equip_dynamics.get(&(master.to_string(), eff_ab.to_string(), key_hash)) {
+                if let Some(v) = self.get_equip_dynamic(master, eff_ab, key_hash) {
                     return v;
                 }
             }
         }
-        if let Some(&v) = self.entity_dynamics.get(&(entity_id.to_string(), key_hash)) {
-            return v;
-        }
-        if let Some(master) = self.get_entity(entity_id).and_then(|e| e.master_name.as_deref()) {
-            if let Some(&v) = self.entity_dynamics.get(&(master.to_string(), key_hash)) {
-                return v;
+        if let Some(entries) = self.entity_dynamics.get_hash_entries(key_hash) {
+            if let Some((_, v)) = entries.iter().find(|(o, _)| o == entity_id) {
+                return *v;
+            }
+            if let Some(master) = self.get_entity(entity_id).and_then(|e| e.master_name.as_deref()) {
+                if let Some((_, v)) = entries.iter().find(|(o, _)| o == master) {
+                    return *v;
+                }
             }
         }
         self.resolve_hash_value(key_hash, ctx)

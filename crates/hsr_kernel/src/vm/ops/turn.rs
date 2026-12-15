@@ -968,8 +968,7 @@ impl BattleWorld {
                             continue;
                         }
                         for (&kh, &val) in &init_dyn {
-                            self.equip_dynamics
-                                .insert((tid.clone(), ab_name.clone(), kh), val);
+                            self.set_equip_dynamic(tid.clone(), ab_name.clone(), kh, val);
                             if tid != "__LEVEL__" {
                                 self.entity_dynamics.insert((tid.clone(), kh), val);
                             }
@@ -998,19 +997,19 @@ impl BattleWorld {
                         .unwrap_or(true);
                     let has_existing = self
                         .equip_dynamics
-                        .keys()
-                        .any(|(o, a, _)| o == owner && a == &ab_name);
+                        .values()
+                        .any(|entries| entries.iter().any(|(o, a, _)| o == owner && a == &ab_name));
                     if can_replace || !has_existing {
                         if can_replace {
-                            self.equip_dynamics
-                                .retain(|(o, a, _), _| !(o == owner && a == &ab_name));
+                            for entries in self.equip_dynamics.values_mut() {
+                                entries.retain(|(o, a, _)| !(o == owner && a == &ab_name));
+                            }
                         }
                         if let Some(Value::Object(dvs)) = map.get("DynamicValues") {
                             for (dk, dv) in dvs {
                                 let val = self.eval_dynamic_num(dv, ctx, 0.0);
                                 let kh = dotnet_hash(dk);
-                                self.equip_dynamics
-                                    .insert((owner.to_string(), ab_name.clone(), kh), val);
+                                self.set_equip_dynamic(owner.to_string(), ab_name.clone(), kh, val);
                             }
                         }
                     }
@@ -2493,8 +2492,7 @@ impl BattleWorld {
                     for tid in targets {
                         self.set_entity_dynamic_and_notify(&tid, kh, val)?;
                         if !ctx.ability_name.is_empty() {
-                            self.equip_dynamics
-                                .insert((tid, ctx.ability_name.clone(), kh), val);
+                            self.set_equip_dynamic(tid, ctx.ability_name.clone(), kh, val);
                         }
                     }
                 }

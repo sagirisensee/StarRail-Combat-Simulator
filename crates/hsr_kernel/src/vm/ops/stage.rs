@@ -229,8 +229,7 @@ impl BattleWorld {
                     if pidx < MAZE_BUFF_PARAM_HASHES.len() {
                         let h = MAZE_BUFF_PARAM_HASHES[pidx];
                         init_dyn.insert(h, val);
-                        self.equip_dynamics
-                            .insert((tid.clone(), ab_name.clone(), h), val);
+                        self.set_equip_dynamic(tid.clone(), ab_name.clone(), h, val);
                         if tid != "__LEVEL__" {
                             self.entity_dynamics.insert((tid.clone(), h), val);
                         }

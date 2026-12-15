@@ -326,6 +326,29 @@ impl BattleWorld {
         }
     }
 
+    #[inline]
+    pub fn get_equip_dynamic(&self, owner: &str, ability: &str, key_hash: i32) -> Option<f64> {
+        let entries = self.equip_dynamics.get(&key_hash)?;
+        for (o, a, v) in entries {
+            if o == owner && a == ability {
+                return Some(*v);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn set_equip_dynamic(&mut self, owner: String, ability: String, key_hash: i32, val: f64) {
+        let entries = self.equip_dynamics.entry(key_hash).or_default();
+        for (o, a, v) in entries.iter_mut() {
+            if *o == owner && *a == ability {
+                *v = val;
+                return;
+            }
+        }
+        entries.push((owner, ability, val));
+    }
+
     pub fn resolve_hash_value(&self, key_hash: i32, ctx: &ExecutionContext) -> f64 {
         if let Some(td) = &ctx.template_dynamics {
             if let Some(&v) = td.get(&key_hash) {
@@ -357,45 +380,49 @@ impl BattleWorld {
             mod_ability.unwrap_or("")
         };
         if !eff_ab.is_empty() {
-            if let Some(oid) = &ctx.modifier_owner_id {
-                if let Some(&v) = self.equip_dynamics.get(&(oid.clone(), eff_ab.to_string(), key_hash)) {
-                    return v;
+            if let Some(entries) = self.equip_dynamics.get(&key_hash) {
+                if let Some(oid) = &ctx.modifier_owner_id {
+                    if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == oid && a == eff_ab) {
+                        return *v;
+                    }
+                }
+                if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == &ctx.caster_id && a == eff_ab) {
+                    return *v;
+                }
+                if let Some(mc) = mod_caster {
+                    if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == mc && a == eff_ab) {
+                        return *v;
+                    }
+                }
+                if let Some(master) = self.get_entity(&ctx.caster_id).and_then(|e| e.master_name.as_deref()) {
+                    if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == master && a == eff_ab) {
+                        return *v;
+                    }
                 }
             }
-            if let Some(&v) = self.equip_dynamics.get(&(ctx.caster_id.clone(), eff_ab.to_string(), key_hash)) {
-                return v;
+        }
+        if let Some(entries) = self.entity_dynamics.get_hash_entries(key_hash) {
+            if let Some(oid) = &ctx.modifier_owner_id {
+                if let Some((_, v)) = entries.iter().find(|(o, _)| o == oid) {
+                    return *v;
+                }
+            }
+            if let Some((_, v)) = entries.iter().find(|(o, _)| o == &ctx.caster_id) {
+                return *v;
             }
             if let Some(mc) = mod_caster {
-                if let Some(&v) = self.equip_dynamics.get(&(mc.to_string(), eff_ab.to_string(), key_hash)) {
-                    return v;
+                if let Some((_, v)) = entries.iter().find(|(o, _)| o == mc) {
+                    return *v;
                 }
             }
             if let Some(master) = self.get_entity(&ctx.caster_id).and_then(|e| e.master_name.as_deref()) {
-                if let Some(&v) = self.equip_dynamics.get(&(master.to_string(), eff_ab.to_string(), key_hash)) {
-                    return v;
+                if let Some((_, v)) = entries.iter().find(|(o, _)| o == master) {
+                    return *v;
                 }
             }
-        }
-        if let Some(oid) = &ctx.modifier_owner_id {
-            if let Some(&v) = self.entity_dynamics.get(&(oid.clone(), key_hash)) {
-                return v;
+            if let Some((_, v)) = entries.iter().find(|(o, _)| o == "__LEVEL__") {
+                return *v;
             }
-        }
-        if let Some(&v) = self.entity_dynamics.get(&(ctx.caster_id.clone(), key_hash)) {
-            return v;
-        }
-        if let Some(mc) = mod_caster {
-            if let Some(&v) = self.entity_dynamics.get(&(mc.to_string(), key_hash)) {
-                return v;
-            }
-        }
-        if let Some(master) = self.get_entity(&ctx.caster_id).and_then(|e| e.master_name.as_deref()) {
-            if let Some(&v) = self.entity_dynamics.get(&(master.to_string(), key_hash)) {
-                return v;
-            }
-        }
-        if let Some(&v) = self.entity_dynamics.get(&("__LEVEL__".to_string(), key_hash)) {
-            return v;
         }
         match key_hash {
             -1411713971 => ctx.change_value,
@@ -429,6 +456,11 @@ impl BattleWorld {
                 let is_dyn = map.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false);
                 if is_dyn {
                     if let Some(pe_val) = map.get("PostfixExpr") {
+                        let ptr = pe_val as *const Value as usize;
+                        if let Some(pe) = self.bundle.postfix_cache.get(&ptr) {
+                            return eval_compiled_expr(pe, &mut |h| self.resolve_hash_value(h, ctx))
+                                .unwrap_or(default);
+                        }
                         if let Ok(pe) = parse_postfix_expr(pe_val) {
                             return eval_compiled_expr(&pe, &mut |h| self.resolve_hash_value(h, ctx))
                                 .unwrap_or(default);
@@ -438,6 +470,23 @@ impl BattleWorld {
                         if let Some(h) = parse_hash_from_value(dk) {
                             return self.resolve_hash_value(h, ctx);
                         }
+                    }
+                }
+                if let Some(fv) = map.get("FixedValue") {
+                    if let Some(f) = fv.as_f64() {
+                        return f;
+                    }
+                }
+                if let Some(val) = map.get("Value") {
+                    if let Some(f) = val.as_f64() {
+                        return f;
+                    }
+                }
+                if let Some(pe_val) = map.get("PostfixExpr") {
+                    let ptr = pe_val as *const Value as usize;
+                    if let Some(pe) = self.bundle.postfix_cache.get(&ptr) {
+                        return eval_compiled_expr(pe, &mut |h| self.resolve_hash_value(h, ctx))
+                            .unwrap_or(default);
                     }
                 }
                 let parsed = DynamicFloatSpec::from_json(v, default);
@@ -550,25 +599,31 @@ impl BattleWorld {
                 String::new()
             };
             if scope == "ContextAbility" && !eff_ab.is_empty() {
-                let eq_key = (target_id.to_string(), eff_ab, kh);
                 let old_val = self
-                    .equip_dynamics
-                    .get(&eq_key)
-                    .copied()
+                    .get_equip_dynamic(target_id, &eff_ab, kh)
                     .or_else(|| self.entity_dynamics.get(&(target_id.to_string(), kh)).copied())
                     .unwrap_or(0.0);
-                self.equip_dynamics.insert(eq_key, val);
+                self.set_equip_dynamic(target_id.to_string(), eff_ab, kh, val);
                 return self.check_dynamic_value_changes(Some(target_id), None, kh, old_val, val);
             }
             if !eff_ab.is_empty() {
-                let eq_key = (target_id.to_string(), eff_ab, kh);
-                if let Some(eq_val) = self.equip_dynamics.get_mut(&eq_key) {
-                    if target_id == "__LEVEL__" {
-                        let old_val = *eq_val;
+                if let Some(entries) = self.equip_dynamics.get_mut(&kh) {
+                    if let Some((_, _, eq_val)) =
+                        entries.iter_mut().find(|(o, a, _)| o == target_id && a == &eff_ab)
+                    {
+                        if target_id == "__LEVEL__" {
+                            let old_val = *eq_val;
+                            *eq_val = val;
+                            return self.check_dynamic_value_changes(
+                                Some(target_id),
+                                None,
+                                kh,
+                                old_val,
+                                val,
+                            );
+                        }
                         *eq_val = val;
-                        return self.check_dynamic_value_changes(Some(target_id), None, kh, old_val, val);
                     }
-                    *eq_val = val;
                 }
             }
             self.set_entity_dynamic_and_notify(target_id, kh, val)

@@ -1509,9 +1509,7 @@ fn register_member_equipment_and_passives(
     if let Some((ref lc_ab, ref lc_dyn)) = member.lc_ability {
         if sim.world.bundle.abilities.contains_key(lc_ab) {
             for (&h, &v) in lc_dyn {
-                sim.world
-                    .equip_dynamics
-                    .insert((name.clone(), lc_ab.clone(), h), v);
+                sim.world.set_equip_dynamic(name.clone(), lc_ab.clone(), h, v);
             }
             let mut ctx = ExecutionContext::new(name.clone(), lc_ab.clone());
             ctx.ability_target_ids = vec![name.clone()];
@@ -1525,9 +1523,7 @@ fn register_member_equipment_and_passives(
     for (rel_ab, rel_dyn) in &member.relic_abilities {
         if sim.world.bundle.abilities.contains_key(rel_ab) {
             for (&h, &v) in rel_dyn {
-                sim.world
-                    .equip_dynamics
-                    .insert((name.clone(), rel_ab.clone(), h), v);
+                sim.world.set_equip_dynamic(name.clone(), rel_ab.clone(), h, v);
             }
             let mut ctx = ExecutionContext::new(name.clone(), rel_ab.clone());
             ctx.ability_target_ids = vec![name.clone()];
@@ -1563,8 +1559,7 @@ fn execute_maze_buff_ability(
             let h = MAZE_BUFF_PARAM_HASHES[idx];
             init_dyn.insert(h, val);
             sim.world
-                .equip_dynamics
-                .insert(("__LEVEL__".to_string(), ab_name.to_string(), h), val);
+                .set_equip_dynamic("__LEVEL__".to_string(), ab_name.to_string(), h, val);
         }
     }
     let before_uids: FxHashSet<u64> = sim
@@ -2746,8 +2741,10 @@ where
             for (ab_n, stance_vals) in &m.servant_ability_stance_lists {
                 for (i, &val) in stance_vals.iter().enumerate() {
                     if i < BUILTIN_STANCE_HASHES.len() {
-                        sim.world.equip_dynamics.insert(
-                            (sbp.name.clone(), ab_n.clone(), BUILTIN_STANCE_HASHES[i]),
+                        sim.world.set_equip_dynamic(
+                            sbp.name.clone(),
+                            ab_n.clone(),
+                            BUILTIN_STANCE_HASHES[i],
                             val,
                         );
                     }
@@ -2757,8 +2754,10 @@ where
         for (ab_n, stance_vals) in &m.char_spec.ability_stance_lists {
             for (i, &val) in stance_vals.iter().enumerate() {
                 if i < BUILTIN_STANCE_HASHES.len() {
-                    sim.world.equip_dynamics.insert(
-                        (m.entity_name.clone(), ab_n.clone(), BUILTIN_STANCE_HASHES[i]),
+                    sim.world.set_equip_dynamic(
+                        m.entity_name.clone(),
+                        ab_n.clone(),
+                        BUILTIN_STANCE_HASHES[i],
                         val,
                     );
                 }
@@ -2990,8 +2989,10 @@ where
                                         .unwrap_or(0)
                                         as usize;
                                     if let Some(&pv) = be.param_list.get(idx) {
-                                        sim.world.equip_dynamics.insert(
-                                            ("__LEVEL__".to_string(), check_ab.to_string(), h),
+                                        sim.world.set_equip_dynamic(
+                                            "__LEVEL__".to_string(),
+                                            check_ab.to_string(),
+                                            h,
                                             pv,
                                         );
                                     }
@@ -3219,8 +3220,10 @@ where
                                     if host_id != "__LEVEL__" {
                                         sim.world.entity_dynamics.insert((host_id.clone(), h), pv);
                                     }
-                                    sim.world.equip_dynamics.insert(
-                                        (host_id.clone(), check_ab.to_string(), h),
+                                    sim.world.set_equip_dynamic(
+                                        host_id.clone(),
+                                        check_ab.to_string(),
+                                        h,
                                         pv,
                                     );
                                 }

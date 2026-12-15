@@ -232,20 +232,12 @@ impl BattleWorld {
     ) -> Result<Option<u64>, String> {
         let cur_turn_ent = self.current_turn_entity.clone();
         let cur_turn_id = self.current_turn_id;
-        let mut hash_cache = FxHashMap::default();
-        if let Some(td) = &ctx.template_dynamics {
-            for (&k, &v) in td {
-                hash_cache.insert(k, v);
-            }
-        }
-        for (&k, &v) in &ctx.local_dynamics {
-            hash_cache.entry(k).or_insert(v);
-        }
         let mut parent_ab = String::new();
+        let mut parent_dyn: Option<FxHashMap<i32, f64>> = None;
         if let Some(puid) = ctx.modifier_uid {
             if let Some(pm) = self.modifier_engine.get_modifier(puid) {
-                for (&k, &v) in &pm.dynamic_values {
-                    hash_cache.entry(k).or_insert(v);
+                if !pm.dynamic_values.is_empty() {
+                    parent_dyn = Some(pm.dynamic_values.clone());
                 }
                 parent_ab = pm.ability_name.clone();
             }
@@ -258,27 +250,10 @@ impl BattleWorld {
         let master_opt = self
             .get_entity(&ctx.caster_id)
             .and_then(|e| e.master_name.clone());
-        if !eff_ab.is_empty() {
-            for ((eid, ab, k), &v) in &self.equip_dynamics {
-                if ab == eff_ab
-                    && (eid == owner_id
-                        || eid == &ctx.caster_id
-                        || master_opt.as_deref() == Some(eid.as_str()))
-                {
-                    hash_cache.entry(*k).or_insert(v);
-                }
-            }
-        }
-        for ((eid, k), &v) in &self.entity_dynamics {
-            if eid == &ctx.caster_id
-                || eid == owner_id
-                || master_opt.as_deref() == Some(eid.as_str())
-                || eid == "__LEVEL__"
-            {
-                hash_cache.entry(*k).or_insert(v);
-            }
-        }
         let old_max = self.calculate_entity_stat(owner_id, StatType::MaxHpPercent, false, None);
+        let equip_dyns = &self.equip_dynamics;
+        let entity_dyns = &self.entity_dynamics;
+        let master_ref = master_opt.as_deref();
         let outcome = self.modifier_engine.add_modifier(
             &self.bundle,
             AddModifierParams {
@@ -297,7 +272,50 @@ impl BattleWorld {
                 current_turn_entity: cur_turn_ent.as_deref(),
                 current_turn_id: cur_turn_id,
             },
-            |h| hash_cache.get(&h).copied().unwrap_or(0.0),
+            |h| {
+                if let Some(td) = &ctx.template_dynamics {
+                    if let Some(&v) = td.get(&h) {
+                        return v;
+                    }
+                }
+                if let Some(&v) = ctx.local_dynamics.get(&h) {
+                    return v;
+                }
+                if let Some(pd) = &parent_dyn {
+                    if let Some(&v) = pd.get(&h) {
+                        return v;
+                    }
+                }
+                if !eff_ab.is_empty() {
+                    if let Some(entries) = equip_dyns.get(&h) {
+                        if let Some((_, _, v)) = entries.iter().find(|(eid, ab, _)| {
+                            ab == eff_ab
+                                && (eid == owner_id
+                                    || eid == &ctx.caster_id
+                                    || master_ref == Some(eid.as_str()))
+                        }) {
+                            return *v;
+                        }
+                    }
+                }
+                if let Some(entries) = entity_dyns.get_hash_entries(h) {
+                    if let Some((_, v)) = entries.iter().find(|(eid, _)| eid == &ctx.caster_id) {
+                        return *v;
+                    }
+                    if let Some((_, v)) = entries.iter().find(|(eid, _)| eid == owner_id) {
+                        return *v;
+                    }
+                    if let Some(m) = master_ref {
+                        if let Some((_, v)) = entries.iter().find(|(eid, _)| eid == m) {
+                            return *v;
+                        }
+                    }
+                    if let Some((_, v)) = entries.iter().find(|(eid, _)| eid == "__LEVEL__") {
+                        return *v;
+                    }
+                }
+                0.0
+            },
         );
         let Some(out) = outcome else {
             return Ok(None);
@@ -343,11 +361,59 @@ impl BattleWorld {
             } else {
                 self.dispatch_single_modifier_event(out.uid, "OnRefresh", &mut cb_ctx)?;
             }
-            self.modifier_engine.reset_properties_for_on_stack(
-                &self.bundle,
-                out.uid,
-                |h| hash_cache.get(&h).copied().unwrap_or(0.0),
-            );
+            {
+                let equip_dyns = &self.equip_dynamics;
+                let entity_dyns = &self.entity_dynamics;
+                let master_ref = master_opt.as_deref();
+                self.modifier_engine.reset_properties_for_on_stack(
+                    &self.bundle,
+                    out.uid,
+                    |h| {
+                        if let Some(td) = &ctx.template_dynamics {
+                            if let Some(&v) = td.get(&h) {
+                                return v;
+                            }
+                        }
+                        if let Some(&v) = ctx.local_dynamics.get(&h) {
+                            return v;
+                        }
+                        if let Some(pd) = &parent_dyn {
+                            if let Some(&v) = pd.get(&h) {
+                                return v;
+                            }
+                        }
+                        if !eff_ab.is_empty() {
+                            if let Some(entries) = equip_dyns.get(&h) {
+                                if let Some((_, _, v)) = entries.iter().find(|(eid, ab, _)| {
+                                    ab == eff_ab
+                                        && (eid == owner_id
+                                            || eid == &ctx.caster_id
+                                            || master_ref == Some(eid.as_str()))
+                                }) {
+                                    return *v;
+                                }
+                            }
+                        }
+                        if let Some(entries) = entity_dyns.get_hash_entries(h) {
+                            if let Some((_, v)) = entries.iter().find(|(eid, _)| eid == &ctx.caster_id) {
+                                return *v;
+                            }
+                            if let Some((_, v)) = entries.iter().find(|(eid, _)| eid == owner_id) {
+                                return *v;
+                            }
+                            if let Some(m) = master_ref {
+                                if let Some((_, v)) = entries.iter().find(|(eid, _)| eid == m) {
+                                    return *v;
+                                }
+                            }
+                            if let Some((_, v)) = entries.iter().find(|(eid, _)| eid == "__LEVEL__") {
+                                return *v;
+                            }
+                        }
+                        0.0
+                    },
+                );
+            }
             self.dispatch_single_modifier_event(out.uid, "OnStack", &mut cb_ctx)?;
             if inserted_defer {
                 self.deferred_hp_sync_uids.remove(&out.uid);
@@ -1501,11 +1567,11 @@ impl BattleWorld {
     }
 
     pub(crate) fn check_property_changes_immediate(&mut self, changed_owner: Option<&str>) -> Result<(), String> {
-        if self.watch_depth >= 8 {
+        if !self.modifier_engine.has_apc_watchers() || self.watch_depth >= 8 {
             return Ok(());
         }
         self.watch_depth += 1;
-        let uids = self.modifier_engine.all_active_uids();
+        let uids = self.modifier_engine.apc_watcher_uids();
         let mut res = Ok(());
         for uid in uids {
             if res.is_err() {
@@ -1585,10 +1651,13 @@ impl BattleWorld {
         if (new_val - old_val).abs() < 1e-12 || self.watch_depth >= 8 {
             return Ok(());
         }
+        if mod_uid.is_none() && !self.modifier_engine.has_dvc_watchers() {
+            return Ok(());
+        }
         self.watch_depth += 1;
         let uids = match mod_uid {
             Some(u) => vec![u],
-            None => self.modifier_engine.all_active_uids(),
+            None => self.modifier_engine.dvc_watcher_uids(),
         };
         let mut res = Ok(());
         let delta = new_val - old_val;
@@ -1685,11 +1754,11 @@ impl BattleWorld {
         new_val: f64,
         delta: f64,
     ) -> Result<(), String> {
-        if self.watch_depth >= 8 {
+        if !self.modifier_engine.has_epc_watchers() || self.watch_depth >= 8 {
             return Ok(());
         }
         self.watch_depth += 1;
-        let uids = self.modifier_engine.all_active_uids();
+        let uids = self.modifier_engine.epc_watcher_uids();
         let mut res = Ok(());
         for uid in uids {
             if res.is_err() {

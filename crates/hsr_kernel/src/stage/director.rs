@@ -415,8 +415,7 @@ impl TurnSimulator {
                 let h = MAZE_BUFF_PARAM_HASHES[idx];
                 init_dyn.insert(h, val);
                 self.world
-                    .equip_dynamics
-                    .insert(("__LEVEL__".to_string(), ab_name.to_string(), h), val);
+                    .set_equip_dynamic("__LEVEL__".to_string(), ab_name.to_string(), h, val);
             }
         }
         let before_uids: FxHashSet<u64> = self
