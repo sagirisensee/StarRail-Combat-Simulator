@@ -218,6 +218,24 @@ impl TurnSimulator {
         }
     }
 
+    /// Evaluate official `ConfigCharacter.SkillList[].UsableConditions` predicates for a skill key
+    /// without mutating world state (for read-only checks like `can_cast_ultimate`).
+    pub fn is_skill_usable_ref(&self, actor_name: &str, skill_key: &str) -> bool {
+        let Some(conds) = self
+            .skill_sets
+            .get(actor_name)
+            .and_then(|ss| ss.skill_usable_conditions.get(skill_key))
+            .filter(|v| !v.is_empty())
+        else {
+            return true;
+        };
+        let mut ctx = ExecutionContext::new(actor_name.to_string(), "");
+        ctx.modifier_owner_id = Some(actor_name.to_string());
+        conds
+            .iter()
+            .all(|pred| eval_predicate(&self.world, Some(pred), &ctx).unwrap_or(true))
+    }
+
     /// Evaluate official `ConfigCharacter.SkillList[].UsableConditions` predicates for a skill key.
     pub fn is_skill_usable(&mut self, actor_name: &str, skill_key: &str) -> bool {
         let Some(conds) = self
@@ -1088,16 +1106,56 @@ impl TurnSimulator {
         cost
     }
 
+    pub fn has_disabled_skill_type(&self, actor_name: &str, skill_type: &str) -> bool {
+        if self
+            .world
+            .direct_skill_type_disables
+            .get(actor_name)
+            .is_some_and(|s| s.contains(skill_type))
+        {
+            return true;
+        }
+        self.world
+            .modifier_engine
+            .get_owner_modifier_uids(actor_name, None)
+            .into_iter()
+            .any(|u| {
+                self.world
+                    .modifier_engine
+                    .get_modifier(u)
+                    .is_some_and(|m| !m.destroyed && m.disabled_skill_types.contains(skill_type))
+            })
+    }
+
     pub fn can_cast_ultimate(&self, actor_name: &str) -> bool {
+        let ult_sk_key = self
+            .world
+            .control_skill_mapping
+            .get(&(actor_name.to_string(), "ControlSkill03".to_string()))
+            .map(|s| s.as_str())
+            .unwrap_or("Skill03");
         let has_ult = self.skill_sets.get(actor_name).is_some_and(|s| {
-            self.world
-                .control_skill_mapping
-                .get(&(actor_name.to_string(), "ControlSkill03".to_string()))
-                .and_then(|k| s.skill_abilities_by_key.get(k))
+            s.skill_abilities_by_key
+                .get(ult_sk_key)
                 .is_some_and(|a| !a.is_empty())
                 || !s.ult_ability.is_empty()
         });
         if !has_ult {
+            return false;
+        }
+        if self.replay_plan.is_none()
+            && (self.has_disabled_skill_type(actor_name, "Ultra")
+                || self.has_disabled_skill_type(actor_name, "ControlSkill03")
+                || self
+                    .world
+                    .modifier_engine
+                    .has_behavior_flag(actor_name, "STAT_CTRL", None)
+                || self
+                    .world
+                    .modifier_engine
+                    .has_behavior_flag(actor_name, "DisableAction", None)
+                || !self.is_skill_usable_ref(actor_name, ult_sk_key))
+        {
             return false;
         }
         let req = self.ultimate_energy_required(actor_name);
@@ -1890,6 +1948,11 @@ impl TurnSimulator {
                                     let can_use_skill = want_skill
                                         && has_skill
                                         && self.is_skill_usable(&action.actor_id, &skill_sk_key)
+                                        && !self.has_disabled_skill_type(&action.actor_id, "BPSkill")
+                                        && !self.has_disabled_skill_type(
+                                            &action.actor_id,
+                                            "ControlSkill02",
+                                        )
                                         && !self.world.modifier_engine.has_behavior_flag(
                                             &action.actor_id,
                                             "DisableBPSkill",
