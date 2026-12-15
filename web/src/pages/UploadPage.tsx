@@ -199,7 +199,7 @@ export const UploadPage: React.FC = () => {
                 onClick={() => void loadSampleLog(item.filename)}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                  <strong style={{ fontSize: 13 }}>{item.stage_name}</strong>
+                  <strong style={{ fontSize: 13 }}>{item.stage_name || item.filename}</strong>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     {item.challenge_mode && item.challenge_mode !== 'Other' && (
                       <span className="ax-badge is-brand">
@@ -210,10 +210,10 @@ export const UploadPage: React.FC = () => {
                   </div>
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--ax-ink-soft)' }}>
-                  {item.team_names.join(' · ')}
+                  {(item.team_names ?? []).join(' · ')}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--ax-ink-muted)', fontFamily: 'var(--ax-mono)' }}>
-                  {item.filename} ({item.size_kb} KB)
+                  {item.filename} ({item.size_kb ?? 0} KB)
                 </div>
               </button>
             ))}
