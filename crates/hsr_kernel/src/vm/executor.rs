@@ -280,6 +280,74 @@ pub struct CommonSkillDef {
     pub usable_conditions: Vec<Value>,
 }
 
+/// Hash-first dynamic value store: zero String allocation on `get_str` / `get_hash_entries`,
+/// while preserving `insert((String, i32), f64)` / `get(&(String, i32))` compatibility.
+#[derive(Debug, Clone, Default)]
+pub struct EntityDynMap {
+    by_hash: FxHashMap<i32, Vec<(String, f64)>>,
+}
+
+impl EntityDynMap {
+    #[inline]
+    pub fn insert(&mut self, (owner, key_hash): (String, i32), val: f64) -> Option<f64> {
+        let entries = self.by_hash.entry(key_hash).or_default();
+        for (o, v) in entries.iter_mut() {
+            if *o == owner {
+                let prev = *v;
+                *v = val;
+                return Some(prev);
+            }
+        }
+        entries.push((owner, val));
+        None
+    }
+
+    #[inline]
+    pub fn get_str(&self, owner: &str, key_hash: i32) -> Option<f64> {
+        let entries = self.by_hash.get(&key_hash)?;
+        for (o, v) in entries {
+            if o == owner {
+                return Some(*v);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn get_hash_entries(&self, key_hash: i32) -> Option<&[(String, f64)]> {
+        self.by_hash.get(&key_hash).map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn get(&self, (owner, key_hash): &(String, i32)) -> Option<&f64> {
+        let entries = self.by_hash.get(key_hash)?;
+        for (o, v) in entries {
+            if o == owner {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &(String, i32)) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn entries_iter(&self) -> impl Iterator<Item = (&str, i32, f64)> {
+        self.by_hash.iter().flat_map(|(&h, entries)| {
+            entries.iter().map(move |(o, v)| (o.as_str(), h, *v))
+        })
+    }
+}
+
+impl std::ops::Index<&(String, i32)> for EntityDynMap {
+    type Output = f64;
+    fn index(&self, key: &(String, i32)) -> &Self::Output {
+        self.get(key).expect("no entry found for key in EntityDynMap")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BattleWorld {
     pub entities: Vec<Entity>,
@@ -293,8 +361,8 @@ pub struct BattleWorld {
     pub scheduler: ActionScheduler,
     pub bundle: std::sync::Arc<CompiledAbilityBundle>,
 
-    pub entity_dynamics: FxHashMap<(String, i32), f64>,
-    pub equip_dynamics: FxHashMap<(String, String, i32), f64>,
+    pub entity_dynamics: EntityDynMap,
+    pub equip_dynamics: FxHashMap<i32, Vec<(String, String, f64)>>,
     pub control_skill_mapping: FxHashMap<(String, String), String>,
     pub turn_control_skill_snapshot: FxHashMap<String, String>,
     pub pending_use_skill_one_more: FxHashMap<String, Vec<String>>,
@@ -483,7 +551,7 @@ impl BattleWorld {
             sp: SkillPointManager::new(3, 5, false),
             scheduler: ActionScheduler::new(),
             bundle: std::sync::Arc::new(CompiledAbilityBundle::new()),
-            entity_dynamics: FxHashMap::default(),
+            entity_dynamics: EntityDynMap::default(),
             equip_dynamics: FxHashMap::default(),
             control_skill_mapping: FxHashMap::default(),
             turn_control_skill_snapshot: FxHashMap::default(),

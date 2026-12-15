@@ -745,6 +745,69 @@ pub struct CompiledAbilityBundle {
     pub modifier_can_dispel: FxHashMap<String, bool>,
     modifier_index: FxHashMap<String, String>,
     template_index: FxHashMap<String, String>,
+    pub postfix_cache: FxHashMap<usize, CompiledPostfixExpr>,
+}
+
+fn index_postfix_exprs_in_value(v: &Value, cache: &mut FxHashMap<usize, CompiledPostfixExpr>) {
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                index_postfix_exprs_in_value(item, cache);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(pe_val) = map.get("PostfixExpr") {
+                let ptr = pe_val as *const Value as usize;
+                if !cache.contains_key(&ptr) {
+                    if let Ok(pe) = parse_postfix_expr(pe_val) {
+                        cache.insert(ptr, pe);
+                    }
+                }
+            }
+            for (k, val) in map {
+                if k != "PostfixExpr" {
+                    index_postfix_exprs_in_value(val, cache);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn index_postfix_exprs_in_slice(tasks: &[Value], cache: &mut FxHashMap<usize, CompiledPostfixExpr>) {
+    for t in tasks {
+        index_postfix_exprs_in_value(t, cache);
+    }
+}
+
+fn index_modifier_postfix_exprs(def: &ModifierDef, cache: &mut FxHashMap<usize, CompiledPostfixExpr>) {
+    for cbs in def.callbacks_by_event.values() {
+        for cb in cbs {
+            index_postfix_exprs_in_slice(&cb.tasks, cache);
+        }
+    }
+    for w in &def.on_property_change {
+        for r in &w.ranges {
+            index_postfix_exprs_in_slice(&r.on_enter, cache);
+            index_postfix_exprs_in_slice(&r.on_change, cache);
+            index_postfix_exprs_in_slice(&r.on_exit, cache);
+        }
+    }
+    for w in &def.on_dynamic_value_change {
+        for r in &w.ranges {
+            index_postfix_exprs_in_slice(&r.on_enter, cache);
+            index_postfix_exprs_in_slice(&r.on_change, cache);
+            index_postfix_exprs_in_slice(&r.on_exit, cache);
+        }
+    }
+    for r in &def.on_elation_point_change {
+        index_postfix_exprs_in_slice(&r.on_enter, cache);
+        index_postfix_exprs_in_slice(&r.on_change, cache);
+        index_postfix_exprs_in_slice(&r.on_exit, cache);
+    }
+    for t in def.task_list_templates.values() {
+        index_postfix_exprs_in_slice(t, cache);
+    }
 }
 
 impl CompiledAbilityBundle {
@@ -761,6 +824,15 @@ impl CompiledAbilityBundle {
 
     pub fn load_ability_value(&mut self, name: &str, val: &Value) {
         let def = AbilityDef::from_json(name, val);
+        index_postfix_exprs_in_slice(&def.on_start, &mut self.postfix_cache);
+        index_postfix_exprs_in_slice(&def.on_add, &mut self.postfix_cache);
+        index_postfix_exprs_in_slice(&def.on_insert_abort, &mut self.postfix_cache);
+        for t in def.task_list_templates.values() {
+            index_postfix_exprs_in_slice(t, &mut self.postfix_cache);
+        }
+        for mdef in def.modifiers.values() {
+            index_modifier_postfix_exprs(mdef, &mut self.postfix_cache);
+        }
         for mname in def.modifiers.keys() {
             self.modifier_index
                 .entry(mname.clone())
@@ -783,6 +855,7 @@ impl CompiledAbilityBundle {
 
     pub fn load_global_modifier_value(&mut self, name: &str, val: &Value) {
         let def = ModifierDef::from_json(name, val);
+        index_modifier_postfix_exprs(&def, &mut self.postfix_cache);
         self.global_modifiers.insert(name.to_string(), def);
     }
 
@@ -803,6 +876,7 @@ impl CompiledAbilityBundle {
                 .unwrap_or_else(|| Arc::from([])),
             _ => Arc::from([]),
         };
+        index_postfix_exprs_in_slice(&tasks, &mut self.postfix_cache);
         self.global_templates.insert(name.to_string(), tasks);
     }
 

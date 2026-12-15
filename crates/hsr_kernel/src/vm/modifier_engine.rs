@@ -309,7 +309,7 @@ pub struct ModifierEngine {
     next_order: u64,
     pub by_uid: FxHashMap<u64, VmModifierInstance>,
     pub by_owner: FxHashMap<String, Vec<u64>>,
-    by_owner_name: FxHashMap<(String, String), Vec<u64>>,
+    by_owner_name: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
     by_event: FxHashMap<String, FxHashSet<u64>>,
     by_event_owner: FxHashMap<String, FxHashMap<String, FxHashSet<u64>>>,
     stat_cache_by_owner: FxHashMap<String, FxHashMap<StatCacheKey, FxHashMap<StatType, (f64, f64)>>>,
@@ -320,6 +320,9 @@ pub struct ModifierEngine {
     turn_end_ticked_turn_key: Option<(String, i64)>,
     pub one_more_per_turn_owners: FxHashSet<String>,
     pub active_hit_order_cutoff: Option<u64>,
+    apc_watcher_uids: Vec<u64>,
+    dvc_watcher_uids: Vec<u64>,
+    epc_watcher_uids: Vec<u64>,
 }
 
 impl ModifierEngine {
@@ -411,7 +414,7 @@ impl ModifierEngine {
 
     pub fn get_owner_modifier_uids(&self, owner_id: &str, name: Option<&str>) -> Vec<u64> {
         let src = match name {
-            Some(n) => self.by_owner_name.get(&(owner_id.to_string(), n.to_string())),
+            Some(n) => self.by_owner_name.get(owner_id).and_then(|m| m.get(n)),
             None => self.by_owner.get(owner_id),
         };
         let Some(uids) = src else {
@@ -424,7 +427,7 @@ impl ModifierEngine {
     }
 
     pub fn has_modifier(&self, owner_id: &str, name: &str, caster_id: Option<&str>) -> bool {
-        let Some(uids) = self.by_owner_name.get(&(owner_id.to_string(), name.to_string())) else {
+        let Some(uids) = self.by_owner_name.get(owner_id).and_then(|m| m.get(name)) else {
             return false;
         };
         uids.iter().any(|u| {
@@ -917,7 +920,9 @@ impl ModifierEngine {
                 .or_default()
                 .push(new_uid);
             self.by_owner_name
-                .entry((params.owner_id.to_string(), eff_mod_name.to_string()))
+                .entry(params.owner_id.to_string())
+                .or_default()
+                .entry(eff_mod_name.to_string())
                 .or_default()
                 .push(new_uid);
             for ev_name in def.callbacks_by_event.keys() {
@@ -931,6 +936,15 @@ impl ModifierEngine {
                     .entry(params.owner_id.to_string())
                     .or_default()
                     .insert(new_uid);
+            }
+            if !def.on_property_change.is_empty() {
+                self.apc_watcher_uids.push(new_uid);
+            }
+            if !def.on_dynamic_value_change.is_empty() {
+                self.dvc_watcher_uids.push(new_uid);
+            }
+            if !def.on_elation_point_change.is_empty() {
+                self.epc_watcher_uids.push(new_uid);
             }
             self.stat_epoch = self.stat_epoch.wrapping_add(1);
             new_uid
@@ -1426,12 +1440,22 @@ impl ModifierEngine {
         if let Some(list) = self.by_owner.get_mut(&owner_id) {
             list.retain(|&u| u != uid);
         }
-        let on_key = (owner_id.clone(), mod_name.clone());
-        if let Some(list) = self.by_owner_name.get_mut(&on_key) {
-            list.retain(|&u| u != uid);
-            if list.is_empty() {
-                self.by_owner_name.remove(&on_key);
+        if let Some(by_name) = self.by_owner_name.get_mut(&owner_id) {
+            if let Some(list) = by_name.get_mut(&mod_name) {
+                list.retain(|&u| u != uid);
+                if list.is_empty() {
+                    by_name.remove(&mod_name);
+                }
             }
+        }
+        if !self.apc_watcher_uids.is_empty() {
+            self.apc_watcher_uids.retain(|&u| u != uid);
+        }
+        if !self.dvc_watcher_uids.is_empty() {
+            self.dvc_watcher_uids.retain(|&u| u != uid);
+        }
+        if !self.epc_watcher_uids.is_empty() {
+            self.epc_watcher_uids.retain(|&u| u != uid);
         }
         if had_props || had_def {
             self.invalidate_stat_cache(&owner_id);
@@ -1811,6 +1835,15 @@ impl ModifierEngine {
                     .or_default()
                     .insert(uid);
             }
+            if !def.on_property_change.is_empty() {
+                self.apc_watcher_uids.push(uid);
+            }
+            if !def.on_dynamic_value_change.is_empty() {
+                self.dvc_watcher_uids.push(uid);
+            }
+            if !def.on_elation_point_change.is_empty() {
+                self.epc_watcher_uids.push(uid);
+            }
         }
 
         let owner_id = inst.owner_id.clone();
@@ -1821,7 +1854,9 @@ impl ModifierEngine {
         self.by_uid.insert(uid, inst);
         self.by_owner.entry(owner_id.clone()).or_default().push(uid);
         self.by_owner_name
-            .entry((owner_id.clone(), mod_name))
+            .entry(owner_id.clone())
+            .or_default()
+            .entry(mod_name)
             .or_default()
             .push(uid);
         self.invalidate_stat_cache(&owner_id);
@@ -1845,6 +1880,58 @@ impl ModifierEngine {
             .collect();
         pairs.sort_unstable_by_key(|&(ord, uid)| (ord, uid));
         pairs.into_iter().map(|(_, uid)| uid).collect()
+    }
+
+    #[inline]
+    pub fn has_apc_watchers(&self) -> bool {
+        !self.apc_watcher_uids.is_empty()
+    }
+
+    #[inline]
+    pub fn has_dvc_watchers(&self) -> bool {
+        !self.dvc_watcher_uids.is_empty()
+    }
+
+    #[inline]
+    pub fn has_epc_watchers(&self) -> bool {
+        !self.epc_watcher_uids.is_empty()
+    }
+
+    fn collect_sorted_watchers(&self, list: &[u64]) -> Vec<u64> {
+        if list.is_empty() {
+            return Vec::new();
+        }
+        if list.len() == 1 {
+            let u = list[0];
+            return if self.by_uid.get(&u).is_some_and(|m| !m.destroyed) {
+                vec![u]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut pairs: Vec<(u64, u64)> = list
+            .iter()
+            .filter_map(|&u| {
+                self.by_uid
+                    .get(&u)
+                    .filter(|m| !m.destroyed)
+                    .map(|m| (m.spawn_order, u))
+            })
+            .collect();
+        pairs.sort_unstable_by_key(|&(ord, uid)| (ord, uid));
+        pairs.into_iter().map(|(_, uid)| uid).collect()
+    }
+
+    pub fn apc_watcher_uids(&self) -> Vec<u64> {
+        self.collect_sorted_watchers(&self.apc_watcher_uids)
+    }
+
+    pub fn dvc_watcher_uids(&self) -> Vec<u64> {
+        self.collect_sorted_watchers(&self.dvc_watcher_uids)
+    }
+
+    pub fn epc_watcher_uids(&self) -> Vec<u64> {
+        self.collect_sorted_watchers(&self.epc_watcher_uids)
     }
 }
 
