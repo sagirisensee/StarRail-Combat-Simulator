@@ -1,0 +1,1255 @@
+//! Official `ExcelOutput/*.json` & GlobalConfig loaders and helpers.
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde_json::Value;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+
+static GLOBAL_EXCEL_ROWS: OnceLock<RwLock<FxHashMap<PathBuf, Arc<[Value]>>>> = OnceLock::new();
+static GLOBAL_REL_JSON: OnceLock<RwLock<FxHashMap<PathBuf, Arc<Value>>>> = OnceLock::new();
+
+/// Exact `.NET` 32-bit interleaved 5381 string hash (matches `hsr_kernel::expr::dotnet_hash`).
+#[inline]
+pub fn dotnet_hash(s: &str) -> i32 {
+    let mut h1: u32 = 5381;
+    let mut h2: u32 = 5381;
+    let mut iter = s.chars();
+    while let Some(c1) = iter.next() {
+        h1 = (h1.wrapping_shl(5).wrapping_add(h1)) ^ (c1 as u32);
+        if let Some(c2) = iter.next() {
+            h2 = (h2.wrapping_shl(5).wrapping_add(h2)) ^ (c2 as u32);
+        }
+    }
+    h1.wrapping_add(h2.wrapping_mul(1566083941)) as i32
+}
+
+/// Extract an `f64` from either a raw JSON number or official `{"Value": <num>}` wrapper.
+#[inline]
+pub fn unwrap_excel_f64(v: Option<&Value>, default: f64) -> f64 {
+    let Some(val) = v else {
+        return default;
+    };
+    if let Some(n) = val.as_f64() {
+        return n;
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(n) = obj.get("Value").and_then(Value::as_f64) {
+            return n;
+        }
+    }
+    default
+}
+
+/// Extract an `i64` from either a raw JSON integer or official `{"Value": <num>}` wrapper.
+#[inline]
+pub fn unwrap_excel_i64(v: Option<&Value>, default: i64) -> i64 {
+    let Some(val) = v else {
+        return default;
+    };
+    if let Some(n) = val.as_i64() {
+        return n;
+    }
+    if let Some(n) = val.as_f64() {
+        return n.round() as i64;
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(n) = obj.get("Value").and_then(Value::as_i64) {
+            return n;
+        }
+        if let Some(n) = obj.get("Value").and_then(Value::as_f64) {
+            return n.round() as i64;
+        }
+    }
+    default
+}
+
+/// Extract a list of `f64` from an official `ParamList` array (`[{"Value": ...}, ...]`).
+pub fn unwrap_param_list(v: Option<&Value>) -> Vec<f64> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|item| unwrap_excel_f64(Some(item), 0.0))
+        .collect()
+}
+
+/// Recover exact rational product when `modify_ratio` is a 6-digit truncated fraction
+/// (matches `stage_data_loader.py::_snap_rational_base`).
+pub fn snap_rational_base(base_value: f64, modify_ratio: f64) -> f64 {
+    if (modify_ratio - 1.0).abs() < 1e-12 {
+        return base_value;
+    }
+    // Find best rational num/den with den <= 64 within 1e-6
+    let mut best_num = 0i64;
+    let mut best_den = 1i64;
+    let mut best_err = f64::INFINITY;
+    for den in 1..=64i64 {
+        let num = (modify_ratio * den as f64).round() as i64;
+        let err = ((num as f64 / den as f64) - modify_ratio).abs();
+        if err < best_err {
+            best_err = err;
+            best_num = num;
+            best_den = den;
+        }
+    }
+    if best_err <= 1e-6 {
+        let scaled = base_value * best_num as f64;
+        let rounded = scaled.round();
+        if (scaled - rounded).abs() < 1e-9 && (rounded as i64) % best_den == 0 {
+            return ((rounded as i64) / best_den) as f64;
+        }
+    }
+    base_value * modify_ratio
+}
+
+#[inline]
+pub fn normalize_element(raw: &str) -> &'static str {
+    match raw {
+        "Physical" => "Physical",
+        "Fire" => "Fire",
+        "Ice" => "Ice",
+        "Thunder" | "Lightning" => "Lightning",
+        "Wind" => "Wind",
+        "Quantum" => "Quantum",
+        "Imaginary" => "Imaginary",
+        _ => "",
+    }
+}
+
+#[inline]
+pub fn normalize_path(raw: &str) -> &'static str {
+    match raw {
+        "Warrior" => "Destruction",
+        "Rogue" => "Hunt",
+        "Mage" => "Erudition",
+        "Shaman" => "Harmony",
+        "Warlock" => "Nihility",
+        "Knight" => "Preservation",
+        "Priest" => "Abundance",
+        "Memory" => "Remembrance",
+        "Elation" => "Elation",
+        _ => "Destruction",
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CommonSkillDef {
+    pub skill_id: i64,
+    pub skill_name: String,
+    pub skill_type: String,
+    pub entry_ability: String,
+    pub ability_list: Vec<String>,
+    pub target_type: String,
+    pub usable_conditions: Vec<Value>,
+}
+
+/// Cached ExcelOutput & GlobalConfig tables under `TurnBasedGameData`.
+#[derive(Debug)]
+pub struct ExcelTables {
+    root: PathBuf,
+    raw_excel_cache: FxHashMap<String, Arc<[Value]>>,
+    json_cache: FxHashMap<String, Arc<Value>>,
+
+    pub avatars: Option<FxHashMap<i64, Value>>,
+    pub enhanced_avatars: Option<FxHashMap<i64, Value>>,
+    pub avatar_promotions: Option<FxHashMap<(i64, i64), Value>>,
+    pub avatar_skills: Option<FxHashMap<(i64, i64), Value>>,
+    pub avatar_skill_max_lv: Option<FxHashMap<i64, i64>>,
+    pub avatar_trees: Option<FxHashMap<(i64, i64), FxHashMap<String, Vec<Value>>>>,
+    pub avatar_tree_points: Option<FxHashMap<(i64, i64), FxHashMap<i64, Value>>>,
+    pub ranks: Option<FxHashMap<i64, Value>>,
+    pub servants: Option<FxHashMap<i64, Value>>,
+    pub servant_skills: Option<FxHashMap<(i64, i64), Value>>,
+    pub servant_skill_max_lv: Option<FxHashMap<i64, i64>>,
+    pub equipments: Option<FxHashMap<i64, Value>>,
+    pub equipment_promotions: Option<FxHashMap<(i64, i64), Value>>,
+    pub equipment_skills: Option<FxHashMap<(i64, i64), Value>>,
+    pub relic_skills: Option<FxHashMap<(i64, i64), Value>>,
+
+    pub status_type_by_mod: Option<FxHashMap<String, String>>,
+    pub can_dispel_by_mod: Option<FxHashMap<String, bool>>,
+    pub elation_level_dmg: Option<FxHashMap<i64, f64>>,
+    pub elation_skill_priority: Option<FxHashMap<i64, i64>>,
+    pub break_base_dmg: Option<FxHashMap<u32, f64>>,
+    pub character_id_groups: Option<FxHashMap<String, Vec<i64>>>,
+    pub common_skill_pools: Option<FxHashMap<String, Vec<CommonSkillDef>>>,
+
+    pub stages: Option<FxHashMap<i64, Value>>,
+    pub monsters: Option<FxHashMap<i64, Value>>,
+    pub monster_templates: Option<FxHashMap<i64, Value>>,
+    pub monster_skills: Option<FxHashMap<i64, Value>>,
+    pub hard_level_groups: Option<FxHashMap<(i64, i64), Value>>,
+    pub elite_groups: Option<FxHashMap<i64, Value>>,
+    pub infinite_elite_groups: Option<FxHashMap<i64, Value>>,
+    pub battle_events: Option<FxHashMap<i64, Value>>,
+    pub battle_event_data: Option<FxHashMap<i64, Value>>,
+    pub infinite_groups: Option<FxHashMap<i64, Value>>,
+    pub infinite_waves: Option<FxHashMap<i64, Value>>,
+    pub infinite_monster_groups: Option<FxHashMap<i64, Value>>,
+    pub maze_buffs: Option<FxHashMap<i64, Value>>,
+    pub avatar_maze_buffs: Option<FxHashMap<i64, Value>>,
+    pub challenge_mode_by_stage: Option<FxHashMap<i64, String>>,
+}
+
+impl ExcelTables {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            raw_excel_cache: FxHashMap::default(),
+            json_cache: FxHashMap::default(),
+            avatars: None,
+            enhanced_avatars: None,
+            avatar_promotions: None,
+            avatar_skills: None,
+            avatar_skill_max_lv: None,
+            avatar_trees: None,
+            avatar_tree_points: None,
+            ranks: None,
+            servants: None,
+            servant_skills: None,
+            servant_skill_max_lv: None,
+            equipments: None,
+            equipment_promotions: None,
+            equipment_skills: None,
+            relic_skills: None,
+            status_type_by_mod: None,
+            can_dispel_by_mod: None,
+            elation_level_dmg: None,
+            elation_skill_priority: None,
+            break_base_dmg: None,
+            character_id_groups: None,
+            common_skill_pools: None,
+            stages: None,
+            monsters: None,
+            monster_templates: None,
+            monster_skills: None,
+            hard_level_groups: None,
+            elite_groups: None,
+            infinite_elite_groups: None,
+            battle_events: None,
+            battle_event_data: None,
+            infinite_groups: None,
+            infinite_waves: None,
+            infinite_monster_groups: None,
+            maze_buffs: None,
+            avatar_maze_buffs: None,
+            challenge_mode_by_stage: None,
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn read_excel_rows(&mut self, filename: &str) -> io::Result<&[Value]> {
+        if !self.raw_excel_cache.contains_key(filename) {
+            let path = self.root.join("ExcelOutput").join(filename);
+            let cache = GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
+            let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
+            let rows = if let Some(r) = cached {
+                r
+            } else {
+                let raw = fs::read_to_string(&path)?;
+                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{filename}: {e}"))
+                })?;
+                let vec = match parsed {
+                    Value::Array(arr) => arr,
+                    Value::Object(map) => map.into_values().collect(),
+                    _ => Vec::new(),
+                };
+                let arc: Arc<[Value]> = Arc::from(vec);
+                if let Ok(mut w) = cache.write() {
+                    w.insert(path, Arc::clone(&arc));
+                }
+                arc
+            };
+            self.raw_excel_cache.insert(filename.to_string(), rows);
+        }
+        Ok(self
+            .raw_excel_cache
+            .get(filename)
+            .map(Arc::as_ref)
+            .unwrap_or(&[]))
+    }
+
+    pub fn try_read_excel_rows(&mut self, filename: &str) -> &[Value] {
+        if !self.raw_excel_cache.contains_key(filename) {
+            let path = self.root.join("ExcelOutput").join(filename);
+            let cache = GLOBAL_EXCEL_ROWS.get_or_init(|| RwLock::new(FxHashMap::default()));
+            let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
+            let rows = if let Some(r) = cached {
+                r
+            } else if !path.is_file() {
+                let arc: Arc<[Value]> = Arc::from([]);
+                if let Ok(mut w) = cache.write() {
+                    w.insert(path, Arc::clone(&arc));
+                }
+                arc
+            } else if let Ok(raw) = fs::read_to_string(&path) {
+                let vec = match serde_json::from_str::<Value>(&raw) {
+                    Ok(Value::Array(arr)) => arr,
+                    Ok(Value::Object(map)) => map.into_values().collect(),
+                    _ => Vec::new(),
+                };
+                let arc: Arc<[Value]> = Arc::from(vec);
+                if let Ok(mut w) = cache.write() {
+                    w.insert(path, Arc::clone(&arc));
+                }
+                arc
+            } else {
+                Arc::from([])
+            };
+            self.raw_excel_cache.insert(filename.to_string(), rows);
+        }
+        self.raw_excel_cache
+            .get(filename)
+            .map(Arc::as_ref)
+            .unwrap_or(&[])
+    }
+
+    pub fn read_rel_json(&mut self, rel_path: &str) -> io::Result<&Value> {
+        let key = rel_path.replace('\\', "/");
+        if !self.json_cache.contains_key(&key) {
+            let path = self.root.join(&key);
+            let cache = GLOBAL_REL_JSON.get_or_init(|| RwLock::new(FxHashMap::default()));
+            let cached = cache.read().ok().and_then(|m| m.get(&path).cloned());
+            let val = if let Some(v) = cached {
+                v
+            } else {
+                let raw = fs::read_to_string(&path)?;
+                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {e}"))
+                })?;
+                let arc = Arc::new(parsed);
+                if let Ok(mut w) = cache.write() {
+                    w.insert(path, Arc::clone(&arc));
+                }
+                arc
+            };
+            self.json_cache.insert(key.clone(), val);
+        }
+        Ok(self.json_cache.get(&key).unwrap().as_ref())
+    }
+
+    pub fn ensure_avatars(&mut self) -> io::Result<()> {
+        if self.avatars.is_some() {
+            return Ok(());
+        }
+        let rows = self.read_excel_rows("AvatarConfig.json")?.to_vec();
+        let mut map = FxHashMap::default();
+        for r in rows {
+            let id = unwrap_excel_i64(r.get("AvatarID"), 0);
+            if id > 0 {
+                map.insert(id, r);
+            }
+        }
+        self.avatars = Some(map);
+        Ok(())
+    }
+
+    pub fn ensure_enhanced_avatars(&mut self) {
+        if self.enhanced_avatars.is_some() {
+            return;
+        }
+        let rows = self.try_read_excel_rows("AvatarConfigEnhanced.json").to_vec();
+        let mut map = FxHashMap::default();
+        for r in rows {
+            let id = unwrap_excel_i64(r.get("AvatarID"), 0);
+            if id > 0 {
+                map.insert(id, r);
+            }
+        }
+        self.enhanced_avatars = Some(map);
+    }
+
+    pub fn get_avatar_config(&mut self, avatar_id: i64, enhanced: bool) -> io::Result<Option<Value>> {
+        self.ensure_avatars()?;
+        let base = self.avatars.as_ref().and_then(|m| m.get(&avatar_id)).cloned();
+        let Some(mut row) = base else {
+            return Ok(None);
+        };
+        if enhanced {
+            self.ensure_enhanced_avatars();
+            if let Some(enh) = self
+                .enhanced_avatars
+                .as_ref()
+                .and_then(|m| m.get(&avatar_id))
+            {
+                if let (Some(base_obj), Some(enh_obj)) = (row.as_object_mut(), enh.as_object()) {
+                    for (k, v) in enh_obj {
+                        base_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        Ok(Some(row))
+    }
+
+    pub fn ensure_avatar_promotions(&mut self) -> io::Result<()> {
+        if self.avatar_promotions.is_some() {
+            return Ok(());
+        }
+        let rows = self.read_excel_rows("AvatarPromotionConfig.json")?.to_vec();
+        let mut map = FxHashMap::default();
+        for r in rows {
+            let aid = unwrap_excel_i64(r.get("AvatarID"), 0);
+            let promo = unwrap_excel_i64(r.get("Promotion"), 0);
+            if aid > 0 {
+                map.insert((aid, promo), r);
+            }
+        }
+        self.avatar_promotions = Some(map);
+        Ok(())
+    }
+
+    pub fn ensure_avatar_skills(&mut self) -> io::Result<()> {
+        if self.avatar_skills.is_some() {
+            return Ok(());
+        }
+        let rows = self.read_excel_rows("AvatarSkillConfig.json")?.to_vec();
+        let mut map = FxHashMap::default();
+        let mut max_lv = FxHashMap::default();
+        for r in rows {
+            let sid = unwrap_excel_i64(r.get("SkillID"), 0);
+            let lv = unwrap_excel_i64(r.get("Level"), 1);
+            let mlv = unwrap_excel_i64(r.get("MaxLevel"), lv);
+            if sid > 0 {
+                let prev = max_lv.get(&sid).copied().unwrap_or(1);
+                max_lv.insert(sid, prev.max(mlv));
+                map.insert((sid, lv), r);
+            }
+        }
+        self.avatar_skills = Some(map);
+        self.avatar_skill_max_lv = Some(max_lv);
+        Ok(())
+    }
+
+    pub fn ensure_avatar_trees(&mut self) -> io::Result<()> {
+        if self.avatar_trees.is_some() {
+            return Ok(());
+        }
+        let rows = self.read_excel_rows("AvatarSkillTreeConfig.json")?.to_vec();
+        let mut by_key: FxHashMap<(i64, i64), FxHashMap<String, Vec<Value>>> = FxHashMap::default();
+        let mut by_pid: FxHashMap<(i64, i64), FxHashMap<i64, Value>> = FxHashMap::default();
+        for r in rows {
+            let aid = unwrap_excel_i64(r.get("AvatarID"), 0);
+            let enh_id = unwrap_excel_i64(r.get("EnhancedID"), 0);
+            let lv = unwrap_excel_i64(r.get("Level"), 1);
+            let pid = unwrap_excel_i64(r.get("PointID"), 0);
+            if lv == 1 && pid > 0 {
+                by_pid
+                    .entry((aid, enh_id))
+                    .or_default()
+                    .entry(pid)
+                    .or_insert_with(|| r.clone());
+            }
+            let tk = r
+                .get("PointTriggerKey")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !tk.is_empty() {
+                by_key
+                    .entry((aid, enh_id))
+                    .or_default()
+                    .entry(tk.to_string())
+                    .or_default()
+                    .push(r);
+            }
+        }
+        for map in by_key.values_mut() {
+            for lst in map.values_mut() {
+                lst.sort_by_key(|x| unwrap_excel_i64(x.get("Level"), 1));
+            }
+        }
+        self.avatar_trees = Some(by_key);
+        self.avatar_tree_points = Some(by_pid);
+        Ok(())
+    }
+
+    pub fn ensure_ranks(&mut self) -> io::Result<()> {
+        if self.ranks.is_some() {
+            return Ok(());
+        }
+        let mut map = FxHashMap::default();
+        for r in self.read_excel_rows("AvatarRankConfig.json")?.to_vec() {
+            let rid = unwrap_excel_i64(r.get("RankID"), 0);
+            if rid > 0 {
+                map.insert(rid, r);
+            }
+        }
+        for r in self.try_read_excel_rows("AvatarRankConfigLD.json").to_vec() {
+            let rid = unwrap_excel_i64(r.get("RankID"), 0);
+            if rid > 0 {
+                map.entry(rid).or_insert(r);
+            }
+        }
+        self.ranks = Some(map);
+        Ok(())
+    }
+
+    pub fn ensure_servants(&mut self) -> io::Result<()> {
+        if self.servants.is_some() {
+            return Ok(());
+        }
+        let rows = self.try_read_excel_rows("AvatarServantConfig.json").to_vec();
+        let mut map = FxHashMap::default();
+        for r in rows {
+            let sid = unwrap_excel_i64(r.get("ServantID"), 0);
+            if sid > 0 {
+                map.insert(sid, r);
+            }
+        }
+        self.servants = Some(map);
+        Ok(())
+    }
+
+    pub fn ensure_servant_skills(&mut self) -> io::Result<()> {
+        if self.servant_skills.is_some() {
+            return Ok(());
+        }
+        let rows = self
+            .try_read_excel_rows("AvatarServantSkillConfig.json")
+            .to_vec();
+        let mut map = FxHashMap::default();
+        let mut max_lv = FxHashMap::default();
+        for r in rows {
+            let sid = unwrap_excel_i64(r.get("SkillID"), 0);
+            let lv = unwrap_excel_i64(r.get("Level"), 1);
+            let mlv = unwrap_excel_i64(r.get("MaxLevel"), lv);
+            if sid > 0 {
+                let prev = max_lv.get(&sid).copied().unwrap_or(1);
+                max_lv.insert(sid, prev.max(mlv));
+                map.insert((sid, lv), r);
+            }
+        }
+        self.servant_skills = Some(map);
+        self.servant_skill_max_lv = Some(max_lv);
+        Ok(())
+    }
+
+    pub fn ensure_equipments(&mut self) -> io::Result<()> {
+        if self.equipments.is_some() {
+            return Ok(());
+        }
+        let mut eq = FxHashMap::default();
+        for r in self.read_excel_rows("EquipmentConfig.json")?.to_vec() {
+            let eid = unwrap_excel_i64(r.get("EquipmentID"), 0);
+            if eid > 0 {
+                eq.insert(eid, r);
+            }
+        }
+        let mut ep = FxHashMap::default();
+        for r in self.try_read_excel_rows("EquipmentPromotionConfig.json").to_vec() {
+            let eid = unwrap_excel_i64(r.get("EquipmentID"), 0);
+            let p = unwrap_excel_i64(r.get("Promotion"), 0);
+            if eid > 0 {
+                ep.insert((eid, p), r);
+            }
+        }
+        let mut es = FxHashMap::default();
+        for r in self.read_excel_rows("EquipmentSkillConfig.json")?.to_vec() {
+            let sid = unwrap_excel_i64(r.get("SkillID"), 0);
+            let lv = unwrap_excel_i64(r.get("Level"), 1);
+            if sid > 0 {
+                es.insert((sid, lv), r);
+            }
+        }
+        self.equipments = Some(eq);
+        self.equipment_promotions = Some(ep);
+        self.equipment_skills = Some(es);
+        Ok(())
+    }
+
+    pub fn ensure_relics(&mut self) -> io::Result<()> {
+        if self.relic_skills.is_some() {
+            return Ok(());
+        }
+        let mut rs = FxHashMap::default();
+        for r in self.read_excel_rows("RelicSetSkillConfig.json")?.to_vec() {
+            let sid = unwrap_excel_i64(r.get("SetID"), 0);
+            let req = unwrap_excel_i64(r.get("RequireNum"), 0);
+            if sid > 0 && req > 0 {
+                rs.insert((sid, req), r);
+            }
+        }
+        self.relic_skills = Some(rs);
+        Ok(())
+    }
+
+    pub fn ensure_status_config_tables(&mut self) {
+        if self.status_type_by_mod.is_some() {
+            return;
+        }
+        let mut st_map = FxHashMap::default();
+        let mut dispel_map = FxHashMap::default();
+        for fn_name in [
+            "AvatarStatusConfig.json",
+            "MonsterStatusConfig.json",
+            "StatusConfig.json",
+            "StatusConfigLD.json",
+        ] {
+            let rows = self.try_read_excel_rows(fn_name).to_vec();
+            for row in rows {
+                let mn = row
+                    .get("ModifierName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if mn.is_empty() {
+                    continue;
+                }
+                if let Some(st) = row.get("StatusType").and_then(Value::as_str) {
+                    if !st.is_empty() {
+                        st_map.entry(mn.to_string()).or_insert_with(|| st.to_string());
+                    }
+                }
+                dispel_map
+                    .entry(mn.to_string())
+                    .or_insert_with(|| row.get("CanDispel").and_then(Value::as_bool).unwrap_or(false));
+            }
+        }
+        self.status_type_by_mod = Some(st_map);
+        self.can_dispel_by_mod = Some(dispel_map);
+    }
+
+    pub fn ensure_elation_tables(&mut self) {
+        if self.elation_level_dmg.is_none() {
+            let mut tbl = FxHashMap::default();
+            for row in self.try_read_excel_rows("ElationBasicLevelDamage.json").to_vec() {
+                let lv = unwrap_excel_i64(row.get("Level"), 0);
+                if lv > 0 {
+                    let val = unwrap_excel_f64(row.get("ElationBasicLevelDamage"), 0.0);
+                    tbl.insert(lv, val);
+                }
+            }
+            self.elation_level_dmg = Some(tbl);
+        }
+        if self.elation_skill_priority.is_none() {
+            let mut prio = FxHashMap::default();
+            for row in self.try_read_excel_rows("ElationSkill.json").to_vec() {
+                let sid = unwrap_excel_i64(row.get("ElationSkillID"), 0);
+                if sid > 0 {
+                    let pv = row
+                        .get("PriorityValue")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(9999);
+                    prio.insert(sid, pv);
+                }
+            }
+            self.elation_skill_priority = Some(prio);
+        }
+    }
+
+    pub fn get_elation_skill_priority(&mut self, skill_id: i64) -> i64 {
+        self.ensure_elation_tables();
+        self.elation_skill_priority
+            .as_ref()
+            .and_then(|m| m.get(&skill_id).copied())
+            .unwrap_or(9999)
+    }
+
+    pub fn load_break_base_damage_table(&mut self) -> io::Result<FxHashMap<u32, f64>> {
+        if let Some(tbl) = &self.break_base_dmg {
+            return Ok(tbl.clone());
+        }
+        let rows = self.read_excel_rows("AvatarBreakDamage.json")?.to_vec();
+        let mut map = FxHashMap::default();
+        for row in rows {
+            let lv = unwrap_excel_i64(row.get("Level"), 0);
+            if lv > 0 {
+                map.insert(lv as u32, unwrap_excel_f64(row.get("BreakBaseDamage"), 0.0));
+            }
+        }
+        self.break_base_dmg = Some(map.clone());
+        Ok(map)
+    }
+
+    pub fn ensure_character_id_groups(&mut self) {
+        if self.character_id_groups.is_some() {
+            return;
+        }
+        let mut groups = FxHashMap::default();
+        if let Ok(data) = self.read_rel_json("Config/GlobalConfig/GameCoreConstValue.json") {
+            if let Some(arr) = data.get("CharacterIDGroups").and_then(Value::as_array) {
+                for entry in arr {
+                    if let Some(gname) = entry.get("Group").and_then(Value::as_str) {
+                        let ids: Vec<i64> = entry
+                            .get("IDList")
+                            .and_then(Value::as_array)
+                            .map(|l| l.iter().filter_map(Value::as_i64).collect())
+                            .unwrap_or_default();
+                        groups.insert(gname.to_string(), ids);
+                    }
+                }
+            }
+        }
+        self.character_id_groups = Some(groups);
+    }
+
+    pub fn ensure_common_skill_pools(&mut self) {
+        if self.common_skill_pools.is_some() {
+            return;
+        }
+        let mut pools: FxHashMap<String, Vec<CommonSkillDef>> = FxHashMap::default();
+        let pool_dir = self.root.join("Config").join("ConfigCommonSkillPool");
+        if pool_dir.is_dir() {
+            let mut paths = Vec::new();
+            let mut stack = vec![pool_dir];
+            while let Some(cur) = stack.pop() {
+                if let Ok(entries) = fs::read_dir(&cur) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.is_file() {
+                            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                                if n.ends_with(".json") && !n.ends_with(".layout.json") {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            paths.sort();
+            for p in paths {
+                let Ok(raw) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let Some(Value::Array(plist)) = doc.get("PoolList") else {
+                    continue;
+                };
+                for item in plist {
+                    let uname = item
+                        .get("UniqueName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if uname.is_empty() || pools.contains_key(uname) {
+                        continue;
+                    }
+                    let mut defs = Vec::new();
+                    if let Some(Value::Array(slist)) = item.get("SkillList") {
+                        for sk in slist {
+                            let cfg = sk.get("Config");
+                            let sk_ab = sk.get("SkillAbility");
+                            let sk_name = cfg
+                                .and_then(|c| c.get("Name"))
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    sk_ab.and_then(|s| s.get("Skill")).and_then(Value::as_str)
+                                })
+                                .or_else(|| sk.get("Name").and_then(Value::as_str))
+                                .unwrap_or("");
+                            if sk_name.is_empty() {
+                                continue;
+                            }
+                            let mut entry_ab = cfg
+                                .and_then(|c| c.get("EntryAbility"))
+                                .and_then(Value::as_str)
+                                .or_else(|| sk.get("EntryAbility").and_then(Value::as_str))
+                                .unwrap_or("")
+                                .to_string();
+                            let ab_list: Vec<String> = sk_ab
+                                .and_then(|s| s.get("AbilityList"))
+                                .and_then(Value::as_array)
+                                .or_else(|| sk.get("AbilityList").and_then(Value::as_array))
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.to_string())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if entry_ab.is_empty() {
+                                if let Some(first) = ab_list.first() {
+                                    entry_ab = first.clone();
+                                }
+                            }
+                            let target_type = cfg
+                                .and_then(|c| c.get("TargetInfo"))
+                                .or_else(|| sk.get("TargetInfo"))
+                                .and_then(|t| t.get("TargetType"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let skill_type = cfg
+                                .and_then(|c| c.get("SkillType"))
+                                .and_then(Value::as_str)
+                                .or_else(|| sk.get("SkillType").and_then(Value::as_str))
+                                .unwrap_or("Ultra")
+                                .to_string();
+                            let usable = cfg
+                                .and_then(|c| c.get("UsableConditions"))
+                                .and_then(Value::as_array)
+                                .or_else(|| sk.get("UsableConditions").and_then(Value::as_array))
+                                .cloned()
+                                .unwrap_or_default();
+                            defs.push(CommonSkillDef {
+                                skill_id: unwrap_excel_i64(sk.get("SkillID"), 0),
+                                skill_name: sk_name.to_string(),
+                                skill_type,
+                                entry_ability: entry_ab,
+                                ability_list: ab_list,
+                                target_type,
+                                usable_conditions: usable,
+                            });
+                        }
+                    }
+                    pools.insert(uname.to_string(), defs);
+                }
+            }
+        }
+        self.common_skill_pools = Some(pools);
+    }
+
+    pub fn ensure_stage_tables(&mut self) -> io::Result<()> {
+        if self.stages.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.read_excel_rows("StageConfig.json")?.to_vec() {
+                let id = unwrap_excel_i64(r.get("StageID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.stages = Some(m);
+        }
+        if self.monsters.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.read_excel_rows("MonsterConfig.json")?.to_vec() {
+                let id = unwrap_excel_i64(r.get("MonsterID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.monsters = Some(m);
+        }
+        if self.monster_templates.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.read_excel_rows("MonsterTemplateConfig.json")?.to_vec() {
+                let id = unwrap_excel_i64(r.get("MonsterTemplateID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.monster_templates = Some(m);
+        }
+        if self.monster_skills.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.read_excel_rows("MonsterSkillConfig.json")?.to_vec() {
+                let id = unwrap_excel_i64(r.get("SkillID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.monster_skills = Some(m);
+        }
+        if self.hard_level_groups.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.read_excel_rows("HardLevelGroup.json")?.to_vec() {
+                let g = unwrap_excel_i64(r.get("HardLevelGroup"), 0);
+                let lv = unwrap_excel_i64(r.get("Level"), 0);
+                if g > 0 && lv > 0 {
+                    m.insert((g, lv), r);
+                }
+            }
+            self.hard_level_groups = Some(m);
+        }
+        if self.elite_groups.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.read_excel_rows("EliteGroup.json")?.to_vec() {
+                let g = unwrap_excel_i64(r.get("EliteGroup"), 0);
+                if g > 0 {
+                    m.insert(g, r);
+                }
+            }
+            self.elite_groups = Some(m);
+        }
+        if self.infinite_elite_groups.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.try_read_excel_rows("InfiniteEliteGroup.json").to_vec() {
+                let g = unwrap_excel_i64(r.get("EliteGroup"), 0);
+                if g > 0 {
+                    m.insert(g, r);
+                }
+            }
+            self.infinite_elite_groups = Some(m);
+        }
+        if self.battle_events.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.read_excel_rows("BattleEventConfig.json")?.to_vec() {
+                let id = unwrap_excel_i64(r.get("BattleEventID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.battle_events = Some(m);
+        }
+        if self.battle_event_data.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.try_read_excel_rows("BattleEventData.json").to_vec() {
+                let id = unwrap_excel_i64(r.get("BattleEventID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.battle_event_data = Some(m);
+        }
+        if self.infinite_groups.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.try_read_excel_rows("StageInfiniteGroup.json").to_vec() {
+                let id = unwrap_excel_i64(r.get("WaveGroupID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.infinite_groups = Some(m);
+        }
+        if self.infinite_waves.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.try_read_excel_rows("StageInfiniteWaveConfig.json").to_vec() {
+                let id = unwrap_excel_i64(r.get("InfiniteWaveID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.infinite_waves = Some(m);
+        }
+        if self.infinite_monster_groups.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self
+                .try_read_excel_rows("StageInfiniteMonsterGroup.json")
+                .to_vec()
+            {
+                let id = unwrap_excel_i64(r.get("InfiniteMonsterGroupID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.infinite_monster_groups = Some(m);
+        }
+        if self.maze_buffs.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.try_read_excel_rows("MazeBuff.json").to_vec() {
+                let id = unwrap_excel_i64(r.get("ID"), 0);
+                if id > 0 {
+                    m.insert(id, r);
+                }
+            }
+            self.maze_buffs = Some(m);
+        }
+        if self.avatar_maze_buffs.is_none() {
+            let mut m = FxHashMap::default();
+            for r in self.try_read_excel_rows("AvatarMazeBuff.json").to_vec() {
+                let id = unwrap_excel_i64(r.get("ID"), 0);
+                if id <= 0 {
+                    continue;
+                }
+                let lv = unwrap_excel_i64(r.get("Lv"), 0);
+                if !m.contains_key(&id) || lv == 1 {
+                    m.insert(id, r);
+                }
+            }
+            self.avatar_maze_buffs = Some(m);
+        }
+        Ok(())
+    }
+
+    pub fn detect_challenge_mode(&mut self, stage_id: i64) -> String {
+        if stage_id <= 0 {
+            return "Other".to_string();
+        }
+        if self.challenge_mode_by_stage.is_none() {
+            let specs: &[(&str, &[&str], &str)] = &[
+                ("ChallengeMazeConfig.json", &["EventIDList1", "EventIDList2"], "MoC"),
+                ("ChallengeMazeTierce.json", &["HFIAAGAKFMD"], "MoC"),
+                ("ChallengeStoryMazeConfig.json", &["EventIDList1", "EventIDList2"], "PF"),
+                ("ChallengeStoryMazeTierce.json", &["HFIAAGAKFMD"], "PF"),
+                ("ChallengeBossMazeConfig.json", &["EventIDList1", "EventIDList2"], "AS"),
+                ("ChallengeBossMazeTierce.json", &["HFIAAGAKFMD"], "AS"),
+                ("ChallengePeakConfig.json", &["EventIDList"], "Peak"),
+                ("ChallengePeakBossConfig.json", &["EventIDList", "HardEventIDList"], "Peak"),
+            ];
+            let mut mode_map = FxHashMap::default();
+            for (fn_name, ev_keys, mode) in specs {
+                let rows = self.try_read_excel_rows(fn_name).to_vec();
+                for row in rows {
+                    for ek in *ev_keys {
+                        if let Some(Value::Array(arr)) = row.get(*ek) {
+                            for raw_id in arr {
+                                let val = unwrap_excel_i64(Some(raw_id), 0);
+                                if val > 0 {
+                                    mode_map.entry(val).or_insert_with(|| (*mode).to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.challenge_mode_by_stage = Some(mode_map);
+        }
+        if let Some(m) = self
+            .challenge_mode_by_stage
+            .as_ref()
+            .and_then(|map| map.get(&stage_id))
+        {
+            return m.clone();
+        }
+        let _ = self.ensure_stage_tables();
+        if let Some(srow) = self.stages.as_ref().and_then(|m| m.get(&stage_id)) {
+            if srow.get("StageType").and_then(Value::as_str) == Some("Challenge") {
+                let has_inf = srow
+                    .get("StageConfigData")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter().any(|e| {
+                            e.get("BFLIFKBEOPJ").and_then(Value::as_str)
+                                == Some("_StageInfiniteGroup")
+                                && !e
+                                    .get("MNDFOPKBHKP")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .is_empty()
+                        })
+                    })
+                    .unwrap_or(false);
+                if !has_inf {
+                    return "MoC".to_string();
+                }
+            }
+        }
+        "Other".to_string()
+    }
+
+    /// Returns `{avatar_id -> set(enhanced-only SkillID)}` to detect enhanced avatars from V2 logs.
+    pub fn get_enhanced_skill_ids(&mut self) -> io::Result<FxHashMap<i64, FxHashSet<i64>>> {
+        self.ensure_avatars()?;
+        self.ensure_enhanced_avatars();
+        let mut out: FxHashMap<i64, FxHashSet<i64>> = FxHashMap::default();
+        let avatars = self.avatars.as_ref().unwrap();
+        let enhanced = self.enhanced_avatars.as_ref().unwrap();
+        for (aid, enh_row) in enhanced {
+            let base_sids: FxHashSet<i64> = avatars
+                .get(aid)
+                .and_then(|r| r.get("SkillList"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|v| unwrap_excel_i64(Some(v), 0).into()).collect())
+                .unwrap_or_default();
+            let enh_sids: FxHashSet<i64> = enh_row
+                .get("SkillList")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(|v| unwrap_excel_i64(Some(v), 0).into()).collect())
+                .unwrap_or_default();
+            let diff: FxHashSet<i64> = enh_sids.difference(&base_sids).copied().collect();
+            if !diff.is_empty() {
+                out.insert(*aid, diff);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_rank_trigger_hashes(&mut self, rank: i64) -> io::Result<Vec<i32>> {
+        self.ensure_ranks()?;
+        let mut out = Vec::new();
+        let mut seen = FxHashSet::default();
+        for row in self.ranks.as_ref().unwrap().values() {
+            if unwrap_excel_i64(row.get("Rank"), 0) == rank {
+                if let Some(h) = row
+                    .get("Trigger")
+                    .and_then(|t| t.get("Hash"))
+                    .and_then(Value::as_i64)
+                {
+                    let hi = h as i32;
+                    if seen.insert(hi) {
+                        out.push(hi);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve a servant's localized display name from `AvatarServantConfig.json` + `TextMap/TextMapCHS.json`.
+    /// Cached process-wide via `OnceLock` and streamed line-by-line to avoid loading the full 54MB TextMap into memory.
+    pub fn get_servant_name(&self, servant_id: i64) -> String {
+        static SERVANT_NAMES: std::sync::OnceLock<FxHashMap<i64, String>> = std::sync::OnceLock::new();
+        let map = SERVANT_NAMES.get_or_init(|| {
+            let mut hash_to_sid: FxHashMap<String, Vec<i64>> = FxHashMap::default();
+            let sv_path = self.root.join("ExcelOutput").join("AvatarServantConfig.json");
+            if let Ok(raw) = std::fs::read_to_string(&sv_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let rows: Vec<&Value> = match &val {
+                        Value::Array(arr) => arr.iter().collect(),
+                        Value::Object(obj) => obj.values().collect(),
+                        _ => Vec::new(),
+                    };
+                    for row in rows {
+                        let sid = unwrap_excel_i64(row.get("ServantID"), 0);
+                        if sid <= 0 {
+                            continue;
+                        }
+                        if let Some(hv) = row.get("ServantName").and_then(|v| v.get("Hash")) {
+                            let hstr = hv
+                                .as_u64()
+                                .map(|u| u.to_string())
+                                .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                                .or_else(|| hv.as_str().map(str::to_string));
+                            if let Some(hs) = hstr {
+                                hash_to_sid.entry(hs).or_default().push(sid);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out: FxHashMap<i64, String> = FxHashMap::default();
+            if hash_to_sid.is_empty() {
+                return out;
+            }
+            let tm_path = self.root.join("TextMap").join("TextMapCHS.json");
+            let Ok(file) = std::fs::File::open(&tm_path) else {
+                return out;
+            };
+            let mut remaining = hash_to_sid.len();
+            let reader = std::io::BufReader::new(file);
+            for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('"') {
+                    continue;
+                }
+                let Some(colon_idx) = trimmed.find("\":") else {
+                    continue;
+                };
+                let key = &trimmed[1..colon_idx];
+                if let Some(sids) = hash_to_sid.get(key) {
+                    let val_part = trimmed[colon_idx + 2..].trim().trim_end_matches(',');
+                    if let Ok(text) = serde_json::from_str::<String>(val_part) {
+                        for &sid in sids {
+                            out.insert(sid, text.clone());
+                        }
+                        remaining = remaining.saturating_sub(1);
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        });
+        map.get(&servant_id)
+            .cloned()
+            .unwrap_or_else(|| format!("Servant_{servant_id}"))
+    }
+
+    /// Resolve a monster's localized display name from `MonsterConfig.json` + `MonsterTemplateConfig.json` + `TextMap/TextMapCHS.json`.
+    /// Cached process-wide via `OnceLock` and streamed line-by-line to avoid loading the full 54MB TextMap into memory.
+    pub fn get_monster_name(&self, monster_id: i64) -> String {
+        static MONSTER_NAMES: std::sync::OnceLock<FxHashMap<i64, String>> =
+            std::sync::OnceLock::new();
+        let map = MONSTER_NAMES.get_or_init(|| {
+            let mut template_hashes: FxHashMap<i64, String> = FxHashMap::default();
+            let mt_path = self.root.join("ExcelOutput").join("MonsterTemplateConfig.json");
+            if let Ok(raw) = std::fs::read_to_string(&mt_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let rows: Vec<&Value> = match &val {
+                        Value::Array(arr) => arr.iter().collect(),
+                        Value::Object(obj) => obj.values().collect(),
+                        _ => Vec::new(),
+                    };
+                    for row in rows {
+                        let tid = unwrap_excel_i64(row.get("MonsterTemplateID"), 0);
+                        if tid <= 0 {
+                            continue;
+                        }
+                        if let Some(hv) = row.get("MonsterName").and_then(|v| v.get("Hash")) {
+                            let hstr = hv
+                                .as_u64()
+                                .map(|u| u.to_string())
+                                .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                                .or_else(|| hv.as_str().map(str::to_string));
+                            if let Some(hs) = hstr {
+                                template_hashes.insert(tid, hs);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut hash_to_mid: FxHashMap<String, Vec<i64>> = FxHashMap::default();
+            let m_path = self.root.join("ExcelOutput").join("MonsterConfig.json");
+            if let Ok(raw) = std::fs::read_to_string(&m_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let rows: Vec<&Value> = match &val {
+                        Value::Array(arr) => arr.iter().collect(),
+                        Value::Object(obj) => obj.values().collect(),
+                        _ => Vec::new(),
+                    };
+                    for row in rows {
+                        let mid = unwrap_excel_i64(row.get("MonsterID"), 0);
+                        if mid <= 0 {
+                            continue;
+                        }
+                        let mut hstr = row
+                            .get("MonsterName")
+                            .and_then(|v| v.get("Hash"))
+                            .and_then(|hv| {
+                                hv.as_u64()
+                                    .map(|u| u.to_string())
+                                    .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                                    .or_else(|| hv.as_str().map(str::to_string))
+                            });
+                        if hstr.is_none() {
+                            let tid = unwrap_excel_i64(row.get("MonsterTemplateID"), 0);
+                            hstr = template_hashes.get(&tid).cloned();
+                        }
+                        if let Some(hs) = hstr {
+                            hash_to_mid.entry(hs).or_default().push(mid);
+                        }
+                    }
+                }
+            }
+
+            let mut out: FxHashMap<i64, String> = FxHashMap::default();
+            if hash_to_mid.is_empty() {
+                return out;
+            }
+            let tm_path = self.root.join("TextMap").join("TextMapCHS.json");
+            let Ok(file) = std::fs::File::open(&tm_path) else {
+                return out;
+            };
+            let mut remaining = hash_to_mid.len();
+            let reader = std::io::BufReader::new(file);
+            for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('"') {
+                    continue;
+                }
+                let Some(colon_idx) = trimmed.find("\":") else {
+                    continue;
+                };
+                let key = &trimmed[1..colon_idx];
+                if let Some(mids) = hash_to_mid.get(key) {
+                    let val_part = trimmed[colon_idx + 2..].trim().trim_end_matches(',');
+                    if let Ok(text) = serde_json::from_str::<String>(val_part) {
+                        for &mid in mids {
+                            out.insert(mid, text.clone());
+                        }
+                        remaining = remaining.saturating_sub(1);
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        });
+        map.get(&monster_id)
+            .cloned()
+            .unwrap_or_else(|| format!("Monster_{monster_id}"))
+    }
+}

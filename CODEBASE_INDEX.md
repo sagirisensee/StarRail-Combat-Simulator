@@ -3,9 +3,8 @@
 > 📘 **核心文档导航**：
 > - [项目总览与 VM 执行流水线架构 (README.md)](README.md)
 > - [微内核统一执行管线架构蓝图 (docs/KERNEL_EXECUTION_PIPELINE.md)](docs/KERNEL_EXECUTION_PIPELINE.md)
+> - [纯 Rust 独立战斗引擎架构与脱 Python 推进指南 (docs/RUST_STANDALONE_ARCHITECTURE.md)](docs/RUST_STANDALONE_ARCHITECTURE.md)
 > - [研发工程规范、五大铁律与对账 SOP 总纲 (AGENTS.md)](AGENTS.md)
-> - [V2 DLL 迁移与当前对齐台账 (docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)](docs/V2_DLL_MIGRATION_PROGRESS_20261203.md)
-> - [引擎补全里程碑与全量归零进度台账 (docs/ENGINE_COMPLETION_PROGRESS_20261206.md)](docs/ENGINE_COMPLETION_PROGRESS_20261206.md)
 
 本文档用于在研发、VM 算子扩展与官方日志对账排障时**秒级定位**核心模块、数据源、适配器、关卡引擎与测试套件。
 
@@ -13,11 +12,10 @@
 
 ## 📌 当前基线状态
 
-- **纯数据驱动架构收敛完成**：所有旧手写角色/敌方/光锥/遗器/关卡代码及 Nanoka 中间层已彻底清除；面板数值由 [tables.py](simulator/db/tables.py) 直读官方 `ExcelOutput`，战斗逻辑由 `simulator/vm/` 解释官方 `ConfigAbility` + `ConfigAI`。
-- **微内核三阶段收敛与 Free-Run 自证完成**：`ExecutionLifecycle` + `AbilityFrameSpec` + `InterventionHook` + 分步敌方子动作协议已消除 `EventBus` 双向耦合与动态猴子补丁；脱离日志的 Free-Run 不变量套件见 [`simulator/test_free_run_invariants.py`](simulator/test_free_run_invariants.py)。
-- **官方 `PriorityConfig.json` 全序轴 + 三条阶段栅栏收口**：[`simulator/priority_table.py`](simulator/priority_table.py) 作为插队优先级唯一真相源（支持 `GlobalModifyInsertAbilityPriority` 动态重映射），[`ActionScheduler`](simulator/scheduler.py) 与 [`DataDrivenStageDirector`](simulator/vm/stage_director.py) 联合执行亡语栅栏、无限波切波栅栏与单一排空入口；关键时序均固化于 1 秒级构造单测 [`simulator/test_scheduler_mechanics.py`](simulator/test_scheduler_mechanics.py)。
-- **纯 V2 日志契约（`schema_version == 2`）**：全仓日志录制、黄金解析与对账框架已彻底退役 V1 兼容分支与旧 `simulator/plugins/` 目录，全面统一至 V2 事件流。
-- **全仓对齐与回归测试**：涵盖多模式官方 V2 实机日志对齐（`< 0.0001%` 归零，三方命中零错配）及内核/调度栅栏/Free-Run 单测套件（见下文全量运行命令）。
+- **纯 Rust 内核 27/27 零钉齐全量归零**：`rust/hsr_kernel` 在严格零钉齐模式（禁用 `replay_pin_next_player_turn`）下通过全量 **27/27** 份 V2 实机黄金日志对账（`< 0.0001%`、零 AV 漂移），`cargo test` **39/39 PASS**，详见 [docs/RUST_STANDALONE_ARCHITECTURE.md](docs/RUST_STANDALONE_ARCHITECTURE.md)。
+- **纯数据驱动架构收敛完成**：面板数值直读官方 `ExcelOutput`，战斗逻辑由 `ConfigAbility` + `ConfigAI` 驱动，零角色/光锥/遗器/关卡硬编码。
+- **官方 `PriorityConfig.json` 全序轴 + 三条阶段栅栏收口**：`priority_table`、`ActionScheduler` 与 `StageDirector` 联合执行亡语栅栏、无限波切波栅栏与单一排空入口。
+- **纯 V2 日志契约（`schema_version == 2`）**：全仓统一采用 Veritas V2 事件流，已彻底退役 V1 兼容分支与旧插件目录。
 
 ---
 
@@ -84,6 +82,18 @@
 | [`simulator/db/character_db.py`](simulator/db/character_db.py) | `CharacterDB` | 玩家存档解析、多维度查询与 `to_combat_entity()` |
 | [`simulator/golden/`](simulator/golden/) | `parse_golden_jsonl`, `SequenceRecorder`, `extract_timeline`, `run_trajectory_replay`, `diff_sequences` | 纯 V2 (`schema_version == 2`) Golden Trace 真值拆分模块：`models.py` / `parser.py` / `replay.py` / `diff.py` |
 | [`simulator/vm/reconcile/auto_rng.py`](simulator/vm/reconcile/auto_rng.py) | `attach_auto_rng_plugin` | 从单场 V2 实机日志自动提取并注入 RNG 先知（非暴击账本、敌方点名、召唤 ID 与随机弹射/欢愉序列） |
+
+---
+
+### 4. Rust 独立内核 Workspace (`rust/`) & 对账入口
+
+| 路径 | 核心组件 | 职责说明 |
+| :--- | :--- | :--- |
+| [`rust/hsr_kernel/src/`](rust/hsr_kernel/src/) | `simulator.rs`, `scheduler.rs`, `status.rs`, `damage.rs`, `vm/{ir,modifier_engine,target_alias,predicates,executor}.rs` | 纯 Rust 战斗微内核与 ConfigAbility VM（零 Python 依赖，27/27 零钉齐 PASS） |
+| [`rust/hsr_data/src/`](rust/hsr_data/src/) | `lib.rs` | 原生 `TurnBasedGameData` 读取层（M3 推进中） |
+| [`rust/hsr_reconcile/src/`](rust/hsr_reconcile/src/) | `v2_log.rs`, `triage.rs`, `oracle.rs` | 原生 V2 JSONL 解析、分流器与先知提取（M3 推进中） |
+| [`rust/hsr_py/src/lib.rs`](rust/hsr_py/src/lib.rs) & [`simulator/vm/rust_bridge.py`](simulator/vm/rust_bridge.py) | `TurnSimulator` PyO3 绑定、`export_sim_to_rust` | 过渡期 Python↔Rust 桥接层（M3 完成后退役） |
+| [`scripts/rust_reconcile.py`](scripts/rust_reconcile.py) | `reconcile_rust_case` | Rust 直跑 V2 黄金日志严格零钉齐对账与 `--av` 诊断入口 |
 
 ---
 

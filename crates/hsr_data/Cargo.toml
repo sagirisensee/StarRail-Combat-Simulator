@@ -1,0 +1,10 @@
+[package]
+name = "hsr_data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Rust loader and indexer for Star Rail TurnBasedGameData (zero Python dependency)"
+
+[dependencies]
+rustc-hash = "2.1"
+serde_json = "1.0"
