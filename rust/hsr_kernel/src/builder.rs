@@ -298,6 +298,7 @@ fn build_skill_set_and_props(
     let mut sp_cost_by_key: FxHashMap<String, i32> = FxHashMap::default();
     let mut atk_type_by_key: FxHashMap<String, String> = FxHashMap::default();
     let mut sp_need_by_key: FxHashMap<String, f64> = FxHashMap::default();
+    let mut skill_id_by_key: FxHashMap<String, i64> = FxHashMap::default();
 
     for sid in skill_ids {
         if sid <= 0 {
@@ -315,6 +316,7 @@ fn build_skill_set_and_props(
         if tkey.is_empty() {
             continue;
         }
+        skill_id_by_key.insert(tkey.clone(), sid);
         let atk_type = row
             .get("AttackType")
             .and_then(Value::as_str)
@@ -421,9 +423,22 @@ fn build_skill_set_and_props(
             damaging_control_skills.insert(sk_name.to_string());
         }
 
-        // Skill tags
+        // Skill tags (official ConfigCharacter uses "Tags" with EnumIndex/Value)
+        let mut tags = Vec::new();
+        if let Some(tarr) = sk_cfg.get("Tags").and_then(Value::as_array) {
+            for tg in tarr {
+                if !tg.is_object() {
+                    continue;
+                }
+                let ei = unwrap_excel_i64(tg.get("EnumIndex"), 0) as i32;
+                let tv = unwrap_excel_i64(tg.get("Value"), 0) as i32;
+                let pair = (ei, tv);
+                if !tags.contains(&pair) {
+                    tags.push(pair);
+                }
+            }
+        }
         if let Some(tarr) = sk_cfg.get("SkillTagList").and_then(Value::as_array) {
-            let mut tags = Vec::new();
             for tg in tarr {
                 let th = tg
                     .get("Tag")
@@ -446,7 +461,10 @@ fn build_skill_set_and_props(
             .map(String::as_str)
             .unwrap_or("");
         if sk_type_raw == "Elation" || row_atk_type == "Elation" {
-            let sid = unwrap_excel_i64(sk_cfg.get("SkillID"), 0);
+            let sid = skill_id_by_key
+                .get(sk_name)
+                .copied()
+                .unwrap_or_else(|| unwrap_excel_i64(sk_cfg.get("SkillID"), 0));
             let prio = if sid > 0 {
                 tables.get_elation_skill_priority(sid) as i32
             } else {
@@ -468,7 +486,7 @@ fn build_skill_set_and_props(
                 skill_id: sid as i32,
                 sp_base,
                 attack_type: if row_atk_type.is_empty() {
-                    "Elation".to_string()
+                    "ElationDamage".to_string()
                 } else {
                     row_atk_type.to_string()
                 },
@@ -479,9 +497,35 @@ fn build_skill_set_and_props(
         }
     }
 
+    // Populate AbilityName -> SPBase aliases (matching rust_bridge.py lines 596-609 & 1775-1789)
+    for (sk_k, abs) in &sa_by_skill {
+        if let Some(&sp_v) = ss.skill_sp_bases.get(sk_k) {
+            for ab_n in abs {
+                if !ab_n.is_empty() {
+                    ss.skill_sp_bases.entry(ab_n.clone()).or_insert(sp_v);
+                }
+            }
+        }
+    }
+    if let Some(slist) = char_spec.config.get("SkillList").and_then(Value::as_array) {
+        for sk in slist {
+            let sk_k = sk.get("Name").and_then(Value::as_str).unwrap_or("");
+            let ab_n = sk.get("EntryAbility").and_then(Value::as_str).unwrap_or("");
+            if !sk_k.is_empty() && !ab_n.is_empty() {
+                if let Some(&sp_v) = ss.skill_sp_bases.get(sk_k) {
+                    ss.skill_sp_bases.entry(ab_n.to_string()).or_insert(sp_v);
+                }
+            }
+        }
+    }
+
     // Bind basic/skill/ult/technique primary abilities
     if let Some(ab) = ss.skill_abilities_by_key.get("Skill01").cloned() {
         ss.basic_ability = ab;
+    } else if is_servant {
+        if let Some(ab) = ss.skill_abilities_by_key.get("Skill02").cloned() {
+            ss.basic_ability = ab;
+        }
     }
     if let Some(&c) = sp_cost_by_key.get("Skill01") {
         ss.basic_sp_delta = if c != 0 { -c } else { 1 };
@@ -491,6 +535,8 @@ fn build_skill_set_and_props(
 
     if let Some(ab) = ss.skill_abilities_by_key.get("Skill02").cloned() {
         ss.skill_ability = ab;
+    } else if is_servant && !ss.basic_ability.is_empty() {
+        ss.skill_ability = ss.basic_ability.clone();
     }
     if let Some(&c) = sp_cost_by_key.get("Skill02") {
         ss.skill_sp_delta = -c;
@@ -716,6 +762,7 @@ fn compile_battle_event_blueprint(
     ability_index: &AbilityIndex,
     be: &CompiledBattleEventSpec,
     stage_level: i64,
+    curve: &hsr_data::stage::HardLevelCurveSpec,
 ) -> Result<BattleEventBlueprint, String> {
     tables.ensure_stage_tables().map_err(|e| e.to_string())?;
     tables.ensure_elation_tables();
@@ -751,14 +798,26 @@ fn compile_battle_event_blueprint(
     if let Some(arr) = cfg.get("AbilityList").and_then(Value::as_array) {
         for a in arr {
             if let Some(s) = a.as_str() {
-                if !s.is_empty() && !ability_list.contains(&s.to_string()) {
+                if !s.is_empty() && !ability_list.iter().any(|x| x == s) {
                     ability_list.push(s.to_string());
                 }
             }
         }
     }
+    if let Some(arr) = cfg.get("SkillAbilityList").and_then(Value::as_array) {
+        for sa in arr {
+            if let Some(alist) = sa.get("AbilityList").and_then(Value::as_array) {
+                for a in alist {
+                    if let Some(s) = a.as_str() {
+                        if !s.is_empty() && !ability_list.iter().any(|x| x == s) {
+                            ability_list.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    let skill_rows = tables.avatar_skills.as_ref().unwrap();
     let cfg_slist = cfg
         .get("SkillList")
         .and_then(Value::as_array)
@@ -767,14 +826,55 @@ fn compile_battle_event_blueprint(
     let bed_sids: Vec<i64> = bed_row
         .get("SkillIDList")
         .and_then(Value::as_array)
-        .map(|a| a.iter().map(|v| unwrap_excel_i64(Some(v), 0)).collect())
+        .map(|a| a.iter().map(|v| unwrap_excel_i64(Some(v), 0)).filter(|&x| x > 0).collect())
         .unwrap_or_default();
+
+    // Load BattleEventSkillConfig.json (matching rust_bridge.py L1514-1533)
+    let be_skill_rows = tables
+        .try_read_excel_rows("BattleEventSkillConfig.json")
+        .to_vec();
+    let mut be_skill_params: FxHashMap<String, Vec<f64>> = FxHashMap::default();
+    let mut be_skill_meta_by_key: FxHashMap<String, (i64, String, f64)> = FxHashMap::default();
+    for row in &be_skill_rows {
+        let sid = unwrap_excel_i64(row.get("SkillID"), 0);
+        if sid <= 0 {
+            continue;
+        }
+        let matches_be = if !bed_sids.is_empty() {
+            bed_sids.contains(&sid)
+        } else {
+            sid / 100 == be.battle_event_id
+        };
+        if !matches_be {
+            continue;
+        }
+        let tkey = row
+            .get("SkillTriggerKey")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if tkey.is_empty() {
+            continue;
+        }
+        let plist: Vec<f64> = row
+            .get("ParamList")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|p| unwrap_excel_f64(Some(p), 0.0)).collect())
+            .unwrap_or_default();
+        be_skill_params.entry(tkey.clone()).or_insert(plist);
+        be_skill_meta_by_key.entry(tkey).or_insert_with(|| {
+            let atk_t = row
+                .get("AttackType")
+                .and_then(Value::as_str)
+                .unwrap_or("Normal")
+                .to_string();
+            let sp_b = unwrap_excel_f64(row.get("SPBase"), 0.0);
+            (sid, atk_t, sp_b)
+        });
+    }
 
     for (idx, sk_cfg) in cfg_slist.iter().enumerate() {
         let sk_name = sk_cfg.get("Name").and_then(Value::as_str).unwrap_or("");
-        if sk_name.is_empty() {
-            continue;
-        }
         let entry_ab = sk_cfg
             .get("EntryAbility")
             .and_then(Value::as_str)
@@ -785,27 +885,35 @@ fn compile_battle_event_blueprint(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if sk_type == "Passive" || sk_name.starts_with("Passive") {
+        skill_list.push((entry_ab.clone(), sk_type.clone()));
+
+        if !entry_ab.is_empty() {
+            if !ability_list.iter().any(|x| x == &entry_ab) {
+                ability_list.push(entry_ab.clone());
+            }
+            if entry_ab.ends_with("_Phase01") {
+                let p2 = entry_ab.replace("_Phase01", "_Phase02");
+                if !ability_list.iter().any(|x| x == &p2) {
+                    ability_list.push(p2);
+                }
+            }
+        }
+        if sk_name.is_empty() {
+            continue;
+        }
+        if sk_type == "Passive" || sk_name.starts_with("SkillP") || sk_name.starts_with("Passive") {
             if !entry_ab.is_empty() && !passive_start_abilities.contains(&entry_ab) {
                 passive_start_abilities.push(entry_ab.clone());
             }
         }
-        let sid = bed_sids.get(idx).copied().unwrap_or(0);
-        let row_opt = if sid > 0 {
-            skill_rows.get(&(sid, 1))
-        } else {
-            None
-        };
-        let atk_type = row_opt
-            .and_then(|r| r.get("AttackType"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let (sid, atk_type, sp_base) = be_skill_meta_by_key
+            .get(sk_name)
+            .cloned()
+            .unwrap_or_else(|| (bed_sids.get(idx).copied().unwrap_or(0), "Normal".to_string(), 0.0));
         let always_auto_lock = sk_cfg
-            .get("TargetInfo")
-            .and_then(|t| t.get("TargetType"))
-            .and_then(Value::as_str)
-            .is_some_and(|tt| matches!(tt, "AllEnemy" | "AllTeamMember" | "Caster" | "Self"));
+            .get("AlwaysAutoLock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         if default_skill_key.is_empty() && sk_type != "Passive" && !sk_name.starts_with("Passive") {
             default_skill_key = sk_name.to_string();
@@ -820,10 +928,22 @@ fn compile_battle_event_blueprint(
                 always_auto_lock,
             },
         );
-        skill_list.push((entry_ab.clone(), sk_type.clone()));
 
+        let mut tags = Vec::new();
+        if let Some(tarr) = sk_cfg.get("Tags").and_then(Value::as_array) {
+            for tg in tarr {
+                if !tg.is_object() {
+                    continue;
+                }
+                let ei = unwrap_excel_i64(tg.get("EnumIndex"), 0) as i32;
+                let tv = unwrap_excel_i64(tg.get("Value"), 0) as i32;
+                let pair = (ei, tv);
+                if !tags.contains(&pair) {
+                    tags.push(pair);
+                }
+            }
+        }
         if let Some(tarr) = sk_cfg.get("SkillTagList").and_then(Value::as_array) {
-            let mut tags = Vec::new();
             for tg in tarr {
                 let th = tg
                     .get("Tag")
@@ -925,41 +1045,75 @@ fn compile_battle_event_blueprint(
         }
     }
 
-    let max_hp = be
-        .override_properties
-        .get("MaxHP")
-        .copied()
-        .unwrap_or(1.0)
-        .max(1.0);
-    let base_atk = be
-        .override_properties
-        .get("Attack")
-        .copied()
-        .unwrap_or(1000.0);
-    let max_sp = be
-        .override_properties
+    let is_dummy = matches!(
+        be.event_sub_type.as_str(),
+        "DummyCharacter" | "Elation" | "SelectAvatar"
+    );
+    let raw_max_hp = if is_dummy {
+        be.override_properties
+            .get("BaseHP")
+            .or_else(|| be.override_properties.get("MaxHP"))
+            .copied()
+            .unwrap_or(1000.0)
+            .max(1.0)
+    } else {
+        1000.0
+    };
+    let raw_base_atk = if is_dummy {
+        be.override_properties
+            .get("BaseAttack")
+            .or_else(|| be.override_properties.get("Attack"))
+            .copied()
+            .unwrap_or(100.0)
+    } else {
+        100.0
+    };
+    let (max_hp, base_atk) = if is_dummy && be.hard_level_scaling {
+        (raw_max_hp * curve.hp_ratio, raw_base_atk * curve.atk_ratio)
+    } else {
+        (raw_max_hp, raw_base_atk)
+    };
+    let eff_level = if is_dummy {
+        stage_level as i32
+    } else if be.hard_level_scaling {
+        curve.level as i32
+    } else {
+        80
+    };
+    let max_sp = cfg
         .get("MaxSP")
-        .copied()
+        .and_then(Value::as_f64)
+        .or_else(|| be.override_properties.get("MaxSP").copied())
         .unwrap_or(0.0);
-    let have_action_delay = be.effective_speed > 0.0;
-    let base_speed = if have_action_delay {
+    let have_action_delay = cfg
+        .get("HaveActionDelay")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let base_speed = if be.effective_speed > 0.0 {
         be.effective_speed
     } else {
-        1.0
+        140.0
     };
-    let elem = bed_row
-        .get("DamageType")
-        .and_then(Value::as_str)
-        .map(normalize_element)
-        .unwrap_or("")
-        .to_string();
+    let elem = if is_dummy {
+        let raw_dt = cfg
+            .get("DamageType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let norm = normalize_element(raw_dt);
+        if norm.is_empty() {
+            "Quantum".to_string()
+        } else {
+            norm.to_string()
+        }
+    } else {
+        String::new()
+    };
 
-    let _ = ability_index;
     Ok(BattleEventBlueprint {
         event_id: be.battle_event_id as i32,
         event_sub_type: be.event_sub_type.clone(),
         team: be.team.clone(),
-        level: stage_level as i32,
+        level: eff_level,
         base_speed,
         base_atk,
         max_hp,
@@ -1095,6 +1249,121 @@ fn build_avatar_change_blueprint(
     tables: &mut ExcelTables,
     new_avatar_id: i64,
 ) -> Result<Option<AvatarChangeBlueprint>, String> {
+    // Prefer ActivityAvatarConfig.json + ActivityAvatarSkillConfig.json (matching rust_bridge.py L1814-1891).
+    let ac_rows = tables.try_read_excel_rows("ActivityAvatarConfig.json").to_vec();
+    if let Some(row) = ac_rows
+        .into_iter()
+        .find(|r| unwrap_excel_i64(r.get("AvatarID"), 0) == new_avatar_id)
+    {
+        let jp = row
+            .get("JsonPath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let ac_char_cfg = if !jp.is_empty() && tables.root().join(&jp).is_file() {
+            tables.read_rel_json(&jp).ok().cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        let ac_skill_ids: Vec<i64> = row
+            .get("SkillList")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|v| unwrap_excel_i64(Some(v), 0)).filter(|&x| x > 0).collect())
+            .unwrap_or_default();
+        let ac_sk_rows = tables
+            .try_read_excel_rows("ActivityAvatarSkillConfig.json")
+            .to_vec();
+        let mut ac_skill_params: FxHashMap<String, Vec<f64>> = FxHashMap::default();
+        let mut ac_skill_sp_cost: FxHashMap<String, i32> = FxHashMap::default();
+        let mut ac_skill_id_map: FxHashMap<String, i32> = FxHashMap::default();
+        for srow in &ac_sk_rows {
+            let sid = unwrap_excel_i64(srow.get("SkillID"), 0);
+            if sid <= 0 {
+                continue;
+            }
+            let matches_av = if !ac_skill_ids.is_empty() {
+                ac_skill_ids.contains(&sid)
+            } else {
+                sid / 100 == new_avatar_id
+            };
+            if !matches_av {
+                continue;
+            }
+            let tkey = srow
+                .get("SkillTriggerKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if tkey.is_empty() || ac_skill_params.contains_key(&tkey) {
+                continue;
+            }
+            let plist: Vec<f64> = srow
+                .get("ParamList")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(|p| unwrap_excel_f64(Some(p), 0.0)).collect())
+                .unwrap_or_default();
+            ac_skill_params.insert(tkey.clone(), plist);
+            ac_skill_id_map.insert(tkey.clone(), sid as i32);
+            let bp_need = unwrap_excel_f64(srow.get("BPNeed"), 0.0);
+            let bp_add = unwrap_excel_f64(srow.get("BPAdd"), 0.0);
+            if bp_need > 0.0 {
+                ac_skill_sp_cost.insert(tkey, bp_need.round() as i32);
+            } else if bp_add > 0.0 {
+                ac_skill_sp_cost.insert(tkey, -(bp_add.round() as i32));
+            }
+        }
+        let mut ac_dyn_floats: FxHashMap<i32, f64> = FxHashMap::default();
+        if let Some(floats) = ac_char_cfg
+            .get("DynamicValues")
+            .and_then(|d| d.get("Floats"))
+            .and_then(Value::as_object)
+        {
+            for (h_str, entry) in floats {
+                let Ok(h) = h_str.parse::<i32>() else {
+                    continue;
+                };
+                let Some(ri) = entry.get("ReadInfo") else {
+                    continue;
+                };
+                if ri.get("Type").and_then(Value::as_str) == Some("SkillParam") {
+                    let tkey = ri.get("TriggerKey").and_then(Value::as_str).unwrap_or("");
+                    let idx = ri.get("Index").and_then(Value::as_i64).unwrap_or(0) as usize;
+                    if let Some(val) = ac_skill_params.get(tkey).and_then(|p| p.get(idx)) {
+                        ac_dyn_floats.insert(h, *val);
+                    }
+                }
+            }
+        }
+        let mut skill01_ab = String::new();
+        let mut passive_ab = String::new();
+        if let Some(slist) = ac_char_cfg.get("SkillList").and_then(Value::as_array) {
+            for sk in slist {
+                let sn = sk.get("Name").and_then(Value::as_str).unwrap_or("");
+                let ea = sk.get("EntryAbility").and_then(Value::as_str).unwrap_or("");
+                if ea.is_empty() {
+                    continue;
+                }
+                if sn == "Skill01" && skill01_ab.is_empty() {
+                    skill01_ab = ea.to_string();
+                } else if matches!(sn, "SkillP01" | "PassiveSkill01") && passive_ab.is_empty() {
+                    passive_ab = ea.to_string();
+                }
+            }
+        }
+        return Ok(Some(AvatarChangeBlueprint {
+            avatar_id: new_avatar_id as i32,
+            skill01_ability: skill01_ab,
+            skill01_sp_cost: ac_skill_sp_cost.get("Skill01").copied().unwrap_or(0),
+            skill01_id: ac_skill_id_map
+                .get("Skill01")
+                .copied()
+                .unwrap_or((new_avatar_id * 100 + 1) as i32),
+            passive_ability: passive_ab,
+            initial_dynamics: ac_dyn_floats,
+            skill_param_bindings: Vec::new(),
+        }));
+    }
+
     let Ok(spec) = load_character(
         tables,
         &AbilityIndex::default(),
@@ -1565,6 +1834,7 @@ pub fn build_battle(
 
         // Light Cone (skip if LC AvatarBaseType mismatches character's AvatarBaseType)
         let lc_ability = if let Some(lc_id) = member.light_cone_id {
+            loader.tables.ensure_equipments().map_err(|e| e.to_string())?;
             let lc_type = loader
                 .tables
                 .equipments
@@ -1627,7 +1897,8 @@ pub fn build_battle(
             let sv_passives = collect_passive_abilities(&sv_spec);
             let is_player_controlled = sv_spec
                 .config
-                .get("PlayerControl")
+                .get("IsPlayerControlled")
+                .or_else(|| sv_spec.config.get("PlayerControl"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mut sv_skill_ids_by_key: FxHashMap<String, i32> = FxHashMap::default();
@@ -1709,6 +1980,7 @@ pub fn build_battle(
                 ab_idx,
                 be,
                 stage.level,
+                &stage.hard_level_curve,
             )?);
         }
         Ok(())
@@ -2120,13 +2392,25 @@ pub fn build_battle(
 
     // Phase 2: mount_common_rules_and_affixes
     execute_maze_buff_ability(&mut sim, "StageAbility_BattleCommonRule", &[])?;
+    let mut seen_affix_abs: FxHashSet<String> = FxHashSet::default();
     for (ab_n, params) in &stage.stage_affix_abilities {
+        seen_affix_abs.insert(ab_n.clone());
         execute_maze_buff_ability(&mut sim, ab_n, params)?;
     }
     for (ab_n, params) in &invasion_buff_abilities {
-        execute_maze_buff_ability(&mut sim, ab_n, params)?;
+        if seen_affix_abs.insert(ab_n.clone()) {
+            execute_maze_buff_ability(&mut sim, ab_n, params)?;
+        }
     }
-    // AvatarGlobalBuffConfig (AppendAvatarToBattle=True)
+    // AvatarGlobalBuffConfig (AppendAvatarToBattle=True), matching stage_director.py L129-170
+    let team_aids: FxHashSet<i64> = spec.team.iter().map(|t| t.avatar_id).collect();
+    let extra_mb_set: FxHashSet<i64> = spec
+        .extra_maze_buff_ids
+        .iter()
+        .copied()
+        .filter(|&id| id > 0)
+        .collect();
+    let mut wanted_global_mb_ids: Vec<i64> = Vec::new();
     for grow in &global_buff_rows {
         if !grow
             .get("AppendAvatarToBattle")
@@ -2172,6 +2456,16 @@ pub fn build_battle(
                 sim.world
                     .appended_global_avatar_props
                     .insert(aid as u32, props);
+            }
+        }
+        if in_team && !wanted_global_mb_ids.contains(&mb_id) {
+            wanted_global_mb_ids.push(mb_id);
+        }
+    }
+    if !wanted_global_mb_ids.is_empty() {
+        if let Ok(abs) = resolve_maze_buff_abilities(&mut loader.tables, &wanted_global_mb_ids) {
+            for (ab_n, params) in &abs {
+                execute_maze_buff_ability(&mut sim, ab_n, params)?;
             }
         }
     }

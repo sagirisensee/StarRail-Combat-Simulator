@@ -175,6 +175,17 @@ fn print_outcome(
                 unhandled_total,
                 r.sim_ms
             );
+            if args.cmd == "triage" && !ok {
+                let r_str = r
+                    .triage
+                    .ratio_gt_over_sim
+                    .map(|rv| format!(" R={rv:.6}"))
+                    .unwrap_or_default();
+                println!(
+                    "   [triage] {:?}{r_str} | {}",
+                    r.triage.category, r.triage.hint
+                );
+            }
             if !r.report.unhandled_tasks.is_empty() && (!args.all || args.verbose) {
                 let top_u: Vec<String> = r
                     .report
@@ -297,7 +308,9 @@ fn run_reconcile(repo_root: &Path, args: &CliArgs) -> i32 {
                 let opts = &opts;
                 let data_root = &data_root;
                 let ability_index = Arc::clone(&ability_index);
-                s.spawn(move || {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(s, move || {
                     let mut loader = GameDataLoader::with_ability_index(data_root, ability_index);
                     loop {
                         let idx = {

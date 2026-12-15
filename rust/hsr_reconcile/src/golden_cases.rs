@@ -113,15 +113,26 @@ pub const GOLDEN_CASES: &[GoldenCase] = &[
     case_default("420564_84", 420584, "battle_20261124_090259.jsonl"),
 ];
 
-/// Find a `GoldenCase` by exact filename, stem/tag, or `stage_id/tag`.
+/// Find a `GoldenCase` by exact filename, stem/tag, `stage_id/tag`, or unique substring.
 pub fn find_golden_case(query: &str) -> Option<&'static GoldenCase> {
     let q = query.trim();
-    GOLDEN_CASES.iter().find(|c| {
-        c.log_file == q
-            || c.log_tag() == q
-            || c.key() == q
-            || format!("battle_{q}.jsonl") == c.log_file
-    })
+    if q.is_empty() {
+        return None;
+    }
+    GOLDEN_CASES
+        .iter()
+        .find(|c| {
+            c.log_file == q
+                || c.log_tag() == q
+                || c.key() == q
+                || format!("{q}.jsonl") == c.log_file
+                || format!("battle_{q}.jsonl") == c.log_file
+        })
+        .or_else(|| {
+            GOLDEN_CASES
+                .iter()
+                .find(|c| c.log_file.contains(q) || c.key().contains(q))
+        })
 }
 
 /// Resolve a `GoldenCase` log path relative to `<repo_root>/battle_logs/`.
