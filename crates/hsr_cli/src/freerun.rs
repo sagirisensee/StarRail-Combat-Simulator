@@ -828,7 +828,41 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 max_turns: args.max_turns,
                 workers: n_jobs,
             };
-            match crate::beam::beam_search_ult_timing(&base_sim, winner.policies.clone(), &cfg) {
+            let mut targeted_base = base_sim.clone();
+            let mut pre_beam_winner = winner.clone();
+            if let Ok(js) = crate::beam::sweep_joint_ally_targets(
+                &base_sim,
+                &winner.policies,
+                winner,
+                &cfg,
+            ) {
+                if !js.best_targets.is_empty() {
+                    for (sup, ally) in &js.best_targets {
+                        if let Some(e) = targeted_base.world.get_entity_mut(sup) {
+                            e.default_ally_target = Some(ally.clone());
+                        }
+                    }
+                    let mut pairs: Vec<String> = js
+                        .best_targets
+                        .iter()
+                        .map(|(k, v)| format!("{k}->{v}"))
+                        .collect();
+                    pairs.sort();
+                    println!(
+                        "  Joint Target Sweep (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | targets=[{}]",
+                        js.evaluations,
+                        js.elapsed_ms,
+                        js.best_metrics.player_damage,
+                        js.best_metrics.player_damage - winner.player_damage,
+                        js.best_metrics.final_av,
+                        js.best_metrics.final_av - winner.final_av,
+                        js.best_metrics.victory,
+                        pairs.join(", ")
+                    );
+                    pre_beam_winner = js.best_metrics;
+                }
+            }
+            match crate::beam::beam_search_ult_timing(&targeted_base, pre_beam_winner.policies.clone(), &cfg) {
                 Ok(bres) => {
                     let b = &bres.best_metrics;
                     let holds: Vec<String> = bres
@@ -843,15 +877,15 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         bres.evaluations,
                         bres.elapsed_ms,
                         b.player_damage,
-                        b.player_damage - winner.player_damage,
+                        b.player_damage - pre_beam_winner.player_damage,
                         b.final_av,
-                        b.final_av - winner.final_av,
+                        b.final_av - pre_beam_winner.final_av,
                         b.victory,
                         holds.join(", ")
                     );
                     if let Ok(rres) = crate::beam::refine_per_action_ea(
-                        &base_sim,
-                        &winner.policies,
+                        &targeted_base,
+                        &pre_beam_winner.policies,
                         &bres.best_decisions,
                         (bres.best_metrics.clone(), bres.best_summary, bres.best_sim),
                         &cfg,
@@ -875,8 +909,8 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             flips.join(", ")
                         );
                         if let Ok(tres) = crate::beam::refine_ally_targets(
-                            &base_sim,
-                            &winner.policies,
+                            &targeted_base,
+                            &pre_beam_winner.policies,
                             &bres.best_decisions,
                             (rres.best_metrics.clone(), rres.best_summary, rres.best_sim),
                             &cfg,
