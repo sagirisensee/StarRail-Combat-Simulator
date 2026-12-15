@@ -5,7 +5,6 @@ members = [
     "hsr_data",
     "hsr_reconcile",
     "hsr_cli",
-    "hsr_py",
 ]
 
 [workspace.package]
