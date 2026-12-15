@@ -159,7 +159,7 @@ pub fn compare_rollouts_desc(a: &RolloutMetrics, b: &RolloutMetrics) -> Ordering
         })
 }
 
-fn collect_metrics(
+pub(crate) fn collect_metrics(
     sim: &TurnSimulator,
     summary: &hsr_kernel::simulator::BattleSummary,
     policies: Vec<(String, String)>,
@@ -246,6 +246,9 @@ pub struct FreerunArgs {
     pub timeline: bool,
     pub json_out: Option<PathBuf>,
     pub search: bool,
+    pub beam: bool,
+    pub beam_width: usize,
+    pub max_windows: usize,
     pub candidate_policies: Vec<String>,
     pub top: usize,
     pub jobs: Option<usize>,
@@ -264,6 +267,9 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
         timeline: false,
         json_out: None,
         search: false,
+        beam: false,
+        beam_width: 6,
+        max_windows: 28,
         candidate_policies: vec![
             "E".to_string(),
             "EA".to_string(),
@@ -315,6 +321,21 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
                 out.json_out = Some(PathBuf::from(v));
             }
             "--search" => out.search = true,
+            "--beam" => out.beam = true,
+            "--beam-width" => {
+                i += 1;
+                let v = raw.get(i).ok_or("missing value for --beam-width")?;
+                out.beam_width = v
+                    .parse()
+                    .map_err(|_| format!("invalid --beam-width: {v}"))?;
+            }
+            "--max-windows" => {
+                i += 1;
+                let v = raw.get(i).ok_or("missing value for --max-windows")?;
+                out.max_windows = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-windows: {v}"))?;
+            }
             "--policies" => {
                 i += 1;
                 let v = raw.get(i).ok_or("missing value for --policies")?;
@@ -502,6 +523,82 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             .iter()
             .map(|m| (m.name.clone(), m.policy.clone()))
             .collect();
+
+        if args.beam {
+            let workers = args.jobs.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+            });
+            let cfg = crate::beam::BeamConfig {
+                beam_width: args.beam_width,
+                max_windows: args.max_windows,
+                av_budget: max_av,
+                max_turns: args.max_turns,
+                workers,
+            };
+            let res = match crate::beam::beam_search_ult_timing(&base_sim, policies, &cfg) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Beam search failed: {e}");
+                    return 1;
+                }
+            };
+            let base = &res.baseline_metrics;
+            let best = &res.best_metrics;
+            let holds: Vec<String> = res
+                .best_decisions
+                .iter()
+                .filter(|d| d.choice == crate::beam::UltChoice::Hold)
+                .map(|d| format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave))
+                .collect();
+            println!(
+                "FreeRun Beam Search [{label}] stage={} width={} windows={} evals={} wall={:.1}ms",
+                spec.stage_id,
+                cfg.beam_width,
+                res.windows_explored,
+                res.evaluations,
+                res.elapsed_ms
+            );
+            println!(
+                "  Baseline (auto_ult): dmg={:.0} av={:.2} c{} w{} win={}",
+                base.player_damage, base.final_av, base.final_cycle, base.final_wave, base.victory
+            );
+            println!(
+                "  Beam Best          : dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) c{} w{} win={}",
+                best.player_damage,
+                best.player_damage - base.player_damage,
+                best.final_av,
+                best.final_av - base.final_av,
+                best.final_cycle,
+                best.final_wave,
+                best.victory
+            );
+            if !holds.is_empty() {
+                println!("  Held Ult Windows   : {}", holds.join(", "));
+            } else {
+                println!("  Held Ult Windows   : (none — immediate auto_ult is already optimal)");
+            }
+            if args.timeline {
+                println!("  Timeline ({} actions):", res.best_sim.turn_log.len());
+                for ev in &res.best_sim.turn_log {
+                    println!(
+                        "    av={:7.2} c{} w{} {:<12} {:<10} sp={} dmg={:10.0}  {}",
+                        ev.av,
+                        ev.cycle,
+                        ev.wave,
+                        ev.actor_name,
+                        ev.action_kind,
+                        ev.sp_after,
+                        ev.damage_dealt,
+                        ev.ability_name
+                    );
+                }
+            }
+            return 0;
+        }
+
         let (metrics, sim) =
             match evaluate_cloned_rollout(&base_sim, policies, max_av, args.max_turns) {
                 Ok(v) => v,
@@ -720,6 +817,42 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             m.ult_count,
             pol_str.join(" ")
         );
+    }
+
+    if args.beam {
+        if let Some(winner) = ranked.first() {
+            let cfg = crate::beam::BeamConfig {
+                beam_width: args.beam_width,
+                max_windows: args.max_windows,
+                av_budget: max_av,
+                max_turns: args.max_turns,
+                workers: n_jobs,
+            };
+            match crate::beam::beam_search_ult_timing(&base_sim, winner.policies.clone(), &cfg) {
+                Ok(bres) => {
+                    let b = &bres.best_metrics;
+                    let holds: Vec<String> = bres
+                        .best_decisions
+                        .iter()
+                        .filter(|d| d.choice == crate::beam::UltChoice::Hold)
+                        .map(|d| format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave))
+                        .collect();
+                    println!(
+                        "  Beam Ult Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
+                        cfg.beam_width,
+                        bres.evaluations,
+                        bres.elapsed_ms,
+                        b.player_damage,
+                        b.player_damage - winner.player_damage,
+                        b.final_av,
+                        b.final_av - winner.final_av,
+                        b.victory,
+                        holds.join(", ")
+                    );
+                }
+                Err(e) => eprintln!("  Beam Ult Polish failed: {e}"),
+            }
+        }
     }
 
     if let Some(ref json_path) = args.json_out {
