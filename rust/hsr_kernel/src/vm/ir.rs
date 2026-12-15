@@ -8,6 +8,7 @@ use crate::expr::{dotnet_hash, eval_compiled_expr, CompiledPostfixExpr};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Pre-compiled representation of an official `DynamicFloat` / `FixedValue` / `PostfixExpr`.
 #[derive(Debug, Clone)]
@@ -193,7 +194,7 @@ pub struct CallbackDef {
     pub event: String,
     pub priority: i32,
     pub has_attack_damage: bool,
-    pub tasks: Vec<Value>,
+    pub tasks: Arc<[Value]>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,9 +202,9 @@ pub struct RangeWatchDef {
     pub min: DynamicFloatSpec,
     pub max: DynamicFloatSpec,
     pub trigger_clamped_change: bool,
-    pub on_enter: Vec<Value>,
-    pub on_change: Vec<Value>,
-    pub on_exit: Vec<Value>,
+    pub on_enter: Arc<[Value]>,
+    pub on_change: Arc<[Value]>,
+    pub on_exit: Arc<[Value]>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,7 +257,7 @@ pub struct ModifierDef {
     pub on_property_change: Vec<PropertyChangeWatch>,
     pub on_dynamic_value_change: Vec<DynamicValueChangeWatch>,
     pub on_elation_point_change: Vec<RangeWatchDef>,
-    pub task_list_templates: FxHashMap<String, Vec<Value>>,
+    pub task_list_templates: FxHashMap<String, Arc<[Value]>>,
     pub ui_priority: String,
 }
 
@@ -338,11 +339,11 @@ fn parse_range_watch(v: &Value) -> Option<RangeWatchDef> {
         .get("TriggerClampedChange")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let extract_tasks = |k: &str| -> Vec<Value> {
+    let extract_tasks = |k: &str| -> Arc<[Value]> {
         map.get(k)
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+            .map(|a| Arc::from(a.as_slice()))
+            .unwrap_or_else(|| Arc::from([]))
     };
     Some(RangeWatchDef {
         min,
@@ -544,11 +545,11 @@ impl ModifierDef {
                     continue;
                 }
                 let prio = cbm.get("Priority").and_then(Value::as_i64).unwrap_or(0) as i32;
-                let tasks = cbm
+                let tasks: Arc<[Value]> = cbm
                     .get("CallbackConfig")
                     .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                    .map(|a| Arc::from(a.as_slice()))
+                    .unwrap_or_else(|| Arc::from([]));
                 let has_atk = task_tree_has_attack_damage(&tasks);
                 def.callbacks_by_event
                     .entry(ev.to_string())
@@ -619,11 +620,11 @@ impl ModifierDef {
                 if let Some(tm) = tpl.as_object() {
                     let tname = tm.get("Name").and_then(Value::as_str).unwrap_or("");
                     if !tname.is_empty() {
-                        let tasks = tm
+                        let tasks: Arc<[Value]> = tm
                             .get("TaskList")
                             .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
+                            .map(|a| Arc::from(a.as_slice()))
+                            .unwrap_or_else(|| Arc::from([]));
                         def.task_list_templates.insert(tname.to_string(), tasks);
                     }
                 }
@@ -639,11 +640,11 @@ impl ModifierDef {
 pub struct AbilityDef {
     pub name: String,
     pub target_info_type: String,
-    pub on_start: Vec<Value>,
-    pub on_add: Vec<Value>,
-    pub on_insert_abort: Vec<Value>,
+    pub on_start: Arc<[Value]>,
+    pub on_add: Arc<[Value]>,
+    pub on_insert_abort: Arc<[Value]>,
     pub modifiers: FxHashMap<String, ModifierDef>,
-    pub task_list_templates: FxHashMap<String, Vec<Value>>,
+    pub task_list_templates: FxHashMap<String, Arc<[Value]>>,
     pub default_dynamic_floats: Vec<(i32, f64)>,
 }
 
@@ -662,13 +663,13 @@ impl AbilityDef {
             }
         }
         if let Some(Value::Array(arr)) = map.get("OnStart") {
-            ab.on_start = arr.clone();
+            ab.on_start = Arc::from(arr.as_slice());
         }
         if let Some(Value::Array(arr)) = map.get("OnAdd") {
-            ab.on_add = arr.clone();
+            ab.on_add = Arc::from(arr.as_slice());
         }
         if let Some(Value::Array(arr)) = map.get("OnInsertAbort") {
-            ab.on_insert_abort = arr.clone();
+            ab.on_insert_abort = Arc::from(arr.as_slice());
         }
         if let Some(Value::Object(mods)) = map.get("Modifiers") {
             for (mname, mval) in mods {
@@ -681,11 +682,11 @@ impl AbilityDef {
                 if let Some(tm) = tpl.as_object() {
                     let tname = tm.get("Name").and_then(Value::as_str).unwrap_or("");
                     if !tname.is_empty() {
-                        let tasks = tm
+                        let tasks: Arc<[Value]> = tm
                             .get("TaskList")
                             .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
+                            .map(|a| Arc::from(a.as_slice()))
+                            .unwrap_or_else(|| Arc::from([]));
                         ab.task_list_templates.insert(tname.to_string(), tasks);
                     }
                 }
@@ -738,10 +739,12 @@ impl AbilityDef {
 pub struct CompiledAbilityBundle {
     pub abilities: FxHashMap<String, AbilityDef>,
     pub global_modifiers: FxHashMap<String, ModifierDef>,
-    pub global_templates: FxHashMap<String, Vec<Value>>,
+    pub global_templates: FxHashMap<String, Arc<[Value]>>,
     pub global_target_aliases: FxHashMap<String, Value>,
     pub modifier_status_types: FxHashMap<String, String>,
     pub modifier_can_dispel: FxHashMap<String, bool>,
+    modifier_index: FxHashMap<String, String>,
+    template_index: FxHashMap<String, String>,
 }
 
 impl CompiledAbilityBundle {
@@ -758,6 +761,16 @@ impl CompiledAbilityBundle {
 
     pub fn load_ability_value(&mut self, name: &str, val: &Value) {
         let def = AbilityDef::from_json(name, val);
+        for mname in def.modifiers.keys() {
+            self.modifier_index
+                .entry(mname.clone())
+                .or_insert_with(|| name.to_string());
+        }
+        for tname in def.task_list_templates.keys() {
+            self.template_index
+                .entry(tname.clone())
+                .or_insert_with(|| name.to_string());
+        }
         self.abilities.insert(name.to_string(), def);
     }
 
@@ -781,13 +794,14 @@ impl CompiledAbilityBundle {
     }
 
     pub fn load_global_template_value(&mut self, name: &str, val: &Value) {
-        let tasks = match val {
-            Value::Array(arr) => arr.clone(),
+        let tasks: Arc<[Value]> = match val {
+            Value::Array(arr) => Arc::from(arr.as_slice()),
             Value::Object(m) => m
                 .get("TaskList")
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+                .and_then(Value::as_array)
+                .map(|a| Arc::from(a.as_slice()))
+                .unwrap_or_else(|| Arc::from([])),
+            _ => Arc::from([]),
         };
         self.global_templates.insert(name.to_string(), tasks);
     }
@@ -808,27 +822,29 @@ impl CompiledAbilityBundle {
         tpl_name: &str,
         ability_name: &str,
         mod_name: Option<&str>,
-    ) -> Option<&[Value]> {
+    ) -> Option<Arc<[Value]>> {
         if let Some(mname) = mod_name {
             if let Some(mdef) = self.lookup_modifier(mname, ability_name) {
                 if let Some(t) = mdef.task_list_templates.get(tpl_name) {
-                    return Some(t.as_slice());
+                    return Some(Arc::clone(t));
                 }
             }
         }
         if !ability_name.is_empty() {
             if let Some(ab) = self.abilities.get(ability_name) {
                 if let Some(t) = ab.task_list_templates.get(tpl_name) {
-                    return Some(t.as_slice());
+                    return Some(Arc::clone(t));
                 }
             }
         }
         if let Some(t) = self.global_templates.get(tpl_name) {
-            return Some(t.as_slice());
+            return Some(Arc::clone(t));
         }
-        for ab in self.abilities.values() {
-            if let Some(t) = ab.task_list_templates.get(tpl_name) {
-                return Some(t.as_slice());
+        if let Some(owner_ab) = self.template_index.get(tpl_name) {
+            if let Some(ab) = self.abilities.get(owner_ab) {
+                if let Some(t) = ab.task_list_templates.get(tpl_name) {
+                    return Some(Arc::clone(t));
+                }
             }
         }
         None
@@ -842,9 +858,11 @@ impl CompiledAbilityBundle {
                 }
             }
         }
-        for ab in self.abilities.values() {
-            if let Some(m) = ab.modifiers.get(mod_name) {
-                return Some(m);
+        if let Some(owner_ab) = self.modifier_index.get(mod_name) {
+            if let Some(ab) = self.abilities.get(owner_ab) {
+                if let Some(m) = ab.modifiers.get(mod_name) {
+                    return Some(m);
+                }
             }
         }
         self.global_modifiers.get(mod_name)

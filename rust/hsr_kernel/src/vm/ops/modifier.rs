@@ -534,7 +534,7 @@ impl BattleWorld {
             .get_modifier(uid)
             .map(|m| m.reference_mod_name.clone())
             .unwrap_or_default();
-        let on_destroy_tasks: Vec<Vec<Value>> = self
+        let on_destroy_tasks: Vec<std::sync::Arc<[Value]>> = self
             .bundle
             .lookup_modifier_with_ref(&mod_name, &ref_name, &ab_name)
             .and_then(|def| def.callbacks_by_event.get("OnDestroy"))
@@ -1387,7 +1387,7 @@ impl BattleWorld {
         else {
             return Ok(());
         };
-        let tasks_list: Vec<Vec<Value>> = {
+        let tasks_list: Vec<std::sync::Arc<[Value]>> = {
             let Some(def) = self.bundle.lookup_modifier_with_ref(&mod_name, &ref_name, &ability_name) else {
                 return Ok(());
             };

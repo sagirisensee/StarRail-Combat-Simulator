@@ -1343,6 +1343,24 @@ impl BattleWorld {
         exclude_uid: Option<u64>,
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
+        if !self.modifier_engine.has_event_listeners(event_name, owner_id) {
+            if event_name == "OnEndBreak" {
+                if let Some(oid) = owner_id {
+                    if let Some(eb_ent) = self.get_entity_mut(oid) {
+                        if !eb_ent.is_broken {
+                            eb_ent.red_stance_active = false;
+                            eb_ent.current_red_stance = 0.0;
+                            eb_ent.red_stance_count = if eb_ent.max_red_stance > 0.0 {
+                                eb_ent.base_red_stance_count.max(0)
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         self.sync_views();
         let entity_positions: FxHashMap<String, usize> = self
             .entities
@@ -7544,7 +7562,7 @@ mod tests {
                                 "DamageProperty": "Attack",
                                 "DamagePercentage": {"FixedValue": {"Value": 2.0}},
                                 "StanceValue": {"FixedValue": {"Value": 30.0}},
-                                "SPHitRatio": {"FixedValue": {"Value": 30.0}}
+                                "SPHitRatio": {"FixedValue": {"Value": 1.0}}
                             }
                         }
                     ]
@@ -7575,6 +7593,7 @@ mod tests {
         }"#;
 
         world.bundle_mut().load_ability_json("Ab_Skill", ab_json).unwrap();
+        world.active_skill_sp_base = Some(30.0);
         let mut ctx = ExecutionContext::new("DPS", "Ab_Skill");
         ctx.ability_target_ids = vec!["Boss".to_string()];
         ctx.current_skill_type = "Skill".to_string();

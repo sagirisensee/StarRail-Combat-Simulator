@@ -3,9 +3,9 @@
 > **适用对象**：接手 `feat/rust-kernel` 分支的开发者与 Agent  
 > **终态目标**：完全退役 Python 模拟器（`simulator/`）与 PyO3 胶水层（`hsr_py` / `rust_bridge.py`），形成零 Python 依赖的纯 Rust 战斗引擎、数据加载器、实机对账框架与 CLI/WASM 产物。  
 > **当前基线（2026-12-15）**：
-> - `python scripts/rust_reconcile.py --all`（Python 桥接）：**27/27 PASS (`< 0.0001%`)**，**严格零钉齐**（禁用 `replay_pin_next_player_turn`，零 AV 漂移；最大总伤误差 `0.000008%`，最大单回合误差 `0.000072%`），`strict_unknown_tasks = true` 且全量 **`unhandled=0(0)`**。
-> - `rust/target/release/hsr.exe reconcile --all`（纯 Rust 原生管线）：已打通 27 场并行对账（`total=68.9s, jobs=16`），当前 **0/27 PASS**（8 场零 DRIFT 跑完全局但存在数值 DIFF，19 场 AV DRIFT），全量 **`unhandled=0(0)`**，零角色/怪物 ID 硬编码。
-> - 单场实机模拟耗时 **0.03–2.4s**（含 Python 桥导出；纯 Rust 内核循环 **0.4–2ms/场**）。
+> - `rust/target/release/hsr reconcile --all`（纯 Rust 原生管线）：**27/27 PASS (`< 0.0001%`)**，**严格零钉齐**（禁用 `replay_pin_next_player_turn`，零 AV 漂移；最大总伤误差 `0.000008%`，最大单回合误差 `0.000072%`），`strict_unknown_tasks = true` 且全量 **`unhandled=0(0)`**，零角色/怪物 ID 硬编码；8 核并行全量耗时 **`8.09s`**（`index=227.1ms`，较初版 `138.46s` 提速 **17.1x**）。
+> - `python scripts/rust_reconcile.py --all`（Python 桥接回归）：**27/27 PASS (`< 0.0001%`)**，与纯 Rust 管线完全对齐。
+> - `cargo test --manifest-path rust/Cargo.toml -p hsr_kernel -p hsr_data -p hsr_reconcile --lib`：**45/45 PASS**，零编译告警。
 
 ---
 
@@ -106,10 +106,10 @@ rust/
   - [x] 消除 `pending_*` 双轨窗口（直写 `scheduler.staging_intents` + `world.scheduled_payloads`），并剥离 `BattleDiagState`（`diag.rs`）与 `ReplayOracleState`（`vm/replay_oracle.rs`）。
 - **验收门禁**：每完成一项独立重构即跑 `cargo test` + `rust_reconcile.py --all`，保持 **27/27 PASS**、零编译告警。
 
-### M3：原生数据层与对账 CLI（进行中 🚧）
-- [x] **搭建 `rust/hsr_data` 与原生 `builder.rs`**：直读 `TurnBasedGameData`（Excel/Character/Stage/AI/Template/`TextMapCHS` 忆灵名流式解析）与二进制索引缓存，零角色/怪物 ID 硬编码。
-- [x] **搭建 `rust/hsr_reconcile` 与 `rust/hsr_cli`**：原生 V2 JSONL 解析、`oracle.rs` 轨迹提取与 `hsr reconcile --all` 27 场并行对账（当前 8 场无 DRIFT / 19 场 DRIFT，全量 `unhandled=0(0)`）。
-- [ ] **纯 Rust 27/27 零误差对齐**：排查原生 builder / oracle / VM 细节差异，实现零 Python 环境下 `hsr reconcile --all` **27/27 PASS (`< 0.0001%`)**。
+### M3：原生数据层与对账 CLI（已完成 ✅）
+- [x] **搭建 `rust/hsr_data` 与原生 `builder.rs`**：直读 `TurnBasedGameData`（Excel/Character/Stage/AI/Template/`TextMapCHS` 忆灵名流式解析）与二进制索引缓存、进程级共享 JSON 缓存，零角色/怪物 ID 硬编码。
+- [x] **搭建 `rust/hsr_reconcile` 与 `rust/hsr_cli`**：原生 V2 JSONL 解析、`oracle/{mod,enemy,replay,rng}.rs` 模块化拆分与 `hsr reconcile --all` 27 场并行对账。
+- [x] **纯 Rust 27/27 零误差对齐与热路径提速**：零 Python 环境下 `hsr reconcile --all` 达成 **27/27 PASS (`< 0.0001%`)**、`unhandled=0(0)`、严格零钉齐；引入 O(1) `modifier_index`/`template_index`、零监听事件 fast-path、`Arc<[Value]>` 任务列表共享与进程级 Excel JSON 缓存，8 核全量耗时由 `138.46s` 降至 **`8.09s`**（提速 **17.1x**），Rust 单元测试 **45/45 PASS**（零告警）。
 
 ### M4：退役 Python 与上层接入
 - [ ] 删除 `rust/hsr_py`、`simulator/vm/rust_bridge.py` 及退役 Python 模拟器，CI 全面切至 `cargo test` + `hsr_cli reconcile --all`。

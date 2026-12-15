@@ -1579,6 +1579,24 @@ impl ModifierEngine {
     }
 
     /// Collect and sort all matching callbacks for `event_name` in exact official priority order.
+    #[inline]
+    pub fn has_event_listeners(&self, event_name: &str, owner_id: Option<&str>) -> bool {
+        let Some(all_uids) = self.by_event.get(event_name) else {
+            return false;
+        };
+        if all_uids.is_empty() {
+            return false;
+        }
+        let is_listen = event_name.starts_with("OnListen");
+        if let (Some(oid), false) = (owner_id, is_listen) {
+            self.by_event_owner
+                .get(&(event_name.to_string(), oid.to_string()))
+                .is_some_and(|s| !s.is_empty())
+        } else {
+            true
+        }
+    }
+
     pub fn collect_event_callbacks(
         &self,
         bundle: &CompiledAbilityBundle,

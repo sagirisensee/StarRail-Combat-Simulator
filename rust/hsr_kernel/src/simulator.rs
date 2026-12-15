@@ -1878,7 +1878,7 @@ mod tests {
                         "DamageProperty": "Attack",
                         "DamagePercentage": {"FixedValue": {"Value": 1.0}},
                         "StanceValue": {"FixedValue": {"Value": 10.0}},
-                        "SPHitRatio": {"FixedValue": {"Value": 20.0}}
+                        "SPHitRatio": {"FixedValue": {"Value": 1.0}}
                     }
                 }
             ]
@@ -1898,7 +1898,7 @@ mod tests {
                         "DamageProperty": "Attack",
                         "DamagePercentage": {"FixedValue": {"Value": 2.2}},
                         "StanceValue": {"FixedValue": {"Value": 30.0}},
-                        "SPHitRatio": {"FixedValue": {"Value": 35.0}}
+                        "SPHitRatio": {"FixedValue": {"Value": 1.0}}
                     }
                 }
             ],
@@ -1920,7 +1920,7 @@ mod tests {
                         "DamageProperty": "Attack",
                         "DamagePercentage": {"FixedValue": {"Value": 4.0}},
                         "StanceValue": {"FixedValue": {"Value": 60.0}},
-                        "SPHitRatio": {"FixedValue": {"Value": 5.0}}
+                        "SPHitRatio": {"FixedValue": {"Value": 1.0}}
                     }
                 }
             ]
@@ -1966,8 +1966,15 @@ mod tests {
         mob1.current_toughness = 60.0;
         mob1.weaknesses = vec!["Quantum".to_string()];
 
-        sim.add_entity(dps, ActorSkillSet::ally("Ab_Basic", "Ab_Skill", "Ab_Ult"));
-        sim.add_entity(sup, ActorSkillSet::ally("Ab_Basic", "Ab_Skill", ""));
+        let mut dps_skills = ActorSkillSet::ally("Ab_Basic", "Ab_Skill", "Ab_Ult");
+        dps_skills.skill_sp_bases.insert("Skill01".to_string(), 20.0);
+        dps_skills.skill_sp_bases.insert("Skill02".to_string(), 35.0);
+        dps_skills.skill_sp_bases.insert("Skill03".to_string(), 5.0);
+        let mut sup_skills = ActorSkillSet::ally("Ab_Basic", "Ab_Skill", "");
+        sup_skills.skill_sp_bases.insert("Skill01".to_string(), 20.0);
+        sup_skills.skill_sp_bases.insert("Skill02".to_string(), 35.0);
+        sim.add_entity(dps, dps_skills);
+        sim.add_entity(sup, sup_skills);
         sim.add_entity(mob1, ActorSkillSet::enemy(vec!["Ab_Enemy".to_string()]));
 
         // Wave 2 Boss
