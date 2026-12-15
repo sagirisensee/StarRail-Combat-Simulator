@@ -158,6 +158,8 @@ pub struct BattleSetupSpec {
     pub entry_element: Option<String>,
     #[serde(default)]
     pub entry_toughness: Option<f64>,
+    #[serde(default)]
+    pub defer_opening_drain: bool,
 }
 
 fn default_sp() -> i32 {
@@ -179,6 +181,7 @@ impl Default for BattleSetupSpec {
             team_leader: None,
             entry_element: None,
             entry_toughness: None,
+            defer_opening_drain: false,
         }
     }
 }
@@ -2285,6 +2288,11 @@ pub fn build_battle(
                 .non_negative_dynamics
                 .insert((m.entity_name.clone(), kh));
         }
+        if !m.char_spec.disabled_traces.is_empty() {
+            sim.world
+                .disabled_traces
+                .insert(m.entity_name.clone(), m.char_spec.disabled_traces.clone());
+        }
         for &rk in &m.char_spec.unlocked_ranks {
             sim.world
                 .rank_activated
@@ -2350,6 +2358,78 @@ pub fn build_battle(
             }
         }
         team_names.push(m.entity_name.clone());
+    }
+
+    // Spawn Wave 0 enemy entities BEFORE Phase 1 (matching Python TurnSimulator(entities=list(team) + list(wave0_enemies))),
+    // so Phase 2/3 stage affixes, Wave 0 abilities (e.g. PF +400% MaxHP), and OnListenCharacterCreate see Wave 0 enemies.
+    // Monster dynamic values & passive abilities are still initialized in Phase 4 (matching stage_director.py).
+    let mut wave0_spawned: Vec<(String, SummonMonsterBlueprint)> = Vec::new();
+    if let Some(w0) = stage.waves.first() {
+        // Wave 0 summon blueprints
+        for (&sid, sm) in &w0.summon_monsters {
+            let sbp = monster_to_blueprint(&mut loader.tables, loader.ability_index.as_ref().unwrap(), sm)?;
+            sim.world.summon_blueprints.insert(sid as i32, sbp);
+        }
+
+        let is_inf = stage.stage_infinite_group_id.is_some();
+        let mut wave0_bps = Vec::with_capacity(w0.monsters.len());
+        for mon in &w0.monsters {
+            wave0_bps.push(monster_to_blueprint(
+                &mut loader.tables,
+                loader.ability_index.as_ref().unwrap(),
+                mon,
+            )?);
+        }
+
+        if is_inf {
+            sim.world.is_infinite_wave = true;
+            sim.world.infinite_wave_pool = wave0_bps
+                .iter()
+                .map(|bp| (bp.clone(), w0.elite_group as i32))
+                .collect();
+            sim.world.infinite_wave_cursor = 0;
+            let max_c = w0
+                .max_monster_count
+                .map(|v| v as usize)
+                .filter(|&v| v > 0)
+                .unwrap_or(wave0_bps.len());
+            sim.world.infinite_wave_max_count = max_c;
+            let max_f = w0
+                .max_teammate_count
+                .map(|v| v as usize)
+                .filter(|&v| v > 0)
+                .unwrap_or(5);
+            sim.world.infinite_wave_max_field = max_f;
+
+            let limit = sim.world.infinite_wave_pool.len().min(max_c);
+            let mut fmt_cnt = 0usize;
+            while sim.world.infinite_wave_cursor < limit && fmt_cnt < max_f {
+                let (bp, _) = sim.world.infinite_wave_pool[sim.world.infinite_wave_cursor].clone();
+                sim.world.infinite_wave_cursor += 1;
+                let is_ctrl = bp
+                    .ability_list
+                    .iter()
+                    .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
+                let ename = sim.spawn_wave_enemy_from_blueprint(&bp, is_ctrl);
+                if !is_ctrl {
+                    if let Some(e) = sim.world.get_entity_mut(&ename) {
+                        e.infinite_formation_slot = Some(fmt_cnt);
+                    }
+                    fmt_cnt += 1;
+                }
+                wave0_spawned.push((ename, bp));
+            }
+        } else {
+            for bp in wave0_bps {
+                let is_ctrl = bp
+                    .ability_list
+                    .iter()
+                    .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
+                let ename = sim.spawn_wave_enemy_from_blueprint(&bp, is_ctrl);
+                wave0_spawned.push((ename, bp));
+            }
+        }
+        sim.sync_newly_summoned_enemies();
     }
 
     // =========================================================================
@@ -2499,82 +2579,21 @@ pub fn build_battle(
         })
         .cloned()
         .collect();
+    let full_all_before_p3: FxHashSet<String> = sim
+        .world
+        .entities
+        .iter()
+        .filter(|e| !e.is_countdown && !e.hp_explicitly_set)
+        .map(|e| e.name.clone())
+        .collect();
     dispatch_create_for_all(&mut sim)?;
-    sync_full_hps(&mut sim, &full_before_p3);
+    sync_full_hps(&mut sim, &full_all_before_p3);
 
     // Phase 4: init_wave0_enemies_and_monster_be
-    let mut wave0_spawned: Vec<(String, SummonMonsterBlueprint)> = Vec::new();
-    if let Some(w0) = stage.waves.first() {
-        // Wave 0 summon blueprints
-        for (&sid, sm) in &w0.summon_monsters {
-            let sbp = monster_to_blueprint(&mut loader.tables, loader.ability_index.as_ref().unwrap(), sm)?;
-            sim.world.summon_blueprints.insert(sid as i32, sbp);
-        }
-
-        let is_inf = stage.stage_infinite_group_id.is_some();
-        let mut wave0_bps = Vec::with_capacity(w0.monsters.len());
-        for mon in &w0.monsters {
-            wave0_bps.push(monster_to_blueprint(
-                &mut loader.tables,
-                loader.ability_index.as_ref().unwrap(),
-                mon,
-            )?);
-        }
-
-        if is_inf {
-            sim.world.is_infinite_wave = true;
-            sim.world.infinite_wave_pool = wave0_bps
-                .iter()
-                .map(|bp| (bp.clone(), w0.elite_group as i32))
-                .collect();
-            sim.world.infinite_wave_cursor = 0;
-            let max_c = w0
-                .max_monster_count
-                .map(|v| v as usize)
-                .filter(|&v| v > 0)
-                .unwrap_or(wave0_bps.len());
-            sim.world.infinite_wave_max_count = max_c;
-            let max_f = w0
-                .max_teammate_count
-                .map(|v| v as usize)
-                .filter(|&v| v > 0)
-                .unwrap_or(5);
-            sim.world.infinite_wave_max_field = max_f;
-
-            let limit = sim.world.infinite_wave_pool.len().min(max_c);
-            let mut fmt_cnt = 0usize;
-            while sim.world.infinite_wave_cursor < limit && fmt_cnt < max_f {
-                let (bp, _) = sim.world.infinite_wave_pool[sim.world.infinite_wave_cursor].clone();
-                sim.world.infinite_wave_cursor += 1;
-                let is_ctrl = bp
-                    .ability_list
-                    .iter()
-                    .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
-                let ename = sim.spawn_wave_enemy_from_blueprint(&bp, is_ctrl);
-                if !is_ctrl {
-                    if let Some(e) = sim.world.get_entity_mut(&ename) {
-                        e.infinite_formation_slot = Some(fmt_cnt);
-                    }
-                    fmt_cnt += 1;
-                }
-                wave0_spawned.push((ename, bp));
-            }
-        } else {
-            for bp in wave0_bps {
-                let is_ctrl = bp
-                    .ability_list
-                    .iter()
-                    .any(|a| a == "Monster_XP_MonsterGroup_00_PassiveSkillInitiate");
-                let ename = sim.spawn_wave_enemy_from_blueprint(&bp, is_ctrl);
-                wave0_spawned.push((ename, bp));
-            }
-        }
-        sim.sync_newly_summoned_enemies();
-
-        for (ename, bp) in &wave0_spawned {
-            sim.world.init_spawned_monster(ename, bp)?;
-        }
+    for (ename, bp) in &wave0_spawned {
+        sim.world.init_spawned_monster(ename, bp)?;
     }
+    sim.sync_newly_summoned_enemies();
     // Global summon blueprints fallback
     for (&sid, sm) in &stage.summon_monsters {
         let sbp = monster_to_blueprint(&mut loader.tables, loader.ability_index.as_ref().unwrap(), sm)?;
@@ -2687,23 +2706,25 @@ pub fn build_battle(
             .dispatch_event("OnEnterBattle", Some(ename), &mut ebctx)?;
     }
 
-    // Phase 7: drain_opening_actions + ready BattleEvents
-    sim.drain_scheduler()?;
-    let ready_bes: Vec<String> = sim
-        .world
-        .entities
-        .iter()
-        .filter(|e| e.is_countdown && !e.is_dummy && e.distance_remaining <= 1e-6)
-        .map(|e| e.name.clone())
-        .collect();
-    for bname in ready_bes {
-        let mut p1_ctx = ExecutionContext::new(&bname, "");
-        p1_ctx.param_entity_id = Some(bname.clone());
-        sim.world
-            .dispatch_event("OnPhase1", Some(&bname), &mut p1_ctx)?;
+    // Phase 7: drain_opening_actions + ready BattleEvents (skipped when defer_opening_drain=true, matching Python)
+    if !spec.defer_opening_drain {
         sim.drain_scheduler()?;
-        if let Some(e) = sim.world.get_entity_mut(&bname) {
-            e.distance_remaining = 10000.0;
+        let ready_bes: Vec<String> = sim
+            .world
+            .entities
+            .iter()
+            .filter(|e| e.is_countdown && !e.is_dummy && e.distance_remaining <= 1e-6)
+            .map(|e| e.name.clone())
+            .collect();
+        for bname in ready_bes {
+            let mut p1_ctx = ExecutionContext::new(&bname, "");
+            p1_ctx.param_entity_id = Some(bname.clone());
+            sim.world
+                .dispatch_event("OnPhase1", Some(&bname), &mut p1_ctx)?;
+            sim.drain_scheduler()?;
+            if let Some(e) = sim.world.get_entity_mut(&bname) {
+                e.distance_remaining = 10000.0;
+            }
         }
     }
 

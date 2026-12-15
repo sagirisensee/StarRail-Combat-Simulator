@@ -157,6 +157,9 @@ pub trait PredicateWorld: TargetWorld {
         let _ = (entity_id, trigger_hash);
         false
     }
+    fn is_skill_point_activated(&self, _caster_id: &str, _point_trigger_key: &str) -> bool {
+        true
+    }
     fn stage_type(&self) -> &str {
         ""
     }
@@ -465,7 +468,13 @@ fn eval_predicate_raw(
             Ok(targets.iter().any(|tid| world.is_rank_activated(tid, th)))
         }
 
-        "RPG.GameCore.BySkillPointActivated" => Ok(true),
+        "RPG.GameCore.BySkillPointActivated" => {
+            let key = pred
+                .get("PointTriggerKey")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Ok(world.is_skill_point_activated(&ctx.caster_id, key))
+        }
 
         "RPG.GameCore.ByCompareTarget" => {
             let t1: FxHashSet<String> = resolve_target_type(world, pred.get("TargetType"), ctx)
