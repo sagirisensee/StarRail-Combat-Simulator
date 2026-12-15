@@ -12,9 +12,11 @@
 //! guarantees the returned trajectory is never worse than the `auto_ult = true` baseline.
 
 use crate::freerun::{collect_metrics, compare_rollouts_desc, RolloutMetrics};
+use hsr_kernel::priority_table::ActionKind;
 use hsr_kernel::simulator::{BattleSummary, TurnSimulator};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -376,11 +378,19 @@ pub fn beam_search_ult_timing_with_progress(
         // Deduplicate frontier by outcome signature so diverse lines survive pruning.
         let mut seen_sigs: FxHashSet<(bool, i64, i64, usize)> = FxHashSet::default();
         let mut pruned: Vec<BeamNode> = Vec::with_capacity(beam_width);
+        let mut best_hold_fallback: Option<usize> = None;
         for (idx, m, _, _) in &scored {
-            if pruned.len() >= beam_width {
-                break;
-            }
             if next_candidates[*idx].finished {
+                continue;
+            }
+            let is_hold = next_candidates[*idx]
+                .decisions
+                .last()
+                .is_some_and(|d| d.choice == UltChoice::Hold);
+            if is_hold && best_hold_fallback.is_none() {
+                best_hold_fallback = Some(*idx);
+            }
+            if pruned.len() >= beam_width {
                 continue;
             }
             let sig = (
@@ -391,6 +401,23 @@ pub fn beam_search_ult_timing_with_progress(
             );
             if seen_sigs.insert(sig) {
                 pruned.push(next_candidates[*idx].clone());
+            }
+        }
+        // Preserve at least one Hold branch when beam_width >= 2 so multi-turn ult holds
+        // (waiting for break / phase transition / ally buff ult) can survive pruning.
+        if beam_width >= 2
+            && !pruned.is_empty()
+            && !pruned.iter().any(|n| {
+                n.decisions
+                    .last()
+                    .is_some_and(|d| d.choice == UltChoice::Hold)
+            })
+        {
+            if let Some(h_idx) = best_hold_fallback {
+                if pruned.len() >= beam_width {
+                    pruned.pop();
+                }
+                pruned.push(next_candidates[h_idx].clone());
             }
         }
         if pruned.is_empty() {
@@ -409,6 +436,307 @@ pub fn beam_search_ult_timing_with_progress(
         evaluations,
         windows_explored,
         elapsed_ms,
+    })
+}
+
+/// A single per-turn Basic <-> Skill flip discovered by `refine_per_action_ea`.
+#[derive(Debug, Clone)]
+pub struct ActionFlip {
+    pub turn_idx: usize,
+    pub actor: String,
+    pub av: f64,
+    pub wave: i32,
+    pub from: String,
+    pub to: String,
+}
+
+pub struct PerActionRefineResult {
+    pub best_metrics: RolloutMetrics,
+    pub best_summary: BattleSummary,
+    pub best_sim: TurnSimulator,
+    pub flips: Vec<ActionFlip>,
+    pub evaluations: usize,
+    pub elapsed_ms: f64,
+}
+
+fn infer_default_player_action(sim: &TurnSimulator, actor: &str) -> ActionKind {
+    let Some(e) = sim.world.get_entity(actor) else {
+        return ActionKind::Basic;
+    };
+    let pol = e.policy.trim().to_ascii_uppercase();
+    let want_skill = if pol.is_empty() || pol == "ALWAYS_SKILL" || pol == "E" {
+        true
+    } else if pol == "ALWAYS_BASIC" || pol == "A" {
+        false
+    } else {
+        let bytes = pol.as_bytes();
+        let ch = bytes[e.policy_index % bytes.len()] as char;
+        ch == 'E'
+    };
+    if want_skill && sim.world.sp.current_sp > 0 {
+        ActionKind::Skill
+    } else {
+        ActionKind::Basic
+    }
+}
+
+fn is_controllable_player_avatar(sim: &TurnSimulator, actor: &str) -> bool {
+    sim.world.get_entity(actor).is_some_and(|e| {
+        !e.is_enemy
+            && !e.is_memosprite
+            && !e.is_countdown
+            && !e.is_battle_event
+            && !e.is_stage_controller
+            && !e.is_departed
+            && (e.current_hp > 0.0 || e.is_infinite_hp)
+    })
+}
+
+fn action_label(k: ActionKind) -> &'static str {
+    match k {
+        ActionKind::Skill => "战技(E)",
+        ActionKind::Basic => "普攻(A)",
+        _ => "其他",
+    }
+}
+
+/// Parallel coordinate-descent per-action `E <-> A` local refinement on top of a Beam winner.
+/// Clones the live `TurnSimulator` right before each controllable player turn, flips `Skill <-> Basic`,
+/// and evaluates all candidate flips in parallel with Branch & Bound `best_av` early stopping.
+pub fn refine_per_action_ea(
+    base_sim: &TurnSimulator,
+    policies: &[(String, String)],
+    ult_decisions: &[UltDecision],
+    initial_best: (RolloutMetrics, BattleSummary, TurnSimulator),
+    cfg: &BeamConfig,
+    max_rounds: usize,
+) -> Result<PerActionRefineResult, String> {
+    let t0 = Instant::now();
+    let (mut best_metrics, mut best_summary, mut best_sim) = initial_best;
+    let mut action_overrides: FxHashMap<usize, ActionKind> = FxHashMap::default();
+    let mut flips: Vec<ActionFlip> = Vec::new();
+    let mut total_evals = 0usize;
+
+    for _round in 0..max_rounds.max(1) {
+        let mut sim = base_sim.clone();
+        for (name, pol) in policies {
+            if let Some(e) = sim.world.get_entity_mut(name) {
+                e.policy = pol.clone();
+                e.policy_index = 0;
+            }
+        }
+        if !sim.battle_started {
+            sim.start_battle(false)?;
+        }
+
+        let mut dec_cursor = 0usize;
+        let mut held_here: FxHashSet<String> = FxHashSet::default();
+        let mut player_turn_idx = 0usize;
+        let mut turns_taken = 0usize;
+
+        // (player_turn_idx, actor, av, wave, orig_kind, alt_kind, turns_taken, cloned_sim)
+        let mut candidates: Vec<(usize, String, f64, i32, ActionKind, ActionKind, usize, TurnSimulator)> =
+            Vec::new();
+
+        let replay_budget = if best_metrics.victory {
+            (best_metrics.final_av + 1.0).min(cfg.av_budget)
+        } else {
+            cfg.av_budget
+        };
+
+        while turns_taken < cfg.max_turns && candidates.len() < 48 {
+            if !has_living_side(&sim, true) || !has_living_side(&sim, false) {
+                break;
+            }
+            if dec_cursor < ult_decisions.len() {
+                sim.auto_ult = false;
+                sim.world.auto_ult = false;
+                while dec_cursor < ult_decisions.len() {
+                    let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_here) else {
+                        break;
+                    };
+                    let d = &ult_decisions[dec_cursor];
+                    if d.actor == ready_actor {
+                        dec_cursor += 1;
+                        if d.choice == UltChoice::Cast {
+                            let _ = sim.cast_ultimate(&ready_actor, None)?;
+                            held_here.clear();
+                        } else {
+                            held_here.insert(ready_actor);
+                        }
+                    } else {
+                        let _ = sim.cast_ultimate(&ready_actor, None)?;
+                        held_here.clear();
+                    }
+                }
+            } else {
+                sim.auto_ult = true;
+                sim.world.auto_ult = true;
+            }
+
+            if !has_living_side(&sim, true) || !has_living_side(&sim, false) {
+                break;
+            }
+            if sim.peek_landing_av() > replay_budget + 1e-6 {
+                break;
+            }
+
+            let next_actor = sim.peek_next_actor();
+            let mut cur_override: Option<ActionKind> = None;
+
+            if let Some(ref actor) = next_actor {
+                if is_controllable_player_avatar(&sim, actor) {
+                    let cur_kind = action_overrides
+                        .get(&player_turn_idx)
+                        .copied()
+                        .unwrap_or_else(|| infer_default_player_action(&sim, actor));
+                    cur_override = action_overrides.get(&player_turn_idx).copied();
+
+                    let alt_kind = match cur_kind {
+                        ActionKind::Skill => Some(ActionKind::Basic),
+                        ActionKind::Basic if sim.world.sp.current_sp > 0 => Some(ActionKind::Skill),
+                        _ => None,
+                    };
+                    if let Some(alt) = alt_kind {
+                        candidates.push((
+                            player_turn_idx,
+                            actor.clone(),
+                            sim.peek_landing_av(),
+                            sim.world.current_wave,
+                            cur_kind,
+                            alt,
+                            turns_taken,
+                            sim.clone(),
+                        ));
+                    }
+                    player_turn_idx += 1;
+                }
+            }
+
+            if sim.step(cur_override, None)?.is_none() {
+                break;
+            }
+            turns_taken += 1;
+            held_here.clear();
+        }
+
+        if candidates.is_empty() {
+            break;
+        }
+
+        let init_cut = if best_metrics.victory {
+            (best_metrics.final_av + 0.05).min(cfg.av_budget)
+        } else {
+            cfg.av_budget
+        };
+        let cutoff_bits = AtomicU64::new(init_cut.to_bits());
+        let n_jobs = cfg.workers.max(1).min(candidates.len());
+        let work_queue: Mutex<
+            Vec<(usize, String, f64, i32, ActionKind, ActionKind, usize, TurnSimulator)>,
+        > = Mutex::new(candidates);
+        let scored: Mutex<Vec<(usize, String, f64, i32, ActionKind, ActionKind, RolloutMetrics, BattleSummary, TurnSimulator)>> =
+            Mutex::new(Vec::new());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+        std::thread::scope(|s| {
+            for _ in 0..n_jobs {
+                let work_queue = &work_queue;
+                let scored = &scored;
+                let first_err = &first_err;
+                let cutoff_bits = &cutoff_bits;
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(s, move || loop {
+                        if first_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let item = { work_queue.lock().unwrap().pop() };
+                        let Some((t_idx, actor, av, wave, orig_k, alt_k, t_done, mut csim)) = item
+                        else {
+                            break;
+                        };
+                        let t_s = Instant::now();
+                        csim.auto_ult = true;
+                        csim.world.auto_ult = true;
+                        if let Err(e) = csim.step(Some(alt_k), None) {
+                            let mut eg = first_err.lock().unwrap();
+                            if eg.is_none() {
+                                *eg = Some(e);
+                            }
+                            break;
+                        }
+                        let dyn_budget =
+                            f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed))
+                                .min(cfg.av_budget);
+                        let rem_turns = cfg.max_turns.saturating_sub(t_done + 1).max(1);
+                        match csim.run_until_av(dyn_budget, rem_turns) {
+                            Ok(sum) => {
+                                if sum.victory {
+                                    let nc = (sum.final_av + 0.05).min(cfg.av_budget);
+                                    let prev =
+                                        f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed));
+                                    if nc < prev {
+                                        cutoff_bits.store(nc.to_bits(), AtomicOrdering::Relaxed);
+                                    }
+                                }
+                                let ems = t_s.elapsed().as_secs_f64() * 1000.0;
+                                let m = collect_metrics(&csim, &sum, policies.to_vec(), ems);
+                                scored.lock().unwrap().push((
+                                    t_idx, actor, av, wave, orig_k, alt_k, m, sum, csim,
+                                ));
+                            }
+                            Err(e) => {
+                                let mut eg = first_err.lock().unwrap();
+                                if eg.is_none() {
+                                    *eg = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    })
+                    .expect("spawn refine worker");
+            }
+        });
+
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+
+        let mut results = scored.into_inner().unwrap();
+        total_evals += results.len();
+        results.sort_by(|a, b| compare_rollouts_desc(&a.6, &b.6));
+
+        let Some((t_idx, actor, av, wave, orig_k, alt_k, m, sum, csim)) =
+            results.into_iter().next()
+        else {
+            break;
+        };
+
+        if compare_rollouts_desc(&m, &best_metrics) == Ordering::Less {
+            action_overrides.insert(t_idx, alt_k);
+            flips.push(ActionFlip {
+                turn_idx: t_idx,
+                actor,
+                av,
+                wave,
+                from: action_label(orig_k).to_string(),
+                to: action_label(alt_k).to_string(),
+            });
+            best_metrics = m;
+            best_summary = sum;
+            best_sim = csim;
+        } else {
+            break;
+        }
+    }
+
+    Ok(PerActionRefineResult {
+        best_metrics,
+        best_summary,
+        best_sim,
+        flips,
+        evaluations: total_evals,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
 
