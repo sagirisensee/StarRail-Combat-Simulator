@@ -640,13 +640,45 @@ fn handle_simulate(
         .run_until_av(av_budget, max_steps)
         .map_err(|e| (500, format!("运行仿真失败: {e}")))?;
 
-    Ok(build_simulate_response(&sim, &summary, stage_id, plan))
+    let challenge_mode = loader.tables.detect_challenge_mode(stage_id);
+    Ok(build_simulate_response(
+        &sim,
+        &summary,
+        stage_id,
+        &challenge_mode,
+        plan,
+    ))
+}
+
+fn cycle_for_mode(av: f64, challenge_mode: &str) -> i32 {
+    if challenge_mode == "Peak" {
+        if av <= 300.0 {
+            0
+        } else {
+            ((av - 300.0) / 100.0).ceil() as i32
+        }
+    } else if av <= 150.0 {
+        0
+    } else {
+        ((av - 150.0) / 100.0).ceil() as i32
+    }
+}
+
+fn challenge_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "MoC" => "混沌回忆",
+        "PF" => "虚构叙事",
+        "AS" => "末日幻影",
+        "Peak" => "异相仲裁",
+        _ => "常规",
+    }
 }
 
 fn build_simulate_response(
     sim: &TurnSimulator,
     summary: &BattleSummary,
     stage_id: i64,
+    challenge_mode: &str,
     plan: Option<&Value>,
 ) -> Value {
     let mut enemy_names: FxHashSet<String> = FxHashSet::default();
@@ -749,20 +781,22 @@ fn build_simulate_response(
         player_total_dmg
     };
 
+    let final_cycle = cycle_for_mode(summary.final_av, challenge_mode);
+    let mode_label = challenge_mode_label(challenge_mode);
     json!({
         "meta": {
             "stage_id": stage_id,
             "stage_name": format!("关卡 {stage_id}"),
-            "challenge_mode": "Other",
-            "challenge_mode_label": "常规",
-            "scoring_mode": "anomaly_av",
-            "scoring_mode_label": "总伤 / AV",
+            "challenge_mode": challenge_mode,
+            "challenge_mode_label": mode_label,
+            "scoring_mode": if challenge_mode == "MoC" { "moc_cycle" } else if challenge_mode == "PF" { "pf_score" } else if challenge_mode == "AS" { "as_av" } else { "anomaly_av" },
+            "scoring_mode_label": if challenge_mode == "MoC" { "混沌轮次" } else if challenge_mode == "PF" { "虚构总分" } else { "总伤 / AV" },
             "cleared": summary.victory,
             "team_wiped": summary.defeat,
             "final_av": (summary.final_av * 100.0).round() / 100.0,
-            "final_cycle": summary.final_cycle,
-            "moc_cycles": summary.final_cycle,
-            "global_cycle": summary.final_cycle,
+            "final_cycle": final_cycle,
+            "moc_cycles": final_cycle,
+            "global_cycle": final_cycle,
             "final_wave_av": (summary.final_av * 100.0).round() / 100.0,
             "wave_avs": [],
             "final_wave": summary.final_wave,
@@ -1166,12 +1200,9 @@ fn handle_logs_analyze(
         .collect();
 
     let total_dmg: f64 = dmg_by_owner.values().sum();
+    let challenge_mode = loader.tables.detect_challenge_mode(log.meta.stage_id);
     let final_av = log.meta.final_av;
-    let final_cycle = if final_av <= 150.0 {
-        0
-    } else {
-        ((final_av - 150.0) / 100.0).floor() as i32 + 1
-    };
+    let final_cycle = cycle_for_mode(final_av, &challenge_mode);
     let dpav = if final_av > 1e-6 {
         total_dmg / final_av
     } else {
@@ -1190,8 +1221,8 @@ fn handle_logs_analyze(
             "filename": filename,
             "stage_id": log.meta.stage_id,
             "stage_name": format!("关卡 {}", log.meta.stage_id),
-            "challenge_mode": "Other",
-            "challenge_mode_label": "常规",
+            "challenge_mode": challenge_mode,
+            "challenge_mode_label": challenge_mode_label(&challenge_mode),
             "scoring_mode": "anomaly_av",
             "scoring_mode_label": "总伤 / AV",
             "maze_buff_ids": log.meta.maze_buff_ids,
@@ -1453,6 +1484,7 @@ fn handle_optimize_sse(
 
     let data_root = repo_root.join("data").join("TurnBasedGameData");
     let mut loader = GameDataLoader::with_ability_index(&data_root, Arc::clone(ability_index));
+    let challenge_mode = loader.tables.detect_challenge_mode(stage_id);
     let base_sim = match build_battle(&mut loader, &spec) {
         Ok(s) => s,
         Err(e) => {
@@ -1480,6 +1512,7 @@ fn handle_optimize_sse(
         &base_run,
         &base_summary,
         stage_id,
+        &challenge_mode,
         Some(&baseline_plan_json),
     );
     let baseline_dmg: f64 = baseline_resp["meta"]["total_damage"].as_f64().unwrap_or(0.0);
@@ -1488,7 +1521,7 @@ fn handle_optimize_sse(
         victory: base_summary.victory,
         defeat: base_summary.defeat,
         final_av: base_summary.final_av,
-        final_cycle: base_summary.final_cycle,
+        final_cycle: cycle_for_mode(base_summary.final_av, &challenge_mode),
         final_wave: base_summary.final_wave,
         total_turns: base_summary.total_turns,
         total_actions: base_summary.total_actions,
@@ -1556,6 +1589,7 @@ fn handle_optimize_sse(
             let stream_mtx = &stream_mtx;
             let last_emit = &last_emit;
             let grid = &grid;
+            let cm_ref = challenge_mode.as_str();
             let worker_base = base_sim.clone();
             std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
@@ -1603,7 +1637,7 @@ fn handle_optimize_sse(
                                 victory: sum.victory,
                                 defeat: sum.defeat,
                                 final_av: sum.final_av,
-                                final_cycle: sum.final_cycle,
+                                final_cycle: cycle_for_mode(sum.final_av, cm_ref),
                                 final_wave: sum.final_wave,
                                 total_turns: sum.total_turns,
                                 total_actions: sum.total_actions,
@@ -1793,8 +1827,15 @@ fn handle_optimize_sse(
         }
     };
 
+    best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
     let best_plan_json = plan_from_policies(&best.policies, aim);
-    let opt_resp = build_simulate_response(&opt_sim, &opt_summary, stage_id, Some(&best_plan_json));
+    let opt_resp = build_simulate_response(
+        &opt_sim,
+        &opt_summary,
+        stage_id,
+        &challenge_mode,
+        Some(&best_plan_json),
+    );
 
     let av_delta = ((best.final_av - baseline_metrics.final_av) * 100.0).round() / 100.0;
     let cycle_delta = best.final_cycle - baseline_metrics.final_cycle;
