@@ -18,6 +18,7 @@ pub mod priority_table;
 pub mod replay;
 pub mod scheduler;
 pub mod simulator;
+pub mod snapshot;
 pub mod sp;
 pub mod stage;
 pub mod status;

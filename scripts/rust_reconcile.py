@@ -211,6 +211,7 @@ def reconcile_rust_case(
     stop_on_av_drift: bool = True,
     av_drift_tol: float = 0.015,
     raise_on_av_drift: bool = True,
+    dump_snapshot: Optional[str] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     log_path = os.path.join(ROOT_DIR, "battle_logs", log_filename)
@@ -702,6 +703,9 @@ def reconcile_rust_case(
 
     rust_sim.drain_scheduler()
 
+    if dump_snapshot:
+        Path(dump_snapshot).write_text(rust_sim.export_kernel_snapshot_json(), encoding="utf-8")
+
     head_u = rust_sim.peek_replay_ult()
     if head_u is not None and head_u[1] <= 1e-4 and head_u[3] == "环境/插队":
         rust_sim.replay_fire_due_ults(False)
@@ -1159,6 +1163,7 @@ def main() -> int:
     parser.add_argument("--timeline", action="store_true", help="Print Rust turn timeline (filtered by --av/--av-window if given)")
     parser.add_argument("--no-stop-on-drift", action="store_true", help="Continue simulating even after detecting turn AV drift")
     parser.add_argument("--av-drift-tol", type=float, default=0.015, help="Max allowed |RS_av - GT_av| per player turn before aborting (default: 0.015)")
+    parser.add_argument("--dump-snapshot", type=str, default=None, help="Dump kernel input snapshot JSON to this path")
     args = parser.parse_args()
 
     if args.all:
@@ -1184,6 +1189,7 @@ def main() -> int:
                 stop_on_av_drift=not args.no_stop_on_drift,
                 av_drift_tol=args.av_drift_tol,
                 raise_on_av_drift=not args.no_stop_on_drift,
+                dump_snapshot=args.dump_snapshot,
             )
         except AVDriftError as exc:
             drift = exc.drift

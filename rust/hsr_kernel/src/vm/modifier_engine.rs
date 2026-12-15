@@ -354,6 +354,21 @@ impl ModifierEngine {
         self.invalidate_stat_cache(owner_id);
     }
 
+    pub fn set_reinit_zero_prop(&mut self, owner_id: &str, prop: &str, is_zero: bool) {
+        if is_zero {
+            self.reinit_zero_props_by_owner
+                .entry(owner_id.to_string())
+                .or_default()
+                .insert(prop.to_string());
+        } else if let Some(set) = self.reinit_zero_props_by_owner.get_mut(owner_id) {
+            set.remove(prop);
+            if set.is_empty() {
+                self.reinit_zero_props_by_owner.remove(owner_id);
+            }
+        }
+        self.invalidate_stat_cache(owner_id);
+    }
+
     pub fn set_modifier_is_halo(&mut self, uid: u64, is_halo: bool) {
         if let Some(m) = self.by_uid.get_mut(&uid) {
             m.is_halo = is_halo;

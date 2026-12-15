@@ -834,6 +834,18 @@ pub fn load_character(
             }
         }
     }
+    if let Some(lp_list) = cfg.get("LineupPrepareAbilityList").and_then(Value::as_array) {
+        for ab_v in lp_list {
+            if let Some(ab_name) = ab_v.as_str() {
+                if !ab_name.is_empty() {
+                    let s = ab_name.to_string();
+                    if !ability_names.contains(&s) {
+                        ability_names.push(s);
+                    }
+                }
+            }
+        }
+    }
 
     let mut extra_passives = Vec::new();
     let mut extra_seen = FxHashSet::default();

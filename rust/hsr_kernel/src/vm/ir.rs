@@ -389,6 +389,10 @@ impl ModifierDef {
             for f in flags {
                 if let Some(s) = f.as_str() {
                     def.behavior_flags.insert(s.to_string());
+                } else if let Some(n) = f.as_i64() {
+                    def.behavior_flags.insert(n.to_string());
+                } else if let Some(u) = f.as_u64() {
+                    def.behavior_flags.insert(u.to_string());
                 }
             }
         }

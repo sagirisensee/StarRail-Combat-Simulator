@@ -8,7 +8,9 @@ use crate::oracle::{extract_full_oracles, FullV2Oracles};
 use crate::triage::{classify_report, ReconcileReport, TriageResult, TurnDiff};
 use crate::v2_log::{parse_v2_log, PreBattleAvatar, V2BattleLog};
 use hsr_data::GameDataLoader;
-use hsr_kernel::builder::{build_battle, BattleSetupSpec, PreBattlePanelStats, TeamMemberSetup};
+use hsr_kernel::builder::{
+    build_battle_with_hook, BattleSetupSpec, PreBattlePanelStats, TeamMemberSetup,
+};
 use hsr_kernel::damage::CritMode;
 use hsr_kernel::diag::{filter_damage_diag_by_av, sorted_unhandled_tasks, DamageDiagRecord};
 use hsr_kernel::priority_table::ActionKind;
@@ -29,6 +31,7 @@ pub struct ReconcileOptions {
     pub show_timeline: bool,
     pub stop_on_av_drift: bool,
     pub av_drift_tol: f64,
+    pub dump_snapshot: Option<std::path::PathBuf>,
 }
 
 impl Default for ReconcileOptions {
@@ -42,6 +45,7 @@ impl Default for ReconcileOptions {
             show_timeline: false,
             stop_on_av_drift: true,
             av_drift_tol: 0.015,
+            dump_snapshot: None,
         }
     }
 }
@@ -63,6 +67,7 @@ pub struct InspectData {
     pub rs_hits: Vec<DamageDiagRecord>,
     pub gt_hits: Vec<(f64, String, String, String, bool, f64)>,
     pub delays: Vec<(f64, String, f64, f64, String, String, Vec<String>)>,
+    pub debuffs: Vec<(f64, String, String, String)>,
     pub entity_mods: Vec<(String, Vec<(String, i32, i32)>)>,
 }
 
@@ -242,13 +247,7 @@ pub fn reconcile_case_with_loader(
         .map(|av| build_team_member_setup(av, &oracles, loader))
         .collect();
 
-    let mut initial_sp = 3i32;
-    for av in &log.pre_battle_team {
-        if let Some(sp) = av.pre_tech_initial_sp.or(av.initial_sp) {
-            initial_sp = sp.round() as i32;
-            break;
-        }
-    }
+    let initial_sp = 3i32;
 
     let spec = BattleSetupSpec {
         stage_id: log.meta.stage_id,
@@ -266,12 +265,57 @@ pub fn reconcile_case_with_loader(
         defer_opening_drain: true,
     };
 
-    let mut sim = build_battle(loader, &spec)?;
+    let turn_total = oracles.replay_plan.turn_meta.len();
+    let ults_total = oracles
+        .replay_plan
+        .ult_queue
+        .iter()
+        .filter(|u| u.kind == "ult")
+        .count();
+
+    let mut enemy_names: FxHashSet<String> = oracles.enemy_uid_map.values().cloned().collect();
+    let trace_enabled = opts.inspect_av.is_some() || opts.verbose || opts.stop_on_av_drift;
+    // Defer crit_oracle until after OnEnterBattle so pre-battle technique damage (e.g. Sparxie Maze)
+    // does not consume GT OnDamage crit entries (matches scripts/rust_reconcile.py).
+    let saved_crit_oracle = std::mem::take(&mut oracles.oracle_state.crit_oracle_queues);
+
+    let mut sim = build_battle_with_hook(
+        loader,
+        &spec,
+        Some(|sim: &mut TurnSimulator| {
+            // Attach oracles and plans before Phase 5 (techniques / OnEnterBattle / av=0.0 drain).
+            sim.enemy_target_plan = oracles.oracle_state.enemy_target_plan.clone();
+            sim.world.oracle = std::mem::take(&mut oracles.oracle_state);
+            sim.world.record_break_damage = oracles.has_break_in_log;
+            if !oracles.enemy_attack_skip_plan.is_empty() {
+                sim.set_enemy_attack_skip_plan(std::mem::take(&mut oracles.enemy_attack_skip_plan));
+            }
+            if !oracles.enemy_windwalk_names.is_empty() || !oracles.enemy_windwalk_events.is_empty()
+            {
+                sim.set_enemy_windwalk_plan(
+                    std::mem::take(&mut oracles.enemy_windwalk_names),
+                    std::mem::take(&mut oracles.enemy_windwalk_events),
+                );
+            }
+            if !oracles.battle_event_action_plan.is_empty() {
+                sim.set_battle_event_action_plan(std::mem::take(
+                    &mut oracles.battle_event_action_plan,
+                ));
+            }
+            if !oracles.replay_aha_plan.is_empty() {
+                sim.set_replay_aha_plan(std::mem::take(&mut oracles.replay_aha_plan));
+            }
+            sim.set_replay_plan(std::mem::take(&mut oracles.replay_plan));
+            if trace_enabled {
+                sim.world.diag.trace_enabled = true;
+            }
+        }),
+    )?;
 
     let mut player_actors: FxHashSet<String> = FxHashSet::default();
-    let mut enemy_names: FxHashSet<String> = oracles.enemy_uid_map.values().cloned().collect();
     let mut countdown_names: FxHashSet<String> = FxHashSet::default();
     let mut battle_event_names: FxHashSet<String> = FxHashSet::default();
+    let mut servant_to_master: FxHashMap<String, String> = FxHashMap::default();
 
     for e in &sim.world.entities {
         if e.is_enemy {
@@ -289,36 +333,6 @@ pub fn reconcile_case_with_loader(
         }
     }
 
-    // Attach oracles and plans.
-    sim.enemy_target_plan = oracles.oracle_state.enemy_target_plan.clone();
-    sim.world.oracle = std::mem::take(&mut oracles.oracle_state);
-    sim.world.record_break_damage = oracles.has_break_in_log;
-    if !oracles.enemy_attack_skip_plan.is_empty() {
-        sim.set_enemy_attack_skip_plan(std::mem::take(&mut oracles.enemy_attack_skip_plan));
-    }
-    if !oracles.enemy_windwalk_names.is_empty() || !oracles.enemy_windwalk_events.is_empty() {
-        sim.set_enemy_windwalk_plan(
-            std::mem::take(&mut oracles.enemy_windwalk_names),
-            std::mem::take(&mut oracles.enemy_windwalk_events),
-        );
-    }
-    if !oracles.battle_event_action_plan.is_empty() {
-        sim.set_battle_event_action_plan(std::mem::take(&mut oracles.battle_event_action_plan));
-    }
-    if !oracles.replay_aha_plan.is_empty() {
-        sim.set_replay_aha_plan(std::mem::take(&mut oracles.replay_aha_plan));
-    }
-    let turn_total = oracles.replay_plan.turn_meta.len();
-    let ults_total = oracles
-        .replay_plan
-        .ult_queue
-        .iter()
-        .filter(|u| u.kind == "ult")
-        .count();
-    sim.set_replay_plan(std::mem::take(&mut oracles.replay_plan));
-
-    if opts.inspect_av.is_some() || opts.verbose || opts.stop_on_av_drift {
-        sim.world.diag.trace_enabled = true;
     // Fallback target map keyed by (av_2dp_i64, actor_name) -> ordered list of enemy targets
     // observed in OnUseSkill (mirrors scripts/rust_reconcile.py player_enemy_targets fallback).
     let mut fallback_targets_by_av_actor: FxHashMap<(i64, String), Vec<String>> =
@@ -328,11 +342,13 @@ pub fn reconcile_case_with_loader(
         if !su.battle_started || su.actor_team != "Player" {
             continue;
         }
-        if !matches!(su.skill_type.as_str(), "Normal" | "BPSkill" | "Servant") {
+        if !matches!(su.skill_type.as_str(), "Normal" | "BPSkill" | "Servant" | "Skill" | "") {
             continue;
         }
-        let Some(actor_nm) = oracles.player_uid_to_name.get(&su.actor_uid) else {
-            continue;
+        let actor_nm = match oracles.player_uid_to_name.get(&su.actor_uid) {
+            Some(nm) => nm.clone(),
+            None if su.actor_uid > 0 => format!("UID_{}", su.actor_uid),
+            None => continue,
         };
         let mut tgt_name: Option<String> = None;
         if let Some(sel) = su.selected_target.as_ref() {
@@ -355,7 +371,7 @@ pub fn reconcile_case_with_loader(
         if let Some(enm) = tgt_name {
             let av_k = (su.av * 100.0).round() as i64;
             fallback_targets_by_av_actor
-                .entry((av_k, actor_nm.clone()))
+                .entry((av_k, actor_nm))
                 .or_default()
                 .push(enm);
         }
@@ -367,7 +383,15 @@ pub fn reconcile_case_with_loader(
     }
 
     let t_sim_start = Instant::now();
+    sim.world.oracle.crit_oracle_queues = saved_crit_oracle;
+    sim.world.damage_log.clear();
     sim.drain_scheduler()?;
+
+    if let Some(ref snap_path) = opts.dump_snapshot {
+        let snap_json = sim.export_kernel_snapshot_json();
+        std::fs::write(snap_path, snap_json)
+            .map_err(|e| format!("failed to write snapshot {}: {e}", snap_path.display()))?;
+    }
 
     if let Some((_, av0, _, owner0, _)) = sim.peek_replay_ult(None) {
         if av0 <= 1e-4 && owner0 == "环境/插队" {
@@ -778,6 +802,14 @@ pub fn reconcile_case_with_loader(
             .world
             .diag
             .delay_diag
+            .iter()
+            .filter(|row| (row.0 - iav).abs() <= opts.av_window)
+            .cloned()
+            .collect();
+        inspect.debuffs = sim
+            .world
+            .diag
+            .debuff_stack_diag
             .iter()
             .filter(|row| (row.0 - iav).abs() <= opts.av_window)
             .cloned()

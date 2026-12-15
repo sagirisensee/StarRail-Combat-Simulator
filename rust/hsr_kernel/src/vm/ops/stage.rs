@@ -1041,6 +1041,11 @@ impl BattleWorld {
             ent.level = master.level;
             ent.element = master.element.clone();
             ent.path = master.path.clone();
+            ent.avatar_base_type = if master.path.is_empty() {
+                "Remembrance".to_string()
+            } else {
+                master.path.clone()
+            };
             ent.eidolon = master.eidolon;
             ent.is_enemy = false;
             ent.is_memosprite = true;
@@ -1094,6 +1099,11 @@ impl BattleWorld {
             ent.level = master.level;
             ent.element = master.element.clone();
             ent.path = master.path.clone();
+            ent.avatar_base_type = if master.path.is_empty() {
+                "Remembrance".to_string()
+            } else {
+                master.path.clone()
+            };
             ent.eidolon = master.eidolon;
             ent.is_memosprite = true;
             ent.is_player_controlled = bp.is_player_controlled;

@@ -1147,6 +1147,10 @@ impl PyTurnSimulator {
             .map_err(PyValueError::new_err)
     }
 
+    fn export_kernel_snapshot_json(&mut self) -> String {
+        self.inner.export_kernel_snapshot_json()
+    }
+
     fn load_global_modifier_json(&mut self, name: &str, json_str: &str) -> PyResult<()> {
         self.inner
             .world
@@ -1687,6 +1691,7 @@ impl PyTurnSimulator {
                 phase_max_hps: ph_hps,
                 phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
                 stance_count: stance_count.max(1),
+                summon_ids: Vec::new(),
             },
         );
     }
@@ -1816,6 +1821,7 @@ impl PyTurnSimulator {
                 phase_max_hps: ph_hps,
                 phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
                 stance_count: stance_count.max(1),
+                summon_ids: Vec::new(),
             },
             elite_group,
         ));
@@ -3372,6 +3378,7 @@ impl PyTurnSimulator {
                 phase_max_hps: ph_hps,
                 phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
                 stance_count: stance_count.max(1),
+                summon_ids: Vec::new(),
             },
             elite_group,
         );
@@ -3487,6 +3494,7 @@ impl PyTurnSimulator {
                 phase_max_hps: ph_hps,
                 phase_max_toughnesses: phase_max_toughnesses.unwrap_or_default(),
                 stance_count: stance_count.max(1),
+                summon_ids: Vec::new(),
             },
         );
     }
