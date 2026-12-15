@@ -208,6 +208,7 @@ fn build_team_member_setup(
         initial_energy,
         initial_hp: None,
         policy: "E".to_string(),
+        default_ally_target: None,
     }
 }
 

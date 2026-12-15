@@ -416,6 +416,7 @@ fn parse_pre_battle_team_from_json(body: &Value, plan: Option<&Value>) -> Result
     }
 
     let mut plan_policies: FxHashMap<String, String> = FxHashMap::default();
+    let mut plan_default_targets: FxHashMap<String, String> = FxHashMap::default();
     if let Some(members) = plan.and_then(|p| p.get("members")).and_then(Value::as_array) {
         for mp in members {
             let mname = mp.get("member").and_then(Value::as_str).unwrap_or("");
@@ -433,6 +434,13 @@ fn parse_pre_battle_team_from_json(body: &Value, plan: Option<&Value>) -> Result
                     _ => "E".to_string(),
                 };
                 plan_policies.insert(mname.to_string(), pol);
+                if let Some(dt) = mp
+                    .get("default_target")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    plan_default_targets.insert(mname.to_string(), dt.to_string());
+                }
             }
         }
     }
@@ -512,6 +520,7 @@ fn parse_pre_battle_team_from_json(body: &Value, plan: Option<&Value>) -> Result
             .get(&name)
             .cloned()
             .unwrap_or_else(|| "E".to_string());
+        let default_ally_target = plan_default_targets.get(&name).cloned();
 
         out.push(TeamMemberSetup {
             avatar_id: uid,
@@ -544,6 +553,7 @@ fn parse_pre_battle_team_from_json(body: &Value, plan: Option<&Value>) -> Result
                 Some(PreBattlePanelStats::from_map(panel_map))
             },
             policy,
+            default_ally_target,
             initial_energy: obj.get("initial_sp").and_then(Value::as_f64),
             initial_hp: None,
         });
@@ -1020,6 +1030,9 @@ fn handle_logs_analyze(
     let mut ult_cnt: BTreeMap<String, usize> = BTreeMap::new();
     let mut basic_cnt: BTreeMap<String, usize> = BTreeMap::new();
     let mut skill_cnt: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ally_tgt_cnt: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let ally_name_set: FxHashSet<String> =
+        log.pre_battle_team.iter().map(|a| a.name.clone()).collect();
     let mut timeline = Vec::new();
 
     for (idx, su) in log
@@ -1072,6 +1085,20 @@ fn handle_logs_analyze(
         };
         let dmg = dmg_by_action.get(&su.action_id).copied().unwrap_or(0.0);
         let targets: Vec<String> = su.targets.iter().map(|t| t.name.clone()).collect();
+        if side == "ally"
+            && !su.actor_is_servant
+            && matches!(su.skill_type.as_str(), "BPSkill" | "Ultra")
+            && targets.len() == 1
+        {
+            let tgt = &targets[0];
+            if ally_name_set.contains(tgt) && tgt != &actor_name {
+                *ally_tgt_cnt
+                    .entry(actor_name.clone())
+                    .or_default()
+                    .entry(tgt.clone())
+                    .or_insert(0) += 1;
+            }
+        }
 
         timeline.push(json!({
             "seq": idx + 1,
@@ -1122,9 +1149,15 @@ fn handle_logs_analyze(
             } else {
                 "skill-every-2"
             };
+            let default_target = ally_tgt_cnt.get(&av.name).and_then(|m| {
+                m.iter()
+                    .max_by_key(|(_, c)| *c)
+                    .map(|(k, _)| k.clone())
+            });
             json!({
                 "member": av.name,
                 "rotation": rotation,
+                "default_target": default_target,
                 "actions": {},
                 "targets": {},
                 "auto_ult": true,
@@ -1472,7 +1505,22 @@ fn handle_optimize_sse(
         elapsed_ms: 0.0,
     };
 
-    let grid = generate_policy_grid(&team_names, &candidates, &BTreeMap::new());
+    let mut grid = generate_policy_grid(&team_names, &candidates, &BTreeMap::new());
+    // Stratify / deterministically shuffle grid so early rollouts explore all 4 characters &
+    // all policies instead of locking slot 0 to "E" for the first 343 combinations.
+    grid.sort_by_key(|row| {
+        if *row == baseline_policies {
+            return 0u64;
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        for (n, p) in row {
+            for b in n.as_bytes().iter().chain(b"=").chain(p.as_bytes()).chain(b"|") {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h.max(1)
+    });
     let total_combos = grid.len();
     let n_jobs = workers.min(total_combos.max(1)).max(1);
 
