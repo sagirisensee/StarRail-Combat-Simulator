@@ -84,15 +84,19 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
 
   const maxAllowedWorkers = Math.max(1, cpuCount || 16);
 
+  const recommendedPreset: Exclude<DepthPresetKey, 'custom'> =
+    cpuCount > 0 && cpuCount <= 4 ? 'fast' : 'standard';
+
   const [mode, setMode] = useState<'local' | 'hybrid_llm'>('local');
   const [scoringMode, setScoringMode] = useState<ScoringMode | 'auto'>('auto');
-  const [preset, setPreset] = useState<DepthPresetKey>('standard');
+  const [preset, setPreset] = useState<DepthPresetKey>(recommendedPreset);
+  const [presetTouched, setPresetTouched] = useState(false);
   const [workers, setWorkers] = useState<number>(() => Math.max(1, Math.min(maxAllowedWorkers, defaultWorkers || 8)));
   const [workersTouched, setWorkersTouched] = useState(false);
-  const [policies, setPolicies] = useState<string[]>(DEPTH_PRESETS.standard.policies);
-  const [beamSeeds, setBeamSeeds] = useState(DEPTH_PRESETS.standard.beamSeeds);
-  const [beamWidth, setBeamWidth] = useState(DEPTH_PRESETS.standard.beamWidth);
-  const [maxWindows, setMaxWindows] = useState(DEPTH_PRESETS.standard.maxWindows);
+  const [policies, setPolicies] = useState<string[]>(DEPTH_PRESETS[recommendedPreset].policies);
+  const [beamSeeds, setBeamSeeds] = useState(DEPTH_PRESETS[recommendedPreset].beamSeeds);
+  const [beamWidth, setBeamWidth] = useState(DEPTH_PRESETS[recommendedPreset].beamWidth);
+  const [maxWindows, setMaxWindows] = useState(DEPTH_PRESETS[recommendedPreset].maxWindows);
   const [maxActionIdx, setMaxActionIdx] = useState(14);
   const [maxUltIdx, setMaxUltIdx] = useState(8);
   const [runSensitivity, setRunSensitivity] = useState(true);
@@ -104,7 +108,15 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
     if (!workersTouched) {
       setWorkers(Math.max(1, Math.min(maxAllowedWorkers, defaultWorkers || 8)));
     }
-  }, [open, maxObservedTurn, maxObservedUlt, defaultWorkers, maxAllowedWorkers, workersTouched]);
+    if (!presetTouched && cpuCount > 0) {
+      const p = DEPTH_PRESETS[recommendedPreset];
+      setPreset(recommendedPreset);
+      setPolicies([...p.policies]);
+      setBeamSeeds(p.beamSeeds);
+      setBeamWidth(p.beamWidth);
+      setMaxWindows(p.maxWindows);
+    }
+  }, [open, maxObservedTurn, maxObservedUlt, defaultWorkers, maxAllowedWorkers, workersTouched, presetTouched, cpuCount, recommendedPreset]);
 
   useEffect(() => {
     setScoringMode('auto');
@@ -112,6 +124,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
 
   const applyPreset = (key: Exclude<DepthPresetKey, 'custom'>) => {
     const p = DEPTH_PRESETS[key];
+    setPresetTouched(true);
     setPreset(key);
     setPolicies([...p.policies]);
     setBeamSeeds(p.beamSeeds);
@@ -397,6 +410,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
             })}
           </div>
           <span style={{ fontSize: 11.5, color: 'var(--ax-ink-muted)' }}>
+            {cpuCount ? `已按本机 ${cpuCount} 核自动匹配并发 · ` : ''}
             {preset !== 'custom' ? DEPTH_PRESETS[preset].desc : `自定义 · ${totalCombos.toLocaleString()} 轮转 · Beam ${beamWidth}`}
           </span>
         </div>
