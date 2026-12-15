@@ -14,8 +14,8 @@ pub mod v2_log;
 pub use golden_cases::{find_golden_case, resolve_case_path, GoldenCase, GOLDEN_CASES};
 pub use oracle::{extract_full_oracles, AutoRngOracle, FullV2Oracles};
 pub use reconciler::{
-    reconcile_case, reconcile_case_with_loader, AvDriftInfo, InspectData, ReconcileOptions,
-    ReconcileOutcome,
+    build_freerun_spec_from_v2_log, reconcile_case, reconcile_case_with_loader, AvDriftInfo,
+    InspectData, ReconcileOptions, ReconcileOutcome,
 };
 pub use triage::{classify_report, ReconcileReport, TriageCategory, TriageResult, TurnDiff};
 pub use v2_log::{
