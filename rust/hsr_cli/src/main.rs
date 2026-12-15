@@ -26,8 +26,8 @@ fn detect_repo_root() -> PathBuf {
 fn print_usage() {
     eprintln!(
         "Usage:
-  hsr reconcile [--all | <case>] [-v] [--av <val>] [--av-window <w>] [--timeline] [--av-budget <val>] [--no-stop-on-drift] [--av-drift-tol <tol>] [--jobs <n>]
-  hsr triage [--all | <case>]
+  hsr reconcile [--all | <case>] [-v] [--av <val>] [--av-window <w>] [--timeline] [--av-budget <val>] [--no-stop-on-drift] [--av-drift-tol <tol>] [--jobs <n>] [--dump-snapshot <path>]
+  hsr triage [--all | <case>] [--jobs <n>]
   hsr inspect <case> [--av <val>] [--av-window <w>]
 "
     );
@@ -46,6 +46,7 @@ struct CliArgs {
     av_budget: Option<f64>,
     av_drift_tol: f64,
     jobs: Option<usize>,
+    dump_snapshot: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -96,6 +97,11 @@ fn parse_args() -> Result<CliArgs, String> {
                 i += 1;
                 let v = raw.get(i).ok_or("missing value for --jobs")?;
                 out.jobs = Some(v.parse().map_err(|_| format!("invalid --jobs: {v}"))?);
+            }
+            "--dump-snapshot" => {
+                i += 1;
+                let v = raw.get(i).ok_or("missing value for --dump-snapshot")?;
+                out.dump_snapshot = Some(PathBuf::from(v));
             }
             "-h" | "--help" => return Err(String::new()),
             arg if !arg.starts_with('-') && out.case.is_none() => {
@@ -227,6 +233,9 @@ fn print_outcome(
                     r.inspect.gt_hits.len(),
                     r.inspect.rs_hits.len()
                 );
+                for (db_av, db_own, db_mod, db_cas) in &r.inspect.debuffs {
+                    println!("     DEBUFF av={db_av:.2} owner={db_own} mod={db_mod} caster={db_cas}");
+                }
                 for (i, h) in r.inspect.gt_hits.iter().enumerate() {
                     println!(
                         "     GT[{i:02}] av={:.2} {} -> {} [{}] crit={} dmg={:.2}",
@@ -270,6 +279,7 @@ fn run_reconcile(repo_root: &Path, args: &CliArgs) -> i32 {
         show_timeline: args.timeline,
         stop_on_av_drift: !args.no_stop_on_drift,
         av_drift_tol: args.av_drift_tol,
+        dump_snapshot: args.dump_snapshot.clone(),
     };
 
     let n_jobs = args
@@ -331,7 +341,8 @@ fn run_reconcile(repo_root: &Path, args: &CliArgs) -> i32 {
                         let res = reconcile_case_with_loader(&mut loader, path, opts);
                         collected.lock().unwrap().push((idx, short, res));
                     }
-                });
+                    })
+                    .expect("spawn reconcile worker thread");
             }
         });
         let mut out = collected.into_inner().unwrap();

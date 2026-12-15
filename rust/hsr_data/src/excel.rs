@@ -1107,4 +1107,111 @@ impl ExcelTables {
             .cloned()
             .unwrap_or_else(|| format!("Servant_{servant_id}"))
     }
+
+    /// Resolve a monster's localized display name from `MonsterConfig.json` + `MonsterTemplateConfig.json` + `TextMap/TextMapCHS.json`.
+    /// Cached process-wide via `OnceLock` and streamed line-by-line to avoid loading the full 54MB TextMap into memory.
+    pub fn get_monster_name(&self, monster_id: i64) -> String {
+        static MONSTER_NAMES: std::sync::OnceLock<FxHashMap<i64, String>> =
+            std::sync::OnceLock::new();
+        let map = MONSTER_NAMES.get_or_init(|| {
+            let mut template_hashes: FxHashMap<i64, String> = FxHashMap::default();
+            let mt_path = self.root.join("ExcelOutput").join("MonsterTemplateConfig.json");
+            if let Ok(raw) = std::fs::read_to_string(&mt_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let rows: Vec<&Value> = match &val {
+                        Value::Array(arr) => arr.iter().collect(),
+                        Value::Object(obj) => obj.values().collect(),
+                        _ => Vec::new(),
+                    };
+                    for row in rows {
+                        let tid = unwrap_excel_i64(row.get("MonsterTemplateID"), 0);
+                        if tid <= 0 {
+                            continue;
+                        }
+                        if let Some(hv) = row.get("MonsterName").and_then(|v| v.get("Hash")) {
+                            let hstr = hv
+                                .as_u64()
+                                .map(|u| u.to_string())
+                                .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                                .or_else(|| hv.as_str().map(str::to_string));
+                            if let Some(hs) = hstr {
+                                template_hashes.insert(tid, hs);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut hash_to_mid: FxHashMap<String, Vec<i64>> = FxHashMap::default();
+            let m_path = self.root.join("ExcelOutput").join("MonsterConfig.json");
+            if let Ok(raw) = std::fs::read_to_string(&m_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let rows: Vec<&Value> = match &val {
+                        Value::Array(arr) => arr.iter().collect(),
+                        Value::Object(obj) => obj.values().collect(),
+                        _ => Vec::new(),
+                    };
+                    for row in rows {
+                        let mid = unwrap_excel_i64(row.get("MonsterID"), 0);
+                        if mid <= 0 {
+                            continue;
+                        }
+                        let mut hstr = row
+                            .get("MonsterName")
+                            .and_then(|v| v.get("Hash"))
+                            .and_then(|hv| {
+                                hv.as_u64()
+                                    .map(|u| u.to_string())
+                                    .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                                    .or_else(|| hv.as_str().map(str::to_string))
+                            });
+                        if hstr.is_none() {
+                            let tid = unwrap_excel_i64(row.get("MonsterTemplateID"), 0);
+                            hstr = template_hashes.get(&tid).cloned();
+                        }
+                        if let Some(hs) = hstr {
+                            hash_to_mid.entry(hs).or_default().push(mid);
+                        }
+                    }
+                }
+            }
+
+            let mut out: FxHashMap<i64, String> = FxHashMap::default();
+            if hash_to_mid.is_empty() {
+                return out;
+            }
+            let tm_path = self.root.join("TextMap").join("TextMapCHS.json");
+            let Ok(file) = std::fs::File::open(&tm_path) else {
+                return out;
+            };
+            let mut remaining = hash_to_mid.len();
+            let reader = std::io::BufReader::new(file);
+            for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('"') {
+                    continue;
+                }
+                let Some(colon_idx) = trimmed.find("\":") else {
+                    continue;
+                };
+                let key = &trimmed[1..colon_idx];
+                if let Some(mids) = hash_to_mid.get(key) {
+                    let val_part = trimmed[colon_idx + 2..].trim().trim_end_matches(',');
+                    if let Ok(text) = serde_json::from_str::<String>(val_part) {
+                        for &mid in mids {
+                            out.insert(mid, text.clone());
+                        }
+                        remaining = remaining.saturating_sub(1);
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        });
+        map.get(&monster_id)
+            .cloned()
+            .unwrap_or_else(|| format!("Monster_{monster_id}"))
+    }
 }

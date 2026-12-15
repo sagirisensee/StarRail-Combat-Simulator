@@ -173,6 +173,7 @@ pub struct DamageEvent {
     pub seq: u64,
     pub av: f64,
     pub battle_started: bool,
+    pub time_ms: Option<f64>,
     pub action_id: i64,
     pub attack_id: i64,
     pub hit_id: i64,
@@ -216,6 +217,7 @@ pub struct ModifierTimelineEvent {
     pub av: f64,
     pub battle_started: bool,
     pub is_resist: bool,
+    pub is_stack: bool,
     pub caster: TargetRef,
     pub owner: TargetRef,
     pub modifier_name: String,
@@ -223,11 +225,19 @@ pub struct ModifierTimelineEvent {
     pub flags: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TeamFormationEvent {
+    pub seq: u64,
+    pub team: String,
+    pub entity_uids: Vec<i64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct V2BattleLog {
     pub meta: BattleMeta,
     pub pre_battle_team: Vec<PreBattleAvatar>,
     pub enemy_spawns: Vec<EnemySpawn>,
+    pub team_formations: Vec<TeamFormationEvent>,
     pub turns: Vec<TurnEvent>,
     pub skill_uses: Vec<SkillUseEvent>,
     pub damages: Vec<DamageEvent>,
@@ -602,13 +612,43 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
                     .get("entry_element")
                     .and_then(Value::as_str)
                     .map(|s| s.to_string());
-                log.meta.entry_toughness = data.get("entry_toughness").and_then(Value::as_f64);
-                log.meta.entry_actor_uid = data.get("entry_actor_uid").and_then(Value::as_i64);
-                log.meta.wave0_max_stance = parse_uid_f64_map(data.get("wave0_max_stance"));
-                log.meta.pre_battle_stance = parse_uid_f64_map(data.get("pre_battle_stance"));
+                if let Some(et) = data.get("entry_toughness").and_then(Value::as_f64) {
+                    log.meta.entry_toughness = Some(et);
+                }
+                if let Some(eau) = data.get("entry_actor_uid").and_then(Value::as_i64) {
+                    log.meta.entry_actor_uid = Some(eau);
+                }
+                for (k, v) in parse_uid_f64_map(data.get("wave0_max_stance")) {
+                    log.meta.wave0_max_stance.insert(k, v);
+                }
+                for (k, v) in parse_uid_f64_map(data.get("pre_battle_stance")) {
+                    log.meta.pre_battle_stance.insert(k, v);
+                }
             }
             "OnUpdateWave" => {
                 current_wave = data.get("wave").and_then(Value::as_u64).unwrap_or(0) as u32;
+            }
+            "OnUpdateTeamFormation" => {
+                let team = data
+                    .get("team")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let entity_uids = data
+                    .get("entities")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| e.get("uid").and_then(Value::as_i64))
+                            .filter(|&u| u > 0)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log.team_formations.push(TeamFormationEvent {
+                    seq,
+                    team,
+                    entity_uids,
+                });
             }
             "OnInitializeEnemy" => {
                 let enemy_obj = data.get("enemy").and_then(Value::as_object);
@@ -636,6 +676,13 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
                         .and_then(|e| e.get("base_stats"))
                         .and_then(|b| b.get("properties")),
                 );
+                if !battle_begun && uid > 0 {
+                    if let Some(&ms) = base_stats.get("MaxStance") {
+                        if ms > 0.0 {
+                            log.meta.wave0_max_stance.entry(uid).or_insert(ms);
+                        }
+                    }
+                }
                 log.enemy_spawns.push(EnemySpawn {
                     seq,
                     av: current_av,
@@ -774,6 +821,7 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
                     seq,
                     av: current_av,
                     battle_started: battle_begun,
+                    time_ms,
                     action_id: data.get("action_id").and_then(Value::as_i64).unwrap_or(0),
                     attack_id: data.get("attack_id").and_then(Value::as_i64).unwrap_or(0),
                     hit_id: data.get("hit_id").and_then(Value::as_i64).unwrap_or(0),
@@ -884,6 +932,16 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
                     .and_then(|p| p.get("value"))
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
+                if !battle_begun
+                    && entity.team == "Enemy"
+                    && entity.uid > 0
+                    && prop_type == "CurrentStance"
+                {
+                    log.meta
+                        .pre_battle_stance
+                        .entry(entity.uid)
+                        .or_insert(prop_value);
+                }
                 log.stat_changes.push(StatChangeEvent {
                     seq,
                     av: current_av,
@@ -903,16 +961,27 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
                     .unwrap_or("")
                     .to_string();
                 let layer = data.get("layer").and_then(Value::as_i64).unwrap_or(1) as i32;
+                let flags = data
+                    .get("behavior_flags")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 log.modifier_events.push(ModifierTimelineEvent {
                     seq,
                     av: current_av,
                     battle_started: battle_begun,
                     is_resist: false,
+                    is_stack: ev == "OnModifierStack",
                     caster,
                     owner,
                     modifier_name,
                     layer,
-                    flags: Vec::new(),
+                    flags,
                 });
             }
             "OnModifierResist" => {
@@ -933,6 +1002,7 @@ pub fn parse_v2_log(path: &Path) -> io::Result<V2BattleLog> {
                     av: current_av,
                     battle_started: battle_begun,
                     is_resist: true,
+                    is_stack: false,
                     caster,
                     owner,
                     modifier_name: String::new(),

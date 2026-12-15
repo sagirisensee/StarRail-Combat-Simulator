@@ -157,6 +157,9 @@ pub trait PredicateWorld: TargetWorld {
         let _ = (entity_id, trigger_hash);
         false
     }
+    fn is_rank_activated_from_lineup(&self, _avatar_id: i32, _req_rank: i32) -> bool {
+        false
+    }
     fn is_skill_point_activated(&self, _caster_id: &str, _point_trigger_key: &str) -> bool {
         true
     }
@@ -466,6 +469,20 @@ fn eval_predicate_raw(
                 .and_then(Value::as_i64)
                 .unwrap_or(0) as i32;
             Ok(targets.iter().any(|tid| world.is_rank_activated(tid, th)))
+        }
+
+        "RPG.GameCore.ByRankActivatedFromLineup" => {
+            let aid = pred
+                .get("AvatarID")
+                .map(|v| world.eval_dynamic_num(v, ctx, 0.0))
+                .unwrap_or(0.0)
+                .round_ties_even() as i32;
+            let req_rank = pred
+                .get("Rank")
+                .map(|v| world.eval_dynamic_num(v, ctx, 0.0))
+                .unwrap_or(0.0)
+                .round_ties_even() as i32;
+            Ok(aid > 0 && req_rank > 0 && world.is_rank_activated_from_lineup(aid, req_rank))
         }
 
         "RPG.GameCore.BySkillPointActivated" => {

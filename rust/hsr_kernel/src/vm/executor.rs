@@ -442,6 +442,7 @@ pub struct BattleWorld {
     pub character_row_sp_need_overrides: FxHashMap<String, f64>,
     pub skill_row_sp_need_overrides: FxHashMap<(String, String), f64>,
     pub skill_param_dyn_bindings: FxHashMap<(String, String), Vec<(usize, i32)>>,
+    pub avatar_skill_level_dynamics: FxHashMap<(String, String), (i64, Vec<(i64, Vec<(i32, f64)>)>)>,
 
     pub static_crazy_ai_behaviors: FxHashMap<String, Vec<(String, Vec<String>)>>,
     pub damage_log: Vec<DamageEventRecord>,
@@ -611,6 +612,7 @@ impl BattleWorld {
             character_row_sp_need_overrides: FxHashMap::default(),
             skill_row_sp_need_overrides: FxHashMap::default(),
             skill_param_dyn_bindings: FxHashMap::default(),
+            avatar_skill_level_dynamics: FxHashMap::default(),
             static_crazy_ai_behaviors: FxHashMap::default(),
             damage_log: Vec::new(),
             record_break_damage: false,
@@ -4720,7 +4722,25 @@ impl BattleWorld {
                 }
                 let prop = map.get("Property").and_then(Value::as_str).unwrap_or("");
                 let val = self.eval_dynamic_value(map.get("InitValue"), ctx, 0.0);
+                let has_min = map.contains_key("MinValue");
+                let has_max = map.contains_key("MaxValue");
+                let min_v = if has_min {
+                    Some(self.eval_dynamic_value(map.get("MinValue"), ctx, 0.0))
+                } else {
+                    None
+                };
+                let max_v = if has_max {
+                    Some(self.eval_dynamic_value(map.get("MaxValue"), ctx, 0.0))
+                } else {
+                    None
+                };
                 for tid in targets {
+                    if !prop.is_empty() && (has_min || has_max) {
+                        let is_zero = min_v.is_some_and(|v| v.abs() < 1e-12)
+                            && max_v.is_some_and(|v| v.abs() < 1e-12);
+                        self.modifier_engine
+                            .set_reinit_zero_prop(&tid, prop, is_zero);
+                    }
                     if prop == "BaseHP" && val > 0.0 {
                         if let Some(e) = self.get_entity_mut(&tid) {
                             e.base_max_hp = val;
@@ -4730,14 +4750,15 @@ impl BattleWorld {
                             }
                         }
                         self.sync_views();
-                    } else if prop == "ElationEchoPoint" && map.contains_key("MaxValue") {
-                        let max_v = self
-                            .eval_dynamic_value(map.get("MaxValue"), ctx, 0.0)
-                            .max(0.0);
+                    } else if prop == "ElationEchoPoint" && has_max {
+                        let mv = max_v.unwrap_or(0.0).max(0.0);
                         if let Some(e) = self.get_entity_mut(&tid) {
-                            e.elation_echo_point_max = Some(max_v);
+                            e.elation_echo_point_max = Some(mv);
                         }
                     }
+                }
+                if !prop.is_empty() && (has_min || has_max) {
+                    self.sync_views();
                 }
             }
             "RPG.GameCore.SetDieImmediately" => {
@@ -5223,7 +5244,8 @@ impl BattleWorld {
             | "DFDELJOIGBJ"
             | "NKLOMENKLHK"
             | "RPG.GameCore.RandomSelectInTargetList"
-            | "RPG.GameCore.ModifySkillPropertyByName") => {
+            | "RPG.GameCore.ModifySkillPropertyByName"
+            | "RPG.GameCore.AddBattleExtraPropertyAddition") => {
                 self.execute_batch4_task(b4, map, ctx)?;
             }
 

@@ -2215,16 +2215,23 @@ impl BattleWorld {
                             ctx.local_dynamics.insert(kh, val);
                         }
                     } else {
-                        let targets = resolve_target_type(
-                            self,
-                            map.get("OLPAJJAEEHH").or_else(|| map.get("TargetType")),
-                            ctx,
-                        );
+                        let target_spec = map.get("OLPAJJAEEHH").or_else(|| map.get("TargetType"));
+                        let mut write_map = serde_json::Map::new();
+                        if !scope.is_empty() {
+                            write_map.insert(
+                                "ContextScope".to_string(),
+                                Value::String(scope.to_string()),
+                            );
+                        }
+                        if let Some(ts) = target_spec {
+                            write_map.insert("TargetType".to_string(), ts.clone());
+                        }
+                        let targets = resolve_target_type(self, target_spec, ctx);
                         if targets.is_empty() {
-                            self.write_dynamic_scoped(map, ctx, kh, val)?;
+                            self.write_dynamic_scoped(&write_map, ctx, kh, val)?;
                         } else {
                             for tid in targets {
-                                self.write_dynamic_to_target(map, ctx, &tid, kh, val)?;
+                                self.write_dynamic_to_target(&write_map, ctx, &tid, kh, val)?;
                             }
                         }
                     }
@@ -2455,7 +2462,11 @@ impl BattleWorld {
                 }
             }
 
-            "DFDELJOIGBJ" | "NKLOMENKLHK" => {
+            "NKLOMENKLHK" => {
+                // Parity with Python UNRESOLVED_OBFUSCATED_TASK_TYPES (explicit no-op).
+            }
+
+            "DFDELJOIGBJ" => {
                 self.sync_views();
                 let key_spec = map
                     .get("FHLJGDGMMHK")
@@ -2497,7 +2508,7 @@ impl BattleWorld {
 
             "RPG.GameCore.ModifySkillPropertyByName" => {
                 self.sync_views();
-                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let targets = self.resolve_targets_or_owner_fallback(map.get("TargetType"), ctx);
                 let mut skill_names: Vec<(String, bool)> = Vec::new();
                 if let Some(Value::Array(arr)) = map.get("SkillTriggerKeyList") {
                     for v in arr {
@@ -2510,9 +2521,7 @@ impl BattleWorld {
                 }
                 if skill_names.is_empty() {
                     let sn = str_val(map.get("SkillName"));
-                    if !sn.is_empty() {
-                        skill_names.push((sn, false));
-                    }
+                    skill_names.push((sn, false));
                 }
                 if let Some(Value::Array(props)) = map.get("Properties") {
                     let eval_props: Vec<(String, String, f64)> = props
@@ -2549,6 +2558,91 @@ impl BattleWorld {
                                         value: *v,
                                         persistent: *persistent,
                                     });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            "RPG.GameCore.AddBattleExtraPropertyAddition" => {
+                self.sync_views();
+                if let Some(Value::Array(additions)) = map.get("PropertyAdditionList") {
+                    for item in additions {
+                        let Some(obj) = item.as_object() else {
+                            continue;
+                        };
+                        if obj.get("PropertyName").and_then(Value::as_str) != Some("AvatarExtraSkillLevel") {
+                            continue;
+                        }
+                        let delta = self
+                            .eval_dynamic_value(obj.get("Value"), ctx, 0.0)
+                            .round_ties_even() as i64;
+                        if delta == 0 {
+                            continue;
+                        }
+                        let char_filter: rustc_hash::FxHashSet<i32> = obj
+                            .get("CharacterConfigIDFilter")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_i64().map(|n| n as i32))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let skill_filter: rustc_hash::FxHashSet<String> = obj
+                            .get("SkillTriggerKeyList")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let enames: Vec<String> = self
+                            .entities
+                            .iter()
+                            .filter(|e| {
+                                !e.is_enemy
+                                    && !e.is_memosprite
+                                    && !e.is_countdown
+                                    && !e.is_battle_event
+                                    && (char_filter.is_empty()
+                                        || char_filter.contains(&(e.avatar_id as i32)))
+                            })
+                            .map(|e| e.name.clone())
+                            .collect();
+                        for ename in enames {
+                            let matching_keys: Vec<(String, String)> = self
+                                .avatar_skill_level_dynamics
+                                .keys()
+                                .filter(|(en, tk)| {
+                                    en == &ename
+                                        && (skill_filter.is_empty() || skill_filter.contains(tk))
+                                })
+                                .cloned()
+                                .collect();
+                            for key in matching_keys {
+                                let updates: Vec<(i32, f64)> = if let Some((cur_lv, levels)) =
+                                    self.avatar_skill_level_dynamics.get_mut(&key)
+                                {
+                                    if levels.is_empty() {
+                                        continue;
+                                    }
+                                    let min_lv = levels.iter().map(|(lv, _)| *lv).min().unwrap_or(1);
+                                    let max_lv = levels.iter().map(|(lv, _)| *lv).max().unwrap_or(min_lv);
+                                    let new_lv = (*cur_lv + delta).clamp(min_lv, max_lv);
+                                    *cur_lv = new_lv;
+                                    levels
+                                        .iter()
+                                        .find(|(lv, _)| *lv == new_lv)
+                                        .map(|(_, vals)| vals.clone())
+                                        .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
+                                for (dyn_hash, val) in updates {
+                                    self.entity_dynamics.insert((ename.clone(), dyn_hash), val);
                                 }
                             }
                         }

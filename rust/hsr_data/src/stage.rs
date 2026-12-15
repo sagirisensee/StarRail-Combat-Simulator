@@ -15,7 +15,7 @@ const ALL_DAMAGE_TYPES: &[&str] = &[
     "Physical",
     "Fire",
     "Ice",
-    "Thunder",
+    "Lightning",
     "Wind",
     "Quantum",
     "Imaginary",
@@ -604,7 +604,7 @@ pub fn compile_monster(
         .map(|a| {
             a.iter()
                 .filter_map(Value::as_str)
-                .map(|s| s.to_string())
+                .map(|s| normalize_element(s).to_string())
                 .collect()
         })
         .unwrap_or_default();
@@ -616,7 +616,10 @@ pub fn compile_monster(
     if let Some(arr) = mrow.get("DamageTypeResistance").and_then(Value::as_array) {
         for item in arr {
             if let Some(dt) = item.get("DamageType").and_then(Value::as_str) {
-                damage_res.insert(dt.to_string(), unwrap_excel_f64(item.get("Value"), 0.0));
+                damage_res.insert(
+                    normalize_element(dt).to_string(),
+                    unwrap_excel_f64(item.get("Value"), 0.0),
+                );
             }
         }
     }
@@ -822,7 +825,7 @@ pub fn compile_monster(
             }
         }
     }
-    // Preserve CustomValues array order (matching Python's insertion-ordered dict)
+    // Preserve CustomValues / DynamicValues array order (matching Python's insertion-ordered dict)
     if let Some(arr) = mrow.get("CustomValues").and_then(Value::as_array) {
         for cv in arr {
             if let Some(k) = cv.get("BFLIFKBEOPJ").and_then(Value::as_str) {
@@ -939,7 +942,7 @@ pub fn compile_monster(
     Ok(CompiledMonsterSpec {
         monster_id,
         monster_template_id: template_id,
-        name: format!("Monster_{monster_id}"),
+        name: tables.get_monster_name(monster_id),
         rank,
         level,
         hard_level_group: hard_group_id,
@@ -973,9 +976,15 @@ pub fn compile_monster(
     })
 }
 
-fn collect_monster_be_ids(node: &Value, out: &mut Vec<i64>) {
-    match node {
-        Value::Object(obj) => {
+fn collect_monster_be_ids(ab: &Value, out: &mut Vec<i64>) {
+    for key in ["OnStart", "OnAdd"] {
+        let Some(tasks) = ab.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for task in tasks {
+            let Some(obj) = task.as_object() else {
+                continue;
+            };
             let t = obj.get("$type").and_then(Value::as_str).unwrap_or("");
             if t == "RPG.GameCore.PreloadBattleEventByID" {
                 if let Some(ids) = obj.get("BattleEventID").and_then(Value::as_array) {
@@ -994,16 +1003,7 @@ fn collect_monster_be_ids(node: &Value, out: &mut Vec<i64>) {
                     }
                 }
             }
-            for v in obj.values() {
-                collect_monster_be_ids(v, out);
-            }
         }
-        Value::Array(arr) => {
-            for v in arr {
-                collect_monster_be_ids(v, out);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1523,13 +1523,51 @@ pub fn load_stage(
 
     let stage_affix_abilities = load_stage_affix_abilities(tables, stage_id, &srow)?;
     let challenge_mode = tables.detect_challenge_mode(stage_id);
-    let has_cycle_aha_extra_turn = compiled_bes.iter().any(|be| {
-        be.ability_list.iter().any(|ab_n| {
-            ability_index
-                .get_ability(ab_n)
-                .is_some_and(|ab| value_contains_str(ab, "Elation_StartElationTime"))
-        })
-    });
+    let has_cycle_aha_extra_turn = {
+        let ab_names: FxHashSet<&str> = compiled_bes
+            .iter()
+            .flat_map(|be| be.ability_list.iter().map(String::as_str))
+            .collect();
+        let mut found = false;
+        if !ab_names.is_empty() {
+            let ab_dir = tables.root().join("Config/ConfigAbility");
+            if let Ok(entries) = std::fs::read_dir(&ab_dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let Some(fname_s) = fname.to_str() else {
+                        continue;
+                    };
+                    if !fname_s.starts_with("BattleEventAbility")
+                        || !fname_s.ends_with(".json")
+                        || fname_s.ends_with(".layout.json")
+                    {
+                        continue;
+                    }
+                    let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+                        continue;
+                    };
+                    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    if let Some(alist) = doc.get("AbilityList").and_then(Value::as_array) {
+                        for ab in alist {
+                            let nm = ab.get("Name").and_then(Value::as_str).unwrap_or("");
+                            if ab_names.contains(nm)
+                                && value_contains_str(ab, "Elation_StartElationTime")
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    };
 
     Ok(CompiledStageSpec {
         stage_id,

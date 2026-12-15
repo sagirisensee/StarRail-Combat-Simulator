@@ -340,6 +340,18 @@ impl PredicateWorld for BattleWorld {
         }
     }
 
+    fn is_rank_activated_from_lineup(&self, avatar_id: i32, req_rank: i32) -> bool {
+        self.entities.iter().any(|e| {
+            !e.is_enemy
+                && !e.is_memosprite
+                && !e.is_countdown
+                && !e.is_battle_event
+                && e.avatar_id as i32 == avatar_id
+                && (e.eidolon as i32 >= req_rank
+                    || self.rank_activated.contains(&(e.name.clone(), req_rank)))
+        })
+    }
+
     fn stage_type(&self) -> &str {
         &self.stage_type
     }

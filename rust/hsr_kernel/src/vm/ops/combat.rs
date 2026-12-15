@@ -2087,11 +2087,6 @@ impl BattleWorld {
                         }
                         self.skill_sp_ratio_granted = true;
                     }
-                } else {
-                    let gain = sp_hit_ratio * err;
-                    if let Some(ae) = self.get_entity_mut(&ep_tid) {
-                        ae.energy = (ae.energy + gain).clamp(0.0, ae.max_energy);
-                    }
                 }
             }
         }
