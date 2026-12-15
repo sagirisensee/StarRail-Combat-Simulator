@@ -1295,14 +1295,23 @@ export function parseV2LogOffline(
   const inferredPlan: RotationPlan = { aim: 'boss', members: memberPlans };
 
   const finalAv = battleEndAv !== null ? battleEndAv : curAv;
-  const finalCycle = battleEndCycle !== null ? battleEndCycle : cycleOfAv(finalAv);
-  const finalWaveAv = Math.round(Math.max(0, finalAv - waveStartAv) * 100) / 100;
-  const waveAvsOut = [...waveAvs, finalWaveAv];
-  const finalTotalDmg = battleEndDmg !== null && battleEndDmg > 0 ? battleEndDmg : totalPlayerDamage;
   const stageInfo = lookupStage(stageId);
   const stageName = stageInfo?.name ?? (stageId ? `关卡 ${stageId}` : '未知关卡');
   const challengeMode = (stageInfo?.mode as ChallengeMode | undefined) ?? 'Other';
   const scoringMode = defaultScoringModeForChallenge(challengeMode);
+  const computedCycle =
+    challengeMode === 'Peak'
+      ? finalAv <= 300
+        ? 0
+        : Math.ceil((finalAv - 300) / 100)
+      : cycleOfAv(finalAv);
+  const finalCycle =
+    battleEndCycle !== null && (battleEndCycle > 0 || computedCycle === 0)
+      ? battleEndCycle
+      : computedCycle;
+  const finalWaveAv = Math.round(Math.max(0, finalAv - waveStartAv) * 100) / 100;
+  const waveAvsOut = [...waveAvs, finalWaveAv];
+  const finalTotalDmg = battleEndDmg !== null && battleEndDmg > 0 ? battleEndDmg : totalPlayerDamage;
   const mazeBuffNames = mazeBuffIds.map((bid) => lookupMazeBuff(bid)?.name ?? `Buff#${bid}`);
 
   return {

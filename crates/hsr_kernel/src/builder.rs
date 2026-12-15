@@ -94,6 +94,8 @@ pub struct TeamMemberSetup {
     #[serde(default = "default_policy")]
     pub policy: String,
     #[serde(default)]
+    pub default_ally_target: Option<String>,
+    #[serde(default)]
     pub initial_energy: Option<f64>,
     #[serde(default)]
     pub initial_hp: Option<f64>,
@@ -128,6 +130,7 @@ impl Default for TeamMemberSetup {
             disabled_traces: Vec::new(),
             pre_battle_panel: None,
             policy: "E".to_string(),
+            default_ally_target: None,
             initial_energy: None,
             initial_hp: None,
         }
@@ -2537,6 +2540,7 @@ where
         ent.damaging_control_skills = m.damaging_control_skills.clone();
         ent.skill_tags = m.entity_skill_tags.clone();
         ent.policy = m.setup.policy.clone();
+        ent.default_ally_target = m.setup.default_ally_target.clone();
 
         if let Some(ref panel) = m.setup.pre_battle_panel {
             apply_pre_battle_panel(&mut ent, panel);

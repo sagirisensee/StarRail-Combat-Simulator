@@ -871,6 +871,56 @@ impl TurnSimulator {
                         }
                     }
                 }
+                if let Some(pref) = self
+                    .world
+                    .get_entity(actor_name)
+                    .and_then(|e| e.default_ally_target.as_deref())
+                {
+                    if picked.iter().any(|n| n == pref) {
+                        return vec![pref.to_string()];
+                    }
+                }
+                if picked.len() > 1 {
+                    let path_rank = |p: &str| -> u8 {
+                        match p {
+                            "Destruction" | "Hunt" | "Erudition" | "Remembrance" | "Elation"
+                            | "Warrior" | "Rogue" | "Mage" | "Memory" => 3,
+                            "Nihility" | "Warlock" => 2,
+                            "Harmony" | "Shaman" => 1,
+                            _ => 0,
+                        }
+                    };
+                    picked.sort_by(|a, b| {
+                        let ea = self.world.get_entity(a);
+                        let eb = self.world.get_entity(b);
+                        let sa = ea.map(|e| {
+                            (
+                                path_rank(&e.path),
+                                e.base_crit_rate * e.base_crit_dmg,
+                                e.base_atk + e.base_max_hp * 0.25,
+                            )
+                        });
+                        let sb = eb.map(|e| {
+                            (
+                                path_rank(&e.path),
+                                e.base_crit_rate * e.base_crit_dmg,
+                                e.base_atk + e.base_max_hp * 0.25,
+                            )
+                        });
+                        sb.map(|x| x.0)
+                            .cmp(&sa.map(|x| x.0))
+                            .then_with(|| {
+                                sb.map(|x| x.1)
+                                    .partial_cmp(&sa.map(|x| x.1))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .then_with(|| {
+                                sb.map(|x| x.2)
+                                    .partial_cmp(&sa.map(|x| x.2))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                    });
+                }
                 if let Some(first) = picked.into_iter().next() {
                     vec![first]
                 } else if !avoid_self {
