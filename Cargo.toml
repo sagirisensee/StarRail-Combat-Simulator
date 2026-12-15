@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "hsr_kernel",
-    "hsr_data",
-    "hsr_reconcile",
-    "hsr_cli",
+    "crates/hsr_kernel",
+    "crates/hsr_data",
+    "crates/hsr_reconcile",
+    "crates/hsr_cli",
 ]
 
 [workspace.package]
