@@ -1573,8 +1573,21 @@ fn handle_optimize_sse(
     let results: Mutex<Vec<RolloutMetrics>> = Mutex::new(Vec::with_capacity(total_combos));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let completed = std::sync::atomic::AtomicUsize::new(0);
+    let early_stops = std::sync::atomic::AtomicUsize::new(0);
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     let best_so_far: Mutex<RolloutMetrics> = Mutex::new(baseline_metrics.clone());
+    let keep_k = beam_seeds.max(1);
+    let init_cutoff = if keep_k <= 1 && baseline_metrics.victory {
+        (baseline_metrics.final_av + 0.05).min(av_budget)
+    } else {
+        av_budget
+    };
+    let cutoff_av_bits = std::sync::atomic::AtomicU64::new(init_cutoff.to_bits());
+    let top_victory_avs: Mutex<Vec<f64>> = Mutex::new(if baseline_metrics.victory {
+        vec![baseline_metrics.final_av]
+    } else {
+        Vec::new()
+    });
     let stream_mtx: Mutex<&mut TcpStream> = Mutex::new(stream);
     let last_emit: Mutex<Instant> = Mutex::new(Instant::now());
 
@@ -1584,8 +1597,11 @@ fn handle_optimize_sse(
             let results = &results;
             let first_err = &first_err;
             let completed = &completed;
+            let early_stops = &early_stops;
             let cancelled = &cancelled;
             let best_so_far = &best_so_far;
+            let cutoff_av_bits = &cutoff_av_bits;
+            let top_victory_avs = &top_victory_avs;
             let stream_mtx = &stream_mtx;
             let last_emit = &last_emit;
             let grid = &grid;
@@ -1616,8 +1632,34 @@ fn handle_optimize_sse(
                             e.policy_index = 0;
                         }
                     }
-                    match sim.run_until_av(av_budget, max_steps) {
+                    let dyn_av_budget = f64::from_bits(
+                        cutoff_av_bits.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                    .min(av_budget);
+                    match sim.run_until_av(dyn_av_budget, max_steps) {
                         Ok(sum) => {
+                            if sum.victory {
+                                let mut tv = top_victory_avs.lock().unwrap();
+                                tv.push(sum.final_av);
+                                tv.sort_by(|a, b| a.total_cmp(b));
+                                if tv.len() > keep_k {
+                                    tv.truncate(keep_k);
+                                }
+                                if tv.len() >= keep_k {
+                                    let new_cut = (tv[keep_k - 1] + 0.05).min(av_budget);
+                                    let prev = f64::from_bits(
+                                        cutoff_av_bits.load(std::sync::atomic::Ordering::Relaxed),
+                                    );
+                                    if new_cut < prev {
+                                        cutoff_av_bits.store(
+                                            new_cut.to_bits(),
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                            } else if dyn_av_budget < av_budget - 1e-6 {
+                                early_stops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             let mut non_player: FxHashSet<&str> = FxHashSet::default();
                             for e in &sim.world.entities {
                                 if e.is_enemy || e.is_countdown {
@@ -1694,6 +1736,7 @@ fn handle_optimize_sse(
                                         "轮转网格并行搜索: {done}/{total_combos} ({rate:.1} 局/s)..."
                                     ),
                                     "evaluations": done,
+                                    "early_stops": early_stops.load(std::sync::atomic::Ordering::Relaxed),
                                     "workers_used": n_jobs,
                                     "elapsed_s": (elapsed * 10.0).round() / 10.0,
                                     "best": {

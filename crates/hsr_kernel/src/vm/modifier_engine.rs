@@ -311,8 +311,9 @@ pub struct ModifierEngine {
     pub by_owner: FxHashMap<String, Vec<u64>>,
     by_owner_name: FxHashMap<(String, String), Vec<u64>>,
     by_event: FxHashMap<String, FxHashSet<u64>>,
-    by_event_owner: FxHashMap<(String, String), FxHashSet<u64>>,
+    by_event_owner: FxHashMap<String, FxHashMap<String, FxHashSet<u64>>>,
     stat_cache_by_owner: FxHashMap<String, FxHashMap<StatCacheKey, FxHashMap<StatType, (f64, f64)>>>,
+    pub stat_epoch: u64,
     reinit_zero_props_by_owner: FxHashMap<String, FxHashSet<String>>,
     deferred_prev_props_by_uid: FxHashMap<u64, FxHashMap<String, f64>>,
     skip_turn_end_uids: FxHashSet<u64>,
@@ -342,6 +343,7 @@ impl ModifierEngine {
 
     pub fn invalidate_stat_cache(&mut self, owner_id: &str) {
         self.stat_cache_by_owner.remove(owner_id);
+        self.stat_epoch = self.stat_epoch.wrapping_add(1);
     }
 
     pub fn set_reinit_zero_props(&mut self, owner_id: &str, props: FxHashSet<String>) {
@@ -924,10 +926,13 @@ impl ModifierEngine {
                     .or_default()
                     .insert(new_uid);
                 self.by_event_owner
-                    .entry((ev_name.clone(), params.owner_id.to_string()))
+                    .entry(ev_name.clone())
+                    .or_default()
+                    .entry(params.owner_id.to_string())
                     .or_default()
                     .insert(new_uid);
             }
+            self.stat_epoch = self.stat_epoch.wrapping_add(1);
             new_uid
         };
 
@@ -1408,11 +1413,12 @@ impl ModifierEngine {
                 if let Some(b) = self.by_event.get_mut(ev_name) {
                     b.remove(&uid);
                 }
-                let ok = (ev_name.clone(), owner_id.clone());
-                if let Some(ob) = self.by_event_owner.get_mut(&ok) {
-                    ob.remove(&uid);
-                    if ob.is_empty() {
-                        self.by_event_owner.remove(&ok);
+                if let Some(by_own) = self.by_event_owner.get_mut(ev_name) {
+                    if let Some(ob) = by_own.get_mut(&owner_id) {
+                        ob.remove(&uid);
+                        if ob.is_empty() {
+                            by_own.remove(&owner_id);
+                        }
                     }
                 }
             }
@@ -1590,7 +1596,8 @@ impl ModifierEngine {
         let is_listen = event_name.starts_with("OnListen");
         if let (Some(oid), false) = (owner_id, is_listen) {
             self.by_event_owner
-                .get(&(event_name.to_string(), oid.to_string()))
+                .get(event_name)
+                .and_then(|m| m.get(oid))
                 .is_some_and(|s| !s.is_empty())
         } else {
             true
@@ -1613,7 +1620,8 @@ impl ModifierEngine {
         let is_owner_scoped = owner_id.is_some() && !is_listen;
         let bucket = if is_owner_scoped {
             self.by_event_owner
-                .get(&(event_name.to_string(), owner_id.unwrap().to_string()))
+                .get(event_name)
+                .and_then(|m| m.get(owner_id.unwrap()))
         } else {
             self.by_event.get(event_name)
         };
@@ -1797,7 +1805,9 @@ impl ModifierEngine {
                     .or_default()
                     .insert(uid);
                 self.by_event_owner
-                    .entry((ev_name.clone(), inst.owner_id.clone()))
+                    .entry(ev_name.clone())
+                    .or_default()
+                    .entry(inst.owner_id.clone())
                     .or_default()
                     .insert(uid);
             }

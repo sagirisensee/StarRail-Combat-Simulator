@@ -288,6 +288,11 @@ pub fn beam_search_ult_timing_with_progress(
     let mut windows_explored = 0usize;
 
     for _ in 0..cfg.max_windows {
+        let eff_av_budget = if best_metrics.victory {
+            (best_metrics.final_av + 35.0).min(cfg.av_budget)
+        } else {
+            cfg.av_budget
+        };
         let mut next_candidates: Vec<BeamNode> = Vec::new();
         let mut any_branched = false;
 
@@ -295,7 +300,7 @@ pub fn beam_search_ult_timing_with_progress(
             if node.finished {
                 continue;
             }
-            match advance_to_next_ult_window(&mut node, cfg.av_budget, cfg.max_turns)? {
+            match advance_to_next_ult_window(&mut node, eff_av_budget, cfg.max_turns)? {
                 Some(actor) => {
                     any_branched = true;
                     let cur_av = node.sim.world.current_av;
@@ -344,7 +349,7 @@ pub fn beam_search_ult_timing_with_progress(
         let mut scored = evaluate_frontier_parallel(
             &next_candidates,
             &policies,
-            cfg.av_budget,
+            eff_av_budget,
             cfg.max_turns,
             cfg.workers,
         )?;
