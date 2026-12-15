@@ -17,20 +17,50 @@ interface OptimizerDrawerProps {
   onDoneSwitchToDiff: () => void;
 }
 
-type DepthPresetKey = 'fast' | 'standard' | 'deep' | 'custom';
+type DepthPresetKey = 'fast' | 'standard' | 'deep' | 'extreme' | 'custom';
+
+const ALL_POLICY_TOKENS = ['E', 'EA', 'EAA', 'EAAA', 'EEA', 'AE', 'A'] as const;
 
 const DEPTH_PRESETS: Record<Exclude<DepthPresetKey, 'custom'>, {
   label: string;
   desc: string;
-  lanes: number;
-  exploreBudget: number;
-  pairBudget: number;
-  pacingBudget: number;
-  refineBudget: number;
+  policies: string[];
+  beamSeeds: number;
+  beamWidth: number;
+  maxWindows: number;
 }> = {
-  fast: { label: '快速', desc: '2路·16配对·14精炼', lanes: 2, exploreBudget: 4, pairBudget: 16, pacingBudget: 10, refineBudget: 14 },
-  standard: { label: '标准', desc: '4路·40配对·28精炼', lanes: 4, exploreBudget: 8, pairBudget: 40, pacingBudget: 20, refineBudget: 28 },
-  deep: { label: '深度', desc: '8路·80配对·48精炼', lanes: 8, exploreBudget: 16, pairBudget: 80, pacingBudget: 40, refineBudget: 48 },
+  fast: {
+    label: '快速',
+    desc: '4策略·256轮转·Top1×Beam4',
+    policies: ['E', 'EA', 'EAA', 'A'],
+    beamSeeds: 1,
+    beamWidth: 4,
+    maxWindows: 16,
+  },
+  standard: {
+    label: '标准',
+    desc: '5策略·625轮转·Top3×Beam8',
+    policies: ['E', 'EA', 'EAA', 'EEA', 'A'],
+    beamSeeds: 3,
+    beamWidth: 8,
+    maxWindows: 24,
+  },
+  deep: {
+    label: '深度',
+    desc: '6策略·1296轮转·Top6×Beam12',
+    policies: ['E', 'EA', 'EAA', 'EAAA', 'EEA', 'A'],
+    beamSeeds: 6,
+    beamWidth: 12,
+    maxWindows: 28,
+  },
+  extreme: {
+    label: '极限',
+    desc: '7策略·2401轮转·Top10×Beam16',
+    policies: ['E', 'EA', 'EAA', 'EAAA', 'EEA', 'AE', 'A'],
+    beamSeeds: 10,
+    beamWidth: 16,
+    maxWindows: 36,
+  },
 };
 
 export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose, onDoneSwitchToDiff }) => {
@@ -60,18 +90,17 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
     return { maxObservedTurn: maxT, maxObservedUlt: maxU };
   }, [activeTimeline]);
 
-  const maxAllowedWorkers = Math.max(1, Math.min(16, cpuCount || 8));
+  const maxAllowedWorkers = Math.max(1, cpuCount || 16);
 
   const [mode, setMode] = useState<'local' | 'hybrid_llm'>('local');
   const [scoringMode, setScoringMode] = useState<ScoringMode | 'auto'>('auto');
   const [preset, setPreset] = useState<DepthPresetKey>('standard');
-  const [workers, setWorkers] = useState<number>(() => Math.max(1, Math.min(16, defaultWorkers || 4)));
+  const [workers, setWorkers] = useState<number>(() => Math.max(1, Math.min(maxAllowedWorkers, defaultWorkers || 8)));
   const [workersTouched, setWorkersTouched] = useState(false);
-  const [lanes, setLanes] = useState(DEPTH_PRESETS.standard.lanes);
-  const [exploreBudget, setExploreBudget] = useState(DEPTH_PRESETS.standard.exploreBudget);
-  const [pairBudget, setPairBudget] = useState(DEPTH_PRESETS.standard.pairBudget);
-  const [pacingBudget, setPacingBudget] = useState(DEPTH_PRESETS.standard.pacingBudget);
-  const [refineBudget, setRefineBudget] = useState(DEPTH_PRESETS.standard.refineBudget);
+  const [policies, setPolicies] = useState<string[]>(DEPTH_PRESETS.standard.policies);
+  const [beamSeeds, setBeamSeeds] = useState(DEPTH_PRESETS.standard.beamSeeds);
+  const [beamWidth, setBeamWidth] = useState(DEPTH_PRESETS.standard.beamWidth);
+  const [maxWindows, setMaxWindows] = useState(DEPTH_PRESETS.standard.maxWindows);
   const [maxActionIdx, setMaxActionIdx] = useState(14);
   const [maxUltIdx, setMaxUltIdx] = useState(8);
   const [runSensitivity, setRunSensitivity] = useState(true);
@@ -81,7 +110,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
     setMaxActionIdx(Math.min(24, Math.max(6, maxObservedTurn)));
     setMaxUltIdx(Math.min(14, Math.max(3, maxObservedUlt)));
     if (!workersTouched) {
-      setWorkers(Math.max(1, Math.min(maxAllowedWorkers, defaultWorkers || 4)));
+      setWorkers(Math.max(1, Math.min(maxAllowedWorkers, defaultWorkers || 8)));
     }
   }, [open, maxObservedTurn, maxObservedUlt, defaultWorkers, maxAllowedWorkers, workersTouched]);
 
@@ -92,12 +121,25 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
   const applyPreset = (key: Exclude<DepthPresetKey, 'custom'>) => {
     const p = DEPTH_PRESETS[key];
     setPreset(key);
-    setLanes(p.lanes);
-    setExploreBudget(p.exploreBudget);
-    setPairBudget(p.pairBudget);
-    setPacingBudget(p.pacingBudget);
-    setRefineBudget(p.refineBudget);
+    setPolicies([...p.policies]);
+    setBeamSeeds(p.beamSeeds);
+    setBeamWidth(p.beamWidth);
+    setMaxWindows(p.maxWindows);
   };
+
+  const togglePolicy = (tok: string) => {
+    setPreset('custom');
+    setPolicies((prev) => {
+      if (prev.includes(tok)) {
+        if (prev.length <= 1) return prev;
+        return prev.filter((x) => x !== tok);
+      }
+      return [...prev, tok];
+    });
+  };
+
+  const teamSize = Math.max(1, session?.characters.length || 4);
+  const totalCombos = Math.pow(Math.max(1, policies.length), teamSize);
 
   const [llmBaseUrl, setLlmBaseUrl] = useState('http://127.0.0.1:11434/v1');
   const [llmModel, setLlmModel] = useState('qwen2.5:14b');
@@ -180,11 +222,10 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
           team_summary: session.characters,
           search_params: {
             workers,
-            lanes,
-            explore_budget_per_lane: exploreBudget,
-            pair_budget: pairBudget,
-            pacing_budget: pacingBudget,
-            refine_budget: refineBudget,
+            policies,
+            beam_seeds: beamSeeds,
+            beam_width: beamWidth,
+            max_windows: maxWindows,
             max_action_idx: maxActionIdx,
             max_ult_idx: maxUltIdx,
           },
@@ -273,10 +314,10 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
             onClick={() => setMode('local')}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700 }}>
-              <Cpu size={15} /> 模式 A · 纯本地 VM 搜轴
+              <Cpu size={15} /> 模式 A · 纯 Rust 多核搜轴
             </div>
             <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
-              多路探索 + 局部坐标精炼 + 极简裁剪 + BasicReason，完全离线免费。
+              全队轮转网格并行搜索 + 防死锁状态克隆终结技 Beam Search，完全离线免费。
             </span>
           </button>
 
@@ -346,7 +387,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>搜索深度预设:</span>
-            {(['fast', 'standard', 'deep'] as const).map((k) => {
+            {(['fast', 'standard', 'deep', 'extreme'] as const).map((k) => {
               const p = DEPTH_PRESETS[k];
               const active = preset === k;
               return (
@@ -364,13 +405,32 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
             })}
           </div>
           <span style={{ fontSize: 11.5, color: 'var(--ax-ink-muted)' }}>
-            本机 CPU {cpuCount || '?'} 核 · 推荐并发 {defaultWorkers || 4}
+            本机 CPU {cpuCount || '?'} 核 · 推荐并发 {defaultWorkers || 8} · 当前轮转网格 {policies.length}^{teamSize} = {totalCombos.toLocaleString()} 组
           </span>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(112px, 1fr))', gap: 10 }}>
+        {/* 轮转策略池选择 */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>轮转策略池:</span>
+          {ALL_POLICY_TOKENS.map((tok) => {
+            const on = policies.includes(tok);
+            return (
+              <button
+                key={tok}
+                type="button"
+                disabled={running}
+                className={`ax-btn is-sm ${on ? 'is-primary' : ''}`}
+                onClick={() => togglePolicy(tok)}
+              >
+                {tok}
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(128px, 1fr))', gap: 10 }}>
           <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>并发进程 (Workers)</span>
+            <span>并发线程 (Workers)</span>
             <input
               type="number"
               className="ax-input"
@@ -384,72 +444,44 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
             />
           </label>
           <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>探索路数 (Lanes)</span>
+            <span>Beam 种子数 (Top-K)</span>
             <input
               type="number"
               className="ax-input"
               min={1}
               max={16}
-              value={lanes}
+              value={beamSeeds}
               onChange={(e) => {
                 setPreset('custom');
-                setLanes(Math.max(1, Math.min(16, Number(e.target.value) || 1)));
+                setBeamSeeds(Math.max(1, Math.min(16, Number(e.target.value) || 1)));
               }}
             />
           </label>
           <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>单路探索预算</span>
+            <span>Beam 宽度 (Width)</span>
             <input
               type="number"
               className="ax-input"
               min={1}
               max={32}
-              value={exploreBudget}
+              value={beamWidth}
               onChange={(e) => {
                 setPreset('custom');
-                setExploreBudget(Math.max(1, Math.min(32, Number(e.target.value) || 4)));
+                setBeamWidth(Math.max(1, Math.min(32, Number(e.target.value) || 4)));
               }}
             />
           </label>
           <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>双人配对预算</span>
+            <span>大招窗口数 (Windows)</span>
             <input
               type="number"
               className="ax-input"
-              min={0}
-              max={120}
-              value={pairBudget}
+              min={4}
+              max={64}
+              value={maxWindows}
               onChange={(e) => {
                 setPreset('custom');
-                setPairBudget(Math.max(0, Math.min(120, Number(e.target.value) || 0)));
-              }}
-            />
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>延大锚点预算</span>
-            <input
-              type="number"
-              className="ax-input"
-              min={0}
-              max={80}
-              value={pacingBudget}
-              onChange={(e) => {
-                setPreset('custom');
-                setPacingBudget(Math.max(0, Math.min(80, Number(e.target.value) || 0)));
-              }}
-            />
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>精炼预算</span>
-            <input
-              type="number"
-              className="ax-input"
-              min={2}
-              max={80}
-              value={refineBudget}
-              onChange={(e) => {
-                setPreset('custom');
-                setRefineBudget(Math.max(2, Math.min(80, Number(e.target.value) || 10)));
+                setMaxWindows(Math.max(4, Math.min(64, Number(e.target.value) || 16)));
               }}
             />
           </label>

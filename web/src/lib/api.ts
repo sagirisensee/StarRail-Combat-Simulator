@@ -230,6 +230,10 @@ export async function stepManualOnServer(
 
 export interface OptimizeSearchParams {
   workers?: number;
+  policies?: string[];
+  beam_seeds?: number;
+  beam_width?: number;
+  max_windows?: number;
   lanes?: number;
   explore_budget_per_lane?: number;
   refine_budget?: number;
