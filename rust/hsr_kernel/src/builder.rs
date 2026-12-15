@@ -2570,15 +2570,6 @@ pub fn build_battle(
         }
     }
     execute_maze_buff_ability(&mut sim, "StageAbility_Elation", &[])?;
-    let full_before_p3: FxHashSet<String> = team_names
-        .iter()
-        .filter(|n| {
-            sim.world
-                .get_entity(n)
-                .is_some_and(|e| !e.hp_explicitly_set)
-        })
-        .cloned()
-        .collect();
     let full_all_before_p3: FxHashSet<String> = sim
         .world
         .entities
@@ -2728,7 +2719,6 @@ pub fn build_battle(
         }
     }
 
-    sync_full_hps(&mut sim, &full_before_p3);
     sim.battle_started = true;
     sim.world.sync_views();
     Ok(sim)
