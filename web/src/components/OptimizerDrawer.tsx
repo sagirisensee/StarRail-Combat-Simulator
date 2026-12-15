@@ -17,7 +17,7 @@ interface OptimizerDrawerProps {
   onDoneSwitchToDiff: () => void;
 }
 
-type DepthPresetKey = 'fast' | 'standard' | 'deep' | 'extreme' | 'custom';
+type DepthPresetKey = 'fast' | 'standard' | 'deep' | 'custom';
 
 const ALL_POLICY_TOKENS = ['E', 'EA', 'EAA', 'EAAA', 'EEA', 'AE', 'A'] as const;
 
@@ -31,34 +31,26 @@ const DEPTH_PRESETS: Record<Exclude<DepthPresetKey, 'custom'>, {
 }> = {
   fast: {
     label: '快速',
-    desc: '4策略·256轮转·Top1×Beam4',
-    policies: ['E', 'EA', 'EAA', 'A'],
+    desc: '约 20–40 秒 · 81 轮转 + 轻量大招时机',
+    policies: ['E', 'EA', 'A'],
     beamSeeds: 1,
     beamWidth: 4,
-    maxWindows: 16,
+    maxWindows: 20,
   },
   standard: {
-    label: '标准',
-    desc: '5策略·625轮转·Top3×Beam8',
-    policies: ['E', 'EA', 'EAA', 'EEA', 'A'],
-    beamSeeds: 3,
-    beamWidth: 8,
-    maxWindows: 24,
+    label: '标准（推荐）',
+    desc: '约 1 分钟 · 256 轮转 + 大招时机压榨',
+    policies: ['E', 'EA', 'EAA', 'A'],
+    beamSeeds: 2,
+    beamWidth: 6,
+    maxWindows: 28,
   },
   deep: {
     label: '深度',
-    desc: '6策略·1296轮转·Top6×Beam12',
-    policies: ['E', 'EA', 'EAA', 'EAAA', 'EEA', 'A'],
-    beamSeeds: 6,
-    beamWidth: 12,
-    maxWindows: 28,
-  },
-  extreme: {
-    label: '极限',
-    desc: '7策略·2401轮转·Top10×Beam16',
-    policies: ['E', 'EA', 'EAA', 'EAAA', 'EEA', 'AE', 'A'],
-    beamSeeds: 10,
-    beamWidth: 16,
+    desc: '约 2–3 分钟 · 256 轮转 + 深度大招 Beam',
+    policies: ['E', 'EA', 'EAA', 'A'],
+    beamSeeds: 3,
+    beamWidth: 10,
     maxWindows: 36,
   },
 };
@@ -383,11 +375,11 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
           </div>
         </div>
 
-        {/* 搜索深度预设 + 超参 */}
+        {/* 一键搜轴档位 */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>搜索深度预设:</span>
-            {(['fast', 'standard', 'deep', 'extreme'] as const).map((k) => {
+            <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>搜轴档位:</span>
+            {(['fast', 'standard', 'deep'] as const).map((k) => {
               const p = DEPTH_PRESETS[k];
               const active = preset === k;
               return (
@@ -399,115 +391,129 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
                   onClick={() => applyPreset(k)}
                   title={p.desc}
                 >
-                  {p.label} ({p.desc})
+                  {p.label}
                 </button>
               );
             })}
           </div>
           <span style={{ fontSize: 11.5, color: 'var(--ax-ink-muted)' }}>
-            本机 CPU {cpuCount || '?'} 核 · 推荐并发 {defaultWorkers || 8} · 当前轮转网格 {policies.length}^{teamSize} = {totalCombos.toLocaleString()} 组
+            {preset !== 'custom' ? DEPTH_PRESETS[preset].desc : `自定义 · ${totalCombos.toLocaleString()} 轮转 · Beam ${beamWidth}`}
           </span>
         </div>
 
-        {/* 轮转策略池选择 */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>轮转策略池:</span>
-          {ALL_POLICY_TOKENS.map((tok) => {
-            const on = policies.includes(tok);
-            return (
-              <button
-                key={tok}
-                type="button"
-                disabled={running}
-                className={`ax-btn is-sm ${on ? 'is-primary' : ''}`}
-                onClick={() => togglePolicy(tok)}
-              >
-                {tok}
-              </button>
-            );
-          })}
-        </div>
+        {/* 高级参数默认折叠，一键搜轴无需关心 */}
+        <details
+          style={{
+            padding: '8px 12px',
+            borderRadius: 10,
+            background: 'var(--ax-surface-soft)',
+            border: '1px solid var(--ax-line)',
+          }}
+        >
+          <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>
+            高级参数（一般无需修改 · CPU {cpuCount || '?'} 核 / 并发 {workers} / {totalCombos.toLocaleString()} 轮转）
+          </summary>
+          <div style={{ display: 'grid', gap: 10, marginTop: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>轮转策略池:</span>
+              {ALL_POLICY_TOKENS.map((tok) => {
+                const on = policies.includes(tok);
+                return (
+                  <button
+                    key={tok}
+                    type="button"
+                    disabled={running}
+                    className={`ax-btn is-sm ${on ? 'is-primary' : ''}`}
+                    onClick={() => togglePolicy(tok)}
+                  >
+                    {tok}
+                  </button>
+                );
+              })}
+            </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(128px, 1fr))', gap: 10 }}>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>并发线程 (Workers)</span>
-            <input
-              type="number"
-              className="ax-input"
-              min={1}
-              max={maxAllowedWorkers}
-              value={workers}
-              onChange={(e) => {
-                setWorkersTouched(true);
-                setWorkers(Math.max(1, Math.min(maxAllowedWorkers, Number(e.target.value) || 1)));
-              }}
-            />
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>Beam 种子数 (Top-K)</span>
-            <input
-              type="number"
-              className="ax-input"
-              min={1}
-              max={16}
-              value={beamSeeds}
-              onChange={(e) => {
-                setPreset('custom');
-                setBeamSeeds(Math.max(1, Math.min(16, Number(e.target.value) || 1)));
-              }}
-            />
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>Beam 宽度 (Width)</span>
-            <input
-              type="number"
-              className="ax-input"
-              min={1}
-              max={32}
-              value={beamWidth}
-              onChange={(e) => {
-                setPreset('custom');
-                setBeamWidth(Math.max(1, Math.min(32, Number(e.target.value) || 4)));
-              }}
-            />
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>大招窗口数 (Windows)</span>
-            <input
-              type="number"
-              className="ax-input"
-              min={4}
-              max={64}
-              value={maxWindows}
-              onChange={(e) => {
-                setPreset('custom');
-                setMaxWindows(Math.max(4, Math.min(64, Number(e.target.value) || 16)));
-              }}
-            />
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>最大变异动次</span>
-            <input
-              type="number"
-              className="ax-input"
-              min={2}
-              max={24}
-              value={maxActionIdx}
-              onChange={(e) => setMaxActionIdx(Math.max(2, Math.min(24, Number(e.target.value) || 6)))}
-            />
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            <span>最大终结技次</span>
-            <input
-              type="number"
-              className="ax-input"
-              min={1}
-              max={14}
-              value={maxUltIdx}
-              onChange={(e) => setMaxUltIdx(Math.max(1, Math.min(14, Number(e.target.value) || 4)))}
-            />
-          </label>
-        </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(128px, 1fr))', gap: 10 }}>
+              <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                <span>并发线程 (Workers)</span>
+                <input
+                  type="number"
+                  className="ax-input"
+                  min={1}
+                  max={maxAllowedWorkers}
+                  value={workers}
+                  onChange={(e) => {
+                    setWorkersTouched(true);
+                    setWorkers(Math.max(1, Math.min(maxAllowedWorkers, Number(e.target.value) || 1)));
+                  }}
+                />
+              </label>
+              <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                <span>Beam 种子数 (Top-K)</span>
+                <input
+                  type="number"
+                  className="ax-input"
+                  min={1}
+                  max={16}
+                  value={beamSeeds}
+                  onChange={(e) => {
+                    setPreset('custom');
+                    setBeamSeeds(Math.max(1, Math.min(16, Number(e.target.value) || 1)));
+                  }}
+                />
+              </label>
+              <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                <span>Beam 宽度 (Width)</span>
+                <input
+                  type="number"
+                  className="ax-input"
+                  min={1}
+                  max={32}
+                  value={beamWidth}
+                  onChange={(e) => {
+                    setPreset('custom');
+                    setBeamWidth(Math.max(1, Math.min(32, Number(e.target.value) || 4)));
+                  }}
+                />
+              </label>
+              <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                <span>大招窗口数 (Windows)</span>
+                <input
+                  type="number"
+                  className="ax-input"
+                  min={4}
+                  max={64}
+                  value={maxWindows}
+                  onChange={(e) => {
+                    setPreset('custom');
+                    setMaxWindows(Math.max(4, Math.min(64, Number(e.target.value) || 16)));
+                  }}
+                />
+              </label>
+              <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                <span>最大变异动次</span>
+                <input
+                  type="number"
+                  className="ax-input"
+                  min={2}
+                  max={24}
+                  value={maxActionIdx}
+                  onChange={(e) => setMaxActionIdx(Math.max(2, Math.min(24, Number(e.target.value) || 6)))}
+                />
+              </label>
+              <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                <span>最大终结技次</span>
+                <input
+                  type="number"
+                  className="ax-input"
+                  min={1}
+                  max={14}
+                  value={maxUltIdx}
+                  onChange={(e) => setMaxUltIdx(Math.max(1, Math.min(14, Number(e.target.value) || 4)))}
+                />
+              </label>
+            </div>
+          </div>
+        </details>
 
         {mode === 'hybrid_llm' && (
           <div
