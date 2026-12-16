@@ -687,6 +687,42 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                     ev.ability_name
                 );
             }
+            println!("  End State:");
+            for e in &sim.world.entities {
+                if e.is_countdown || e.is_stage_controller || e.is_battle_event {
+                    continue;
+                }
+                if e.is_enemy {
+                    if e.current_hp > 0.0 || e.is_infinite_hp {
+                        println!(
+                            "    [ENEMY ] {:<16} hp={:.0}/{:.0} inf={} lock={:.2} phase={}/{} tough={:.0}/{:.0}",
+                            e.name,
+                            e.current_hp,
+                            e.base_max_hp,
+                            e.is_infinite_hp,
+                            e.hp_lock_ratio,
+                            e.monster_phase,
+                            e.max_phase,
+                            e.current_toughness,
+                            e.max_toughness
+                        );
+                    }
+                } else {
+                    let req = sim.ultimate_energy_required(&e.name);
+                    let can_u = sim.can_cast_ultimate(&e.name);
+                    println!(
+                        "    [PLAYER] {:<16} hp={:.0}/{:.0} ep={:.1}/{:.1} req={:.1} can_ult={} usable03={}",
+                        e.name,
+                        e.current_hp,
+                        e.base_max_hp,
+                        e.energy,
+                        e.max_energy,
+                        req,
+                        can_u,
+                        sim.is_skill_usable_ref(&e.name, "Skill03")
+                    );
+                }
+            }
         }
         if let Some(ref json_path) = args.json_out {
             let timeline_json: Vec<Value> = sim
@@ -1158,6 +1194,42 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                     ev.damage_dealt,
                     ev.ability_name
                 );
+            }
+            println!("  End State:");
+            for e in &sim.world.entities {
+                if e.is_countdown || e.is_stage_controller || e.is_battle_event {
+                    continue;
+                }
+                if e.is_enemy {
+                    if e.current_hp > 0.0 || e.is_infinite_hp {
+                        println!(
+                            "    [ENEMY ] {:<16} hp={:.0}/{:.0} inf={} lock={:.2} phase={}/{} tough={:.0}/{:.0}",
+                            e.name,
+                            e.current_hp,
+                            e.base_max_hp,
+                            e.is_infinite_hp,
+                            e.hp_lock_ratio,
+                            e.monster_phase,
+                            e.max_phase,
+                            e.current_toughness,
+                            e.max_toughness
+                        );
+                    }
+                } else {
+                    let req = sim.ultimate_energy_required(&e.name);
+                    let can_u = sim.can_cast_ultimate(&e.name);
+                    println!(
+                        "    [PLAYER] {:<16} hp={:.0}/{:.0} ep={:.1}/{:.1} req={:.1} can_ult={} usable03={}",
+                        e.name,
+                        e.current_hp,
+                        e.base_max_hp,
+                        e.energy,
+                        e.max_energy,
+                        req,
+                        can_u,
+                        sim.is_skill_usable_ref(&e.name, "Skill03")
+                    );
+                }
             }
         }
     }

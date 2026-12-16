@@ -1494,7 +1494,7 @@ impl BattleWorld {
                 for (r_idx, rng) in watch.ranges.iter().enumerate() {
                     let lo = rng.min.eval(|h| self.resolve_hash_value(h, &ctx), -1e18);
                     let hi = rng.max.eval(|h| self.resolve_hash_value(h, &ctx), 1e18);
-                    let in_range = cur_val >= lo - 1e-9 && cur_val <= hi + 1e-9;
+                    let in_range = rng.contains(cur_val, lo, hi);
                     if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
                         m.range_states.insert(("apc".to_string(), w_idx, r_idx), in_range);
                     }
@@ -1519,7 +1519,7 @@ impl BattleWorld {
                 for (r_idx, rng) in watch.ranges.iter().enumerate() {
                     let lo = rng.min.eval(|h| self.resolve_hash_value(h, &ctx), -1e18);
                     let hi = rng.max.eval(|h| self.resolve_hash_value(h, &ctx), 1e18);
-                    let in_range = cur_val >= lo - 1e-9 && cur_val <= hi + 1e-9;
+                    let in_range = rng.contains(cur_val, lo, hi);
                     if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
                         m.range_states.insert(("dvc".to_string(), w_idx, r_idx), in_range);
                     }
@@ -1614,7 +1614,7 @@ impl BattleWorld {
                     cb_ctx.change_clamped_add = delta;
                     let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
                     let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
-                    let in_range = cur_val >= lo - 1e-9 && cur_val <= hi + 1e-9;
+                    let in_range = rng.contains(cur_val, lo, hi);
                     let key = ("apc".to_string(), w_idx, r_idx);
                     let was_in = self
                         .modifier_engine
@@ -1706,7 +1706,7 @@ impl BattleWorld {
                     cb_ctx.change_clamped_add = delta;
                     let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
                     let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
-                    let in_range = new_val >= lo - 1e-9 && new_val <= hi + 1e-9;
+                    let in_range = rng.contains(new_val, lo, hi);
                     let key = ("dvc".to_string(), w_idx, r_idx);
                     let was_in = self
                         .modifier_engine

@@ -413,10 +413,44 @@ impl TurnSimulator {
     }
 
     pub(crate) fn has_living_side(&self, is_enemy: bool) -> bool {
+        if is_enemy {
+            let mut has_any_finite = false;
+            let mut has_living_finite = false;
+            let mut has_infinite = false;
+            for e in &self.world.entities {
+                if !e.is_enemy || e.is_countdown || e.is_stage_controller || e.is_battle_event {
+                    continue;
+                }
+                if let Some(ref leader_name) = e.group_leader_name {
+                    let leader_dead = self
+                        .world
+                        .entities
+                        .iter()
+                        .find(|l| &l.name == leader_name)
+                        .is_some_and(|l| l.current_hp <= 0.0 && !l.is_infinite_hp);
+                    if leader_dead {
+                        continue;
+                    }
+                }
+                if e.is_infinite_hp {
+                    has_infinite = true;
+                } else {
+                    has_any_finite = true;
+                    if e.current_hp > 0.0 {
+                        has_living_finite = true;
+                    }
+                }
+            }
+            if has_any_finite {
+                return has_living_finite;
+            }
+            return has_infinite;
+        }
         self.world.entities.iter().any(|e| {
-            e.is_enemy == is_enemy
+            !e.is_enemy
                 && !e.is_countdown
                 && !e.is_stage_controller
+                && !e.is_battle_event
                 && (e.current_hp > 0.0 || e.is_infinite_hp)
         })
     }
@@ -1101,7 +1135,7 @@ impl TurnSimulator {
             .copied()
             .unwrap_or(0.0);
         if dyn_need > 0.0 {
-            return cost.max(dyn_need);
+            return dyn_need;
         }
         cost
     }

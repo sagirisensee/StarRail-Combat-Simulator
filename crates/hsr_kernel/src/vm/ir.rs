@@ -201,10 +201,34 @@ pub struct CallbackDef {
 pub struct RangeWatchDef {
     pub min: DynamicFloatSpec,
     pub max: DynamicFloatSpec,
+    pub min_inclusive: bool,
+    pub max_inclusive: bool,
     pub trigger_clamped_change: bool,
     pub on_enter: Arc<[Value]>,
     pub on_change: Arc<[Value]>,
     pub on_exit: Arc<[Value]>,
+}
+
+impl RangeWatchDef {
+    /// Evaluate official HSR range containment (`MinInclusive` defaults to `true`,
+    /// `MaxInclusive` defaults to `false` for half-open `[Min, Max)` ranges unless
+    /// `Min == Max` point-equality).
+    pub fn contains(&self, val: f64, lo: f64, hi: f64) -> bool {
+        if (hi - lo).abs() < 1e-9 {
+            return (val - lo).abs() <= 1e-9;
+        }
+        let ge_lo = if self.min_inclusive {
+            val >= lo - 1e-9
+        } else {
+            val > lo + 1e-9
+        };
+        let le_hi = if self.max_inclusive {
+            val <= hi + 1e-9
+        } else {
+            val < hi - 1e-9
+        };
+        ge_lo && le_hi
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +359,14 @@ fn parse_range_watch(v: &Value) -> Option<RangeWatchDef> {
         .get("Max")
         .map(|x| DynamicFloatSpec::from_json(x, 1e18))
         .unwrap_or(DynamicFloatSpec::Fixed(1e18));
+    let min_inclusive = map
+        .get("MinInclusive")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_inclusive = map
+        .get("MaxInclusive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let trigger_clamped_change = map
         .get("TriggerClampedChange")
         .and_then(Value::as_bool)
@@ -348,6 +380,8 @@ fn parse_range_watch(v: &Value) -> Option<RangeWatchDef> {
     Some(RangeWatchDef {
         min,
         max,
+        min_inclusive,
+        max_inclusive,
         trigger_clamped_change,
         on_enter: extract_tasks("OnEnterRange"),
         on_change: extract_tasks("OnChange"),
