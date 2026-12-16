@@ -161,7 +161,7 @@ export const UploadPage: React.FC = () => {
             <div>
               <strong style={{ fontSize: 14 }}>可选：导入角色遗器档案 (.json)</strong>
               <div style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
-                用于补充展示遗器副词条与套装明细，不导入也可直接排轴。
+                支持 HoYoLAB、FreeSR (freesr-data.json) 及导出档案，用于补充展示遗器词条明细。
               </div>
             </div>
           </div>
