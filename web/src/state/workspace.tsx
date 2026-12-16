@@ -297,8 +297,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const loadDemoSession = useCallback(() => {
+    if (backendOk) {
+      void loadSampleLog('battle_20261122_023506.jsonl');
+      return;
+    }
     applyNewSession(DEMO_SESSION, null, null);
-  }, [applyNewSession]);
+  }, [applyNewSession, backendOk, loadSampleLog]);
 
   const setCharDbFile = useCallback(
     (filename: string, rawJson: Record<string, unknown>) => {
