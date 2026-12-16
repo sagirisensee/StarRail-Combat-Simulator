@@ -330,7 +330,7 @@ pub fn beam_search_ult_timing_with_progress(
                     let ready_actors = all_ready_unheld_ults(&node.sim, &node.held_here);
                     for actor in ready_actors {
                         if has_friend_select_ult(&node.sim, &actor) {
-                            let allies = friend_select_allies(&node.sim, &actor);
+                            let allies = friend_select_ult_allies(&node.sim, &actor);
                             for ally in allies {
                                 let mut cast_node = node.clone();
                                 if cast_node
@@ -839,35 +839,44 @@ fn has_friend_select_ult(sim: &TurnSimulator, actor: &str) -> bool {
     })
 }
 
+fn friend_select_allies_for_skill(sim: &TurnSimulator, actor: &str, sk_key: &str) -> Vec<String> {
+    let exact = sim.valid_friend_select_targets(actor, sk_key);
+    if !exact.is_empty() {
+        return exact;
+    }
+    // Fallback: check any FriendSelect skill on this actor (e.g. mapped Skill12/Skill22).
+    if let Some(ss) = sim.skill_sets.get(actor) {
+        let mut keys: Vec<&String> = ss
+            .skill_target_infos
+            .iter()
+            .filter(|(_, ti)| {
+                ti.get("TargetType").and_then(serde_json::Value::as_str) == Some("FriendSelect")
+            })
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort();
+        for k in keys {
+            let v = sim.valid_friend_select_targets(actor, k);
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn friend_select_allies(sim: &TurnSimulator, actor: &str) -> Vec<String> {
-    let avoid_self = sim
-        .skill_sets
-        .get(actor)
-        .and_then(|ss| {
-            ss.skill_target_infos
-                .values()
-                .find(|ti| {
-                    ti.get("TargetType").and_then(serde_json::Value::as_str) == Some("FriendSelect")
-                })
-                .and_then(|ti| ti.get("AvoidSelf"))
-                .and_then(serde_json::Value::as_bool)
-        })
-        .unwrap_or(false);
-    sim.world
-        .entities
-        .iter()
-        .filter(|e| {
-            !e.is_enemy
-                && !e.is_memosprite
-                && !e.is_countdown
-                && !e.is_battle_event
-                && !e.is_stage_controller
-                && !e.is_departed
-                && (e.current_hp > 0.0 || e.is_infinite_hp)
-                && (!avoid_self || e.name != actor)
-        })
-        .map(|e| e.name.clone())
-        .collect()
+    friend_select_allies_for_skill(sim, actor, "Skill02")
+}
+
+fn friend_select_ult_allies(sim: &TurnSimulator, actor: &str) -> Vec<String> {
+    let ult_sk_key = sim
+        .world
+        .control_skill_mapping
+        .get(&(actor.to_string(), "ControlSkill03".to_string()))
+        .map(String::as_str)
+        .unwrap_or("Skill03");
+    friend_select_allies_for_skill(sim, actor, ult_sk_key)
 }
 
 pub struct JointTargetSweepResult {
@@ -1466,7 +1475,7 @@ pub fn refine_ally_targets(
                             *c += 1;
                             *c
                         };
-                        let allies = friend_select_allies(&sim, &ready_actor);
+                        let allies = friend_select_ult_allies(&sim, &ready_actor);
                         let cur_def = explicit_tgt.as_deref().unwrap_or_else(|| {
                             sim.world
                                 .get_entity(&ready_actor)

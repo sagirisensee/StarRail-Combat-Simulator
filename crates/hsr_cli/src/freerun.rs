@@ -1128,6 +1128,19 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 );
             }
         }
+        if let Some((_, ref best_sim)) = refined_best {
+            let audit = hsr_kernel::audit::audit_turn_log(best_sim);
+            println!(
+                "  Legality Audit: {} (errors={}, warnings={}, notices={})",
+                if audit.passed { "PASS" } else { "FAIL" },
+                audit.error_count,
+                audit.warning_count,
+                audit.notice_count
+            );
+            for iss in &audit.issues {
+                println!("    [{:?}/{}] {}", iss.severity, iss.code, iss.message);
+            }
+        }
     }
 
     if args.timeline {
@@ -1168,6 +1181,10 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         if let Some((ref m, ref sim)) = refined_best {
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("refined".to_string(), metrics_to_json(m));
+                let audit = hsr_kernel::audit::audit_turn_log(sim);
+                if let Ok(audit_val) = serde_json::to_value(&audit) {
+                    obj.insert("audit".to_string(), audit_val);
+                }
                 if args.timeline {
                     let tl: Vec<Value> = sim
                         .turn_log
