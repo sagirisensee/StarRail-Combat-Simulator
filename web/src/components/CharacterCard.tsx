@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ChevronDown, ChevronUp, ShieldCheck } from 'lucide-react';
 import type { CharacterCard as CharacterCardType } from '../types';
 import { AvatarMedallion } from './AvatarMedallion';
+import { resolveElementIconUrl, resolvePathIconUrl } from '../lib/assets';
 
 function fmtPct(v: number): string {
   return `${(v * 100).toFixed(1)}%`;
@@ -22,6 +23,7 @@ export const CharacterCard: React.FC<{ card: CharacterCardType }> = ({ card }) =
       <div className="ax-char-head">
         <AvatarMedallion
           name={card.name}
+          avatarId={card.uid}
           element={card.element}
           size={48}
           eidolon={card.eidolon}
@@ -32,8 +34,20 @@ export const CharacterCard: React.FC<{ card: CharacterCardType }> = ({ card }) =
             {card.enhanced && <span className="ax-badge is-brand">强化版</span>}
             <span className="ax-badge">Lv.{card.level}</span>
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, fontSize: 12, color: 'var(--ax-ink-muted)' }}>
-            <span>{card.element_cn} · {card.path_cn}</span>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--ax-ink-muted)' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              {resolveElementIconUrl(card.element) && (
+                <img className="ax-inline-icon" src={resolveElementIconUrl(card.element)!} alt={card.element_cn} />
+              )}
+              {card.element_cn}
+            </span>
+            <span>·</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              {resolvePathIconUrl(card.path) && (
+                <img className="ax-inline-icon is-path" src={resolvePathIconUrl(card.path)!} alt={card.path_cn} />
+              )}
+              {card.path_cn}
+            </span>
             {card.light_cone && (
               <span>
                 · {card.light_cone.name} <b>叠{card.light_cone.rank}</b>
