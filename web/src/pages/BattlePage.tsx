@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bot, Check, RotateCcw, Save, Shield, Swords, Undo2, X, Zap } from 'lucide-react';
+import { Bot, RotateCcw, Save, Shield, Swords, Undo2, X, Zap } from 'lucide-react';
 import { AvatarMedallion } from '../components/AvatarMedallion';
 import { resolveSkillType, shouldShowSkillTypeBadge } from '../lib/dict';
 import { useWorkspace } from '../state/workspace';
@@ -51,7 +51,6 @@ export const BattlePage: React.FC = () => {
   } = useWorkspace();
 
   const [selectedTarget, setSelectedTarget] = useState<string>('');
-  const [ultQueue, setUltQueue] = useState<Array<{ actor: string; target?: string | null }>>([]);
   const [pendingUltActor, setPendingUltActor] = useState<StageAllyUnit | null>(null);
   const [inspectModsUnit, setInspectModsUnit] = useState<StageAllyUnit | StageEnemyUnit | null>(null);
   const [logOpen, setLogOpen] = useState(true);
@@ -75,7 +74,6 @@ export const BattlePage: React.FC = () => {
   const prompt = state?.prompt ?? null;
 
   useEffect(() => {
-    setUltQueue([]);
     setPendingUltActor(null);
     if (!prompt) {
       setSelectedTarget('');
@@ -97,7 +95,10 @@ export const BattlePage: React.FC = () => {
 
   const canFireAllyUltNow =
     manualStepData?.status !== 'finished' &&
-    (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action' || prompt?.kind === 'auto_turn');
+    (prompt?.kind === 'turn_action' ||
+      prompt?.kind === 'insert_action' ||
+      prompt?.kind === 'auto_turn' ||
+      prompt?.kind === 'ultimate_window');
 
   const allTargetsForUnit = useMemo(() => {
     if (!prompt) return [];
@@ -153,16 +154,17 @@ export const BattlePage: React.FC = () => {
     );
   }
 
-  const toggleUltCast = (actor: string, defaultTgt: string | null) => {
-    setUltQueue((prev) => {
-      const idx = prev.findIndex((x) => x.actor === actor);
-      if (idx >= 0) return prev.filter((x) => x.actor !== actor);
-      return [...prev, { actor, target: defaultTgt }];
-    });
-  };
-
-  const updateUltCastTarget = (actor: string, tgt: string) => {
-    setUltQueue((prev) => prev.map((x) => (x.actor === actor ? { ...x, target: tgt } : x)));
+  const submitAllyUltCast = (actor: string, target: string | null) => {
+    if (prompt?.kind === 'ultimate_window') {
+      void submitManualDecision({ kind: 'ult', casts: [{ actor, target }] });
+    } else {
+      void submitManualDecision({
+        kind: 'ult_now',
+        actor,
+        before_actor: currentActorName || undefined,
+        target,
+      });
+    }
   };
 
   const handleTriggerAllyUlt = (al: StageAllyUnit) => {
@@ -171,12 +173,7 @@ export const BattlePage: React.FC = () => {
     if (cands.length === 0) {
       // 自身 / 群体终结技（如云璃、符玄、知更鸟、缇宝）：一键直接释放，无需选目标
       setPendingUltActor(null);
-      void submitManualDecision({
-        kind: 'ult_now',
-        actor: al.name,
-        before_actor: currentActorName || undefined,
-        target: null,
-      });
+      submitAllyUltCast(al.name, null);
     } else {
       setPendingUltActor((cur) => (cur?.name === al.name ? null : al));
     }
@@ -325,9 +322,9 @@ export const BattlePage: React.FC = () => {
                 </>
               ) : prompt?.kind === 'ultimate_window' ? (
                 <>
-                  <strong style={{ color: 'var(--st-ult)' }}>终结技插队窗口 · {prompt.window_label}</strong>
+                  <strong style={{ color: 'var(--st-ult)' }}>终结技就绪 · AV {state.av.toFixed(2)}</strong>
                   <span>
-                    可释放: {prompt.ready_ults.map((u) => u.actor).join(' / ')}（点击下方排队施放或跳过）
+                    {prompt.ready_ults.map((u) => u.actor).join(' / ')} 能量已满 — 点角色卡片「释放终结技」立即插大，或点继续憋大
                   </span>
                 </>
               ) : prompt?.kind === 'auto_turn' ? (
@@ -522,12 +519,7 @@ export const BattlePage: React.FC = () => {
                     onClick={() => {
                       const actor = pendingUltActor.name;
                       setPendingUltActor(null);
-                      void submitManualDecision({
-                        kind: 'ult_now',
-                        actor,
-                        before_actor: currentActorName || undefined,
-                        target: tgt,
-                      });
+                      submitAllyUltCast(actor, tgt);
                     }}
                   >
                     {tgt}
@@ -658,86 +650,18 @@ export const BattlePage: React.FC = () => {
           )}
 
           {prompt?.kind === 'ultimate_window' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-                {prompt.ready_ults.map((ru) => {
-                  const qIdx = ultQueue.findIndex((q) => q.actor === ru.actor);
-                  const picked = qIdx >= 0;
-                  const curTgt = picked ? ultQueue[qIdx].target || ru.candidates[0] || '' : ru.candidates[0] || '';
-                  return (
-                    <div
-                      key={ru.actor}
-                      style={{
-                        padding: '8px 12px',
-                        borderRadius: 12,
-                        border: `1.5px solid ${picked ? 'var(--st-ult)' : 'var(--st-border)'}`,
-                        background: 'var(--st-panel-2)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 10,
-                      }}
-                    >
-                      <button
-                        type="button"
-                        className={`ax-stage-btn ${picked ? 'is-ult' : ''}`}
-                        style={{ height: 30, fontSize: 12.5 }}
-                        onClick={() => {
-                          if (ru.candidates.length === 0 && prompt.ready_ults.length === 1) {
-                            void submitManualDecision({ kind: 'ult', casts: [{ actor: ru.actor, target: null }] });
-                          } else {
-                            toggleUltCast(ru.actor, ru.candidates[0] ?? null);
-                          }
-                        }}
-                      >
-                        <Zap size={13} />
-                        {ru.candidates.length === 0 && prompt.ready_ults.length === 1
-                          ? `立即释放 ${ru.actor}`
-                          : picked
-                            ? `#${qIdx + 1} ${ru.actor}`
-                            : `选定 ${ru.actor}`}
-                      </button>
-
-                      {ru.candidates.length === 0 && (
-                        <span style={{ fontSize: 11.5, color: 'var(--st-muted)' }}>无需选目标</span>
-                      )}
-
-                      {picked && ru.candidates.length > 0 && (
-                        <select
-                          className="ax-select"
-                          style={{ height: 30, background: 'var(--st-panel)', color: 'var(--st-ink)' }}
-                          value={curTgt}
-                          onChange={(e) => updateUltCastTarget(ru.actor, e.target.value)}
-                        >
-                          {ru.candidates.map((c) => (
-                            <option key={c} value={c}>
-                              目标: {c}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button
-                  type="button"
-                  className="ax-stage-btn"
-                  disabled={manualBusy}
-                  onClick={() => void submitManualDecision({ kind: 'ult', casts: [] })}
-                >
-                  跳过 / 憋大
-                </button>
-                <button
-                  type="button"
-                  className="ax-stage-btn is-ult"
-                  disabled={manualBusy || ultQueue.length === 0}
-                  onClick={() => void submitManualDecision({ kind: 'ult', casts: ultQueue })}
-                >
-                  <Check size={14} /> 释放已选终结技 ({ultQueue.length})
-                </button>
-              </div>
+            <div className="ax-cmd-row" style={{ justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 12.5, color: 'var(--st-muted)' }}>
+                点击上方高亮角色的「释放终结技」可立即在当前 AV ({state.av.toFixed(2)}) 插大；暂不施放则继续推进，憋大期间不会重复弹窗。
+              </span>
+              <button
+                type="button"
+                className="ax-stage-btn"
+                disabled={manualBusy}
+                onClick={() => void submitManualDecision({ kind: 'ult', casts: [] })}
+              >
+                继续（暂不施放 / 憋大）
+              </button>
             </div>
           )}
 
