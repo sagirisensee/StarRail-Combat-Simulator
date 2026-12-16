@@ -207,6 +207,8 @@ pub fn extract_json_block(text: &str) -> Result<Value, String> {
 pub struct TeamMemberBrief {
     pub name: String,
     pub current_policy: String,
+    pub actual_actions: String,
+    pub skill_locked_after_ult: bool,
     pub valid_ally_targets: Vec<String>,
     pub current_ally_target: Option<String>,
     pub damage_pct: f64,
@@ -261,6 +263,8 @@ pub fn coach_propose_candidates(
             json!({
                 "name": m.name,
                 "policy": m.current_policy,
+                "actual_actions": m.actual_actions,
+                "skill_locked_after_ult": m.skill_locked_after_ult,
                 "valid_ally_targets": m.valid_ally_targets,
                 "current_ally_target": m.current_ally_target,
                 "damage_pct": (m.damage_pct * 10.0).round() / 10.0,
@@ -289,7 +293,7 @@ pub fn coach_propose_candidates(
         "当前 Rust 搜轴结果战报如下：\n{}\n\n\
 请分析当前轴的瓶颈（如战技点分配、辅C/主C循环节奏、单拐目标、集火目标、生存压力），提出 3 个**彼此不同且未尝试过**的新策略候选，目标是在保证通关前提下进一步压低 final_av（未通关则优先打通）。\n\
 约束：\n\
-1. `policies` 的值只能由大写字母 `E` 和 `A` 组成的循环序列（长度 1~6，如 `E`, `A`, `EA`, `EAA`, `EEA`, `EEAA`, `EAE`, `EAAA`），支持非基础模板的自定义分段循环；\n\
+1. `policies` 的值只能由大写字母 `E` 和 `A` 组成的循环序列（长度 1~6，如 `E`, `A`, `EA`, `EAA`, `EEA`, `EEAA`, `EAE`, `EAAA`），支持非基础模板的自定义分段循环；若某角色 `skill_locked_after_ult=true`（开大后战技按钮隐藏、只能普攻），请不要浪费名额去改她开大后的 `EA/EAA` 模板（仅开大前选 `E` 或 `A` 有意义）；\n\
 2. `ally_targets` 只能为 `valid_ally_targets` 非空的角色指定，且值必须严格来自该角色的 `valid_ally_targets`；\n\
 3. `enemy_target_policy` 只能是 `boss` / `unbroken` / `broken` / `lowest_hp` / `center` 之一。\n\
 严格输出以下 JSON 格式：\n\
@@ -494,13 +498,17 @@ pub fn generate_rotation_guide(
             }
         }
     }
+    let actual_sequences: Vec<(String, String)> = policies
+        .iter()
+        .map(|(n, _)| (n.clone(), format_actual_action_sequence(sim, n)))
+        .collect();
     let notices: Vec<&str> = audit.issues.iter().map(|i| i.message.as_str()).collect();
     let payload = json!({
         "victory": metrics.victory,
         "final_av": (metrics.final_av * 100.0).round() / 100.0,
         "final_wave": metrics.final_wave,
         "player_damage": metrics.player_damage.round(),
-        "policies": policies,
+        "actual_actions": actual_sequences,
         "ally_targets": ally_targets,
         "enemy_target_policy": enemy_aim,
         "audit_passed": audit.passed,
@@ -509,7 +517,7 @@ pub fn generate_rotation_guide(
     });
 
     let user = format!(
-        "以下是已通过 Rust 引擎与合法性审计的排轴数据，请输出 3~5 条精简的「实机抄作业要点」（直接用编号列表，控制在 250 字以内）：\n{}",
+        "以下是已通过 Rust 引擎与合法性审计的排轴数据（请严格以 `actual_actions` 和 `timeline_head` 的实际执行动作为准，不要编造未出现的战技/普攻），请输出 3~5 条精简的「实机抄作业要点」（直接用编号列表，控制在 250 字以内）：\n{}",
         serde_json::to_string_pretty(&payload).unwrap_or_default()
     );
     cfg.chat(system, &user, 2048, 0.3)
@@ -582,16 +590,21 @@ pub fn build_coach_report(
                 .get_entity(name)
                 .map(|e| e.current_hp)
                 .unwrap_or(0.0);
+            let ults = ult_counts.get(name).copied().unwrap_or(0);
+            let actual_actions = format_actual_action_sequence(sim, name);
+            let skill_locked_after_ult = ults > 0 && !sim.is_skill_usable_ref(name, "Skill02");
             TeamMemberBrief {
                 name: name.clone(),
                 current_policy: pol.clone(),
+                actual_actions,
+                skill_locked_after_ult,
                 valid_ally_targets: valid_targets_by_member
                     .get(name)
                     .cloned()
                     .unwrap_or_default(),
                 current_ally_target: ally_targets.get(name).cloned(),
                 damage_pct: pct,
-                ult_casts: ult_counts.get(name).copied().unwrap_or(0),
+                ult_casts: ults,
                 ended_hp: hp,
             }
         })
@@ -614,6 +627,34 @@ pub fn build_coach_report(
         wave_end_avs: wave_end_map.into_iter().collect(),
         audit_notices,
         history: history.to_vec(),
+    }
+}
+
+/// Format a character's actual executed turn/ult sequence from `sim.turn_log`
+/// (e.g. `E→E→大→A→大→A`), reflecting real `VisibleCondition`/`UsableConditions` enforcement.
+pub fn format_actual_action_sequence(sim: &TurnSimulator, actor_name: &str) -> String {
+    let mut tokens: Vec<&'static str> = Vec::new();
+    for ev in &sim.turn_log {
+        if ev.actor_name != actor_name {
+            continue;
+        }
+        match ev.action_kind.as_str() {
+            "Basic" => tokens.push("A"),
+            "Skill" => {
+                if !ev.ability_name.contains("Skill21") && !ev.ability_name.contains("Skill11") {
+                    tokens.push("E");
+                }
+            }
+            "Ultimate" => tokens.push("大"),
+            _ => {}
+        }
+    }
+    if tokens.is_empty() {
+        "-".to_string()
+    } else if tokens.len() > 24 {
+        format!("{}…({}动)", tokens[..24].join("→"), tokens.len())
+    } else {
+        tokens.join("→")
     }
 }
 

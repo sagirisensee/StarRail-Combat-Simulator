@@ -834,6 +834,10 @@ fn build_simulate_response(
         "damage_by_type": dmg_by_type,
         "action_counts": action_counts,
         "ult_counts": ult_counts,
+        "actual_actions": team_set
+            .iter()
+            .map(|n| (n.clone(), crate::llm::format_actual_action_sequence(sim, n)))
+            .collect::<BTreeMap<String, String>>(),
         "timeline": timeline,
         "plan": plan.cloned().unwrap_or_else(|| json!({"members": []})),
         "diagnostics": diagnostics,
@@ -3650,6 +3654,8 @@ fn dispatch_request(
                             Some(crate::llm::TeamMemberBrief {
                                 name,
                                 current_policy: "E".to_string(),
+                                actual_actions: String::new(),
+                                skill_locked_after_ult: false,
                                 valid_ally_targets,
                                 current_ally_target: None,
                                 damage_pct: 0.0,
