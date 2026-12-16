@@ -2,6 +2,7 @@
 
 mod beam;
 mod freerun;
+mod goal;
 mod pack_web_data;
 mod query;
 mod server;
@@ -35,7 +36,8 @@ fn print_usage() {
   hsr reconcile [--all | <case>] [-v] [--av <val>] [--av-window <w>] [--timeline] [--av-budget <val>] [--no-stop-on-drift] [--av-drift-tol <tol>] [--jobs <n>] [--dump-snapshot <path>]
   hsr triage [--all | <case>] [--jobs <n>]
   hsr inspect <case> [--av <val>] [--av-window <w>]
-  hsr freerun [--from-log <case> | --config <path.json>] [--av <val>] [--max-turns <n>] [--crit <expected|always|never>] [--policy <Name=EA,...>] [--no-auto-ult] [--timeline] [--dump-config <path.json>] [--json <out.json>] [--search] [--beam] [--beam-width <w>] [--max-windows <m>] [--policies <E,EA,EAA,A>] [--top <k>] [--jobs <n>]
+  hsr freerun [--from-log <case> | --config <path.json>] [--av <val>] [--max-turns <n>] [--crit <expected|always|never>] [--policy <Name=EA,...>] [--no-auto-ult] [--timeline] [--dump-config <path.json>] [--json <out.json>] [--search] [--beam] [--beam-width <w>] [--beam-seeds <k>] [--max-windows <m>] [--policies <E,EA,EAA,A>] [--top <k>] [--jobs <n>]
+  hsr goal [--from-log <case> | --config <path.json>] [--target-av <val> | --target-cycle <n>] [--av <val>] [--beam-width <w>] [--force-scan] [--jobs <n>] [--json <out.json>]
   hsr bench [--from-log <case> | --all] [--iters <n>] [--av <val>] [--max-turns <n>] [--jobs <n>]
   hsr serve [--host <127.0.0.1>] [--port <8765>]
   hsr query [<SymbolOrSubstr> [--list] | --hash <int...> | --buff <id> | --equip <id> | --monster <id> | --battle-event <id>]
@@ -449,6 +451,16 @@ fn main() {
             },
             "bench" => match freerun::parse_bench_args(&raw_all[1..]) {
                 Ok(ba) => std::process::exit(freerun::run_bench(&repo_root, &ba)),
+                Err(msg) => {
+                    if !msg.is_empty() {
+                        eprintln!("Error: {msg}");
+                    }
+                    print_usage();
+                    std::process::exit(if msg.is_empty() { 0 } else { 2 });
+                }
+            },
+            "goal" => match goal::parse_goal_args(&raw_all[1..]) {
+                Ok(ga) => std::process::exit(goal::run_goal_planner(&repo_root, &ga)),
                 Err(msg) => {
                     if !msg.is_empty() {
                         eprintln!("Error: {msg}");
