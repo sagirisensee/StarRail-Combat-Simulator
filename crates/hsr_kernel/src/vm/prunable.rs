@@ -258,6 +258,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.SetPhainonChargePoint",
     "RPG.GameCore.SetPhainonChargePointPreshow",
     "RPG.GameCore.SetShenJunActionBar",
+    "RPG.GameCore.SetSignedAngleByTarget",
     "RPG.GameCore.SetSimulationSpeedEnable",
     "RPG.GameCore.SetSkillButtonAdditionalStatus",
     "RPG.GameCore.SetSkillTargetFormationByPos",

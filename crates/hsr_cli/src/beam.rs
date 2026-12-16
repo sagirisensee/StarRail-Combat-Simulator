@@ -866,7 +866,11 @@ fn friend_select_allies_for_skill(sim: &TurnSimulator, actor: &str, sk_key: &str
 }
 
 fn friend_select_allies(sim: &TurnSimulator, actor: &str) -> Vec<String> {
-    friend_select_allies_for_skill(sim, actor, "Skill02")
+    let direct = friend_select_allies_for_skill(sim, actor, "Skill02");
+    if !direct.is_empty() {
+        return direct;
+    }
+    sim.valid_servant_friend_select_targets(actor)
 }
 
 fn friend_select_ult_allies(sim: &TurnSimulator, actor: &str) -> Vec<String> {

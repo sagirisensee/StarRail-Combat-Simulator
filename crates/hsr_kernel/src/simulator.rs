@@ -950,11 +950,15 @@ impl TurnSimulator {
                         }
                     }
                 }
-                if let Some(pref) = self
-                    .world
-                    .get_entity(actor_name)
-                    .and_then(|e| e.default_ally_target.as_deref())
-                {
+                let pref = self.world.get_entity(actor_name).and_then(|e| {
+                    e.default_ally_target.as_deref().or_else(|| {
+                        e.master_name
+                            .as_deref()
+                            .and_then(|m| self.world.get_entity(m))
+                            .and_then(|me| me.default_ally_target.as_deref())
+                    })
+                });
+                if let Some(pref) = pref {
                     if picked.iter().any(|n| n == pref) {
                         return vec![pref.to_string()];
                     }
@@ -1262,6 +1266,67 @@ impl TurnSimulator {
                 {
                     picked.push(e.name.clone());
                 }
+            }
+        }
+        picked
+    }
+
+    /// Return legally selectable ally targets if `summoner_name`'s memosprite blueprint has
+    /// a `FriendSelect` skill (e.g. Remembrance summoners whose memosprite buffs a single ally).
+    pub fn valid_servant_friend_select_targets(&self, summoner_name: &str) -> Vec<String> {
+        let Some(summoner) = self.world.get_entity(summoner_name) else {
+            return Vec::new();
+        };
+        if summoner.is_enemy || summoner.is_memosprite || summoner.avatar_id == 0 {
+            return Vec::new();
+        }
+        let aid = summoner.avatar_id as i32;
+        let Some(bp) = self
+            .world
+            .servant_blueprints
+            .get(&(10000 + aid))
+            .or_else(|| {
+                self.world
+                    .servant_blueprints
+                    .values()
+                    .find(|b| b.servant_id % 10000 == aid)
+            })
+        else {
+            return Vec::new();
+        };
+        let Some(t_info) = bp
+            .skill_target_infos
+            .get("Skill02")
+            .filter(|ti| ti.get("TargetType").and_then(Value::as_str) == Some("FriendSelect"))
+            .or_else(|| {
+                bp.skill_target_infos
+                    .values()
+                    .find(|ti| ti.get("TargetType").and_then(Value::as_str) == Some("FriendSelect"))
+            })
+        else {
+            return Vec::new();
+        };
+        let avoid_self = t_info
+            .get("AvoidSelf")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let forbid_sv = t_info
+            .get("AllowFriendServant")
+            .and_then(Value::as_str)
+            == Some("Forbidden");
+        let mut picked = Vec::new();
+        for e in &self.world.entities {
+            if !e.is_enemy
+                && !e.is_countdown
+                && !e.is_battle_event
+                && !e.is_stage_controller
+                && !e.is_departed
+                && !e.is_unselectable
+                && (e.current_hp > 0.0 || e.is_infinite_hp)
+                && (!avoid_self || e.name != bp.name)
+                && (!forbid_sv || !e.is_memosprite)
+            {
+                picked.push(e.name.clone());
             }
         }
         picked
