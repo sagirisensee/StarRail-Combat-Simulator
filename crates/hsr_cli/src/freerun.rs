@@ -7,7 +7,7 @@ use hsr_kernel::simulator::TurnSimulator;
 use hsr_reconcile::{
     build_freerun_spec_from_v2_log, find_golden_case, resolve_case_path, GOLDEN_CASES,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -264,6 +264,10 @@ pub struct FreerunArgs {
     pub candidate_policies: Vec<String>,
     pub top: usize,
     pub jobs: Option<usize>,
+    pub ai_coach: bool,
+    pub ai_rounds: usize,
+    pub ai_text: Option<String>,
+    pub ai_guide: bool,
 }
 
 pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
@@ -291,6 +295,10 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
         ],
         top: 10,
         jobs: None,
+        ai_coach: false,
+        ai_rounds: 2,
+        ai_text: None,
+        ai_guide: false,
     };
 
     let mut i = 0;
@@ -391,6 +399,21 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
                 let v = raw.get(i).ok_or("missing value for --top")?;
                 out.top = v.parse().map_err(|_| format!("invalid --top: {v}"))?;
             }
+            "--ai-coach" => out.ai_coach = true,
+            "--ai-rounds" => {
+                i += 1;
+                let v = raw.get(i).ok_or("missing value for --ai-rounds")?;
+                out.ai_rounds = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --ai-rounds: {v}"))?
+                    .clamp(1, 4);
+                out.ai_coach = true;
+            }
+            "--ai-text" => {
+                i += 1;
+                out.ai_text = Some(raw.get(i).ok_or("missing value for --ai-text")?.clone());
+            }
+            "--ai-guide" => out.ai_guide = true,
             "--jobs" | "-j" => {
                 i += 1;
                 let v = raw.get(i).ok_or("missing value for --jobs")?;
@@ -529,7 +552,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
 
     let max_av = args.av.unwrap_or(150.0);
     let t_build = Instant::now();
-    let base_sim = match build_battle(&mut loader, &spec) {
+    let mut base_sim = match build_battle(&mut loader, &spec) {
         Ok(sim) => sim,
         Err(e) => {
             eprintln!("Failed to build battle: {e}");
@@ -537,6 +560,81 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         }
     };
     let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+    let mut valid_targets_by_member: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    for name in &team_names {
+        let mut tgts = base_sim.valid_friend_select_targets(name, "Skill02");
+        if tgts.is_empty() {
+            tgts = base_sim.valid_friend_select_targets(name, "Skill03");
+        }
+        if tgts.is_empty() {
+            tgts = base_sim.valid_servant_friend_select_targets(name);
+        }
+        valid_targets_by_member.insert(name.clone(), tgts);
+    }
+
+    if let Some(ref ai_text) = args.ai_text {
+        match crate::llm::LlmConfig::load() {
+            Ok(llm_cfg) => {
+                let briefs: Vec<crate::llm::TeamMemberBrief> = spec
+                    .team
+                    .iter()
+                    .map(|m| crate::llm::TeamMemberBrief {
+                        name: m.name.clone(),
+                        current_policy: m.policy.clone(),
+                        valid_ally_targets: valid_targets_by_member
+                            .get(&m.name)
+                            .cloned()
+                            .unwrap_or_default(),
+                        current_ally_target: m.default_ally_target.clone(),
+                        damage_pct: 0.0,
+                        ult_casts: 0,
+                        ended_hp: 1.0,
+                    })
+                    .collect();
+                match crate::llm::parse_text_rotation(&llm_cfg, ai_text, &briefs) {
+                    Ok(parsed) => {
+                        println!("[AI Text Import] {}", parsed.summary);
+                        for m in &mut spec.team {
+                            if let Some(pol) = parsed.policies.get(&m.name) {
+                                m.policy = pol.clone();
+                                pinned.insert(m.name.clone(), pol.clone());
+                            }
+                            if let Some(tgt) = parsed.ally_targets.get(&m.name) {
+                                m.default_ally_target = Some(tgt.clone());
+                            }
+                        }
+                        for e in &mut base_sim.world.entities {
+                            if let Some(pol) = parsed.policies.get(&e.name) {
+                                e.policy = pol.clone();
+                            }
+                            if let Some(tgt) = parsed.ally_targets.get(&e.name) {
+                                e.default_ally_target = Some(tgt.clone());
+                            }
+                            if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
+                                if let Some(ref aim) = parsed.enemy_target_policy {
+                                    e.enemy_target_policy = Some(aim.clone());
+                                }
+                            }
+                        }
+                        let pol_s: Vec<String> = spec
+                            .team
+                            .iter()
+                            .map(|m| format!("{}={}", m.name, m.policy))
+                            .collect();
+                        println!(
+                            "  Parsed Policies: {} | ally_targets={:?} | aim={}",
+                            pol_s.join(" "),
+                            parsed.ally_targets,
+                            parsed.enemy_target_policy.as_deref().unwrap_or("boss")
+                        );
+                    }
+                    Err(e) => eprintln!("[AI Text Import] 失败: {e}"),
+                }
+            }
+            Err(e) => eprintln!("[AI Text Import] {e}"),
+        }
+    }
 
     if !args.search {
         let policies: Vec<(String, String)> = spec
@@ -1164,7 +1262,147 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 );
             }
         }
-        if let Some((_, ref best_sim)) = refined_best {
+        if args.ai_coach {
+            if let Some((mut best_m, mut best_sim)) = refined_best.take() {
+                match crate::llm::LlmConfig::load() {
+                    Ok(llm_cfg) => {
+                        let mut coach_history: Vec<String> = Vec::new();
+                        let coach_cfg = crate::beam::BeamConfig {
+                            beam_width: args.beam_width.clamp(1, 6),
+                            max_windows: args.max_windows,
+                            av_budget: max_av,
+                            max_turns: args.max_turns,
+                            workers: n_jobs,
+                        };
+                        for round in 1..=args.ai_rounds {
+                            let cur_audit = hsr_kernel::audit::audit_turn_log(&best_sim);
+                            let mut cur_allies: FxHashMap<String, String> = FxHashMap::default();
+                            let mut cur_aim = "boss".to_string();
+                            for e in &best_sim.world.entities {
+                                if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
+                                    if let Some(ref t) = e.default_ally_target {
+                                        cur_allies.insert(e.name.clone(), t.clone());
+                                    }
+                                    if let Some(ref a) = e.enemy_target_policy {
+                                        cur_aim = a.clone();
+                                    }
+                                }
+                            }
+                            let report = crate::llm::build_coach_report(
+                                spec.stage_id,
+                                max_av,
+                                &best_sim,
+                                &best_m,
+                                &best_m.policies,
+                                &cur_allies,
+                                &cur_aim,
+                                &valid_targets_by_member,
+                                &cur_audit,
+                                &coach_history,
+                            );
+                            match crate::llm::coach_propose_candidates(&llm_cfg, &report) {
+                                Ok(prop) => {
+                                    println!(
+                                        "  [AI Coach Round {}/{}] {}",
+                                        round, args.ai_rounds, prop.analysis
+                                    );
+                                    let mut improved_this_round = false;
+                                    for (ci, hyp) in prop.candidates.iter().enumerate() {
+                                        let mut cbase = base_sim.clone();
+                                        let mut cand_pols: Vec<(String, String)> =
+                                            best_m.policies.clone();
+                                        for (nm, pol) in &mut cand_pols {
+                                            if let Some(np) = hyp.policies.get(nm) {
+                                                *pol = np.clone();
+                                            }
+                                        }
+                                        for e in &mut cbase.world.entities {
+                                            if let Some(t) = hyp.ally_targets.get(&e.name) {
+                                                e.default_ally_target = Some(t.clone());
+                                            }
+                                            if !e.is_enemy && !e.is_countdown && !e.is_battle_event
+                                            {
+                                                if let Some(ref aim) = hyp.enemy_target_policy {
+                                                    e.enemy_target_policy = Some(aim.clone());
+                                                }
+                                            }
+                                        }
+                                        let mut r_cfg = coach_cfg.clone();
+                                        if best_m.victory {
+                                            r_cfg.av_budget = (best_m.final_av + 1.0).min(max_av);
+                                        }
+                                        match crate::beam::beam_search_ult_timing(
+                                            &cbase, cand_pols.clone(), &r_cfg,
+                                        ) {
+                                            Ok(bres) => {
+                                                let cm = bres.best_metrics;
+                                                let csim = bres.best_sim;
+                                                let caudit =
+                                                    hsr_kernel::audit::audit_turn_log(&csim);
+                                                let better = caudit.passed
+                                                    && compare_rollouts_desc(&cm, &best_m)
+                                                        == Ordering::Less;
+                                                let tag = if better {
+                                                    "ACCEPTED"
+                                                } else if !caudit.passed {
+                                                    "REJECTED(AUDIT)"
+                                                } else {
+                                                    "REJECTED"
+                                                };
+                                                let pol_desc: Vec<String> = cand_pols
+                                                    .iter()
+                                                    .map(|(n, p)| format!("{n}={p}"))
+                                                    .collect();
+                                                println!(
+                                                    "    Cand #{}: [{}] av={:.2} dmg={:.0} win={} | {} | {}",
+                                                    ci + 1,
+                                                    tag,
+                                                    cm.final_av,
+                                                    cm.player_damage,
+                                                    cm.victory,
+                                                    pol_desc.join(" "),
+                                                    hyp.reason
+                                                );
+                                                coach_history.push(format!(
+                                                    "{} aim={} allies={:?} => av={:.2} dmg={:.0} win={} ({})",
+                                                    pol_desc.join(" "),
+                                                    hyp.enemy_target_policy
+                                                        .as_deref()
+                                                        .unwrap_or("boss"),
+                                                    hyp.ally_targets,
+                                                    cm.final_av,
+                                                    cm.player_damage,
+                                                    cm.victory,
+                                                    tag
+                                                ));
+                                                if better {
+                                                    best_m = cm;
+                                                    best_sim = csim;
+                                                    improved_this_round = true;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                eprintln!("    Cand #{} failed: {e}", ci + 1);
+                                            }
+                                        }
+                                    }
+                                    if !improved_this_round && round >= 2 {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("  [AI Coach Round {round}] 失败: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("  [AI Coach] {e}"),
+                }
+                refined_best = Some((best_m, best_sim));
+            }
+        }
+        if let Some((ref best_m, ref best_sim)) = refined_best {
             let audit = hsr_kernel::audit::audit_turn_log(best_sim);
             println!(
                 "  Legality Audit: {} (errors={}, warnings={}, notices={})",
@@ -1175,6 +1413,39 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             );
             for iss in &audit.issues {
                 println!("    [{:?}/{}] {}", iss.severity, iss.code, iss.message);
+            }
+            if args.ai_guide {
+                match crate::llm::LlmConfig::load() {
+                    Ok(llm_cfg) => {
+                        let mut cur_allies: FxHashMap<String, String> = FxHashMap::default();
+                        let mut cur_aim = "boss".to_string();
+                        for e in &best_sim.world.entities {
+                            if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
+                                if let Some(ref t) = e.default_ally_target {
+                                    cur_allies.insert(e.name.clone(), t.clone());
+                                }
+                                if let Some(ref a) = e.enemy_target_policy {
+                                    cur_aim = a.clone();
+                                }
+                            }
+                        }
+                        match crate::llm::generate_rotation_guide(
+                            &llm_cfg,
+                            best_sim,
+                            best_m,
+                            &audit,
+                            &best_m.policies,
+                            &cur_allies,
+                            &cur_aim,
+                        ) {
+                            Ok(guide) => {
+                                println!("\n=== AI 实机抄作业要点 ===\n{guide}\n");
+                            }
+                            Err(e) => eprintln!("  [AI Guide] 失败: {e}"),
+                        }
+                    }
+                    Err(e) => eprintln!("  [AI Guide] {e}"),
+                }
             }
         }
     }

@@ -3,6 +3,7 @@
 mod beam;
 mod freerun;
 mod goal;
+mod llm;
 mod pack_web_data;
 mod query;
 mod server;

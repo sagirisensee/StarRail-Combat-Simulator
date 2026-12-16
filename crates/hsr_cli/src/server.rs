@@ -3621,6 +3621,82 @@ fn dispatch_request(
             };
             handle_optimize_sse(stream, repo_root, ability_index, &body)
         }
+        ("POST", "/api/ai/parse-rotation") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return send_error(stream, 400, &format!("请求体必须为合法 JSON: {e}")),
+            };
+            let text = body.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if text.is_empty() {
+                return send_error(stream, 400, "缺少 text 字段");
+            }
+            let members: Vec<crate::llm::TeamMemberBrief> = body
+                .get("members")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| {
+                            let name = m.get("name").and_then(Value::as_str)?.to_string();
+                            let valid_ally_targets = m
+                                .get("valid_ally_targets")
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(ToString::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            Some(crate::llm::TeamMemberBrief {
+                                name,
+                                current_policy: "E".to_string(),
+                                valid_ally_targets,
+                                current_ally_target: None,
+                                damage_pct: 0.0,
+                                ult_casts: 0,
+                                ended_hp: 1.0,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cfg = match crate::llm::LlmConfig::load() {
+                Ok(c) => c,
+                Err(e) => return send_error(stream, 503, &e),
+            };
+            match crate::llm::parse_text_rotation(&cfg, text, &members) {
+                Ok(parsed) => send_json(
+                    stream,
+                    200,
+                    &json!({
+                        "summary": parsed.summary,
+                        "policies": parsed.policies,
+                        "ally_targets": parsed.ally_targets,
+                        "enemy_target_policy": parsed.enemy_target_policy,
+                    }),
+                ),
+                Err(e) => send_error(stream, 502, &e),
+            }
+        }
+        ("POST", "/api/ai/guide") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return send_error(stream, 400, &format!("请求体必须为合法 JSON: {e}")),
+            };
+            let cfg = match crate::llm::LlmConfig::load() {
+                Ok(c) => c,
+                Err(e) => return send_error(stream, 503, &e),
+            };
+            let sys = "你是《崩坏：星穹铁道》实战攻略作者。请把排轴模拟器验证通过的时间线总结成 3~5 条简明、可直接实机照抄的操作要点（控制在 250 字以内，不要堆砌底层代码名词）。";
+            let user = format!(
+                "以下是排轴结果 JSON，请输出 3~5 条「实机抄作业要点」：\n{}",
+                serde_json::to_string(&body).unwrap_or_default()
+            );
+            match cfg.chat(sys, &user, 2048, 0.3) {
+                Ok(guide) => send_json(stream, 200, &json!({ "guide": guide })),
+                Err(e) => send_error(stream, 502, &e),
+            }
+        }
         ("POST", "/api/sensitivity") => {
             let body: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
