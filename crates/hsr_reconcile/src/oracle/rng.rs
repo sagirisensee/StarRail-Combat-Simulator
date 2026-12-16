@@ -916,6 +916,32 @@ fn has_random_single_retarget(
     }
 }
 
+/// Insert follow-ups may target an entity previously marked by a random retarget
+/// in another (passive) ability. Their own damage node then binds to
+/// `AbilityTargetEntity`, so the observed target is the outcome of that earlier
+/// random pick even though this ability contains no random node itself.
+fn ability_has_entity_bound_damage_target(ab_idx: &AbilityIndex, ability_name: &str) -> bool {
+    fn scan(node: &Value) -> bool {
+        match node {
+            Value::Object(m) => {
+                if m.get("$type").and_then(Value::as_str)
+                    == Some("RPG.GameCore.DamageByAttackProperty")
+                    && m.get("TargetType")
+                        .and_then(|tt| tt.get("Alias"))
+                        .and_then(Value::as_str)
+                        == Some("AbilityTargetEntity")
+                {
+                    return true;
+                }
+                m.values().any(scan)
+            }
+            Value::Array(a) => a.iter().any(scan),
+            _ => false,
+        }
+    }
+    ab_idx.get_ability(ability_name).is_some_and(scan)
+}
+
 fn collect_bounce_retarget_sets(
     loader: &mut GameDataLoader,
 ) -> (FxHashSet<i64>, FxHashSet<i64>) {
@@ -1387,6 +1413,7 @@ pub(crate) fn infer_card_buff_oracle_observations(
 
 pub(crate) struct RetargetAndAhaOutput {
     pub enemy_retarget_oracle: Vec<(f64, String, String, bool, bool)>,
+    pub bound_followup_retarget_oracle: Vec<(f64, String, String, bool, bool)>,
     pub battle_event_retarget_oracle: Vec<(f64, String, bool)>,
     pub random_config_oracle: Vec<(f64, i32, usize, bool)>,
     pub random_chance_oracle: Vec<(f64, i32, bool)>,
@@ -1412,7 +1439,9 @@ pub(crate) fn extract_retarget_and_aha_oracles(
     // 6. Enemy retarget oracle, BattleEvent retarget oracle, Aha plan
     let (avatar_bounce_insert_uids, servant_bounce_skill_ids) = collect_bounce_retarget_sets(loader);
     let mut enemy_retarget_oracle: Vec<(f64, String, String, bool, bool)> = Vec::new();
+    let mut bound_followup_retarget_oracle: Vec<(f64, String, String, bool, bool)> = Vec::new();
     let mut enemy_bounce_ab_cache: FxHashMap<String, bool> = FxHashMap::default();
+    let mut entity_bound_followup_cache: FxHashMap<String, bool> = FxHashMap::default();
     let mut battle_event_retarget_oracle = Vec::new();
     let mut random_config_oracle: Vec<(f64, i32, usize, bool)> = Vec::new();
     let mut random_chance_oracle: Vec<(f64, i32, bool)> = Vec::new();
@@ -2135,6 +2164,28 @@ pub(crate) fn extract_retarget_and_aha_oracles(
                     }
                     continue;
                 }
+                if d.attacker_team == "Player"
+                    && d.target_team == "Enemy"
+                    && d.dmg_type == "Follow-Up"
+                    && d.attacker_uid > 0
+                {
+                    let is_bound = *entity_bound_followup_cache
+                        .entry(d.ability_name.clone())
+                        .or_insert_with(|| {
+                            ability_has_entity_bound_damage_target(ab_idx, &d.ability_name)
+                        });
+                    if is_bound {
+                        let av_r = (d.av * 100.0).round() / 100.0;
+                        let target_uid = d.target_uid;
+                        push_retarget_pick(
+                            &mut bound_followup_retarget_oracle,
+                            av_r,
+                            d.attacker_uid,
+                            target_uid,
+                            false,
+                        );
+                    }
+                }
                 if d.attacker_team == "Enemy" {
                     if cur_enemy_uid.is_none() && paused_enemy_uid == Some(d.attacker_uid) {
                         cur_enemy_uid = paused_enemy_uid.take();
@@ -2796,6 +2847,7 @@ pub(crate) fn extract_retarget_and_aha_oracles(
 
     RetargetAndAhaOutput {
         enemy_retarget_oracle,
+        bound_followup_retarget_oracle,
         battle_event_retarget_oracle,
         random_config_oracle,
         random_chance_oracle,

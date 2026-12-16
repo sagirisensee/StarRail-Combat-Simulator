@@ -271,6 +271,8 @@ impl BattleWorld {
                 is_layer_add,
                 current_turn_entity: cur_turn_ent.as_deref(),
                 current_turn_id: cur_turn_id,
+                current_av: self.current_av,
+                applied_by_bp_listener: self.in_bp_change_listener,
             },
             |h| {
                 if let Some(td) = &ctx.template_dynamics {
@@ -845,6 +847,28 @@ impl BattleWorld {
         moment: &str,
         actor_id: &str,
     ) -> Result<(), String> {
+        if moment == "TurnEnd" {
+            // Several actors can resolve at the same action value. A wearer's
+            // own buff refreshed by its listener during an ally's action in
+            // that same window has not yet completed a full owner turn.
+            let same_av_self_buffs: Vec<u64> = self
+                .modifier_engine
+                .get_owner_modifier_uids(actor_id, None)
+                .into_iter()
+                .filter(|&uid| {
+                    self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                        !m.destroyed
+                            && m.life_time.is_some()
+                            && m.life_step_moment == "TurnEnd"
+                            && m.applied_by_bp_listener
+                            && (m.applied_av - self.current_av).abs() <= 1e-4
+                    })
+                })
+                .collect();
+            for uid in same_av_self_buffs {
+                self.modifier_engine.skip_turn_end_uids.insert(uid);
+            }
+        }
         let expired = self.modifier_engine.collect_expired_life_step(
             moment,
             actor_id,

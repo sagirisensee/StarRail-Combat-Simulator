@@ -35,6 +35,9 @@ pub struct ReplayOracleState {
     pub crit_oracle_queues: FxHashMap<(i64, String), Vec<(bool, String, String)>>,
     /// Optional V2 GT random-retarget / bounce oracle: `(av, caster_name, target_name, servant_only, used)`.
     pub enemy_retarget_oracle: RefCell<Vec<(f64, String, String, bool, bool)>>,
+    /// Observed targets of follow-ups bound to an entity marked by an earlier
+    /// random retarget (e.g. a passive's marked insert), keyed by acting caster.
+    pub bound_followup_retarget_oracle: RefCell<Vec<(f64, String, String, bool, bool)>>,
     /// Optional V2 GT BattleEvent (Aha / neutral) retarget oracle: `(av, target_name, used)`.
     pub battle_event_retarget_oracle: RefCell<Vec<(f64, String, bool)>>,
     /// Optional V2 GT modifier-add retarget oracle: `(av, caster_name, owner_name, mod_name, used)`.
@@ -84,6 +87,7 @@ impl Default for ReplayOracleState {
         Self {
             crit_oracle_queues: FxHashMap::default(),
             enemy_retarget_oracle: RefCell::new(Vec::new()),
+            bound_followup_retarget_oracle: RefCell::new(Vec::new()),
             battle_event_retarget_oracle: RefCell::new(Vec::new()),
             mod_add_retarget_oracle: RefCell::new(Vec::new()),
             ally_retarget_oracle: RefCell::new(Vec::new()),
@@ -119,6 +123,7 @@ impl BattleWorld {
     pub fn has_enemy_retarget_oracle(&self) -> bool {
         self.oracle.aha_active
             || !self.oracle.enemy_retarget_oracle.borrow().is_empty()
+            || !self.oracle.bound_followup_retarget_oracle.borrow().is_empty()
             || !self.oracle.battle_event_retarget_oracle.borrow().is_empty()
             || !self.oracle.mod_add_retarget_oracle.borrow().is_empty()
     }
@@ -401,6 +406,36 @@ impl BattleWorld {
                 }
                 if (cur_av - h_av).abs() < 0.05 && candidates.iter().any(|cand| cand == v_name) {
                     *used = true;
+                    return Some(v_name.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn pick_bound_followup_retarget_oracle(
+        &self,
+        caster_id: &str,
+        candidates: &[String],
+    ) -> Option<String> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let cur_av = self.current_av;
+        let mut oracle = self.oracle.bound_followup_retarget_oracle.borrow_mut();
+        for pass_used in [false, true] {
+            for entry in oracle.iter_mut() {
+                let (p_av, ref c_name, ref v_name, _servant_only, ref mut used) = *entry;
+                if *used != pass_used {
+                    continue;
+                }
+                if c_name == caster_id
+                    && (cur_av - p_av).abs() < 0.05
+                    && candidates.iter().any(|c| c == v_name)
+                {
+                    if !pass_used {
+                        *used = true;
+                    }
                     return Some(v_name.clone());
                 }
             }

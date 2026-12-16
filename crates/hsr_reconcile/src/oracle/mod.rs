@@ -483,6 +483,7 @@ pub fn extract_full_oracles(
     // 6. Enemy retarget oracle, BattleEvent retarget oracle, Aha plan
     let rng::RetargetAndAhaOutput {
         enemy_retarget_oracle,
+        bound_followup_retarget_oracle,
         battle_event_retarget_oracle,
         random_config_oracle,
         random_chance_oracle,
@@ -521,6 +522,8 @@ pub fn extract_full_oracles(
     );
 
     oracle_state.enemy_retarget_oracle = std::cell::RefCell::new(enemy_retarget_oracle);
+    oracle_state.bound_followup_retarget_oracle =
+        std::cell::RefCell::new(bound_followup_retarget_oracle);
     oracle_state.battle_event_retarget_oracle =
         std::cell::RefCell::new(battle_event_retarget_oracle);
     oracle_state.random_config_oracle = std::cell::RefCell::new(random_config_oracle);
@@ -548,4 +551,3 @@ pub fn extract_full_oracles(
 
     Ok(out)
 }
-
