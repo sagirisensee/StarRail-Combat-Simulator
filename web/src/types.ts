@@ -508,6 +508,8 @@ export interface StageAllyUnit {
   energy: number;
   max_energy: number;
   can_ult: boolean;
+  ult_target_side?: 'ally' | 'enemy' | 'none';
+  ult_candidates?: string[];
   speed: number;
   remaining_av: number | null;
   modifiers: StageModifierInfo[];
@@ -580,7 +582,7 @@ export type ManualPrompt =
     };
 
 export interface ManualDecision {
-  kind: 'turn' | 'insert' | 'ult';
+  kind: 'turn' | 'insert' | 'ult' | 'ult_now';
   actor?: string;
   action?: 'skill' | 'basic' | 'stop';
   target?: string | null;
