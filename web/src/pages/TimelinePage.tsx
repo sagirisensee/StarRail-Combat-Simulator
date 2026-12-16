@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
   Sparkles,
   Swords,
   Unlock,
+  UploadCloud,
 } from 'lucide-react';
 import { ActionInspectorPanel, type InspectorTab } from '../components/ActionInspectorPanel';
 import { AvatarMedallion } from '../components/AvatarMedallion';
@@ -564,6 +565,8 @@ export const TimelinePage: React.FC = () => {
     activeDamageByType,
     activeMeta,
     navigate,
+    loadLogFile,
+    loadDemoSession,
     simulateWithPlan,
     resetPlanToBaseline,
     applyPlanLock,
@@ -594,6 +597,35 @@ export const TimelinePage: React.FC = () => {
   const [dragUltAction, setDragUltAction] = useState<TimelineAction | null>(null);
   const [dropHint, setDropHint] = useState<{ targetSeq: number; pos: 'before' | 'after'; label: string } | null>(null);
   const [dragNotice, setDragNotice] = useState<string | null>(null);
+  const quickLogInputRef = useRef<HTMLInputElement>(null);
+  const autoDemoLoadedRef = useRef(false);
+  const autoFreerunKeyRef = useRef<string | null>(null);
+
+  // 未载入日志进入行动轴时自动展示内置演示轴，避免空白拦截页
+  useEffect(() => {
+    if (!session && !autoDemoLoadedRef.current) {
+      autoDemoLoadedRef.current = true;
+      loadDemoSession();
+    }
+  }, [session, loadDemoSession]);
+
+  // 载入新日志且本地服务在线时，自动用当前导入角色先跑一组默认 FreeRun 展示
+  useEffect(() => {
+    if (!session || !plan || !backendOk || simulating || simResult) return;
+    if (!session.pre_battle_team.length) return;
+    const key = `${session.meta.stage_id}:${session.meta.final_av}:${session.characters.map((c) => c.uid).join(',')}`;
+    if (autoFreerunKeyRef.current === key) return;
+    autoFreerunKeyRef.current = key;
+    void simulateWithPlan(plan);
+  }, [session, plan, backendOk, simulating, simResult, simulateWithPlan]);
+
+  const handleQuickLogImport = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    autoFreerunKeyRef.current = null;
+    await loadLogFile(text, file.name);
+  };
 
   useEffect(() => {
     if (!dragNotice) return;
@@ -982,6 +1014,25 @@ export const TimelinePage: React.FC = () => {
         </div>
 
         <div className="ax-tl-actions">
+          <input
+            ref={quickLogInputRef}
+            type="file"
+            accept=".jsonl,.txt"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              void handleQuickLogImport(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            className="ax-btn is-sm"
+            onClick={() => quickLogInputRef.current?.click()}
+            title="直接导入新的 .jsonl 战斗日志"
+          >
+            <UploadCloud size={14} />
+            导入日志
+          </button>
           <button
             type="button"
             className="ax-btn is-sm"
