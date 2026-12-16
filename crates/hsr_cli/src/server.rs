@@ -783,6 +783,25 @@ fn build_simulate_response(
 
     let final_cycle = cycle_for_mode(summary.final_av, challenge_mode);
     let mode_label = challenge_mode_label(challenge_mode);
+    let audit = hsr_kernel::audit::audit_turn_log(sim);
+    let diagnostics: Vec<Value> = audit
+        .issues
+        .iter()
+        .filter(|i| i.severity != hsr_kernel::audit::AuditSeverity::Notice)
+        .map(|i| {
+            json!({
+                "severity": match i.severity {
+                    hsr_kernel::audit::AuditSeverity::Error => "error",
+                    hsr_kernel::audit::AuditSeverity::Warning => "warning",
+                    hsr_kernel::audit::AuditSeverity::Notice => "info",
+                },
+                "code": i.code,
+                "av": (i.av * 100.0).round() / 100.0,
+                "actor": i.actor,
+                "message": i.message,
+            })
+        })
+        .collect();
     json!({
         "meta": {
             "stage_id": stage_id,
@@ -817,7 +836,13 @@ fn build_simulate_response(
         "ult_counts": ult_counts,
         "timeline": timeline,
         "plan": plan.cloned().unwrap_or_else(|| json!({"members": []})),
-        "diagnostics": [],
+        "diagnostics": diagnostics,
+        "audit": {
+            "passed": audit.passed,
+            "errors": audit.error_count,
+            "warnings": audit.warning_count,
+            "notices": audit.notice_count,
+        },
     })
 }
 

@@ -1164,9 +1164,73 @@ impl TurnSimulator {
         }
         self.world.get_entity(actor_name).is_some_and(|e| {
             !e.is_enemy
+                && !e.is_countdown
+                && !e.is_battle_event
                 && (e.current_hp > 0.0 || e.is_infinite_hp)
                 && e.energy >= req - 1e-4
         })
+    }
+
+    /// Return all legally selectable ally targets for `actor_name`'s `sk_key` (e.g. `"Skill02"` / `"Skill03"`),
+    /// strictly enforcing official `AvoidSelf`, `AllowFriendServant`, `TargetFilter`, `!is_departed`, and `!is_unselectable`.
+    pub fn valid_friend_select_targets(&self, actor_name: &str, sk_key: &str) -> Vec<String> {
+        let Some(t_info) = self
+            .skill_sets
+            .get(actor_name)
+            .and_then(|s| s.skill_target_infos.get(sk_key))
+        else {
+            return Vec::new();
+        };
+        if t_info.get("TargetType").and_then(Value::as_str) != Some("FriendSelect") {
+            return Vec::new();
+        }
+        let avoid_self = t_info
+            .get("AvoidSelf")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let forbid_sv = t_info
+            .get("AllowFriendServant")
+            .and_then(Value::as_str)
+            == Some("Forbidden");
+        let mut picked: Vec<String> = Vec::new();
+        if let Some(t_filter) = t_info.get("TargetFilter").filter(|v| v.is_object()) {
+            let mut ctx = ExecutionContext::new(actor_name.to_string(), String::new());
+            ctx.ability_target_ids = vec![actor_name.to_string()];
+            for tid in resolve_target_type(&self.world, Some(t_filter), &ctx) {
+                if let Some(e) = self.world.get_entity(&tid) {
+                    if !e.is_enemy
+                        && !e.is_countdown
+                        && !e.is_battle_event
+                        && !e.is_stage_controller
+                        && !e.is_departed
+                        && !e.is_unselectable
+                        && (e.current_hp > 0.0 || e.is_infinite_hp)
+                        && (!avoid_self || e.name != actor_name)
+                        && (!forbid_sv || !e.is_memosprite)
+                        && !picked.contains(&e.name)
+                    {
+                        picked.push(e.name.clone());
+                    }
+                }
+            }
+        }
+        if picked.is_empty() {
+            for e in &self.world.entities {
+                if !e.is_enemy
+                    && !e.is_countdown
+                    && !e.is_battle_event
+                    && !e.is_stage_controller
+                    && !e.is_departed
+                    && !e.is_unselectable
+                    && (e.current_hp > 0.0 || e.is_infinite_hp)
+                    && (!avoid_self || e.name != actor_name)
+                    && (!forbid_sv || !e.is_memosprite)
+                {
+                    picked.push(e.name.clone());
+                }
+            }
+        }
+        picked
     }
 
     pub fn request_ultimate(
