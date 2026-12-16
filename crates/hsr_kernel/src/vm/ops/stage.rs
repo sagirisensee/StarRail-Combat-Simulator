@@ -620,6 +620,12 @@ impl BattleWorld {
             ent.summon_ids = bp.summon_ids.clone();
             ent.monster_rank = bp.rank.clone();
             ent.master_name = Some(caster_id.clone());
+            if let Some(gl_spec) = em.get("GroupLeader") {
+                let gl_targets = resolve_target_type(self, Some(gl_spec), ctx);
+                if let Some(gl_name) = gl_targets.into_iter().next() {
+                    ent.group_leader_name = Some(gl_name);
+                }
+            }
             ent.custom_value_tag_hashes = bp.custom_value_tag_hashes.clone();
             ent.max_phase = bp.max_phase.max(bp.phase_max_hps.len() as i32).max(1);
             ent.phase_max_hps = bp.phase_max_hps.clone();
