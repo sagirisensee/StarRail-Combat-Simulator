@@ -84,13 +84,238 @@ function hasCompletePreBattlePanel(pb: Record<string, unknown> | undefined): boo
   );
 }
 
+const SLOT_NAMES: Record<number, string> = {
+  1: '头部',
+  2: '手部',
+  3: '躯干',
+  4: '脚部',
+  5: '位面球',
+  6: '连结绳',
+};
+
+const HOYOLAB_PROP_META: Record<number, { name: string; isPct: boolean }> = {
+  1: { name: '生命值', isPct: false },
+  2: { name: '攻击力', isPct: false },
+  3: { name: '防御力', isPct: false },
+  4: { name: '速度', isPct: false },
+  5: { name: '暴击率', isPct: true },
+  6: { name: '暴击伤害', isPct: true },
+  7: { name: '治疗量加成', isPct: true },
+  9: { name: '能量恢复效率', isPct: true },
+  10: { name: '效果命中', isPct: true },
+  11: { name: '效果抵抗', isPct: true },
+  12: { name: '物理属性伤害提高', isPct: true },
+  14: { name: '火属性伤害提高', isPct: true },
+  16: { name: '冰属性伤害提高', isPct: true },
+  18: { name: '雷属性伤害提高', isPct: true },
+  20: { name: '风属性伤害提高', isPct: true },
+  22: { name: '量子属性伤害提高', isPct: true },
+  24: { name: '虚数属性伤害提高', isPct: true },
+  27: { name: '生命值', isPct: false },
+  29: { name: '攻击力', isPct: false },
+  31: { name: '防御力', isPct: false },
+  32: { name: '生命值%', isPct: true },
+  33: { name: '攻击力%', isPct: true },
+  34: { name: '防御力%', isPct: true },
+  51: { name: '速度', isPct: false },
+  52: { name: '暴击率', isPct: true },
+  53: { name: '暴击伤害', isPct: true },
+  54: { name: '治疗量加成', isPct: true },
+  55: { name: '能量恢复效率', isPct: true },
+  56: { name: '效果命中', isPct: true },
+  57: { name: '效果抵抗', isPct: true },
+  58: { name: '击破特攻', isPct: true },
+  59: { name: '击破特攻', isPct: true },
+};
+
+const FREESR_SUB_AFFIX: Record<number, { name: string; base: number; step: number; isPct: boolean }> = {
+  1: { name: '生命值', base: 33.87, step: 4.23375, isPct: false },
+  2: { name: '攻击力', base: 16.935, step: 2.116875, isPct: false },
+  3: { name: '防御力', base: 16.935, step: 2.116875, isPct: false },
+  4: { name: '生命值%', base: 0.03456, step: 0.00432, isPct: true },
+  5: { name: '攻击力%', base: 0.03456, step: 0.00432, isPct: true },
+  6: { name: '防御力%', base: 0.0432, step: 0.0054, isPct: true },
+  7: { name: '速度', base: 2.0, step: 0.3, isPct: false },
+  8: { name: '暴击率', base: 0.02592, step: 0.00324, isPct: true },
+  9: { name: '暴击伤害', base: 0.05184, step: 0.00648, isPct: true },
+  10: { name: '效果命中', base: 0.03456, step: 0.00432, isPct: true },
+  11: { name: '效果抵抗', base: 0.03456, step: 0.00432, isPct: true },
+  12: { name: '击破特攻', base: 0.05184, step: 0.00648, isPct: true },
+};
+
+const FREESR_MAIN_AFFIX: Record<number, Record<number, { name: string; base: number; step: number; isPct: boolean }>> = {
+  1: { 1: { name: '生命值', base: 112.896, step: 39.5136, isPct: false } },
+  2: { 1: { name: '攻击力', base: 56.448, step: 19.7568, isPct: false } },
+  3: {
+    1: { name: '生命值%', base: 0.06912, step: 0.024192, isPct: true },
+    2: { name: '攻击力%', base: 0.06912, step: 0.024192, isPct: true },
+    3: { name: '防御力%', base: 0.0864, step: 0.03024, isPct: true },
+    4: { name: '暴击率', base: 0.05184, step: 0.018144, isPct: true },
+    5: { name: '暴击伤害', base: 0.10368, step: 0.036288, isPct: true },
+    6: { name: '治疗量加成', base: 0.055296, step: 0.019354, isPct: true },
+    7: { name: '效果命中', base: 0.06912, step: 0.024192, isPct: true },
+  },
+  4: {
+    1: { name: '生命值%', base: 0.06912, step: 0.024192, isPct: true },
+    2: { name: '攻击力%', base: 0.06912, step: 0.024192, isPct: true },
+    3: { name: '防御力%', base: 0.0864, step: 0.03024, isPct: true },
+    4: { name: '速度', base: 4.032, step: 1.4, isPct: false },
+  },
+  5: {
+    1: { name: '生命值%', base: 0.06912, step: 0.024192, isPct: true },
+    2: { name: '攻击力%', base: 0.06912, step: 0.024192, isPct: true },
+    3: { name: '防御力%', base: 0.0864, step: 0.03024, isPct: true },
+    4: { name: '物理增伤', base: 0.062208, step: 0.021773, isPct: true },
+    5: { name: '火伤提高', base: 0.062208, step: 0.021773, isPct: true },
+    6: { name: '冰伤提高', base: 0.062208, step: 0.021773, isPct: true },
+    7: { name: '雷伤提高', base: 0.062208, step: 0.021773, isPct: true },
+    8: { name: '风伤提高', base: 0.062208, step: 0.021773, isPct: true },
+    9: { name: '量子增伤', base: 0.062208, step: 0.021773, isPct: true },
+    10: { name: '虚数增伤', base: 0.062208, step: 0.021773, isPct: true },
+  },
+  6: {
+    1: { name: '击破特攻', base: 0.10368, step: 0.036288, isPct: true },
+    2: { name: '能量恢复效率', base: 0.031104, step: 0.010886, isPct: true },
+    3: { name: '生命值%', base: 0.06912, step: 0.024192, isPct: true },
+    4: { name: '攻击力%', base: 0.06912, step: 0.024192, isPct: true },
+    5: { name: '防御力%', base: 0.0864, step: 0.03024, isPct: true },
+  },
+};
+
+function parseHoYoLabValue(raw: unknown): { val: number; isPct: boolean } {
+  const s = String(raw ?? '0').trim();
+  const isPct = s.includes('%');
+  const num = Number(s.replace(/[^0-9.-]/g, '') || 0);
+  return { val: isPct ? num / 100 : num, isPct };
+}
+
+function matchHoYoLabCharacterDb(
+  uid: number,
+  charDbJson: Record<string, unknown>,
+): CharacterDbMatch | null {
+  const dataObj = charDbJson.data as Record<string, unknown> | undefined;
+  const list = Array.isArray(charDbJson.avatar_list)
+    ? (charDbJson.avatar_list as Array<Record<string, unknown>>)
+    : dataObj && Array.isArray(dataObj.avatar_list)
+      ? (dataObj.avatar_list as Array<Record<string, unknown>>)
+      : null;
+  if (!list) return null;
+
+  const found = list.find((a) => Number(a.id ?? a.avatar_id ?? 0) === uid);
+  if (!found) return null;
+
+  const rawRelics: Array<Record<string, unknown>> = [
+    ...(Array.isArray(found.relics) ? (found.relics as Array<Record<string, unknown>>) : []),
+    ...(Array.isArray(found.ornaments) ? (found.ornaments as Array<Record<string, unknown>>) : []),
+  ];
+  const relics = rawRelics.map((r) => {
+    const slot = Number(r.pos ?? 0);
+    const mp = (r.main_property ?? {}) as Record<string, unknown>;
+    const mType = Number(mp.property_type ?? 0);
+    const mMeta = HOYOLAB_PROP_META[mType];
+    const mParsed = parseHoYoLabValue(mp.value);
+    const props = Array.isArray(r.properties) ? (r.properties as Array<Record<string, unknown>>) : [];
+    const sub_affixes = props.map((p) => {
+      const pType = Number(p.property_type ?? 0);
+      const pMeta = HOYOLAB_PROP_META[pType];
+      const pParsed = parseHoYoLabValue(p.value);
+      return {
+        name: pMeta?.name ?? `词条#${pType}`,
+        value: pParsed.val,
+        is_pct: pMeta?.isPct ?? pParsed.isPct,
+        count: Number(p.times ?? 1),
+      };
+    });
+    return {
+      slot,
+      slot_name: SLOT_NAMES[slot] ?? `部位${slot}`,
+      set_id: Number(r.id ?? 0),
+      set_name: String(r.name ?? ''),
+      level: Number(r.level ?? 15),
+      main_affix_name: mMeta?.name ?? `主词条#${mType}`,
+      main_affix_val: mParsed.val,
+      is_main_pct: mMeta?.isPct ?? mParsed.isPct,
+      sub_affixes,
+    };
+  });
+
+  return {
+    profile_name: 'HoYoLAB',
+    relics,
+    sources: {},
+    substat_summary: null,
+  };
+}
+
+function matchFreeSrCharacterDb(
+  uid: number,
+  charDbJson: Record<string, unknown>,
+): CharacterDbMatch | null {
+  if (!Array.isArray(charDbJson.relics)) return null;
+  const equipped = (charDbJson.relics as Array<Record<string, unknown>>).filter(
+    (r) => Number(r.equip_avatar ?? 0) === uid,
+  );
+  if (!equipped.length) return null;
+
+  const relics = equipped
+    .map((r) => {
+      const relicId = Number(r.relic_id ?? 0);
+      const slot = relicId > 0 ? relicId % 10 : Number(r.slot ?? 0);
+      const setId = Number(r.relic_set_id ?? (relicId > 0 ? Math.floor((relicId % 10000) / 10) : 0));
+      const level = Number(r.level ?? 15);
+      const mainId = Number(r.main_affix_id ?? 1);
+      const mMeta = FREESR_MAIN_AFFIX[slot]?.[mainId];
+      const mainVal = mMeta ? mMeta.base + mMeta.step * level : 0;
+
+      const rawSubs = Array.isArray(r.sub_affixes)
+        ? (r.sub_affixes as Array<Record<string, unknown>>)
+        : [];
+      const sub_affixes = rawSubs.map((s) => {
+        const sid = Number(s.sub_affix_id ?? 0);
+        const count = Number(s.count ?? 1);
+        const step = Number(s.step ?? 0);
+        const meta = FREESR_SUB_AFFIX[sid];
+        return {
+          name: meta?.name ?? `词条#${sid}`,
+          value: meta ? meta.base * count + meta.step * step : 0,
+          is_pct: meta?.isPct ?? false,
+          count,
+        };
+      });
+
+      return {
+        slot,
+        slot_name: SLOT_NAMES[slot] ?? `部位${slot}`,
+        set_id: setId,
+        set_name: lookupRelicSet(setId)?.name || `套装 ${setId}`,
+        level,
+        main_affix_name: mMeta?.name ?? `主词条#${mainId}`,
+        main_affix_val: mainVal,
+        is_main_pct: mMeta?.isPct ?? false,
+        sub_affixes,
+      };
+    })
+    .sort((a, b) => a.slot - b.slot);
+
+  return {
+    profile_name: 'FreeSR',
+    relics,
+    sources: {},
+    substat_summary: null,
+  };
+}
+
 function matchExportCharacterDb(
   pb: Record<string, unknown>,
   charDbJson: Record<string, unknown> | null,
 ): CharacterDbMatch | null {
-  if (!charDbJson || !Array.isArray(charDbJson.characters)) return null;
+  if (!charDbJson) return null;
   const uid = Number(pb.uid ?? pb.avatar_id ?? 0);
   if (!uid) return null;
+
+  if (!Array.isArray(charDbJson.characters)) {
+    return matchHoYoLabCharacterDb(uid, charDbJson) ?? matchFreeSrCharacterDb(uid, charDbJson);
+  }
 
   const lcId = Number(pb.light_cone_id ?? 0);
   const rank = Number(pb.rank ?? 0);
