@@ -50,7 +50,7 @@ export async function probeBackendHealth(explicitBase?: string): Promise<{
 }> {
   const candidates = explicitBase !== undefined
     ? [explicitBase]
-    : Array.from(new Set([getStoredApiUrl(), '', 'http://127.0.0.1:8765']));
+    : Array.from(new Set([getStoredApiUrl(), '', 'http://127.0.0.1:8000', 'http://127.0.0.1:8765']));
 
   if (explicitBase !== WASM_BASE_URL) {
     for (const base of candidates) {
