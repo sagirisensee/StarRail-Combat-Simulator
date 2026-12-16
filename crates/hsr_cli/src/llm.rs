@@ -237,7 +237,9 @@ pub struct CoachHypothesis {
     pub reason: String,
     pub policies: FxHashMap<String, String>,
     pub ally_targets: FxHashMap<String, String>,
+    pub ally_target_sequences: FxHashMap<String, Vec<String>>,
     pub enemy_target_policy: Option<String>,
+    pub wave_enemy_target_policies: FxHashMap<i32, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -294,8 +296,8 @@ pub fn coach_propose_candidates(
 请分析当前轴的瓶颈（如战技点分配、辅C/主C循环节奏、单拐目标、集火目标、生存压力），提出 3 个**彼此不同且未尝试过**的新策略候选，目标是在保证通关前提下进一步压低 final_av（未通关则优先打通）。\n\
 约束：\n\
 1. `policies` 的值只能由大写字母 `E` 和 `A` 组成的循环序列（长度 1~6，如 `E`, `A`, `EA`, `EAA`, `EEA`, `EEAA`, `EAE`, `EAAA`），支持非基础模板的自定义分段循环；若某角色 `skill_locked_after_ult=true`（开大后战技按钮隐藏、只能普攻），请不要浪费名额去改她开大后的 `EA/EAA` 模板（仅开大前选 `E` 或 `A` 有意义）；\n\
-2. `ally_targets` 只能为 `valid_ally_targets` 非空的角色指定，且值必须严格来自该角色的 `valid_ally_targets`；\n\
-3. `enemy_target_policy` 只能是 `boss` / `unbroken` / `broken` / `lowest_hp` / `center` 之一。\n\
+2. `ally_targets` 为固定单拐目标，`ally_target_sequences` 为**按释放次序轮换的单拐序列**（纯 Rust 搜索做不到的高阶策略！例如 `{{\"昔涟\": [\"长夜月\", \"风堇\", \"长夜月\"]}}` 表示第1次给长夜月、第2次给风堇、第3次及以后给长夜月，极适合轮流给不同队友挂专属增益的忆灵/辅助），目标名必须严格来自该角色的 `valid_ally_targets`；\n\
+3. `enemy_target_policy` 为全局集火，`wave_enemy_target_policies` 为**分波次集火策略**（例如 `{{\"1\": \"lowest_hp\", \"2\": \"lowest_hp\", \"3\": \"boss\"}}`），值只能是 `boss` / `unbroken` / `broken` / `lowest_hp` / `center` 之一。\n\
 严格输出以下 JSON 格式：\n\
 {{\n\
   \"analysis\": \"一句话指出核心瓶颈\",\n\
@@ -304,7 +306,9 @@ pub fn coach_propose_candidates(
       \"reason\": \"简短改动理由\",\n\
       \"policies\": {{\"角色名\": \"EEA\"}},\n\
       \"ally_targets\": {{\"角色名\": \"队友名\"}},\n\
-      \"enemy_target_policy\": \"boss\"\n\
+      \"ally_target_sequences\": {{\"角色名\": [\"队友1\", \"队友2\", \"队友1\"]}},\n\
+      \"enemy_target_policy\": \"boss\",\n\
+      \"wave_enemy_target_policies\": {{\"1\": \"lowest_hp\", \"3\": \"boss\"}}\n\
     }}\n\
   ]\n\
 }}",
@@ -357,17 +361,58 @@ pub fn coach_propose_candidates(
                     }
                 }
             }
+            let mut ally_target_sequences = FxHashMap::default();
+            if let Some(sm) = item.get("ally_target_sequences").and_then(Value::as_object) {
+                for (k, v) in sm {
+                    if let Some(allowed) = valid_members.get(k.as_str()) {
+                        if let Some(seq_arr) = v.as_array() {
+                            let clean_seq: Vec<String> = seq_arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter(|tgt| allowed.iter().any(|a| a == tgt))
+                                .take(6)
+                                .map(ToString::to_string)
+                                .collect();
+                            if !clean_seq.is_empty() {
+                                ally_target_sequences.insert(k.clone(), clean_seq);
+                            }
+                        }
+                    }
+                }
+            }
             let enemy_target_policy = item
                 .get("enemy_target_policy")
                 .and_then(Value::as_str)
                 .filter(|m| matches!(*m, "boss" | "unbroken" | "broken" | "lowest_hp" | "center"))
                 .map(ToString::to_string);
-            if !policies.is_empty() || !ally_targets.is_empty() || enemy_target_policy.is_some() {
+            let mut wave_enemy_target_policies = FxHashMap::default();
+            if let Some(wm) = item
+                .get("wave_enemy_target_policies")
+                .and_then(Value::as_object)
+            {
+                for (wk, wv) in wm {
+                    if let Ok(w_num) = wk.trim().parse::<i32>() {
+                        if let Some(mode) = wv.as_str().filter(|m| {
+                            matches!(*m, "boss" | "unbroken" | "broken" | "lowest_hp" | "center")
+                        }) {
+                            wave_enemy_target_policies.insert(w_num, mode.to_string());
+                        }
+                    }
+                }
+            }
+            if !policies.is_empty()
+                || !ally_targets.is_empty()
+                || !ally_target_sequences.is_empty()
+                || enemy_target_policy.is_some()
+                || !wave_enemy_target_policies.is_empty()
+            {
                 candidates.push(CoachHypothesis {
                     reason,
                     policies,
                     ally_targets,
+                    ally_target_sequences,
                     enemy_target_policy,
+                    wave_enemy_target_policies,
                 });
             }
         }

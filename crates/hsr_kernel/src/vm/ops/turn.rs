@@ -604,9 +604,26 @@ impl BattleWorld {
             return vec![actor_name.to_string()];
         }
         if !actor_is_enemy {
+            let cur_wave = self.current_wave;
             let policy = self
                 .get_entity(actor_name)
-                .and_then(|e| e.enemy_target_policy.as_deref())
+                .and_then(|e| {
+                    e.wave_enemy_target_policies
+                        .get(&cur_wave)
+                        .map(String::as_str)
+                        .or(e.enemy_target_policy.as_deref())
+                        .or_else(|| {
+                            e.master_name
+                                .as_deref()
+                                .and_then(|m| self.get_entity(m))
+                                .and_then(|me| {
+                                    me.wave_enemy_target_policies
+                                        .get(&cur_wave)
+                                        .map(String::as_str)
+                                        .or(me.enemy_target_policy.as_deref())
+                                })
+                        })
+                })
                 .unwrap_or("boss");
             match policy {
                 "center" => {

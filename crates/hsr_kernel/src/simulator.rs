@@ -950,6 +950,37 @@ impl TurnSimulator {
                         }
                     }
                 }
+                // Check per-cast `ally_target_sequence` (clamped to last entry) before static `default_ally_target`.
+                let seq_opt: Option<&[String]> = self.world.get_entity(actor_name).and_then(|e| {
+                    if !e.ally_target_sequence.is_empty() {
+                        Some(e.ally_target_sequence.as_slice())
+                    } else {
+                        e.master_name
+                            .as_deref()
+                            .and_then(|m| self.world.get_entity(m))
+                            .filter(|me| !me.ally_target_sequence.is_empty())
+                            .map(|me| me.ally_target_sequence.as_slice())
+                    }
+                });
+                if let Some(seq) = seq_opt {
+                    let prev_ally_casts = self
+                        .turn_log
+                        .iter()
+                        .filter(|ev| {
+                            ev.actor_name == actor_name
+                                && matches!(ev.action_kind.as_str(), "Skill" | "Ultimate" | "Servant")
+                                && ev.targets.first().is_some_and(|t| {
+                                    self.world
+                                        .get_entity(t)
+                                        .is_some_and(|te| !te.is_enemy && !te.is_battle_event)
+                                })
+                        })
+                        .count();
+                    let desired = &seq[prev_ally_casts.min(seq.len() - 1)];
+                    if picked.iter().any(|n| n == desired) {
+                        return vec![desired.clone()];
+                    }
+                }
                 let pref = self.world.get_entity(actor_name).and_then(|e| {
                     e.default_ally_target.as_deref().or_else(|| {
                         e.master_name
