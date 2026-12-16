@@ -582,6 +582,8 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                     .map(|m| crate::llm::TeamMemberBrief {
                         name: m.name.clone(),
                         current_policy: m.policy.clone(),
+                        actual_actions: String::new(),
+                        skill_locked_after_ult: false,
                         valid_ally_targets: valid_targets_by_member
                             .get(&m.name)
                             .cloned()
@@ -1403,6 +1405,18 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             }
         }
         if let Some((ref best_m, ref best_sim)) = refined_best {
+            let actual_parts: Vec<String> = best_m
+                .policies
+                .iter()
+                .map(|(n, _)| {
+                    format!(
+                        "{}: {}",
+                        n,
+                        crate::llm::format_actual_action_sequence(best_sim, n)
+                    )
+                })
+                .collect();
+            println!("  Actual Actions: {}", actual_parts.join(" | "));
             let audit = hsr_kernel::audit::audit_turn_log(best_sim);
             println!(
                 "  Legality Audit: {} (errors={}, warnings={}, notices={})",
