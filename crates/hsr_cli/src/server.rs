@@ -1903,6 +1903,15 @@ fn handle_optimize_sse(
                             "after": "延后至下一窗口",
                             "kind": "changed",
                         }));
+                    } else if let Some(ref tgt) = d.target {
+                        beam_hold_diffs.push(json!({
+                            "member": d.actor,
+                            "field": "ult_target",
+                            "label": format!("{} 大招目标 (W{} AV {:.1})", d.actor, d.wave, d.av),
+                            "before": "默认目标",
+                            "after": format!("指向 {tgt}"),
+                            "kind": "changed",
+                        }));
                     }
                 }
                 best_beam_decisions = bres.best_decisions.clone();
