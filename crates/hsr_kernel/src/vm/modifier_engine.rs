@@ -177,6 +177,10 @@ impl CasterSnapshot {
 pub struct VmModifierInstance {
     pub uid: u64,
     pub spawn_order: u64,
+    /// Battle action value at which the current duration was applied/refreshed.
+    pub applied_av: f64,
+    /// Whether this application/refresh happened inside an OnListenBpChange callback.
+    pub applied_by_bp_listener: bool,
     pub name: String,
     pub caster_id: String,
     pub owner_id: String,
@@ -272,6 +276,8 @@ pub struct AddModifierParams<'a> {
     pub is_layer_add: bool,
     pub current_turn_entity: Option<&'a str>,
     pub current_turn_id: i64,
+    pub current_av: f64,
+    pub applied_by_bp_listener: bool,
 }
 
 /// Result of `ModifierEngine::add_modifier`.
@@ -316,7 +322,7 @@ pub struct ModifierEngine {
     pub stat_epoch: u64,
     reinit_zero_props_by_owner: FxHashMap<String, FxHashSet<String>>,
     deferred_prev_props_by_uid: FxHashMap<u64, FxHashMap<String, f64>>,
-    skip_turn_end_uids: FxHashSet<u64>,
+    pub(crate) skip_turn_end_uids: FxHashSet<u64>,
     turn_end_ticked_turn_key: Option<(String, i64)>,
     pub one_more_per_turn_owners: FxHashSet<String>,
     pub active_hit_order_cutoff: Option<u64>,
@@ -809,6 +815,8 @@ impl ModifierEngine {
             for (h, v) in params.resolved_dynamics {
                 mod_inst.dynamic_values.insert(h, v);
             }
+            mod_inst.applied_av = params.current_av;
+            mod_inst.applied_by_bp_listener = params.applied_by_bp_listener;
             for (k, s) in params.custom_strings {
                 mod_inst.custom_strings.insert(k, s);
             }
@@ -858,6 +866,8 @@ impl ModifierEngine {
             let inst = VmModifierInstance {
                 uid: new_uid,
                 spawn_order: order,
+                applied_av: params.current_av,
+                applied_by_bp_listener: params.applied_by_bp_listener,
                 name: eff_mod_name.to_string(),
                 caster_id: params.caster_id.to_string(),
                 owner_id: params.owner_id.to_string(),

@@ -62,6 +62,16 @@ pub fn ability_none_default(hash: i32) -> Option<f64> {
     }
 }
 
+/// Character-level dynamic values with `ReadInfo.Type == None` are normally
+/// mutable counters initialized to zero. A few read-only scalar factors carry
+/// an implicit identity value; they are never written by any ability callback.
+pub fn avatar_none_default(hash: i32) -> Option<f64> {
+    match hash {
+        -892802453 => Some(1.0),
+        _ => None,
+    }
+}
+
 #[inline]
 pub fn modifier_dynamic_default(hash: i32) -> Option<f64> {
     match hash {
@@ -471,6 +481,7 @@ pub fn resolve_avatar_dynamic_floats(
                         .unwrap_or(0.0)
                 }
             }
+            "None" => avatar_none_default(h).unwrap_or(0.0),
             _ => 0.0,
         };
         out.insert(h, val);

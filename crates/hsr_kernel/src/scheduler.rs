@@ -443,7 +443,26 @@ impl ActionScheduler {
             } else {
                 Self::party_slot(world, &rname)
             };
-            (it.phase as u8, pos_rank, it.enqueue_seq)
+            if let Some(prio) = it
+                .priority_key
+                .as_deref()
+                .and_then(crate::priority_table::insert_ability_priority)
+            {
+                // Explicit insert priorities rank first. Within the same
+                // priority, normal actors follow their enqueue order; special
+                // non-normal actors (e.g. level battle events) keep their
+                // positional rank after them.
+                let tie_rank = if it.phase == FollowUpPhase::Normal
+                    && normal_rank.contains_key(&rname)
+                {
+                    0usize
+                } else {
+                    pos_rank
+                };
+                (it.phase as u8, prio, tie_rank, it.enqueue_seq)
+            } else {
+                (it.phase as u8, i32::MAX, pos_rank, it.enqueue_seq)
+            }
         });
         self.followup_queue.extend(followups);
     }

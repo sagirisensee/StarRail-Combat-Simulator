@@ -456,6 +456,7 @@ pub struct BattleWorld {
     pub(crate) next_payload_id: u64,
     pub(crate) scheduled_payloads: FxHashMap<u64, ScheduledPayload>,
     pub in_insert_action: bool,
+    pub in_bp_change_listener: bool,
     pub pending_deathrattle_together: i32,
 
     pub attack_scope_depth: u32,
@@ -634,6 +635,7 @@ impl BattleWorld {
             next_payload_id: 1,
             scheduled_payloads: FxHashMap::default(),
             in_insert_action: false,
+            in_bp_change_listener: false,
             pending_deathrattle_together: 0,
             attack_scope_depth: 0,
             attack_seq: 0,
@@ -830,7 +832,11 @@ impl BattleWorld {
             let mut bp_ctx = ExecutionContext::new(actor_id.to_string(), String::new());
             bp_ctx.param_entity_id = Some(actor_id.to_string());
             bp_ctx.change_value = delta as f64;
-            self.dispatch_event("OnListenBpChange", None, &mut bp_ctx)?;
+            let prev_bp_listener = self.in_bp_change_listener;
+            self.in_bp_change_listener = true;
+            let bp_res = self.dispatch_event("OnListenBpChange", None, &mut bp_ctx);
+            self.in_bp_change_listener = prev_bp_listener;
+            bp_res?;
         }
         Ok(())
     }
@@ -2747,7 +2753,45 @@ impl BattleWorld {
                     }
                 });
                 let val = ctx_mod_val
+                    .or_else(|| {
+                        // A halo sub-modifier often reads a stack counter from its
+                        // parent halo (which lives on the caster, not on this
+                        // sub-modifier's owner). Prefer an explicitly named/read
+                        // target, then the parent link recorded at attachment.
+                        if !has_read_target {
+                            if let Some(parent_uid) = ctx
+                                .modifier_uid
+                                .and_then(|u| self.modifier_engine.get_modifier(u))
+                                .and_then(|m| m.halo_parent_uid)
+                            {
+                                if let Some(parent) = self.modifier_engine.get_modifier(parent_uid) {
+                                    if !parent.destroyed
+                                        && (mname.is_empty() || parent.name == mname)
+                                    {
+                                        return Some(parent.read_value(vtype));
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    })
                     .or_else(|| self.read_modifier_value(&read_tid, &mname, vtype, ctx.modifier_uid))
+                    .unwrap_or(0.0);
+                self.write_dynamic_scoped(map, ctx, kh, val)?;
+            }
+            "RPG.GameCore.SetDynamicValueByDelayCumulate" => {
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let tid = ctx
+                    .modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone());
+                self.sync_views();
+                let val = self
+                    .get_entity(&tid)
+                    .map(|e| e.distance_remaining)
                     .unwrap_or(0.0);
                 self.write_dynamic_scoped(map, ctx, kh, val)?;
             }
@@ -3091,6 +3135,41 @@ impl BattleWorld {
                         }
                     }
                     self.destroy_modifier_with_lifecycle(uid)?;
+                }
+            }
+            "RPG.GameCore.RemoveBpFeature" => {
+                // Special BP modes are represented by a named feature modifier on
+                // the ability owner. Tearing the feature down executes the same
+                // modifier lifecycle (OnDestroy, halo cascade) as a normal removal.
+                self.sync_views();
+                let mod_name = str_val(
+                    map.get("ModifierNameOfSpeicalBp")
+                        .or_else(|| map.get("ModifierNameOfSpecialBp"))
+                        .or_else(|| map.get("ModifierName")),
+                );
+                if !mod_name.is_empty() {
+                    let targets: Vec<String> = if map.contains_key("TargetType") {
+                        resolve_target_type(self, map.get("TargetType"), ctx)
+                    } else {
+                        let mut ids = Vec::new();
+                        for id in [
+                            ctx.modifier_owner_id.as_deref().unwrap_or(""),
+                            ctx.caster_id.as_str(),
+                        ] {
+                            if !id.is_empty() && !ids.iter().any(|x| x == id) {
+                                ids.push(id.to_string());
+                            }
+                        }
+                        ids
+                    };
+                    for tid in targets {
+                        let uids: Vec<u64> = self
+                            .modifier_engine
+                            .get_owner_modifier_uids(&tid, Some(&mod_name));
+                        for uid in uids {
+                            self.destroy_modifier_with_lifecycle(uid)?;
+                        }
+                    }
                 }
             }
             "RPG.GameCore.InfectModifier" => {
@@ -5829,6 +5908,10 @@ impl BattleWorld {
                         _ => None,
                     };
                     if let Some(act_kind) = act_kind_opt {
+                        let follow_same_tag = map
+                            .get("FollowSameTagNormalAction")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         let cat = if map.get("AutoCast").and_then(Value::as_bool).unwrap_or(false) {
                             ActionScheduleCategory::AutoSkill
                         } else {
@@ -5847,6 +5930,12 @@ impl BattleWorld {
                         let active_pred = map.get("ActivePredicate").cloned();
                         let on_abort = map.get("OnInsertAbort").cloned();
                         for actor_id in actors {
+                            // `FollowSameTagNormalAction` follows the normal
+                            // action tag; it must not recursively extend its
+                            // own insert chain while already inside one.
+                            if follow_same_tag && self.in_insert_action {
+                                continue;
+                            }
                             if actor_id.is_empty() || actor_id == "__LEVEL__" {
                                 continue;
                             }
@@ -7727,7 +7816,19 @@ impl BattleWorld {
                     && enemy_cands.len() > cap
                     && self.has_enemy_retarget_oracle()
                 {
-                    let mut picked = self.pick_enemy_retarget_oracle(pick_caster, &enemy_cands);
+                    // An ally passive installed on a teammate acts with the passive
+                    // caster's identity (e.g. a marked follow-up attacker), while the
+                    // modifier owner is only the teammate whose attack triggered it.
+                    // Observed retarget outcomes are keyed by the acting caster.
+                    let acting_caster = ctx.caster_id.as_str();
+                    let mut picked =
+                        self.pick_bound_followup_retarget_oracle(acting_caster, &enemy_cands);
+                    if picked.is_none() {
+                        picked = self.pick_enemy_retarget_oracle(pick_caster, &enemy_cands);
+                    }
+                    if picked.is_none() && acting_caster != pick_caster {
+                        picked = self.pick_enemy_retarget_oracle(acting_caster, &enemy_cands);
+                    }
                     if picked.is_none() {
                         let mut want_mods = Vec::new();
                         if let Some(tl) = map.get("TaskList") {
