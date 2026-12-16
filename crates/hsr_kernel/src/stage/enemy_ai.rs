@@ -273,6 +273,39 @@ impl TurnSimulator {
             }
             None
         };
+        let pick_freerun_ally = |pool: &[String]| -> String {
+            if pool.len() <= 1 || !self.enemy_target_plan.is_empty() || self.replay_plan.is_some() {
+                return pool[0].clone();
+            }
+            let mut weights: Vec<f64> = Vec::with_capacity(pool.len());
+            let mut total = 0.0;
+            for name in pool {
+                let w = self
+                    .world
+                    .get_entity(name)
+                    .map(|e| e.base_aggro.max(1.0))
+                    .unwrap_or(100.0);
+                weights.push(w);
+                total += w;
+            }
+            if total <= 0.0 {
+                return pool[0].clone();
+            }
+            // Deterministic golden-ratio low-discrepancy sampling proportional to official aggro
+            // (prevents unrealistic 100% Slot-0 tunnel-vision on sustainless teams while keeping
+            // TurnSimulator::clone() bit-identical).
+            let u = ((self.action_seq as f64 + 1.0 + sub_idx as f64 * 0.37) * 0.6180339887498949)
+                .fract();
+            let mut acc = 0.0;
+            let threshold = u * total;
+            for (idx, &w) in weights.iter().enumerate() {
+                acc += w;
+                if threshold < acc {
+                    return pool[idx].clone();
+                }
+            }
+            pool[pool.len() - 1].clone()
+        };
         match sk.target_type.as_str() {
             "Caster" | "Self" => vec![actor_name.to_string()],
             "AllEnemy" => {
@@ -351,13 +384,13 @@ impl TurnSimulator {
                     if let Some(picked) = plan_pick(&cand_allies) {
                         return vec![picked];
                     }
-                    return vec![cand_allies[0].clone()];
+                    return vec![pick_freerun_ally(&cand_allies)];
                 }
                 if (sk.has_damage || sk.target_type == "EnemySelect") && !living_allies.is_empty() {
                     if let Some(picked) = plan_pick(&living_allies) {
                         return vec![picked];
                     }
-                    return vec![living_allies[0].clone()];
+                    return vec![pick_freerun_ally(&living_allies)];
                 }
                 vec![actor_name.to_string()]
             }
