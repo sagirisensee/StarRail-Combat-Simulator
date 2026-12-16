@@ -12,8 +12,6 @@ export const BattlePage: React.FC = () => {
     manualStepData,
     manualDecisions,
     manualBusy,
-    manualPauseUltWindows,
-    setManualPauseUltWindows,
     navigate,
     startManualBattle,
     submitManualDecision,
@@ -155,15 +153,6 @@ export const BattlePage: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            <button
-              type="button"
-              className={`ax-stage-btn ${manualPauseUltWindows ? 'is-ult' : ''}`}
-              disabled={manualBusy}
-              title="默认流畅模式：不反复弹窗憋大，满能量时直接点角色卡片上的「释放大招」；开启后会在敌方行动前停顿插大（适合云璃防反等时机）。"
-              onClick={() => void setManualPauseUltWindows(!manualPauseUltWindows)}
-            >
-              <Zap size={14} /> {manualPauseUltWindows ? '敌动前插大：开' : '敌动前插大：关（流畅）'}
-            </button>
             <button
               type="button"
               className="ax-stage-btn"
