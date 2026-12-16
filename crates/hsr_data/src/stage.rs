@@ -1724,35 +1724,30 @@ fn detect_has_one_more(
     ) {
         return false;
     }
-    let mut q: VecDeque<String> = monster.ability_list.iter().cloned().collect();
-    if let Some(arr) = char_cfg.get("AbilityList").and_then(Value::as_array) {
-        for a in arr {
-            if let Some(s) = a.as_str() {
-                if !s.is_empty() {
-                    q.push_back(s.to_string());
-                }
-            }
-        }
-    }
+    let mut q: VecDeque<String> = VecDeque::new();
     if let Some(arr) = char_cfg.get("SkillList").and_then(Value::as_array) {
         for sk in arr {
-            if let Some(ea) = sk.get("EntryAbility").and_then(Value::as_str) {
-                if !ea.is_empty() {
-                    q.push_back(ea.to_string());
+            let is_passive = sk
+                .get("UseType")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u == "Passive")
+                || sk
+                    .get("SkillType")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s == "Passive");
+            if is_passive {
+                if let Some(ea) = sk.get("EntryAbility").and_then(Value::as_str) {
+                    if !ea.is_empty() {
+                        q.push_back(ea.to_string());
+                    }
                 }
             }
         }
     }
-    if let Some(arr) = char_cfg.get("SkillAbilityList").and_then(Value::as_array) {
-        for sb in arr {
-            if let Some(alist) = sb.get("AbilityList").and_then(Value::as_array) {
-                for a in alist {
-                    if let Some(s) = a.as_str() {
-                        if !s.is_empty() {
-                            q.push_back(s.to_string());
-                        }
-                    }
-                }
+    if q.is_empty() {
+        for a in &monster.ability_list {
+            if !a.contains("_Insert") && !a.contains("Phase02") {
+                q.push_back(a.clone());
             }
         }
     }
@@ -1766,8 +1761,10 @@ fn detect_has_one_more(
             continue;
         };
         resolved = true;
-        if scan_one_more(ab_d, &seen, &mut q) {
-            return true;
+        if let Some(on_start) = ab_d.get("OnStart") {
+            if scan_one_more(on_start, &seen, &mut q) {
+                return true;
+            }
         }
     }
     if resolved {
@@ -1782,6 +1779,16 @@ fn scan_one_more(node: &Value, seen: &FxHashSet<String>, q: &mut VecDeque<String
         Value::String(s) => s == "OneMorePerTurn",
         Value::Object(obj) => {
             let nt = obj.get("$type").and_then(Value::as_str).unwrap_or("");
+            // Conditional branches (PredicateTaskList / Retarget) are evaluated at runtime by the VM;
+            // do not statically assume OneMorePerTurn from guarded branches (e.g. template-ID or phase-2 checks).
+            if matches!(
+                nt,
+                "RPG.GameCore.PredicateTaskList"
+                    | "RPG.GameCore.Retarget"
+                    | "RPG.GameCore.RemoveModifier"
+            ) {
+                return false;
+            }
             if nt == "RPG.GameCore.TriggerAbility" {
                 if let Some(an) = obj.get("AbilityName") {
                     let av = an

@@ -88,6 +88,9 @@ impl BattleWorld {
                 obd_ctx.param_entity_id = Some(killer_id.clone());
                 self.dispatch_event("OnBeforeDying", Some(&dead_tid), &mut obd_ctx)?;
                 self.dispatch_event("OnBeingLimbo", Some(&dead_tid), &mut obd_ctx)?;
+                let mut limbo_listen_ctx = ExecutionContext::new(&dead_tid, "");
+                limbo_listen_ctx.param_entity_id = Some(dead_tid.clone());
+                self.dispatch_event("OnListenCharacterLimbo", None, &mut limbo_listen_ctx)?;
                 let is_limbo = self
                     .get_entity(&dead_tid)
                     .is_some_and(|e| e.in_deathrattle_limbo);

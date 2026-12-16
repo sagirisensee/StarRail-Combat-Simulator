@@ -1295,6 +1295,73 @@ impl BattleWorld {
                 }
             }
 
+            "RPG.GameCore.AddWeakness" => {
+                self.sync_views();
+                let mut targets = if map.get("TargetType").is_some() {
+                    resolve_target_type(self, map.get("TargetType"), ctx)
+                } else {
+                    vec![ctx
+                        .modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone())]
+                };
+                if targets.is_empty() {
+                    targets.push(
+                        ctx.modifier_owner_id
+                            .clone()
+                            .unwrap_or_else(|| ctx.caster_id.clone()),
+                    );
+                }
+                let dt = map
+                    .get("DamageType")
+                    .and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("DamageType").and_then(Value::as_str))
+                            .or_else(|| v.get("Value").and_then(Value::as_str))
+                    })
+                    .unwrap_or("");
+                let elem = normalize_element(dt);
+                let has_res_delta = map.contains_key("ResistanceDeltaValue");
+                let res_delta = map
+                    .get("ResistanceDeltaValue")
+                    .map(|v| self.eval_dynamic_num(v, ctx, 0.0))
+                    .unwrap_or(0.0);
+                if !elem.is_empty() {
+                    if let Some(muid) = ctx.modifier_uid {
+                        for tid in targets {
+                            if let Some(m) = self.modifier_engine.get_modifier_mut(muid) {
+                                m.stacked_weaknesses
+                                    .entry(tid.clone())
+                                    .or_default()
+                                    .push(("Add".to_string(), vec![elem.to_string()]));
+                                if has_res_delta && res_delta.abs() > 1e-12 {
+                                    m.weak_resistance_deltas
+                                        .entry(tid.clone())
+                                        .or_default()
+                                        .push(("Delta".to_string(), elem.to_string(), res_delta));
+                                }
+                            }
+                            self.recompute_entity_weaknesses(&tid, false);
+                            if has_res_delta {
+                                self.recompute_entity_damage_res(&tid);
+                            }
+                        }
+                    } else {
+                        for tid in targets {
+                            if let Some(e) = self.get_entity_mut(&tid) {
+                                if !e.weaknesses.iter().any(|w| normalize_element(w) == elem) {
+                                    e.weaknesses.push(elem.to_string());
+                                }
+                                if has_res_delta && res_delta.abs() > 1e-12 {
+                                    let d = if !e.is_enemy { 0.0 } else { 0.20 };
+                                    *e.damage_res.entry(elem.to_string()).or_insert(d) += res_delta;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             "RPG.GameCore.AddWeakByTeamAttackType" => {
                 self.sync_views();
                 let mut targets = if map.get("TargetType").is_some() {

@@ -2265,6 +2265,16 @@ impl BattleWorld {
                 bbb_ctx.param_entity_id = Some(attacker_id.to_string());
                 self.dispatch_event("OnBeforeBeingBreak", Some(tid), &mut bbb_ctx)?;
             }
+            // Global break listeners (e.g. attacker/ally break-effect buffs) resolve
+            // before the break damage snapshot, whereas victim `OnBeingBreak` handlers
+            // (e.g. removing stance-protected damage reduction) resolve after.
+            if !is_sub_stance {
+                let mut lb_ctx = ExecutionContext::new(tid, ability_name);
+                lb_ctx.param_entity_id = Some(tid.to_string());
+                lb_ctx.param_entity2_id = Some(attacker_id.to_string());
+                self.dispatch_event("OnListenBreak", None, &mut lb_ctx)?;
+                self.flush_dirty_apc()?;
+            }
 
             // Compute Weakness Break damage (matching simulator/effects.py:512-668)
             let (atk_lvl, atk_is_memo, atk_master) = self
@@ -2299,7 +2309,6 @@ impl BattleWorld {
                 }
             }
             be = crate::status::snap_break_effect(be);
-
             let (max_toughness, tgt_lvl, tgt_is_enemy, base_res, base_tdr, tgt_is_boss) = self
                 .get_entity(tid)
                 .map(|e| {
@@ -2603,7 +2612,8 @@ impl BattleWorld {
                 }
             }
 
-            // Dispatch OnBeingBreak / OnRedStanceBeingBreak & OnListenBreak + elemental debuff (skipped on sub-stance bar depletion)
+            // Dispatch OnBeingBreak / OnRedStanceBeingBreak + elemental debuff (skipped on sub-stance bar depletion).
+            // OnListenBreak was already dispatched above before the break damage snapshot.
             if !is_sub_stance {
             let mut brk_ev_ctx = ExecutionContext::new(tid, ability_name);
             brk_ev_ctx.param_entity_id = Some(attacker_id.to_string());
@@ -2612,10 +2622,6 @@ impl BattleWorld {
             } else {
                 self.dispatch_event("OnBeingBreak", Some(tid), &mut brk_ev_ctx)?;
             }
-            let mut lb_ctx = ExecutionContext::new(tid, ability_name);
-            lb_ctx.param_entity_id = Some(tid.to_string());
-            lb_ctx.param_entity2_id = Some(attacker_id.to_string());
-            self.dispatch_event("OnListenBreak", None, &mut lb_ctx)?;
 
             // Apply elemental break debuff modifier (matching executor.py:282-350)
             let mod_name_opt = match elem {
@@ -2630,7 +2636,7 @@ impl BattleWorld {
             };
             if let Some(mod_name) = mod_name_opt {
                 let mut entangle_ok = true;
-                if elem == "Quantum" {
+                if matches!(elem, "Quantum" | "Imaginary") {
                     let ctrl_immune = self.modifier_engine.has_behavior_flag(tid, "Endurance", None)
                         || self.modifier_engine.has_behavior_flag(tid, "EnduranceLogicOnly", None)
                         || self.get_entity(tid).is_some_and(|e| {
@@ -2639,7 +2645,7 @@ impl BattleWorld {
                     if ctrl_immune {
                         entangle_ok = false;
                     } else if self.oracle.v2_modifier_oracle_enabled {
-                        entangle_ok = self.check_v2_modifier_oracle(attacker_id, tid, mod_name);
+                        entangle_ok = self.check_v2_modifier_oracle(attacker_id, tid, mod_name, ability_name);
                     }
                 }
                 if entangle_ok {

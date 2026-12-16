@@ -2144,11 +2144,27 @@ impl BattleWorld {
             }
             "RPG.GameCore.Retarget" | "GLOABNLLLEL" => {
                 let mut use_ctx_opt: Option<ExecutionContext> = None;
-                let mut matched = self.resolve_retarget_matches(map, ctx)?;
-                if matched.is_empty()
-                    && map.get("IncludeLimbo").and_then(Value::as_bool).unwrap_or(false)
-                    && !self.include_limbo
-                {
+                let req_limbo = map
+                    .get("IncludeLimbo")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_random_retarget = map
+                    .get("ByRandom")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut matched = if req_limbo && !is_random_retarget && !self.include_limbo {
+                    let prev_limbo = self.include_limbo;
+                    let prev_phase_limbo = self.include_phase_limbo;
+                    self.include_limbo = true;
+                    self.include_phase_limbo = true;
+                    let res = self.resolve_retarget_matches(map, ctx);
+                    self.include_limbo = prev_limbo;
+                    self.include_phase_limbo = prev_phase_limbo;
+                    res?
+                } else {
+                    self.resolve_retarget_matches(map, ctx)?
+                };
+                if matched.is_empty() && req_limbo && !self.include_limbo {
                     let prev_limbo = self.include_limbo;
                     let prev_phase_limbo = self.include_phase_limbo;
                     self.include_limbo = true;
@@ -2917,7 +2933,7 @@ impl BattleWorld {
                             if let (Some(c_enemy), Some(t_enemy)) = (caster_is_enemy, tgt_is_enemy) {
                                 if c_enemy && !t_enemy {
                                     if self.oracle.v2_modifier_oracle_enabled {
-                                        hit_ok = self.check_v2_modifier_oracle(&add_ctx.caster_id, &tid, &mod_name);
+                                        hit_ok = self.check_v2_modifier_oracle(&add_ctx.caster_id, &tid, &mod_name, &add_ctx.ability_name);
                                         oracle_consumed = hit_ok;
                                     } else {
                                         let eff_res = self.calculate_entity_stat(&tid, StatType::EffectRes, false, None);
@@ -2937,7 +2953,7 @@ impl BattleWorld {
                                         hit_ok = false;
                                     } else if eff_prob < 1.0 - 1e-9 {
                                         if self.oracle.v2_modifier_oracle_enabled {
-                                            hit_ok = self.check_v2_modifier_oracle(&add_ctx.caster_id, &tid, &mod_name);
+                                            hit_ok = self.check_v2_modifier_oracle(&add_ctx.caster_id, &tid, &mod_name, &add_ctx.ability_name);
                                             oracle_consumed = hit_ok;
                                         } else if has_success_tasks || has_fail_tasks {
                                             hit_ok = eff_prob >= 0.5;
@@ -2971,7 +2987,7 @@ impl BattleWorld {
                             if !self.oracle.v2_modifier_timeline.borrow().is_empty() {
                                 self.consume_v2_mod_applied(&add_ctx.caster_id, &tid, &mod_name);
                             } else {
-                                let _ = self.check_v2_modifier_oracle(&add_ctx.caster_id, &tid, &mod_name);
+                                let _ = self.check_v2_modifier_oracle(&add_ctx.caster_id, &tid, &mod_name, &add_ctx.ability_name);
                             }
                         }
                         if let Some(Value::Array(st)) = map.get("SuccessTaskList") {
@@ -3812,6 +3828,93 @@ impl BattleWorld {
                     }
                 }
             }
+            "RPG.GameCore.SetupActionDelayLink" | "RPG.GameCore.ForceSyncActionDelayLink" => {
+                self.sync_views();
+                let is_force_sync = map.get("$type").and_then(Value::as_str)
+                    == Some("RPG.GameCore.ForceSyncActionDelayLink");
+                let is_init = map
+                    .get("IsInit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if is_force_sync || is_init {
+                    let owner_id = resolve_target_type(self, map.get("LinkOwner"), ctx)
+                        .into_iter()
+                        .next();
+                    let followers = resolve_target_type(self, map.get("Follower"), ctx);
+                    let order = map
+                        .get("OrderInLink")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1);
+                    let after = order >= 0;
+                    if let Some(rtid) = owner_id {
+                        let ref_spd =
+                            self.calculate_entity_stat(&rtid, StatType::Speed, false, None);
+                        let (near_dist, ref_av) = self
+                            .get_entity(&rtid)
+                            .map(|e| {
+                                let d = e.distance_remaining;
+                                let av = if ref_spd > 0.0 { d / ref_spd } else { 0.0 };
+                                (d, av)
+                            })
+                            .unwrap_or((0.0, 0.0));
+                        for tid in followers {
+                            if tid.is_empty() || tid == rtid {
+                                continue;
+                            }
+                            let skip = self.get_entity(&tid).map_or(true, |e| {
+                                !e.action_state_false_keys.is_empty()
+                                    || (e.action_delay_locked
+                                        && !e.action_delay_lock_whitelist.contains(&ctx.caster_id))
+                            });
+                            if skip {
+                                continue;
+                            }
+                            let spd =
+                                self.calculate_entity_stat(&tid, StatType::Speed, false, None);
+                            if near_dist <= 1e-6 {
+                                let alive = if let Some(e) = self.get_entity_mut(&tid) {
+                                    e.distance_remaining = 0.0;
+                                    e.current_hp > 0.0 || e.is_infinite_hp
+                                } else {
+                                    false
+                                };
+                                if alive
+                                    && self.current_turn_entity.as_deref() != Some(tid.as_str())
+                                {
+                                    self.ready_queue.retain(|n| n != &tid);
+                                    self.natural_due_names.remove(&tid);
+                                    if let Some(idx) =
+                                        self.ready_queue.iter().position(|n| n == &rtid)
+                                    {
+                                        let insert_at = if after { idx + 1 } else { idx };
+                                        self.ready_queue.insert(insert_at, tid.clone());
+                                    } else {
+                                        self.notify_entity_ready(&tid, !after);
+                                    }
+                                }
+                            } else {
+                                let eps_av = if after { 1e-4 } else { -1e-4 };
+                                let target_dist = if spd > 0.0 {
+                                    ((ref_av + eps_av) * spd).max(0.0)
+                                } else {
+                                    (near_dist + if after { 1e-2 } else { -1e-2 }).max(0.0)
+                                };
+                                if let Some(e) = self.get_entity_mut(&tid) {
+                                    e.distance_remaining = target_dist;
+                                }
+                                if target_dist <= 1e-6 {
+                                    if self.current_turn_entity.as_deref() != Some(tid.as_str()) {
+                                        self.notify_entity_ready(&tid, !after);
+                                    }
+                                } else {
+                                    self.ready_queue.retain(|n| n != &tid);
+                                    self.natural_due_names.remove(&tid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             "RPG.GameCore.SetControlSkillMapping" => {
                 self.sync_views();
                 let targets = if map.contains_key("TargetType") {
@@ -4609,8 +4712,7 @@ impl BattleWorld {
                 if let Some(pred) = map.get("Predicate") {
                     let mut kept = Vec::new();
                     for tid in targets {
-                        let mut sub = ctx.clone_with_param(Some(tid.clone()));
-                        sub.caster_id = tid.clone();
+                        let sub = ctx.clone_with_param(Some(tid.clone()));
                         if eval_predicate(self, Some(pred), &sub)? {
                             kept.push(tid);
                         }
@@ -7563,6 +7665,22 @@ impl BattleWorld {
                     if !self.oracle.current_enemy_skill_has_damage {
                         matched.clear();
                     } else {
+                        let bounce_picked = if cap == 1
+                            && light_cands.len() > 1
+                            && self.has_enemy_retarget_oracle()
+                        {
+                            self.pick_enemy_retarget_oracle(pick_caster, &light_cands)
+                        } else {
+                            None
+                        };
+                        if let Some(picked) = bounce_picked {
+                            if let Some(pos) = matched.iter().position(|x| x == &picked) {
+                                if pos > 0 {
+                                    let v = matched.remove(pos);
+                                    matched.insert(0, v);
+                                }
+                            }
+                        } else {
                         let now_av = self.current_av;
                         let mut picked_order: Vec<String> = Vec::new();
                         for (p_av, p_enemy, subs) in &self.oracle.enemy_target_plan {
@@ -7602,6 +7720,7 @@ impl BattleWorld {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 } else if matched.len() > cap

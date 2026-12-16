@@ -692,6 +692,24 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
             }
         }
         "ParamEntity" => ctx.param_entity_id.clone().into_iter().collect(),
+        "ParamEntitySummoner" => {
+            let from_param = ctx
+                .param_entity_id
+                .as_deref()
+                .filter(|eid| !eid.is_empty())
+                .map(|eid| summoner_of(world, eid))
+                .unwrap_or_default();
+            if !from_param.is_empty() {
+                from_param
+            } else {
+                let owner = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+                if owner.is_empty() {
+                    Vec::new()
+                } else {
+                    summoner_of(world, owner)
+                }
+            }
+        }
         "ProjectileHitEntity" => {
             if let Some(pid) = &ctx.param_entity_id {
                 vec![pid.clone()]

@@ -394,6 +394,8 @@ impl TurnSimulator {
 
             if emit_ultra_prepare {
                 self.world
+                    .dispatch_event("OnUltraSkillPrepare", Some(actor_name), &mut frame_ctx)?;
+                self.world
                     .dispatch_event("OnListenUltraSkillPrepare", None, &mut frame_ctx)?;
             }
             self.world

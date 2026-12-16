@@ -538,6 +538,69 @@ impl PredicateWorld for BattleWorld {
         top_id.is_some_and(|top| targets.iter().any(|t| t == top))
     }
 
+    fn unused_ultra_skill_count(&self, include_insert_action: bool) -> usize {
+        self.scheduler
+            .staging_intents
+            .iter()
+            .filter(|it| {
+                matches!(it.category, ActionScheduleCategory::Ultimate)
+                    || (include_insert_action
+                        && matches!(
+                            it.category,
+                            ActionScheduleCategory::ImmediateExtraTurn
+                                | ActionScheduleCategory::ReservedExtraTurn
+                                | ActionScheduleCategory::VoyageExtraTurn
+                        ))
+            })
+            .count()
+    }
+
+    fn unused_insert_ability_count(&self) -> usize {
+        self.scheduler
+            .staging_intents
+            .iter()
+            .filter(|it| {
+                matches!(
+                    it.category,
+                    ActionScheduleCategory::FollowUp
+                        | ActionScheduleCategory::AutoSkill
+                        | ActionScheduleCategory::ElationSkill
+                )
+            })
+            .count()
+    }
+
+    fn next_unused_insert_action(&self) -> Option<(String, String, Vec<String>)> {
+        self.scheduler
+            .staging_intents
+            .iter()
+            .filter_map(|it| {
+                if let Some(crate::vm::executor::ScheduledPayload::InsertAction { action }) =
+                    self.scheduled_payloads.get(&it.payload_id)
+                {
+                    let kind_str = match action.action_kind {
+                        ActionKind::Basic => "Normal",
+                        ActionKind::Skill => "BPSkill",
+                        ActionKind::Ultimate => "Ultra",
+                        ActionKind::FollowUp => "Insert",
+                        _ => "Normal",
+                    };
+                    Some((
+                        it.category,
+                        it.phase,
+                        it.enqueue_seq,
+                        action.name.clone(),
+                        kind_str.to_string(),
+                        action.custom_tags.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(cat, sp, seq, _, _, _)| (*cat, *sp, *seq))
+            .map(|(_, _, _, name, kind, tags)| (name, kind, tags))
+    }
+
     fn has_infinite_monster_wave_left(&self) -> bool {
         if !self.is_infinite_wave {
             return false;
