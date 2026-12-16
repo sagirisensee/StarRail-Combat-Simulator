@@ -170,6 +170,7 @@ pub struct Entity {
     pub policy: String,
     pub policy_index: usize,
     pub default_ally_target: Option<String>,
+    pub enemy_target_policy: Option<String>,
 }
 
 impl Entity {
@@ -306,6 +307,7 @@ impl Entity {
             policy: "E".to_string(),
             policy_index: 0,
             default_ally_target: None,
+            enemy_target_policy: None,
         }
     }
 
