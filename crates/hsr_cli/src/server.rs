@@ -879,6 +879,7 @@ fn handle_logs_analyze(
 
     let data_root = repo_root.join("data").join("TurnBasedGameData");
     let mut loader = GameDataLoader::with_ability_index(&data_root, Arc::clone(ability_index));
+    let oracles_opt = hsr_reconcile::extract_full_oracles(&mut loader, &log).ok();
 
     let mut uid_to_name: FxHashMap<i64, String> = FxHashMap::default();
     for av in &log.pre_battle_team {
@@ -955,6 +956,12 @@ fn handle_logs_analyze(
             .map(|&(sid, req)| json!({ "id": sid, "name": format!("遗器 {sid}"), "count": req }))
             .collect();
 
+        let resolved_initial_sp = av.initial_sp.or_else(|| {
+            oracles_opt
+                .as_ref()
+                .and_then(|o| o.initial_energies.get(&av.name).copied())
+        });
+
         pre_battle_team_json.push(json!({
             "uid": av.uid,
             "name": av.name,
@@ -967,7 +974,7 @@ fn handle_logs_analyze(
             "light_cone_level": av.light_cone_level,
             "light_cone_promotion": av.light_cone_promotion,
             "light_cone_rank": av.light_cone_rank,
-            "initial_sp": av.initial_sp,
+            "initial_sp": resolved_initial_sp,
             "max_hp": total_hp,
             "attack": total_atk,
             "defence": total_def,
@@ -999,7 +1006,7 @@ fn handle_logs_analyze(
             "eidolon": av.rank,
             "enhanced": av.enhanced_id > 0,
             "max_energy": max_energy,
-            "initial_energy": av.initial_sp.unwrap_or(max_energy * 0.5),
+            "initial_energy": resolved_initial_sp.unwrap_or(max_energy * 0.5),
             "aggro": aggro,
             "light_cone": if av.light_cone_id > 0 {
                 Some(json!({
@@ -1210,11 +1217,28 @@ fn handle_logs_analyze(
     };
 
     let team_names: Vec<String> = log.pre_battle_team.iter().map(|a| a.name.clone()).collect();
-    let technique_users = if log.meta.has_explicit_technique_users {
+    let technique_users = if let Some(ref o) = oracles_opt {
+        o.technique_users.clone()
+    } else if log.meta.has_explicit_technique_users {
         log.meta.technique_users.clone()
     } else {
         team_names.clone()
     };
+    let extra_maze_buff_ids = if let Some(ref o) = oracles_opt {
+        o.auto_extra_maze_buff_ids.clone()
+    } else {
+        log.meta.maze_buff_ids.clone()
+    };
+    let team_leader = oracles_opt.as_ref().and_then(|o| o.team_leader.clone());
+    let entry_element = oracles_opt
+        .as_ref()
+        .and_then(|o| o.entry_element.clone())
+        .or_else(|| log.meta.entry_element.clone());
+    let entry_toughness = oracles_opt
+        .as_ref()
+        .and_then(|o| o.entry_toughness)
+        .or(log.meta.entry_toughness)
+        .unwrap_or(20.0);
 
     Ok(json!({
         "meta": {
@@ -1226,9 +1250,10 @@ fn handle_logs_analyze(
             "scoring_mode": "anomaly_av",
             "scoring_mode_label": "总伤 / AV",
             "maze_buff_ids": log.meta.maze_buff_ids,
-            "extra_maze_buff_ids": log.meta.maze_buff_ids,
-            "entry_element": log.meta.entry_element,
-            "entry_toughness": log.meta.entry_toughness.unwrap_or(20.0),
+            "extra_maze_buff_ids": extra_maze_buff_ids,
+            "team_leader": team_leader,
+            "entry_element": entry_element,
+            "entry_toughness": entry_toughness,
             "wave_count": log.meta.max_waves,
             "max_cycles": log.meta.max_cycles,
             "final_av": (final_av * 100.0).round() / 100.0,
@@ -1828,6 +1853,32 @@ fn handle_optimize_sse(
             }
         }
     }
+    // Phase 1.6: Fast 4-eval enemy target focus sweep (unbroken / broken / lowest_hp / center).
+    if let Ok(es) = crate::beam::sweep_enemy_target_policy(
+        &targeted_base_sim,
+        &best.policies,
+        &best,
+        &beam_cfg,
+    ) {
+        total_evals += es.evaluations;
+        if let Some(ref mode) = es.best_policy {
+            best = es.best_metrics;
+            best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
+            for e in &mut targeted_base_sim.world.entities {
+                if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
+                    e.enemy_target_policy = Some(mode.clone());
+                }
+            }
+            joint_target_diffs.push(json!({
+                "member": "全队",
+                "field": "aim",
+                "label": "敌方集火策略",
+                "before": "boss",
+                "after": mode,
+                "kind": "changed",
+            }));
+        }
+    }
 
     for s_idx in 0..seed_count {
         if beam_cancelled {
@@ -2019,6 +2070,45 @@ fn handle_optimize_sse(
                     "after": format!("指向 {}", ch.target),
                     "kind": "changed",
                 }));
+            }
+            // Phase 5: Fast post-target Beam Ult Polish when Phase 4 discovered a better global ally target.
+            let global_changes: Vec<(&str, &str)> = tres
+                .changes
+                .iter()
+                .filter(|c| c.scope == "全局单体目标")
+                .map(|c| (c.actor.as_str(), c.target.as_str()))
+                .collect();
+            if !global_changes.is_empty() && !beam_cancelled {
+                let mut retargeted_base = targeted_base_sim.clone();
+                for (sup, ally) in &global_changes {
+                    if let Some(e) = retargeted_base.world.get_entity_mut(sup) {
+                        e.default_ally_target = Some((*ally).to_string());
+                    }
+                }
+                let p5_cfg = crate::beam::BeamConfig {
+                    beam_width: beam_cfg.beam_width.min(4),
+                    max_windows: beam_cfg.max_windows.min(20),
+                    av_budget: if best.victory {
+                        (best.final_av + 15.0).min(beam_cfg.av_budget)
+                    } else {
+                        beam_cfg.av_budget
+                    },
+                    max_turns: beam_cfg.max_turns,
+                    workers: beam_cfg.workers,
+                };
+                if let Ok(p5) = crate::beam::beam_search_ult_timing(
+                    &retargeted_base,
+                    best.policies.clone(),
+                    &p5_cfg,
+                ) {
+                    total_evals += p5.evaluations;
+                    if compare_rollouts_desc(&p5.best_metrics, &best) == std::cmp::Ordering::Less {
+                        best = p5.best_metrics;
+                        best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
+                        opt_sim = p5.best_sim;
+                        opt_summary = p5.best_summary;
+                    }
+                }
             }
         }
     }

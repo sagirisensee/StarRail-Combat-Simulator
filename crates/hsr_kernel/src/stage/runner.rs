@@ -647,8 +647,19 @@ impl TurnSimulator {
             if self.world.current_turn_entity.is_some() {
                 break;
             }
-            if self.advance_to_next_turn()?.is_none() {
+            if !self.has_living_side(true) || !self.has_living_side(false) {
                 return Ok(None);
+            }
+            if self.advance_to_next_turn()?.is_none() {
+                if self.alive_names().is_empty()
+                    || !self.has_living_side(true)
+                    || !self.has_living_side(false)
+                {
+                    return Ok(None);
+                }
+                // Self-destructing countdown / memosprite / battle-event cleared its own turn on TurnBegin;
+                // continue advancing to the next living unit.
+                continue;
             }
         }
         let Some(actor_name) = self.world.current_turn_entity.clone() else {
@@ -1528,7 +1539,13 @@ impl TurnSimulator {
                 return Ok(None);
             }
             if self.advance_to_next_turn()?.is_none() {
-                return Ok(None);
+                if self.alive_names().is_empty()
+                    || !self.has_living_side(true)
+                    || !self.has_living_side(false)
+                {
+                    return Ok(None);
+                }
+                continue;
             }
         }
         if self.world.current_turn_entity.is_none() {

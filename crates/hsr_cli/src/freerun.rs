@@ -157,6 +157,17 @@ pub fn compare_rollouts_desc(a: &RolloutMetrics, b: &RolloutMetrics) -> Ordering
                 .partial_cmp(&a.player_damage)
                 .unwrap_or(Ordering::Equal)
         })
+        .then_with(|| {
+            // Deterministic tie-breaker: prefer shorter, more active policies (E > A > EA > EAA)
+            // so equal-AV/damage rollouts never depend on worker completion order.
+            for ((_, pa), (_, pb)) in a.policies.iter().zip(b.policies.iter()) {
+                let ord = pa.len().cmp(&pb.len()).then_with(|| pb.cmp(pa));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.policies.len().cmp(&b.policies.len())
+        })
 }
 
 pub(crate) fn collect_metrics(
@@ -248,6 +259,7 @@ pub struct FreerunArgs {
     pub search: bool,
     pub beam: bool,
     pub beam_width: usize,
+    pub beam_seeds: usize,
     pub max_windows: usize,
     pub candidate_policies: Vec<String>,
     pub top: usize,
@@ -269,6 +281,7 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
         search: false,
         beam: false,
         beam_width: 6,
+        beam_seeds: 2,
         max_windows: 28,
         candidate_policies: vec![
             "E".to_string(),
@@ -328,6 +341,14 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
                 out.beam_width = v
                     .parse()
                     .map_err(|_| format!("invalid --beam-width: {v}"))?;
+            }
+            "--beam-seeds" => {
+                i += 1;
+                let v = raw.get(i).ok_or("missing value for --beam-seeds")?;
+                out.beam_seeds = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --beam-seeds: {v}"))?
+                    .clamp(1, 8);
             }
             "--max-windows" => {
                 i += 1;
@@ -819,21 +840,59 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         );
     }
 
-    if args.beam {
-        if let Some(winner) = ranked.first() {
-            let cfg = crate::beam::BeamConfig {
-                beam_width: args.beam_width,
-                max_windows: args.max_windows,
-                av_budget: max_av,
-                max_turns: args.max_turns,
-                workers: n_jobs,
-            };
+    let mut refined_best: Option<(RolloutMetrics, TurnSimulator)> = None;
+
+    if args.beam && !ranked.is_empty() {
+        // Select up to `beam_seeds` distinct-outcome seeds from Phase 1 (avoiding identical-AV/damage ties).
+        let mut seeds: Vec<&RolloutMetrics> = Vec::new();
+        let mut seen_seed_sigs: FxHashSet<(bool, i64, i64)> = FxHashSet::default();
+        for cand in &ranked {
+            let sig = (
+                cand.victory,
+                (cand.final_av * 100.0).round() as i64,
+                (cand.player_damage / 100.0).round() as i64,
+            );
+            if seen_seed_sigs.insert(sig) {
+                seeds.push(cand);
+                if seeds.len() >= args.beam_seeds.max(1) {
+                    break;
+                }
+            }
+        }
+        if seeds.is_empty() {
+            seeds.push(&ranked[0]);
+        }
+
+        let cfg = crate::beam::BeamConfig {
+            beam_width: args.beam_width,
+            max_windows: args.max_windows,
+            av_budget: max_av,
+            max_turns: args.max_turns,
+            workers: n_jobs,
+        };
+
+        for (seed_idx, winner) in seeds.iter().enumerate() {
+            if seeds.len() > 1 {
+                let pol_s: Vec<String> = winner
+                    .policies
+                    .iter()
+                    .map(|(n, p)| format!("{n}={p}"))
+                    .collect();
+                println!(
+                    "  --- Beam Seed {}/{} (av={:.2}, dmg={:.0} | {}) ---",
+                    seed_idx + 1,
+                    seeds.len(),
+                    winner.final_av,
+                    winner.player_damage,
+                    pol_s.join(" ")
+                );
+            }
             let mut targeted_base = base_sim.clone();
-            let mut pre_beam_winner = winner.clone();
+            let mut pre_beam_winner = (*winner).clone();
             if let Ok(js) = crate::beam::sweep_joint_ally_targets(
-                &base_sim,
+                &targeted_base,
                 &winner.policies,
-                winner,
+                &pre_beam_winner,
                 &cfg,
             ) {
                 if !js.best_targets.is_empty() {
@@ -853,16 +912,46 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         js.evaluations,
                         js.elapsed_ms,
                         js.best_metrics.player_damage,
-                        js.best_metrics.player_damage - winner.player_damage,
+                        js.best_metrics.player_damage - pre_beam_winner.player_damage,
                         js.best_metrics.final_av,
-                        js.best_metrics.final_av - winner.final_av,
+                        js.best_metrics.final_av - pre_beam_winner.final_av,
                         js.best_metrics.victory,
                         pairs.join(", ")
                     );
                     pre_beam_winner = js.best_metrics;
                 }
             }
-            match crate::beam::beam_search_ult_timing(&targeted_base, pre_beam_winner.policies.clone(), &cfg) {
+            if let Ok(es) = crate::beam::sweep_enemy_target_policy(
+                &targeted_base,
+                &winner.policies,
+                &pre_beam_winner,
+                &cfg,
+            ) {
+                if let Some(ref mode) = es.best_policy {
+                    for e in &mut targeted_base.world.entities {
+                        if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
+                            e.enemy_target_policy = Some(mode.clone());
+                        }
+                    }
+                    println!(
+                        "  Enemy Target Sweep (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | aim={}",
+                        es.evaluations,
+                        es.elapsed_ms,
+                        es.best_metrics.player_damage,
+                        es.best_metrics.player_damage - pre_beam_winner.player_damage,
+                        es.best_metrics.final_av,
+                        es.best_metrics.final_av - pre_beam_winner.final_av,
+                        es.best_metrics.victory,
+                        mode
+                    );
+                    pre_beam_winner = es.best_metrics;
+                }
+            }
+            match crate::beam::beam_search_ult_timing(
+                &targeted_base,
+                pre_beam_winner.policies.clone(),
+                &cfg,
+            ) {
                 Ok(bres) => {
                     let b = &bres.best_metrics;
                     let holds: Vec<String> = bres
@@ -909,7 +998,16 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         let flips: Vec<String> = rres
                             .flips
                             .iter()
-                            .map(|f| format!("{}#{}({}->{},av={:.1})", f.actor, f.turn_idx + 1, f.from, f.to, f.av))
+                            .map(|f| {
+                                format!(
+                                    "{}#{}({}->{},av={:.1})",
+                                    f.actor,
+                                    f.turn_idx + 1,
+                                    f.from,
+                                    f.to,
+                                    f.av
+                                )
+                            })
                             .collect();
                         println!(
                             "  Per-Action E<->A Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
@@ -946,17 +1044,114 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                 tb.victory,
                                 chs.join(", ")
                             );
+                            let mut final_m = tres.best_metrics;
+                            let mut final_sim = tres.best_sim;
+
+                            let global_changes: Vec<(&str, &str)> = tres
+                                .changes
+                                .iter()
+                                .filter(|c| c.scope == "全局单体目标")
+                                .map(|c| (c.actor.as_str(), c.target.as_str()))
+                                .collect();
+                            if !global_changes.is_empty() {
+                                let mut retargeted_base = targeted_base.clone();
+                                for (sup, ally) in &global_changes {
+                                    if let Some(e) = retargeted_base.world.get_entity_mut(sup) {
+                                        e.default_ally_target = Some((*ally).to_string());
+                                    }
+                                }
+                                let p5_cfg = crate::beam::BeamConfig {
+                                    beam_width: cfg.beam_width.min(4),
+                                    max_windows: cfg.max_windows.min(20),
+                                    av_budget: if final_m.victory {
+                                        (final_m.final_av + 15.0).min(cfg.av_budget)
+                                    } else {
+                                        cfg.av_budget
+                                    },
+                                    max_turns: cfg.max_turns,
+                                    workers: cfg.workers,
+                                };
+                                if let Ok(p5) = crate::beam::beam_search_ult_timing(
+                                    &retargeted_base,
+                                    pre_beam_winner.policies.clone(),
+                                    &p5_cfg,
+                                ) {
+                                    if compare_rollouts_desc(&p5.best_metrics, &final_m)
+                                        == Ordering::Less
+                                    {
+                                        let p5_holds: Vec<String> = p5
+                                            .best_decisions
+                                            .iter()
+                                            .filter(|d| d.choice == crate::beam::UltChoice::Hold)
+                                            .map(|d| format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave))
+                                            .collect();
+                                        println!(
+                                            "  Post-Target Beam Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
+                                            p5_cfg.beam_width,
+                                            p5.evaluations,
+                                            p5.elapsed_ms,
+                                            p5.best_metrics.player_damage,
+                                            p5.best_metrics.player_damage - final_m.player_damage,
+                                            p5.best_metrics.final_av,
+                                            p5.best_metrics.final_av - final_m.final_av,
+                                            p5.best_metrics.victory,
+                                            p5_holds.join(", ")
+                                        );
+                                        final_m = p5.best_metrics;
+                                        final_sim = p5.best_sim;
+                                    }
+                                }
+                            }
+                            let is_better = refined_best
+                                .as_ref()
+                                .map_or(true, |(cur, _)| {
+                                    compare_rollouts_desc(&final_m, cur) == Ordering::Less
+                                });
+                            if is_better {
+                                refined_best = Some((final_m, final_sim));
+                            }
                         }
                     }
                 }
                 Err(e) => eprintln!("  Beam Ult Polish failed: {e}"),
             }
         }
+        if seeds.len() > 1 {
+            if let Some((ref best_m, _)) = refined_best {
+                println!(
+                    "  >>> Multi-Seed Best: dmg={:.0} av={:.2} c{} w{} win={}",
+                    best_m.player_damage,
+                    best_m.final_av,
+                    best_m.final_cycle,
+                    best_m.final_wave,
+                    best_m.victory
+                );
+            }
+        }
+    }
+
+    if args.timeline {
+        if let Some((_, ref sim)) = refined_best {
+            println!("  Refined Timeline ({} actions):", sim.turn_log.len());
+            for ev in &sim.turn_log {
+                println!(
+                    "    av={:7.2} c{} w{} {:<12} {:<10} sp={} dmg={:10.0}  {}",
+                    ev.av,
+                    ev.cycle,
+                    ev.wave,
+                    ev.actor_name,
+                    ev.action_kind,
+                    ev.sp_after,
+                    ev.damage_dealt,
+                    ev.ability_name
+                );
+            }
+        }
     }
 
     if let Some(ref json_path) = args.json_out {
         let top_json: Vec<Value> = ranked.iter().take(top_n).map(metrics_to_json).collect();
-        let payload = json!({
+        let mut payload = json!({
             "mode": "search",
             "source": label,
             "stage_id": spec.stage_id,
@@ -970,6 +1165,31 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             "sims_per_sec": sims_per_sec,
             "top": top_json,
         });
+        if let Some((ref m, ref sim)) = refined_best {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("refined".to_string(), metrics_to_json(m));
+                if args.timeline {
+                    let tl: Vec<Value> = sim
+                        .turn_log
+                        .iter()
+                        .map(|ev| {
+                            json!({
+                                "av": ev.av,
+                                "cycle": ev.cycle,
+                                "wave": ev.wave,
+                                "actor": ev.actor_name,
+                                "action_kind": ev.action_kind,
+                                "ability_name": ev.ability_name,
+                                "sp_after": ev.sp_after,
+                                "damage": ev.damage_dealt,
+                                "targets": ev.targets,
+                            })
+                        })
+                        .collect();
+                    obj.insert("refined_timeline".to_string(), Value::Array(tl));
+                }
+            }
+        }
         if let Err(e) = std::fs::write(
             json_path,
             serde_json::to_string_pretty(&payload).unwrap_or_default(),

@@ -604,13 +604,53 @@ impl BattleWorld {
             return vec![actor_name.to_string()];
         }
         if !actor_is_enemy {
-            candidates.sort_by(|a, b| {
-                b.is_boss
-                    .cmp(&a.is_boss)
-                    .then_with(|| b.base_max_hp.total_cmp(&a.base_max_hp))
-                    .then_with(|| b.current_hp.total_cmp(&a.current_hp))
-            });
-            return vec![candidates[0].name.clone()];
+            let policy = self
+                .get_entity(actor_name)
+                .and_then(|e| e.enemy_target_policy.as_deref())
+                .unwrap_or("boss");
+            match policy {
+                "center" => {
+                    candidates.sort_by_key(|e| e.spawn_seq);
+                    return vec![candidates[candidates.len() / 2].name.clone()];
+                }
+                "lowest_hp" => {
+                    candidates.sort_by(|a, b| {
+                        a.current_hp
+                            .total_cmp(&b.current_hp)
+                            .then_with(|| a.base_max_hp.total_cmp(&b.base_max_hp))
+                    });
+                    return vec![candidates[0].name.clone()];
+                }
+                "unbroken" => {
+                    candidates.sort_by(|a, b| {
+                        let ua = !a.is_broken && a.max_toughness > 0.0;
+                        let ub = !b.is_broken && b.max_toughness > 0.0;
+                        ub.cmp(&ua)
+                            .then_with(|| b.is_boss.cmp(&a.is_boss))
+                            .then_with(|| b.current_toughness.total_cmp(&a.current_toughness))
+                            .then_with(|| b.current_hp.total_cmp(&a.current_hp))
+                    });
+                    return vec![candidates[0].name.clone()];
+                }
+                "broken" => {
+                    candidates.sort_by(|a, b| {
+                        b.is_broken
+                            .cmp(&a.is_broken)
+                            .then_with(|| b.is_boss.cmp(&a.is_boss))
+                            .then_with(|| b.current_hp.total_cmp(&a.current_hp))
+                    });
+                    return vec![candidates[0].name.clone()];
+                }
+                _ => {
+                    candidates.sort_by(|a, b| {
+                        b.is_boss
+                            .cmp(&a.is_boss)
+                            .then_with(|| b.base_max_hp.total_cmp(&a.base_max_hp))
+                            .then_with(|| b.current_hp.total_cmp(&a.current_hp))
+                    });
+                    return vec![candidates[0].name.clone()];
+                }
+            }
         }
         candidates.into_iter().map(|e| e.name.clone()).collect()
     }
