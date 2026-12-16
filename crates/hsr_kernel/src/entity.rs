@@ -171,7 +171,9 @@ pub struct Entity {
     pub policy: String,
     pub policy_index: usize,
     pub default_ally_target: Option<String>,
+    pub ally_target_sequence: Vec<String>,
     pub enemy_target_policy: Option<String>,
+    pub wave_enemy_target_policies: FxHashMap<i32, String>,
 }
 
 impl Entity {
@@ -309,7 +311,9 @@ impl Entity {
             policy: "E".to_string(),
             policy_index: 0,
             default_ally_target: None,
+            ally_target_sequence: Vec::new(),
             enemy_target_policy: None,
+            wave_enemy_target_policies: FxHashMap::default(),
         }
     }
 

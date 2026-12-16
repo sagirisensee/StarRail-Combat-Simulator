@@ -1322,10 +1322,18 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                             if let Some(t) = hyp.ally_targets.get(&e.name) {
                                                 e.default_ally_target = Some(t.clone());
                                             }
+                                            if let Some(seq) = hyp.ally_target_sequences.get(&e.name)
+                                            {
+                                                e.ally_target_sequence = seq.clone();
+                                            }
                                             if !e.is_enemy && !e.is_countdown && !e.is_battle_event
                                             {
                                                 if let Some(ref aim) = hyp.enemy_target_policy {
                                                     e.enemy_target_policy = Some(aim.clone());
+                                                }
+                                                if !hyp.wave_enemy_target_policies.is_empty() {
+                                                    e.wave_enemy_target_policies =
+                                                        hyp.wave_enemy_target_policies.clone();
                                                 }
                                             }
                                         }
