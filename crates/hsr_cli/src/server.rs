@@ -2851,39 +2851,42 @@ fn manual_candidate_pool(
     actor_name: &str,
     kind: ActionKind,
 ) -> (&'static str, Vec<String>) {
-    let sk_key = match kind {
+    let ctrl_key = match kind {
+        ActionKind::Skill => "ControlSkill02",
+        ActionKind::Ultimate => "ControlSkill03",
+        _ => "ControlSkill01",
+    };
+    let default_sk = match kind {
         ActionKind::Skill => "Skill02",
         ActionKind::Ultimate => "Skill03",
         _ => "Skill01",
     };
+    let sk_key = sim
+        .world
+        .control_skill_mapping
+        .get(&(actor_name.to_string(), ctrl_key.to_string()))
+        .map(String::as_str)
+        .unwrap_or(default_sk);
     let target_type = sim
         .skill_sets
         .get(actor_name)
         .and_then(|ss| ss.skill_target_infos.get(sk_key))
         .and_then(|info| info.get("TargetType").and_then(Value::as_str))
         .unwrap_or("");
-    let is_ally_target = matches!(
+    if matches!(
         target_type,
-        "FriendSelect" | "AllTeamMember" | "Caster" | "AllTeamMemberExceptSelf"
-    );
-    if is_ally_target {
-        let avoid_self = target_type == "AllTeamMemberExceptSelf";
-        let allies: Vec<String> = sim
-            .world
-            .entities
-            .iter()
-            .filter(|e| {
-                !e.is_enemy
-                    && !e.is_countdown
-                    && !e.is_battle_event
-                    && !e.is_stage_controller
-                    && !e.is_unselectable
-                    && !e.is_departed
-                    && (e.current_hp > 0.0 || e.is_infinite_hp)
-                    && (!avoid_self || e.name != actor_name)
-            })
-            .map(|e| e.name.clone())
-            .collect();
+        "Caster"
+            | "Self"
+            | "AllTeamMember"
+            | "AllTeamMemberExceptSelf"
+            | "AllEnemy"
+            | "AllFriend"
+            | "None"
+    ) {
+        return ("none", Vec::new());
+    }
+    if target_type == "FriendSelect" {
+        let allies = sim.valid_friend_select_targets(actor_name, sk_key);
         ("ally", allies)
     } else {
         let enemies: Vec<String> = sim
@@ -2980,6 +2983,12 @@ fn capture_manual_state(
             .max(1.0);
 
         if !e.is_enemy {
+            let can_ult_now = alive && sim.can_cast_ultimate(&e.name);
+            let (ult_side, ult_cands) = if can_ult_now {
+                manual_candidate_pool(sim, &e.name, ActionKind::Ultimate)
+            } else {
+                ("none", Vec::new())
+            };
             allies_out.push(json!({
                 "name": e.name,
                 "avatar_id": e.avatar_id,
@@ -2993,7 +3002,9 @@ fn capture_manual_state(
                 "shield": round1(e.shield),
                 "energy": round1(e.energy),
                 "max_energy": round1(e.max_energy),
-                "can_ult": alive && sim.can_cast_ultimate(&e.name),
+                "can_ult": can_ult_now,
+                "ult_target_side": ult_side,
+                "ult_candidates": ult_cands,
                 "speed": round2(eff_spd),
                 "remaining_av": if rem_av < 1e8 { Some(round2(rem_av)) } else { None },
                 "modifiers": mods_out,
@@ -3137,6 +3148,20 @@ fn synthesize_manual_plan(
                     }
                 }
             }
+        } else if kind == "ult_now" {
+            let actor = item.get("actor").and_then(Value::as_str).unwrap_or("");
+            if !actor.is_empty() {
+                let uidx = *ult_counters.get(actor).unwrap_or(&0) + 1;
+                ult_counters.insert(actor.to_string(), uidx);
+                if let Some(t) = item.get("target").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        ult_targets
+                            .entry(actor.to_string())
+                            .or_default()
+                            .insert(uidx.to_string(), t.to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -3243,6 +3268,10 @@ fn handle_manual_step(
         .unwrap_or(0) as usize;
     let auto_finish = body
         .get("auto_finish")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pause_ult_windows = body
+        .get("pause_ult_windows")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let decisions: Vec<Value> = body
@@ -3358,6 +3387,10 @@ fn handle_manual_step(
                             "casts": casts_rec,
                         }));
                         continue;
+                    } else {
+                        // Replay consistency: past decision at cursor was a turn/ult_now,
+                        // meaning this ult window was smoothly passed without pausing.
+                        break;
                     }
                 }
                 if auto_finish {
@@ -3378,6 +3411,9 @@ fn handle_manual_step(
                         }));
                         continue;
                     }
+                    break;
+                }
+                if !pause_ult_windows {
                     break;
                 }
                 let ready_opts: Vec<Value> = ready_allies
@@ -3481,6 +3517,38 @@ fn handle_manual_step(
             process_ult_window!(actor_name.as_str());
             continue;
         }
+
+        while cursor < decisions.len()
+            && decisions[cursor].get("kind").and_then(Value::as_str) == Some("ult_now")
+        {
+            let dec = decisions[cursor].clone();
+            cursor += 1;
+            let u_actor = dec.get("actor").and_then(Value::as_str).unwrap_or("");
+            let u_tgt = dec
+                .get("target")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| vec![s.to_string()]);
+            if !u_actor.is_empty() && sim.can_cast_ultimate(u_actor) {
+                if sim
+                    .cast_ultimate(u_actor, u_tgt.clone())
+                    .map_err(|e| (500, format!("释放终结技失败: {e}")))?
+                {
+                    recorded_decisions.push(json!({
+                        "kind": "ult_now",
+                        "actor": u_actor,
+                        "target": u_tgt.and_then(|v| v.into_iter().next()),
+                    }));
+                }
+            }
+        }
+        if !manual_has_living_side(&sim, true) || !manual_has_living_side(&sim, false) {
+            break;
+        }
+        if sim.world.current_turn_entity.is_none() {
+            continue;
+        }
+        let can_skill = sim.world.can_consume_sp_with_boost(&actor_name, 1);
 
         if cursor < decisions.len() {
             if decisions[cursor].get("kind").and_then(Value::as_str) == Some("turn") {

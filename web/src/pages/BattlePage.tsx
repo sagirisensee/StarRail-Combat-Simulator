@@ -12,6 +12,8 @@ export const BattlePage: React.FC = () => {
     manualStepData,
     manualDecisions,
     manualBusy,
+    manualPauseUltWindows,
+    setManualPauseUltWindows,
     navigate,
     startManualBattle,
     submitManualDecision,
@@ -23,6 +25,7 @@ export const BattlePage: React.FC = () => {
 
   const [selectedTarget, setSelectedTarget] = useState<string>('');
   const [ultQueue, setUltQueue] = useState<Array<{ actor: string; target?: string | null }>>([]);
+  const [pendingUltActor, setPendingUltActor] = useState<StageAllyUnit | null>(null);
   const [inspectModsUnit, setInspectModsUnit] = useState<StageAllyUnit | StageEnemyUnit | null>(null);
   const [logOpen, setLogOpen] = useState(true);
 
@@ -37,6 +40,7 @@ export const BattlePage: React.FC = () => {
 
   useEffect(() => {
     setUltQueue([]);
+    setPendingUltActor(null);
     if (!prompt) {
       setSelectedTarget('');
       return;
@@ -95,7 +99,7 @@ export const BattlePage: React.FC = () => {
             fontSize: 13,
           }}
         >
-          python scripts/run_web_server.py
+          ./target/release/hsr serve --port 8000
         </pre>
       </div>
     );
@@ -121,6 +125,18 @@ export const BattlePage: React.FC = () => {
     setUltQueue((prev) => prev.map((x) => (x.actor === actor ? { ...x, target: tgt } : x)));
   };
 
+  const handleTriggerAllyUlt = (al: StageAllyUnit) => {
+    if (manualBusy || !al.can_ult || !al.alive) return;
+    const cands = al.ult_candidates ?? [];
+    if (cands.length === 0) {
+      // 自身 / 群体终结技（如云璃、符玄、知更鸟）：一键直接释放，无需选目标
+      setPendingUltActor(null);
+      void submitManualDecision({ kind: 'ult_now', actor: al.name, target: null });
+    } else {
+      setPendingUltActor((cur) => (cur?.name === al.name ? null : al));
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <section className="ax-stage-arena">
@@ -139,6 +155,15 @@ export const BattlePage: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button
+              type="button"
+              className={`ax-stage-btn ${manualPauseUltWindows ? 'is-ult' : ''}`}
+              disabled={manualBusy}
+              title="默认流畅模式：不反复弹窗憋大，满能量时直接点角色卡片上的「释放大招」；开启后会在敌方行动前停顿插大（适合云璃防反等时机）。"
+              onClick={() => void setManualPauseUltWindows(!manualPauseUltWindows)}
+            >
+              <Zap size={14} /> {manualPauseUltWindows ? '敌动前插大：开' : '敌动前插大：关（流畅）'}
+            </button>
             <button
               type="button"
               className="ax-stage-btn"
@@ -288,12 +313,35 @@ export const BattlePage: React.FC = () => {
                       if (allTargetsForUnit.includes(al.name)) setSelectedTarget(al.name);
                     }}
                   >
-                    <AvatarMedallion
-                      name={al.name}
-                      element={al.element}
-                      size={50}
-                      ultReady={al.can_ult}
-                    />
+                    <div
+                      onClick={(e) => {
+                        if (
+                          al.can_ult &&
+                          al.alive &&
+                          manualStepData?.status !== 'finished' &&
+                          (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action')
+                        ) {
+                          e.stopPropagation();
+                          handleTriggerAllyUlt(al);
+                        }
+                      }}
+                      style={{
+                        cursor:
+                          al.can_ult &&
+                          al.alive &&
+                          (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action')
+                            ? 'pointer'
+                            : undefined,
+                      }}
+                      title={al.can_ult ? `点击释放 ${al.name} 终结技` : undefined}
+                    >
+                      <AvatarMedallion
+                        name={al.name}
+                        element={al.element}
+                        size={50}
+                        ultReady={al.can_ult}
+                      />
+                    </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <strong style={{ fontSize: 13 }}>{al.name}</strong>
                       {al.is_memosprite && <span className="ax-stage-chip">忆灵</span>}
@@ -328,6 +376,24 @@ export const BattlePage: React.FC = () => {
                         </>
                       )}
                     </div>
+
+                    {al.can_ult &&
+                      al.alive &&
+                      manualStepData?.status !== 'finished' &&
+                      (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action') && (
+                        <button
+                          type="button"
+                          className="ax-stage-btn is-ult"
+                          style={{ height: 26, padding: '0 10px', fontSize: 11.5, width: '100%', justifyContent: 'center' }}
+                          disabled={manualBusy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleTriggerAllyUlt(al);
+                          }}
+                        >
+                          <Zap size={12} /> {pendingUltActor?.name === al.name ? '选择大招目标...' : '释放终结技'}
+                        </button>
+                      )}
 
                     <button
                       type="button"
@@ -386,6 +452,53 @@ export const BattlePage: React.FC = () => {
             {manualBusy && <span style={{ fontSize: 12.5, color: 'var(--st-ult)' }}>结算推进中...</span>}
           </div>
 
+          {pendingUltActor && (pendingUltActor.ult_candidates?.length ?? 0) > 0 && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                padding: '8px 12px',
+                borderRadius: 10,
+                border: '1.5px solid var(--st-ult)',
+                background: 'var(--st-panel-2)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <strong style={{ fontSize: 12.5, color: 'var(--st-ult)' }}>
+                  <Zap size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+                  为「{pendingUltActor.name}」终结技选择目标：
+                </strong>
+                {(pendingUltActor.ult_candidates ?? []).map((tgt) => (
+                  <button
+                    key={tgt}
+                    type="button"
+                    className="ax-stage-btn is-ult"
+                    style={{ height: 28, fontSize: 12 }}
+                    disabled={manualBusy}
+                    onClick={() => {
+                      const actor = pendingUltActor.name;
+                      setPendingUltActor(null);
+                      void submitManualDecision({ kind: 'ult_now', actor, target: tgt });
+                    }}
+                  >
+                    {tgt}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="ax-stage-btn"
+                style={{ height: 28, fontSize: 12 }}
+                onClick={() => setPendingUltActor(null)}
+              >
+                取消
+              </button>
+            </div>
+          )}
+
           {(prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action') && (
             <div className="ax-cmd-row">
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
@@ -417,14 +530,20 @@ export const BattlePage: React.FC = () => {
                   type="button"
                   className="ax-stage-btn"
                   disabled={manualBusy}
-                  onClick={() =>
+                  onClick={() => {
+                    const basicTarget =
+                      prompt.basic_targets.length === 0
+                        ? null
+                        : prompt.basic_targets.includes(selectedTarget)
+                          ? selectedTarget
+                          : prompt.basic_targets[0];
                     void submitManualDecision({
                       kind: prompt.kind === 'insert_action' ? 'insert' : 'turn',
                       actor: prompt.actor,
                       action: 'basic',
-                      target: selectedTarget || prompt.basic_targets[0] || null,
-                    })
-                  }
+                      target: basicTarget,
+                    });
+                  }}
                 >
                   普攻 (A)
                 </button>
@@ -432,14 +551,20 @@ export const BattlePage: React.FC = () => {
                   type="button"
                   className="ax-stage-btn is-skill"
                   disabled={manualBusy || !prompt.can_skill}
-                  onClick={() =>
+                  onClick={() => {
+                    const skillTarget =
+                      prompt.skill_targets.length === 0
+                        ? null
+                        : prompt.skill_targets.includes(selectedTarget)
+                          ? selectedTarget
+                          : prompt.skill_targets[0];
                     void submitManualDecision({
                       kind: prompt.kind === 'insert_action' ? 'insert' : 'turn',
                       actor: prompt.actor,
                       action: 'skill',
-                      target: selectedTarget || prompt.skill_targets[0] || null,
-                    })
-                  }
+                      target: skillTarget,
+                    });
+                  }}
                 >
                   战技 (E) {!prompt.can_skill ? '(SP不足)' : ''}
                 </button>
@@ -487,11 +612,25 @@ export const BattlePage: React.FC = () => {
                         type="button"
                         className={`ax-stage-btn ${picked ? 'is-ult' : ''}`}
                         style={{ height: 30, fontSize: 12.5 }}
-                        onClick={() => toggleUltCast(ru.actor, ru.candidates[0] ?? null)}
+                        onClick={() => {
+                          if (ru.candidates.length === 0 && prompt.ready_ults.length === 1) {
+                            void submitManualDecision({ kind: 'ult', casts: [{ actor: ru.actor, target: null }] });
+                          } else {
+                            toggleUltCast(ru.actor, ru.candidates[0] ?? null);
+                          }
+                        }}
                       >
                         <Zap size={13} />
-                        {picked ? `#${qIdx + 1} ${ru.actor}` : `选定 ${ru.actor}`}
+                        {ru.candidates.length === 0 && prompt.ready_ults.length === 1
+                          ? `立即释放 ${ru.actor}`
+                          : picked
+                            ? `#${qIdx + 1} ${ru.actor}`
+                            : `选定 ${ru.actor}`}
                       </button>
+
+                      {ru.candidates.length === 0 && (
+                        <span style={{ fontSize: 11.5, color: 'var(--st-muted)' }}>无需选目标</span>
+                      )}
 
                       {picked && ru.candidates.length > 0 && (
                         <select
@@ -539,7 +678,7 @@ export const BattlePage: React.FC = () => {
                 已完成手动排轴（共记录 {manualDecisions.length} 次手操决策）。可将此轴同步回「行动轴工坊」继续精调或导出。
               </span>
               <button type="button" className="ax-stage-btn is-ult" onClick={() => void applyManualPlanToTimeline()}>
-                <Save size={14} /> 转存为 RotationPlan 并返回行动轴
+                <Save size={14} /> 保存方案并返回行动轴
               </button>
             </div>
           )}
@@ -589,7 +728,7 @@ export const BattlePage: React.FC = () => {
               </button>
             </div>
             {inspectModsUnit.modifiers.length === 0 ? (
-              <span style={{ color: 'var(--ax-ink-muted)', fontSize: 13 }}>当前无激活 Modifier。</span>
+              <span style={{ color: 'var(--ax-ink-muted)', fontSize: 13 }}>当前无激活状态。</span>
             ) : (
               <div style={{ display: 'grid', gap: 6, maxHeight: 360, overflowY: 'auto' }}>
                 {inspectModsUnit.modifiers.map((m, idx) => (

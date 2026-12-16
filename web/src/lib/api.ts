@@ -207,6 +207,7 @@ export async function stepManualOnServer(
     prefix_until_seq?: number;
     decisions: ManualDecision[];
     auto_finish?: boolean;
+    pause_ult_windows?: boolean;
     seed?: number;
     crit_mode?: string;
     av_budget?: number;

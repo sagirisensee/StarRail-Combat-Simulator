@@ -108,6 +108,8 @@ interface WorkspaceContextValue {
   manualDecisions: ManualDecision[];
   manualPrefixSeq: number;
   manualBusy: boolean;
+  manualPauseUltWindows: boolean;
+  setManualPauseUltWindows: (v: boolean) => Promise<void>;
   startManualBattle: (opts?: { prefixUntilSeq?: number; prefixPlan?: RotationPlan | null; decisions?: ManualDecision[] }) => Promise<void>;
   submitManualDecision: (dec: ManualDecision) => Promise<void>;
   undoManualDecision: () => Promise<void>;
@@ -162,6 +164,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [manualPrefixSeq, setManualPrefixSeq] = useState(0);
   const [manualPrefixPlan, setManualPrefixPlan] = useState<RotationPlan | null>(null);
   const [manualBusy, setManualBusy] = useState(false);
+  const [manualPauseUltWindows, setManualPauseUltWindowsState] = useState(false);
 
   // Hash routing sync
   useEffect(() => {
@@ -515,12 +518,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       prefixSeq: number,
       prefPlan: RotationPlan | null,
       autoFinish = false,
+      pauseUltOverride?: boolean,
     ) => {
       if (!session || !session.pre_battle_team.length) return;
       if (!backendOk) {
-        setErrorBanner('手动逐动排轴需要实时运行官方 VM 引擎；请启动本机 FastAPI 引擎后再试。');
+        setErrorBanner('手动排轴需要连接本地服务，请先启动本地服务后再试。');
         return;
       }
+      const pauseUlt = pauseUltOverride !== undefined ? pauseUltOverride : manualPauseUltWindows;
       setManualBusy(true);
       setErrorBanner(null);
       try {
@@ -537,6 +542,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           prefix_until_seq: prefixSeq,
           decisions,
           auto_finish: autoFinish,
+          pause_ult_windows: pauseUlt,
           av_budget: Math.max(450, (session.meta.final_av || 300) + 150),
         });
         setManualStepData(resp);
@@ -550,7 +556,17 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setManualBusy(false);
       }
     },
-    [apiBaseUrl, backendOk, persistManualProgress, session],
+    [apiBaseUrl, backendOk, manualPauseUltWindows, persistManualProgress, session],
+  );
+
+  const setManualPauseUltWindows = useCallback(
+    async (nextVal: boolean) => {
+      setManualPauseUltWindowsState(nextVal);
+      if (manualStepData && manualStepData.status !== 'finished') {
+        await executeManualStep(manualDecisions, manualPrefixSeq, manualPrefixPlan, false, nextVal);
+      }
+    },
+    [executeManualStep, manualDecisions, manualPrefixPlan, manualPrefixSeq, manualStepData],
   );
 
   const startManualBattle = useCallback(
@@ -671,6 +687,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         manualDecisions,
         manualPrefixSeq,
         manualBusy,
+        manualPauseUltWindows,
+        setManualPauseUltWindows,
         startManualBattle,
         submitManualDecision,
         undoManualDecision,
