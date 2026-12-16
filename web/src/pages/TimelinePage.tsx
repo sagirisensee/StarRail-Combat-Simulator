@@ -799,7 +799,7 @@ export const TimelinePage: React.FC = () => {
         <Activity size={36} color="var(--ax-rose)" />
         <h3 style={{ margin: 0 }}>尚未载入任何战斗日志或演示轴</h3>
         <p style={{ margin: 0, color: 'var(--ax-ink-muted)', maxWidth: 460 }}>
-          请先在「日志导入」页上传 Veritas V2 .jsonl 实机日志，或点击加载内置演示轴后再进入行动轴工坊。
+          请先在「导入」页选择战斗日志，或加载内置演示轴后再进入行动轴工坊。
         </p>
         <button type="button" className="ax-btn is-primary" onClick={() => navigate('upload')}>
           前往日志导入页
@@ -1027,7 +1027,7 @@ export const TimelinePage: React.FC = () => {
             onClick={() => void simulateWithPlan(plan)}
           >
             <Play size={13} />
-            {simulating ? '重算中...' : 'VM 重算行动轴'}
+            {simulating ? '计算中...' : '重新计算行动轴'}
           </button>
         </div>
       </section>

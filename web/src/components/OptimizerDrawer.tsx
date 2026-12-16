@@ -195,7 +195,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
 
   const handleStart = async () => {
     if (!backendOk || !session.pre_battle_team.length) {
-      setErrMsg('请先连接本地 Python FastAPI VM 引擎并导入包含战前面板的 V2 日志。');
+      setErrMsg('请先连接本地服务并导入战斗日志。');
       return;
     }
 
@@ -204,7 +204,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
     capturePreOptimizeAxis();
     setRunning(true);
     setProgress(0.02);
-    setLogs([`已启动官方 VM 多进程搜轴任务（并发 ${workers} 进程）...`]);
+    setLogs([`已启动自动搜轴（并发 ${workers} 线程）...`]);
     setErrMsg(null);
     setLatestBest(null);
     setLatestStats(null);
@@ -318,7 +318,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Sparkles size={18} color="var(--ax-rose)" />
-            <strong style={{ fontSize: 16 }}>双模自动搜轴优化（官方 VM 零幻觉验算）</strong>
+            <strong style={{ fontSize: 16 }}>自动排轴优化</strong>
           </div>
           <button type="button" className="ax-btn is-ghost is-sm" disabled={running} onClick={onClose}>
             <X size={16} />
@@ -337,7 +337,7 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
             onClick={() => setMode('local')}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700 }}>
-              <Cpu size={15} /> 模式 A · 纯 Rust 多核搜轴
+              <Cpu size={15} /> 模式 A · 快速自动搜轴
             </div>
             <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
               全队轮转网格并行搜索 + 防死锁状态克隆终结技 Beam Search，完全离线免费。
@@ -354,10 +354,10 @@ export const OptimizerDrawer: React.FC<OptimizerDrawerProps> = ({ open, onClose,
             onClick={() => setMode('hybrid_llm')}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700 }}>
-              <Bot size={15} /> 模式 B · 本地 VM + LLM 混合优化
+              <Bot size={15} /> 模式 B · AI 辅助深度搜轴
             </div>
             <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
-              大模型基于诊断提出战略候选（受 PlanLock 锁约束），交由 VM 实跑精炼。
+              结合 AI 提出高阶战术策略（按次轮换单拐、分波集火等），并由本地引擎精确验算。
             </span>
           </button>
         </div>

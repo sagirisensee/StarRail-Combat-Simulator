@@ -55,7 +55,7 @@ export const UploadPage: React.FC = () => {
       const parsed = JSON.parse(text) as Record<string, unknown>;
       setCharDbFile(file.name, parsed);
     } catch {
-      alert('角色档案 JSON 格式解析失败，请确认传入的是 character_db_export.json。');
+      alert('角色档案 JSON 格式解析失败，请检查文件格式。');
     }
   };
 
@@ -104,9 +104,9 @@ export const UploadPage: React.FC = () => {
               <UploadCloud size={21} />
             </span>
             <div>
-              <h2 style={{ margin: 0, fontSize: 17 }}>上传 Veritas V2 实机战斗日志 (.jsonl)</h2>
+              <h2 style={{ margin: 0, fontSize: 17 }}>导入战斗日志 (.jsonl)</h2>
               <span style={{ fontSize: 12.5, color: 'var(--ax-ink-muted)' }}>
-                拖拽或点击选择日志。纯静态离线模式即可还原角色卡、行动轴与导出轴文件。
+                拖拽或点击选择战斗录像文件，自动还原角色面板与行动轴。
               </span>
             </div>
           </div>
@@ -161,16 +161,16 @@ export const UploadPage: React.FC = () => {
               <Database size={18} />
             </span>
             <div>
-              <strong style={{ fontSize: 14 }}>可选：叠加角色档案 (character_db_export.json)</strong>
+              <strong style={{ fontSize: 14 }}>可选：导入角色遗器档案 (.json)</strong>
               <div style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
-                补充副词条档位分布、套装明细与面板计算来源；若已连接后端会自动匹配仓库档案。
+                用于补充展示遗器副词条与套装明细，不导入也可直接排轴。
               </div>
             </div>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span className="ax-badge">
-              {charDbFilename ? `已叠加: ${charDbFilename}` : '未叠加（使用 V2 日志战前面板）'}
+              {charDbFilename ? `已载入: ${charDbFilename}` : '未载入（使用日志自带面板）'}
             </span>
             <button type="button" className="ax-btn is-sm" onClick={() => dbInputRef.current?.click()}>
               导入档案 JSON
@@ -184,9 +184,9 @@ export const UploadPage: React.FC = () => {
         <section className="ax-card" style={{ padding: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
             <div>
-              <strong style={{ fontSize: 14 }}>本地实机黄金日志快速载入 ({samples.length} 份)</strong>
+              <strong style={{ fontSize: 14 }}>本地战斗记录快速载入 ({samples.length} 份)</strong>
               <span style={{ marginLeft: 8, fontSize: 12, color: 'var(--ax-ink-muted)' }}>
-                点击任意样本直接还原配装并开始排轴
+                点击任意记录直接载入配装并开始排轴
               </span>
             </div>
           </div>
@@ -206,7 +206,6 @@ export const UploadPage: React.FC = () => {
                         {item.challenge_mode_label || challengeModeLabel(item.challenge_mode)}
                       </span>
                     )}
-                    {item.is_golden && <span className="ax-badge is-good">黄金对齐</span>}
                   </div>
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--ax-ink-soft)' }}>
@@ -265,7 +264,7 @@ export const UploadPage: React.FC = () => {
                   disabled={!backendOk || reconciling}
                   onClick={() => void runReconcile()}
                 >
-                  {reconciling ? 'VM 对账中...' : '官方 VM 精确对账复核'}
+                  {reconciling ? '校验中...' : '校验模拟精度'}
                 </button>
               )}
               <button type="button" className="ax-btn is-sm" onClick={() => exportTimeline('md')}>
@@ -325,8 +324,8 @@ export const UploadPage: React.FC = () => {
                 )}
                 <strong>
                   {reconcileReport.passed
-                    ? '官方 VM 全量精确对账通过 (< 0.0001%)'
-                    : '官方 VM 对账存在偏差'}
+                    ? '实机伤害校验通过（误差 < 0.0001%）'
+                    : '实机伤害校验存在偏差'}
                 </strong>
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, fontSize: 12.5, fontFamily: 'var(--ax-mono)' }}>

@@ -790,7 +790,7 @@ export const ActionInspectorPanel: React.FC<ActionInspectorPanelProps> = ({
               </strong>
               {stateAfter?.sp === null && (
                 <span className="ax-ff-muted" style={{ fontSize: 11.5 }}>
-                  （点「VM 重算」同步精确战技点）
+                  （点「重新计算」同步精确战技点）
                 </span>
               )}
             </div>
@@ -975,7 +975,7 @@ export const ActionInspectorPanel: React.FC<ActionInspectorPanelProps> = ({
                   disabled={simulating}
                   onClick={onRecalculateVm}
                 >
-                  {simulating ? '计算中...' : 'VM 重算以生成精确战场状态'}
+                  {simulating ? '计算中...' : '重新计算以更新精确战场状态'}
                 </button>
               )}
             </div>

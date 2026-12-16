@@ -67,7 +67,7 @@ export const BattlePage: React.FC = () => {
     return (
       <div className="ax-card" style={{ padding: 36, textAlign: 'center', display: 'grid', gap: 12, justifyItems: 'center' }}>
         <Swords size={36} color="var(--ax-brand)" />
-        <h3 style={{ margin: 0 }}>请先导入包含战前面板的 V2 日志</h3>
+        <h3 style={{ margin: 0 }}>请先导入战斗日志</h3>
         <p style={{ margin: 0, color: 'var(--ax-ink-muted)', maxWidth: 460 }}>
           手动排轴需要 4 名角色的完整战前面板与关卡 ID。请在「日志导入」页选择仓库样本或拖入 .jsonl 后启动。
         </p>
@@ -81,9 +81,9 @@ export const BattlePage: React.FC = () => {
   if (!backendOk) {
     return (
       <div className="ax-card" style={{ padding: 28, display: 'grid', gap: 12 }}>
-        <h3 style={{ margin: 0 }}>手动排轴需要连接本地 Python FastAPI VM 引擎</h3>
+        <h3 style={{ margin: 0 }}>手动排轴需要连接本地服务</h3>
         <p style={{ margin: 0, color: 'var(--ax-ink-muted)' }}>
-          在仓库根目录运行下方命令即可开启官方 VM 逐动交互引擎（支持 10 大终结技窗口、撤销与状态保存）：
+          在本地启动服务即可开启逐动手动排轴（支持终结技插队、撤销与保存）：
         </p>
         <pre
           style={{
@@ -104,7 +104,7 @@ export const BattlePage: React.FC = () => {
   if (!state) {
     return (
       <div className="ax-card" style={{ padding: 36, textAlign: 'center' }}>
-        正在初始化官方 VM 手动战斗舞台...
+        正在初始化手动战斗舞台...
       </div>
     );
   }
@@ -383,7 +383,7 @@ export const BattlePage: React.FC = () => {
                 {state.sp} / {state.max_sp}
               </strong>
             </div>
-            {manualBusy && <span style={{ fontSize: 12.5, color: 'var(--st-ult)' }}>VM 结算推进中...</span>}
+            {manualBusy && <span style={{ fontSize: 12.5, color: 'var(--st-ult)' }}>结算推进中...</span>}
           </div>
 
           {(prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action') && (
