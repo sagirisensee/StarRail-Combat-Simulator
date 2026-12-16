@@ -871,8 +871,21 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         .filter(|d| d.choice == crate::beam::UltChoice::Hold)
                         .map(|d| format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave))
                         .collect();
+                    let ult_tgts: Vec<String> = bres
+                        .best_decisions
+                        .iter()
+                        .filter_map(|d| {
+                            if d.choice == crate::beam::UltChoice::Cast {
+                                d.target
+                                    .as_ref()
+                                    .map(|t| format!("{}->{}@av={:.1}", d.actor, t, d.av))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
                     println!(
-                        "  Beam Ult Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
+                        "  Beam Ult Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}] | ult_targets=[{}]",
                         cfg.beam_width,
                         bres.evaluations,
                         bres.elapsed_ms,
@@ -881,7 +894,8 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         b.final_av,
                         b.final_av - pre_beam_winner.final_av,
                         b.victory,
-                        holds.join(", ")
+                        holds.join(", "),
+                        ult_tgts.join(", ")
                     );
                     if let Ok(rres) = crate::beam::refine_per_action_ea(
                         &targeted_base,

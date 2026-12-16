@@ -30,6 +30,8 @@ pub enum UltChoice {
 pub struct UltDecision {
     pub actor: String,
     pub choice: UltChoice,
+    /// Optional explicit single-ally target for `FriendSelect` ultimates (e.g. Pearl Skill03).
+    pub target: Option<String>,
     pub av: f64,
     pub wave: i32,
     #[allow(dead_code)]
@@ -309,18 +311,41 @@ pub fn beam_search_ult_timing_with_progress(
                     let cur_wave = node.sim.world.current_wave;
                     let cur_seq = node.sim.turn_log.len();
 
-                    // Branch A: Cast immediately.
-                    let mut cast_node = node.clone();
-                    if cast_node.sim.cast_ultimate(&actor, None)? {
-                        cast_node.held_here.clear();
-                        cast_node.decisions.push(UltDecision {
-                            actor: actor.clone(),
-                            choice: UltChoice::Cast,
-                            av: cur_av,
-                            wave: cur_wave,
-                            turn_seq: cur_seq,
-                        });
-                        next_candidates.push(cast_node);
+                    // Branch A: Cast immediately (for FriendSelect ultimates, branch over every valid ally).
+                    if has_friend_select_ult(&node.sim, &actor) {
+                        let allies = friend_select_allies(&node.sim, &actor);
+                        for ally in allies {
+                            let mut cast_node = node.clone();
+                            if cast_node
+                                .sim
+                                .cast_ultimate(&actor, Some(vec![ally.clone()]))?
+                            {
+                                cast_node.held_here.clear();
+                                cast_node.decisions.push(UltDecision {
+                                    actor: actor.clone(),
+                                    choice: UltChoice::Cast,
+                                    target: Some(ally),
+                                    av: cur_av,
+                                    wave: cur_wave,
+                                    turn_seq: cur_seq,
+                                });
+                                next_candidates.push(cast_node);
+                            }
+                        }
+                    } else {
+                        let mut cast_node = node.clone();
+                        if cast_node.sim.cast_ultimate(&actor, None)? {
+                            cast_node.held_here.clear();
+                            cast_node.decisions.push(UltDecision {
+                                actor: actor.clone(),
+                                choice: UltChoice::Cast,
+                                target: None,
+                                av: cur_av,
+                                wave: cur_wave,
+                                turn_seq: cur_seq,
+                            });
+                            next_candidates.push(cast_node);
+                        }
                     }
 
                     // Branch B: Hold until at least the next turn executes (never deadlocks).
@@ -329,6 +354,7 @@ pub fn beam_search_ult_timing_with_progress(
                     hold_node.decisions.push(UltDecision {
                         actor,
                         choice: UltChoice::Hold,
+                        target: None,
                         av: cur_av,
                         wave: cur_wave,
                         turn_seq: cur_seq,
@@ -551,7 +577,9 @@ pub fn refine_per_action_ea(
             if dec_cursor < ult_decisions.len() {
                 sim.auto_ult = false;
                 sim.world.auto_ult = false;
-                while dec_cursor < ult_decisions.len() {
+                let mut ult_guard = 0usize;
+                while dec_cursor < ult_decisions.len() && ult_guard < 32 {
+                    ult_guard += 1;
                     let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_here) else {
                         break;
                     };
@@ -559,14 +587,21 @@ pub fn refine_per_action_ea(
                     if d.actor == ready_actor {
                         dec_cursor += 1;
                         if d.choice == UltChoice::Cast {
-                            let _ = sim.cast_ultimate(&ready_actor, None)?;
-                            held_here.clear();
+                            let tgt = d.target.as_ref().map(|t| vec![t.clone()]);
+                            if sim.cast_ultimate(&ready_actor, tgt)? {
+                                held_here.clear();
+                            } else {
+                                held_here.insert(ready_actor);
+                            }
                         } else {
                             held_here.insert(ready_actor);
                         }
                     } else {
-                        let _ = sim.cast_ultimate(&ready_actor, None)?;
-                        held_here.clear();
+                        if sim.cast_ultimate(&ready_actor, None)? {
+                            held_here.clear();
+                        } else {
+                            held_here.insert(ready_actor);
+                        }
                     }
                 }
             } else {
@@ -1104,7 +1139,8 @@ pub fn refine_ally_targets(
                                 if d.actor == ready_actor {
                                     dec_cursor += 1;
                                     if d.choice == UltChoice::Cast {
-                                        match csim.cast_ultimate(&ready_actor, None) {
+                                        let tgt = d.target.as_ref().map(|t| vec![t.clone()]);
+                                        match csim.cast_ultimate(&ready_actor, tgt) {
                                             Ok(true) => held_here.clear(),
                                             Ok(false) => {
                                                 held_here.insert(ready_actor);
@@ -1248,9 +1284,11 @@ pub fn refine_ally_targets(
                     break;
                 };
                 let mut should_cast = true;
+                let mut explicit_tgt: Option<String> = None;
                 if dec_cursor < ult_decisions.len() && ult_decisions[dec_cursor].actor == ready_actor
                 {
                     should_cast = ult_decisions[dec_cursor].choice == UltChoice::Cast;
+                    explicit_tgt = ult_decisions[dec_cursor].target.clone();
                     dec_cursor += 1;
                 }
                 if should_cast {
@@ -1261,11 +1299,12 @@ pub fn refine_ally_targets(
                             *c
                         };
                         let allies = friend_select_allies(&sim, &ready_actor);
-                        let cur_def = sim
-                            .world
-                            .get_entity(&ready_actor)
-                            .and_then(|e| e.default_ally_target.as_deref())
-                            .unwrap_or("");
+                        let cur_def = explicit_tgt.as_deref().unwrap_or_else(|| {
+                            sim.world
+                                .get_entity(&ready_actor)
+                                .and_then(|e| e.default_ally_target.as_deref())
+                                .unwrap_or("")
+                        });
                         for ally in allies {
                             if ally != cur_def && candidates.len() < 36 {
                                 candidates.push((
@@ -1280,7 +1319,8 @@ pub fn refine_ally_targets(
                             }
                         }
                     }
-                    if sim.cast_ultimate(&ready_actor, None)? {
+                    let tgt_arg = explicit_tgt.map(|t| vec![t]);
+                    if sim.cast_ultimate(&ready_actor, tgt_arg)? {
                         held_here.clear();
                     } else {
                         held_here.insert(ready_actor);
