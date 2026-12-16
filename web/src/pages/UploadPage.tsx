@@ -5,12 +5,15 @@ import {
   Database,
   Download,
   FileJson,
+  Layers,
   Play,
   ShieldAlert,
   Sparkles,
   Swords,
   UploadCloud,
+  Zap,
 } from 'lucide-react';
+import { AvatarMedallion } from '../components/AvatarMedallion';
 import { CharacterCard } from '../components/CharacterCard';
 import { challengeModeLabel, scoringModeLabel } from '../lib/dict';
 import { useWorkspace } from '../state/workspace';
@@ -58,7 +61,33 @@ export const UploadPage: React.FC = () => {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div
+      className={session ? 'ax-upload-loaded' : 'ax-upload-landing'}
+      style={{ display: 'flex', flexDirection: 'column', gap: 18 }}
+    >
+      {!session && (
+        <section className="ax-landing-banner">
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <h1 style={{ margin: 0, fontSize: 24, fontWeight: 800, letterSpacing: '-0.02em' }}>
+                星穹行动轴 · 排轴与自动优化
+              </h1>
+              <span className="ax-badge is-brand">高精度模拟</span>
+            </div>
+            <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ax-ink-muted)', maxWidth: 560, lineHeight: 1.6 }}>
+              拖入战斗记录即可还原四角色面板与时间轴，一键搜出更低轮次与更优大招时机，也支持逐动手动微调。
+            </p>
+          </div>
+          <div className="ax-landing-avatars" aria-hidden="true">
+            <AvatarMedallion name="长夜月" avatarId={1413} element="Ice" size={44} />
+            <AvatarMedallion name="风堇" avatarId={1409} element="Wind" size={44} />
+            <AvatarMedallion name="昔涟" avatarId={1415} element="Ice" size={44} />
+            <AvatarMedallion name="流萤" avatarId={1310} element="Fire" size={44} />
+            <AvatarMedallion name="卡芙卡" avatarId={1005} element="Lightning" size={44} />
+          </div>
+        </section>
+      )}
+
       {/* 上传双区 */}
       <section className="ax-upload-hero">
         <div
@@ -176,6 +205,39 @@ export const UploadPage: React.FC = () => {
           </div>
         </div>
       </section>
+
+      {/* 未载入日志时的功能引导卡片（消除底部大片留白） */}
+      {!session && (
+        <section className="ax-feature-grid">
+          <div className="ax-feature-card">
+            <span className="ax-feature-icon is-rose">
+              <Zap size={18} />
+            </span>
+            <strong>自动压轴优化</strong>
+            <p>
+              多核并行搜索全队 E/A 轮转、单拐/忆灵指向与大招时机，支持 AI 辅助提出分波集火与轮换单拐策略。
+            </p>
+          </div>
+          <div className="ax-feature-card">
+            <span className="ax-feature-icon is-brand">
+              <Layers size={18} />
+            </span>
+            <strong>面板与遗器还原</strong>
+            <p>
+              自动解析四角色战前面板、光锥叠影与套装效果，并兼容 HoYoLAB、FreeSR 与导出档案查看副词条。
+            </p>
+          </div>
+          <div className="ax-feature-card">
+            <span className="ax-feature-icon is-teal">
+              <Swords size={18} />
+            </span>
+            <strong>逐动手动排轴</strong>
+            <p>
+              像实战一样逐回合选择普攻、战技与终结技插队，实时观察战技点、能量与行动值，支持导出分享。
+            </p>
+          </div>
+        </section>
+      )}
 
       {/* 已载入会话总览与四角色卡 */}
       {session && (
