@@ -3478,22 +3478,97 @@ fn handle_manual_step(
             break;
         };
 
-        let (is_enemy, is_countdown, is_battle_event, is_dead) = sim
-            .world
-            .get_entity(&actor_name)
-            .map(|e| {
-                (
-                    e.is_enemy,
-                    e.is_countdown,
-                    e.is_battle_event,
-                    e.current_hp <= 0.0 && !e.is_infinite_hp,
-                )
-            })
-            .unwrap_or((true, false, false, true));
+        let (is_enemy, is_countdown, is_battle_event, is_dead, is_memosprite, is_player_controlled) =
+            sim.world
+                .get_entity(&actor_name)
+                .map(|e| {
+                    (
+                        e.is_enemy,
+                        e.is_countdown,
+                        e.is_battle_event,
+                        e.current_hp <= 0.0 && !e.is_infinite_hp,
+                        e.is_memosprite,
+                        e.is_player_controlled,
+                    )
+                })
+                .unwrap_or((true, false, false, true, false, false));
 
-        if is_enemy || is_countdown || is_battle_event || is_dead {
+        let is_auto_memosprite = is_memosprite && !is_player_controlled;
+        let is_auto_turn =
+            is_enemy || is_countdown || is_battle_event || is_dead || is_auto_memosprite;
+
+        if is_auto_turn {
+            while cursor < decisions.len()
+                && decisions[cursor].get("kind").and_then(Value::as_str) == Some("ult_now")
+            {
+                let dec = decisions[cursor].clone();
+                cursor += 1;
+                let u_actor = dec.get("actor").and_then(Value::as_str).unwrap_or("");
+                let u_tgt = dec
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_string()]);
+                if !u_actor.is_empty() && sim.can_cast_ultimate(u_actor) {
+                    if sim
+                        .cast_ultimate(u_actor, u_tgt.clone())
+                        .map_err(|e| (500, format!("释放终结技失败: {e}")))?
+                    {
+                        recorded_decisions.push(json!({
+                            "kind": "ult_now",
+                            "actor": u_actor,
+                            "target": u_tgt.and_then(|v| v.into_iter().next()),
+                        }));
+                    }
+                }
+            }
+            if !manual_has_living_side(&sim, true) || !manual_has_living_side(&sim, false) {
+                break;
+            }
+            if sim.world.current_turn_entity.is_none() {
+                continue;
+            }
+
+            let in_prefix_auto = prefix_plan.is_some() && sim.turn_log.len() < prefix_until_seq;
+            if cursor < decisions.len()
+                && decisions[cursor].get("kind").and_then(Value::as_str) == Some("proceed")
+            {
+                cursor += 1;
+            } else if !auto_finish
+                && !in_prefix_auto
+                && !is_dead
+                && !is_countdown
+                && !is_battle_event
+                && sim.turn_log.is_empty()
+                && sim.world.current_av <= 1e-6
+            {
+                let any_ready_ult = sim.world.entities.iter().any(|e| {
+                    !e.is_enemy
+                        && !e.is_countdown
+                        && !e.is_battle_event
+                        && !e.is_stage_controller
+                        && (e.current_hp > 0.0 || e.is_infinite_hp)
+                        && sim.can_cast_ultimate(&e.name)
+                });
+                if any_ready_ult {
+                    let prompt = json!({
+                        "kind": "auto_turn",
+                        "actor": actor_name,
+                        "is_memosprite": is_auto_memosprite,
+                        "is_enemy": is_enemy,
+                    });
+                    return Ok(json!({
+                        "status": "awaiting_decision",
+                        "state": capture_manual_state(&sim, Some(prompt), false, false),
+                        "decisions_consumed": cursor,
+                        "recorded_decisions": recorded_decisions,
+                        "derived_plan": synthesize_manual_plan(&team_names, &recorded_decisions, prefix_plan),
+                    }));
+                }
+            }
+
             sim.execute_current_turn(None, None)
-                .map_err(|e| (500, format!("执行非我方回合失败: {e}")))?;
+                .map_err(|e| (500, format!("执行自动回合失败: {e}")))?;
             process_ult_window!(actor_name.as_str());
             continue;
         }

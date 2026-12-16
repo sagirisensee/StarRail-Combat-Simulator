@@ -567,6 +567,12 @@ export type ManualPrompt =
       basic_targets: string[];
     }
   | {
+      kind: 'auto_turn';
+      actor: string;
+      is_memosprite: boolean;
+      is_enemy: boolean;
+    }
+  | {
       kind: 'ultimate_window';
       window: string;
       window_label: string;
@@ -582,7 +588,7 @@ export type ManualPrompt =
     };
 
 export interface ManualDecision {
-  kind: 'turn' | 'insert' | 'ult' | 'ult_now';
+  kind: 'turn' | 'insert' | 'ult' | 'ult_now' | 'proceed';
   actor?: string;
   action?: 'skill' | 'basic' | 'stop';
   target?: string | null;
