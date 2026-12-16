@@ -49,6 +49,14 @@ impl TurnSimulator {
             && !self.world.has_infinite_monster_wave_left()
     }
 
+    pub fn check_and_transition_wave(&mut self) -> Result<bool, String> {
+        if self.can_transition_wave() {
+            self.transition_to_next_wave()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn sync_newly_summoned_enemies(&mut self) {
         if self.world.newly_summoned_enemies.is_empty() {
             return;

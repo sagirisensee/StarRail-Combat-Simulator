@@ -174,9 +174,15 @@ fn write_http_response(
     body: &[u8],
 ) -> std::io::Result<()> {
     let reason = status_reason(status);
+    let cache_hdr = if content_type.starts_with("text/html") {
+        "Cache-Control: no-cache, no-store, must-revalidate\r\n"
+    } else {
+        ""
+    };
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
+         {cache_hdr}\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
@@ -3320,10 +3326,13 @@ fn handle_manual_step(
     let mut recorded_decisions: Vec<Value> = Vec::new();
     let mut turn_counts: FxHashMap<String, usize> = FxHashMap::default();
     let mut declined_ult_fps: FxHashSet<String> = FxHashSet::default();
+    let mut held_ult_actors: FxHashSet<String> = FxHashSet::default();
 
     macro_rules! process_ult_window {
         ($window_actor:expr) => {{
             loop {
+                sim.check_and_transition_wave()
+                    .map_err(|e| (500, format!("波次切换失败: {e}")))?;
                 if !manual_has_living_side(&sim, true) || !manual_has_living_side(&sim, false) {
                     break;
                 }
@@ -3341,7 +3350,13 @@ fn handle_manual_step(
                     })
                     .map(|e| (e.name.clone(), e.energy, e.max_energy))
                     .collect();
+                // Any actor no longer ready (just cast ult) leaves the held set so future refills pause cleanly.
+                held_ult_actors.retain(|name| ready_allies.iter().any(|(n, _, _)| n == name));
                 if ready_allies.is_empty() {
+                    break;
+                }
+                // Let opening AV 0.00 be handled by the first turn/auto_turn prompt instead of double-pausing.
+                if sim.turn_log.is_empty() && sim.world.current_av <= 1e-6 {
                     break;
                 }
                 let fp = format!(
@@ -3385,6 +3400,9 @@ fn handle_manual_step(
                             .unwrap_or_default();
                         if raw_casts.is_empty() {
                             declined_ult_fps.insert(fp);
+                            for (uname, _, _) in &ready_allies {
+                                held_ult_actors.insert(uname.clone());
+                            }
                             break;
                         }
                         let mut casts_rec = Vec::new();
@@ -3402,6 +3420,9 @@ fn handle_manual_step(
                                 .cast_ultimate(cname, tgt_opt.clone())
                                 .map_err(|e| (500, format!("释放终结技失败: {e}")))?
                             {
+                                sim.check_and_transition_wave()
+                                    .map_err(|e| (500, format!("波次切换失败: {e}")))?;
+                                held_ult_actors.remove(cname);
                                 casts_rec.push(json!({
                                     "actor": cname,
                                     "target": tgt_opt.and_then(|v| v.into_iter().next()),
@@ -3415,8 +3436,7 @@ fn handle_manual_step(
                         }));
                         continue;
                     } else {
-                        // Replay consistency: past decision at cursor was a turn/ult_now,
-                        // meaning this ult window was smoothly passed without pausing.
+                        // Replay consistency: past decision at cursor was a turn/ult_now/proceed.
                         break;
                     }
                 }
@@ -3427,6 +3447,8 @@ fn handle_manual_step(
                             .cast_ultimate(uname, None)
                             .map_err(|e| (500, format!("自动释放终结技失败: {e}")))?
                         {
+                            sim.check_and_transition_wave()
+                                .map_err(|e| (500, format!("波次切换失败: {e}")))?;
                             casts_rec.push(json!({ "actor": uname, "target": null }));
                         }
                     }
@@ -3440,7 +3462,29 @@ fn handle_manual_step(
                     }
                     break;
                 }
-                if !pause_ult_windows {
+                let has_newly_ready = ready_allies
+                    .iter()
+                    .any(|(n, _, _)| !held_ult_actors.contains(n));
+                if !pause_ult_windows && !has_newly_ready {
+                    break;
+                }
+                // If a controllable ally is ALREADY landing at this exact AV (0 remaining AV, e.g. pulled
+                // up by Robin/Sunday Ult), land directly on their turn instead of showing a redundant
+                // pre-turn ult window (they can still 1-click Ult or E first on their own turn!).
+                let immediate_player_turn_at_same_av =
+                    sim.peek_landing_av() <= sim.world.current_av + 1e-6
+                        && sim.world.entities.iter().any(|e| {
+                            !e.is_enemy
+                                && !e.is_countdown
+                                && !e.is_battle_event
+                                && !e.is_stage_controller
+                                && !e.is_memosprite
+                                && (e.current_hp > 0.0 || e.is_infinite_hp)
+                                && (sim.world.ready_queue.first().map(String::as_str)
+                                    == Some(e.name.as_str())
+                                    || (e.have_action_delay && e.remaining_av(100.0) <= 1e-6))
+                        });
+                if !pause_ult_windows && immediate_player_turn_at_same_av {
                     break;
                 }
                 let ready_opts: Vec<Value> = ready_allies
@@ -3476,6 +3520,8 @@ fn handle_manual_step(
     }
 
     for _ in 0..max_steps {
+        sim.check_and_transition_wave()
+            .map_err(|e| (500, format!("波次切换失败: {e}")))?;
         if !manual_has_living_side(&sim, true) || !manual_has_living_side(&sim, false) {
             break;
         }
@@ -3553,6 +3599,8 @@ fn handle_manual_step(
                         .cast_ultimate(u_actor, u_tgt.clone())
                         .map_err(|e| (500, format!("释放终结技失败: {e}")))?
                     {
+                        sim.check_and_transition_wave()
+                            .map_err(|e| (500, format!("波次切换失败: {e}")))?;
                         recorded_decisions.push(json!({
                             "kind": "ult_now",
                             "actor": u_actor,
@@ -3649,6 +3697,8 @@ fn handle_manual_step(
                     .cast_ultimate(u_actor, u_tgt.clone())
                     .map_err(|e| (500, format!("释放终结技失败: {e}")))?
                 {
+                    sim.check_and_transition_wave()
+                        .map_err(|e| (500, format!("波次切换失败: {e}")))?;
                     recorded_decisions.push(json!({
                         "kind": "ult_now",
                         "actor": u_actor,
