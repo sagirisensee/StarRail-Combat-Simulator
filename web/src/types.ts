@@ -590,6 +590,7 @@ export type ManualPrompt =
 export interface ManualDecision {
   kind: 'turn' | 'insert' | 'ult' | 'ult_now' | 'proceed';
   actor?: string;
+  before_actor?: string;
   action?: 'skill' | 'basic' | 'stop';
   target?: string | null;
   casts?: Array<{ actor: string; target?: string | null }>;

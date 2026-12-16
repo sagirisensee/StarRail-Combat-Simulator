@@ -92,12 +92,6 @@ export const UploadPage: React.FC = () => {
       <section className="ax-upload-hero">
         <div
           className={`ax-dropzone ${dragOver ? 'is-dragover' : ''}`}
-          role="button"
-          tabIndex={0}
-          onClick={() => logInputRef.current?.click()}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') logInputRef.current?.click();
-          }}
           onDragOver={(e) => {
             e.preventDefault();
             setDragOver(true);
@@ -348,12 +342,14 @@ export const UploadPage: React.FC = () => {
                 </strong>
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, fontSize: 12.5, fontFamily: 'var(--ax-mono)' }}>
-                <span>总伤误差={(reconcileReport.total_err * 100).toFixed(6)}%</span>
-                <span>单动最大={(reconcileReport.max_turn_err * 100).toFixed(6)}%</span>
-                <span>回合={reconcileReport.turn_matched}/{reconcileReport.turn_total}</span>
-                <span>大招={reconcileReport.ult_matched}/{reconcileReport.ult_total}</span>
-                <span>错配={reconcileReport.enemy_hit_mismatches_count}</span>
-                <span>补能={reconcileReport.ult_energy_granted.toFixed(2)}</span>
+                <span>总伤误差={((reconcileReport.total_err ?? 0) * 100).toFixed(6)}%</span>
+                <span>单动最大={((reconcileReport.max_turn_err ?? 0) * 100).toFixed(6)}%</span>
+                <span>
+                  回合={reconcileReport.turn_matched ?? 0}/{reconcileReport.turn_total ?? 0}
+                </span>
+                <span>
+                  大招={reconcileReport.ult_matched ?? 0}/{reconcileReport.ult_total ?? 0}
+                </span>
               </div>
             </section>
           )}

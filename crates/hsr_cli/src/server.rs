@@ -397,6 +397,15 @@ fn handle_reconcile(
         "turns_total": out.report.turns_total,
         "ults_matched": out.report.ults_matched,
         "ults_total": out.report.ults_total,
+        "turn_matched": out.report.turns_matched,
+        "turn_total": out.report.turns_total,
+        "ult_matched": out.report.ults_matched,
+        "ult_total": out.report.ults_total,
+        "enemy_hit_mismatches_count": 0,
+        "sp_granted": 0,
+        "ult_energy_granted": 0.0,
+        "golden_total_damage": out.gt_total,
+        "sim_total_damage": out.sim_total,
         "av_drift": out.av_drift,
         "triage": {
             "category": format!("{:?}", out.triage.category),
@@ -684,11 +693,16 @@ fn build_simulate_response(
 ) -> Value {
     let mut enemy_names: FxHashSet<String> = FxHashSet::default();
     let mut team_set: FxHashSet<String> = FxHashSet::default();
+    let mut summon_to_master: FxHashMap<String, String> = FxHashMap::default();
     for e in &sim.world.entities {
         if e.is_enemy {
             enemy_names.insert(e.name.clone());
-        } else if !e.is_countdown && !e.is_battle_event && !e.is_memosprite {
+        } else if !e.is_countdown && !e.is_battle_event && !e.is_memosprite && !e.is_stage_controller {
             team_set.insert(e.name.clone());
+        } else if let Some(ref master) = e.master_name {
+            if !master.is_empty() {
+                summon_to_master.insert(e.name.clone(), master.clone());
+            }
         }
     }
 
@@ -698,7 +712,15 @@ fn build_simulate_response(
         if enemy_names.contains(&rec.attacker_id) {
             continue;
         }
-        *dmg_by_owner.entry(rec.attacker_id.clone()).or_insert(0.0) += rec.breakdown.final_damage;
+        let owner = if team_set.contains(&rec.attacker_id) {
+            rec.attacker_id.clone()
+        } else if let Some(master) = summon_to_master.get(&rec.attacker_id) {
+            master.clone()
+        } else {
+            // Skip dead wave-1 enemies or internal system entities not belonging to the player team.
+            continue;
+        };
+        *dmg_by_owner.entry(owner).or_insert(0.0) += rec.breakdown.final_damage;
         *dmg_by_type.entry(rec.skill_type.clone()).or_insert(0.0) += rec.breakdown.final_damage;
     }
 
@@ -2889,7 +2911,7 @@ fn manual_candidate_pool(
         let allies = sim.valid_friend_select_targets(actor_name, sk_key);
         ("ally", allies)
     } else {
-        let enemies: Vec<String> = sim
+        let mut enemy_rows: Vec<(bool, f64, String)> = sim
             .world
             .entities
             .iter()
@@ -2902,8 +2924,13 @@ fn manual_candidate_pool(
                     && !e.is_departed
                     && (e.current_hp > 0.0 || e.is_infinite_hp)
             })
-            .map(|e| e.name.clone())
+            .map(|e| (e.is_boss, e.current_hp, e.name.clone()))
             .collect();
+        enemy_rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+        });
+        let enemies: Vec<String> = enemy_rows.into_iter().map(|(_, _, n)| n).collect();
         ("enemy", enemies)
     }
 }
@@ -3075,7 +3102,7 @@ fn capture_manual_state(
         "max_sp": sim.world.sp.max_sp,
         "elation_points": round1(sim.world.elation_points),
         "in_elation_time": sim.world.in_elation_time,
-        "total_damage": round2(sim_player_damage(sim)),
+        "total_damage": round2(sim_player_damage(sim).max(0.0)),
         "cleared": cleared,
         "team_wiped": team_wiped,
         "active_actor": active_name,
@@ -3501,6 +3528,18 @@ fn handle_manual_step(
             while cursor < decisions.len()
                 && decisions[cursor].get("kind").and_then(Value::as_str) == Some("ult_now")
             {
+                let before_actor = decisions[cursor]
+                    .get("before_actor")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let matches_auto_turn = if !before_actor.is_empty() {
+                    before_actor == actor_name
+                } else {
+                    sim.turn_log.is_empty()
+                };
+                if !matches_auto_turn {
+                    break;
+                }
                 let dec = decisions[cursor].clone();
                 cursor += 1;
                 let u_actor = dec.get("actor").and_then(Value::as_str).unwrap_or("");
@@ -3517,6 +3556,7 @@ fn handle_manual_step(
                         recorded_decisions.push(json!({
                             "kind": "ult_now",
                             "actor": u_actor,
+                            "before_actor": actor_name,
                             "target": u_tgt.and_then(|v| v.into_iter().next()),
                         }));
                     }
@@ -3677,11 +3717,17 @@ fn handle_manual_step(
 
         let (skill_side, skill_cands) = manual_candidate_pool(&sim, &actor_name, ActionKind::Skill);
         let (basic_side, basic_cands) = manual_candidate_pool(&sim, &actor_name, ActionKind::Basic);
+        let sp_cost = sim
+            .skill_sets
+            .get(&actor_name)
+            .map(|s| (-s.skill_sp_delta).max(0))
+            .unwrap_or(1);
+        let can_skill = sp_cost == 0 || sim.world.can_consume_sp_with_boost(&actor_name, sp_cost);
         let prompt = json!({
             "kind": "turn_action",
             "actor": actor_name,
             "is_natural_turn": true,
-            "sp_cost": 1,
+            "sp_cost": sp_cost,
             "can_skill": can_skill,
             "skill_target_side": skill_side,
             "skill_targets": skill_cands,

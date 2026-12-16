@@ -5,6 +5,35 @@ import { resolveSkillType, shouldShowSkillTypeBadge } from '../lib/dict';
 import { useWorkspace } from '../state/workspace';
 import type { StageAllyUnit, StageEnemyUnit } from '../types';
 
+const ELEMENT_CN_MAP: Record<string, string> = {
+  Physical: '物理',
+  Fire: '火',
+  Ice: '冰',
+  Lightning: '雷',
+  Thunder: '雷',
+  Wind: '风',
+  Quantum: '量子',
+  Imaginary: '虚数',
+};
+
+function formatElementCn(el: string): string {
+  return ELEMENT_CN_MAP[el] ?? el;
+}
+
+function formatBattleSkillLabel(skillName: string, actionType: string): string {
+  if (!skillName || /^[A-Za-z0-9_]+$/.test(skillName)) {
+    const low = `${actionType} ${skillName}`.toLowerCase();
+    if (low.includes('ultimate') || low.includes('skill03') || low.includes('ultra')) return '终结技';
+    if (low.includes('servant') || low.includes('memosprite')) return '忆灵技';
+    if (low.includes('insert') || low.includes('followup')) return '追加攻击';
+    if (low.includes('skill02') || low.includes('bpskill') || low === 'skill ') return '战技';
+    if (low.includes('skill01') || low.includes('basic') || low.includes('normal')) return '普攻';
+    if (low.includes('enemy')) return '敌方行动';
+    return '技能释放';
+  }
+  return skillName;
+}
+
 export const BattlePage: React.FC = () => {
   const {
     backendOk,
@@ -32,6 +61,15 @@ export const BattlePage: React.FC = () => {
       void startManualBattle();
     }
   }, [backendOk, manualBusy, manualStepData, session, startManualBattle]);
+
+  useEffect(() => {
+    if (!inspectModsUnit) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInspectModsUnit(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inspectModsUnit]);
 
   const state = manualStepData?.state ?? null;
   const prompt = state?.prompt ?? null;
@@ -131,13 +169,27 @@ export const BattlePage: React.FC = () => {
     if (manualBusy || !al.can_ult || !al.alive) return;
     const cands = al.ult_candidates ?? [];
     if (cands.length === 0) {
-      // 自身 / 群体终结技（如云璃、符玄、知更鸟）：一键直接释放，无需选目标
+      // 自身 / 群体终结技（如云璃、符玄、知更鸟、缇宝）：一键直接释放，无需选目标
       setPendingUltActor(null);
-      void submitManualDecision({ kind: 'ult_now', actor: al.name, target: null });
+      void submitManualDecision({
+        kind: 'ult_now',
+        actor: al.name,
+        before_actor: currentActorName || undefined,
+        target: null,
+      });
     } else {
       setPendingUltActor((cur) => (cur?.name === al.name ? null : al));
     }
   };
+
+  const displayTotalDamage = Math.abs(state.total_damage) < 0.5 ? 0 : Math.round(state.total_damage);
+  const visibleAllies = state.allies.filter((al) => !(al.is_memosprite && !al.alive));
+  const visibleActionBar = state.action_bar.filter(
+    (tok) => !tok.name.startsWith('BattleEvent_') && !tok.name.startsWith('__'),
+  );
+  const visibleBattleLog = state.timeline.filter(
+    (row) => !row.actor.startsWith('__') && !(row.actor.startsWith('BattleEvent_') && row.damage <= 0),
+  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -146,9 +198,9 @@ export const BattlePage: React.FC = () => {
         <header className="ax-stage-head">
           <div className="ax-stage-metrics">
             <span className="ax-stage-chip">第 {state.cycle + 1} 轮 ({state.cycle}T)</span>
-            <span className="ax-stage-chip">Wave {state.wave}</span>
+            <span className="ax-stage-chip">第 {state.wave} 波</span>
             <span className="ax-stage-chip">AV {state.av.toFixed(2)}</span>
-            <span className="ax-stage-chip is-gold">总伤 {Math.round(state.total_damage).toLocaleString()}</span>
+            <span className="ax-stage-chip is-gold">总伤 {displayTotalDamage.toLocaleString()}</span>
             {(state.elation_points > 0 || state.in_elation_time) && (
               <span className="ax-stage-chip is-gold">
                 笑点 {state.elation_points} {state.in_elation_time ? '· 阿哈时刻' : ''}
@@ -251,7 +303,9 @@ export const BattlePage: React.FC = () => {
                     )}
 
                     {en.weaknesses.length > 0 && (
-                      <div style={{ fontSize: 11, color: 'var(--st-muted)' }}>弱点: {en.weaknesses.join(' · ')}</div>
+                      <div style={{ fontSize: 11, color: 'var(--st-muted)' }}>
+                        弱点: {en.weaknesses.map(formatElementCn).join(' · ')}
+                      </div>
                     )}
                   </div>
                 );
@@ -290,7 +344,7 @@ export const BattlePage: React.FC = () => {
                   </strong>
                   <span>
                     {prompt?.kind === 'turn_action'
-                      ? `第 ${prompt.turn_index} 动 · 消耗 ${prompt.sp_cost} 点战技点`
+                      ? `第 ${prompt.turn_index} 动 · AV ${state.av.toFixed(2)}`
                       : `AV ${state.av.toFixed(2)}`}
                   </span>
                 </>
@@ -299,7 +353,7 @@ export const BattlePage: React.FC = () => {
 
             {/* 我方站位与实时能量/血条 */}
             <div className="ax-ally-row">
-              {state.allies.map((al) => {
+              {visibleAllies.map((al) => {
                 const hpPct = Math.max(0, Math.min(100, (al.current_hp / al.max_hp) * 100));
                 const enPct = al.max_energy > 0 ? Math.max(0, Math.min(100, (al.energy / al.max_energy) * 100)) : 0;
                 const targeted = selectedTarget === al.name;
@@ -402,7 +456,7 @@ export const BattlePage: React.FC = () => {
           {/* 右侧实时行动条 */}
           <aside className="ax-action-bar">
             <h4>行动轴</h4>
-            {state.action_bar.map((tok, i) => (
+            {visibleActionBar.map((tok, i) => (
               <div
                 key={`${tok.name}-${i}`}
                 className={`ax-bar-token ${tok.is_active ? 'is-active' : ''} ${tok.is_enemy ? 'is-enemy' : ''}`}
@@ -468,7 +522,12 @@ export const BattlePage: React.FC = () => {
                     onClick={() => {
                       const actor = pendingUltActor.name;
                       setPendingUltActor(null);
-                      void submitManualDecision({ kind: 'ult_now', actor, target: tgt });
+                      void submitManualDecision({
+                        kind: 'ult_now',
+                        actor,
+                        before_actor: currentActorName || undefined,
+                        target: tgt,
+                      });
                     }}
                   >
                     {tgt}
@@ -505,7 +564,9 @@ export const BattlePage: React.FC = () => {
           {(prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action') && (
             <div className="ax-cmd-row">
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 12.5, color: 'var(--st-muted)' }}>目标：</span>
+                <span style={{ fontSize: 12.5, color: 'var(--st-muted)' }}>
+                  {prompt.skill_targets.length === 0 && prompt.basic_targets.length > 0 ? '普攻目标：' : '目标：'}
+                </span>
                 {allTargetsForUnit.length === 0 ? (
                   <span style={{ fontSize: 12.5, color: 'var(--st-muted)' }}>自身 / 群体技能</span>
                 ) : (
@@ -569,7 +630,12 @@ export const BattlePage: React.FC = () => {
                     });
                   }}
                 >
-                  战技 (E) {!prompt.can_skill ? '(SP不足)' : ''}
+                  战技 (E){' '}
+                  {!prompt.can_skill
+                    ? '(战技点不足)'
+                    : prompt.kind === 'turn_action' && prompt.sp_cost === 0
+                      ? '(不耗点)'
+                      : ''}
                 </button>
                 {prompt.kind === 'insert_action' && prompt.allow_stop && (
                   <button
@@ -678,11 +744,8 @@ export const BattlePage: React.FC = () => {
           {manualStepData?.status === 'finished' && (
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
               <span style={{ fontSize: 13 }}>
-                已完成手动排轴（共记录 {manualDecisions.length} 次手操决策）。可将此轴同步回「行动轴工坊」继续精调或导出。
+                已完成手动排轴（共记录 {manualDecisions.length} 次手操决策）。可点击右上角「保存方案回行动轴」同步结果。
               </span>
-              <button type="button" className="ax-stage-btn is-ult" onClick={() => void applyManualPlanToTimeline()}>
-                <Save size={14} /> 保存方案并返回行动轴
-              </button>
             </div>
           )}
         </footer>
@@ -691,18 +754,19 @@ export const BattlePage: React.FC = () => {
         <div className="ax-stage-log">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <strong style={{ cursor: 'pointer' }} onClick={() => setLogOpen((v) => !v)}>
-              实时战斗日志 ({state.timeline.length} 步) {logOpen ? '▾' : '▸'}
+              实时战斗日志 ({visibleBattleLog.length} 步) {logOpen ? '▾' : '▸'}
             </strong>
           </div>
           {logOpen && (
             <div className="ax-stage-log-list">
-              {state.timeline.slice(-24).reverse().map((row) => {
+              {visibleBattleLog.slice(-24).reverse().map((row) => {
                 const skillType = resolveSkillType(row);
-                const showType = shouldShowSkillTypeBadge(row.skill_name, skillType);
+                const skillLabel = formatBattleSkillLabel(row.skill_name, row.action_type);
+                const showType = shouldShowSkillTypeBadge(skillLabel, skillType);
                 return (
                   <div key={row.seq} style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
                     <span className="ax-stage-log-entry">
-                      <code>#{row.seq}</code> [{row.av.toFixed(1)} AV] {row.actor} · {row.skill_name}
+                      <code>#{row.seq}</code> [{row.av.toFixed(1)} AV] {row.actor} · {skillLabel}
                       {showType && skillType && (
                         <span className={`ax-stage-skill-type is-${skillType.tone}`}>
                           {skillType.label}
