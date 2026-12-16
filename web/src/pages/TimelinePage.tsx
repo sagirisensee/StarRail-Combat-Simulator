@@ -598,16 +598,7 @@ export const TimelinePage: React.FC = () => {
   const [dropHint, setDropHint] = useState<{ targetSeq: number; pos: 'before' | 'after'; label: string } | null>(null);
   const [dragNotice, setDragNotice] = useState<string | null>(null);
   const quickLogInputRef = useRef<HTMLInputElement>(null);
-  const autoDemoLoadedRef = useRef(false);
   const autoFreerunKeyRef = useRef<string | null>(null);
-
-  // 未载入日志进入行动轴时自动展示内置演示轴，避免空白拦截页
-  useEffect(() => {
-    if (!session && !autoDemoLoadedRef.current) {
-      autoDemoLoadedRef.current = true;
-      loadDemoSession();
-    }
-  }, [session, loadDemoSession]);
 
   // 载入新日志且本地服务在线时，自动用当前导入角色先跑一组默认 FreeRun 展示
   useEffect(() => {
@@ -827,15 +818,37 @@ export const TimelinePage: React.FC = () => {
 
   if (!session || !activeMeta || !plan) {
     return (
-      <div className="ax-card" style={{ padding: 36, textAlign: 'center', display: 'grid', gap: 12, justifyItems: 'center' }}>
+      <div className="ax-card" style={{ padding: 36, textAlign: 'center', display: 'grid', gap: 14, justifyItems: 'center' }}>
+        <input
+          ref={quickLogInputRef}
+          type="file"
+          accept=".jsonl,.txt,.log"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            void handleQuickLogImport(e.target.files);
+            e.target.value = '';
+          }}
+        />
         <Activity size={36} color="var(--ax-rose)" />
-        <h3 style={{ margin: 0 }}>尚未载入任何战斗日志或演示轴</h3>
+        <h3 style={{ margin: 0 }}>尚未载入战斗日志</h3>
         <p style={{ margin: 0, color: 'var(--ax-ink-muted)', maxWidth: 460 }}>
-          请先在「导入」页选择战斗日志，或加载内置演示轴后再进入行动轴工坊。
+          请先导入你的战斗日志（.jsonl）开始排轴；如果想先体验页面功能，也可以手动加载内置通关演示轴。
         </p>
-        <button type="button" className="ax-btn is-primary" onClick={() => navigate('upload')}>
-          前往日志导入页
-        </button>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'center' }}>
+          <button
+            type="button"
+            className="ax-btn is-primary"
+            onClick={() => quickLogInputRef.current?.click()}
+          >
+            <UploadCloud size={14} /> 导入日志 (.jsonl)
+          </button>
+          <button type="button" className="ax-btn" onClick={() => navigate('upload')}>
+            前往导入页
+          </button>
+          <button type="button" className="ax-btn is-ghost" onClick={() => loadDemoSession()}>
+            加载内置演示轴
+          </button>
+        </div>
       </div>
     );
   }
