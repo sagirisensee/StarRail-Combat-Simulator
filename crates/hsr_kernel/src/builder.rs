@@ -428,19 +428,23 @@ fn build_skill_set_and_props(
         if let Some(ti) = sk_cfg.get("TargetInfo").filter(|v| v.is_object()) {
             ss.skill_target_infos.insert(sk_name.to_string(), ti.clone());
         }
+        let mut conds: Vec<Value> = Vec::new();
         if let Some(arr) = sk_cfg.get("UsableConditions").and_then(Value::as_array) {
-            let conds: Vec<Value> = arr
-                .iter()
-                .filter_map(|c| {
-                    c.get("UsableCondition")
-                        .filter(|v| v.is_object())
-                        .or_else(|| c.is_object().then_some(c))
-                        .cloned()
-                })
-                .collect();
-            if !conds.is_empty() {
-                ss.skill_usable_conditions.insert(sk_name.to_string(), conds);
+            for c in arr {
+                if let Some(pred) = c
+                    .get("UsableCondition")
+                    .filter(|v| v.is_object())
+                    .or_else(|| c.is_object().then_some(c))
+                {
+                    conds.push(pred.clone());
+                }
             }
+        }
+        if let Some(vis) = sk_cfg.get("VisibleCondition").filter(|v| v.is_object()) {
+            conds.push(vis.clone());
+        }
+        if !conds.is_empty() {
+            ss.skill_usable_conditions.insert(sk_name.to_string(), conds);
         }
 
         let sk_type_raw = sk_cfg
