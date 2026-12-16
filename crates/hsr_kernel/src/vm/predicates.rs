@@ -220,6 +220,15 @@ pub trait PredicateWorld: TargetWorld {
     fn is_hit_blocked(&self, _entity_id: &str) -> bool {
         false
     }
+    fn unused_ultra_skill_count(&self, _include_insert_action: bool) -> usize {
+        0
+    }
+    fn unused_insert_ability_count(&self) -> usize {
+        0
+    }
+    fn next_unused_insert_action(&self) -> Option<(String, String, Vec<String>)> {
+        None
+    }
 }
 
 /// Evaluate a ConfigAbility Predicate JSON node with `Inverse` support.
@@ -432,6 +441,17 @@ fn eval_predicate_raw(
             };
             if mname.is_empty() {
                 return Ok(false);
+            }
+            if let Some(spec) = pred.get("CasterFilter") {
+                let casters = resolve_target_type(world, Some(spec), ctx);
+                if casters.is_empty() {
+                    return Ok(false);
+                }
+                return Ok(targets.iter().any(|tid| {
+                    casters
+                        .iter()
+                        .any(|cid| world.has_modifier(tid, &mname, Some(cid.as_str())))
+                }));
             }
             let c_filter = if pred.get("OnlyCheckCasterAdded").and_then(Value::as_bool).unwrap_or(false) {
                 Some(ctx.caster_id.as_str())
@@ -1178,7 +1198,8 @@ fn eval_predicate_raw(
         "RPG.GameCore.ByCompareMonsterTemplateID" => {
             let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
             let want = pred
-                .get("TemplateID")
+                .get("TargetMonsterTemplateID")
+                .or_else(|| pred.get("TemplateID"))
                 .or_else(|| pred.get("MonsterTemplateID"))
                 .map(|v| world.eval_dynamic_num(v, ctx, 0.0).round_ties_even() as i32)
                 .unwrap_or(0);
@@ -1237,9 +1258,15 @@ fn eval_predicate_raw(
             };
             let want = eval_num("TargetMonsterUniqueID", 0.0).round_ties_even() as i32;
             Ok(want > 0
-                && targets
-                    .iter()
-                    .any(|tid| world.get_entity(tid).is_some_and(|e| e.monster_id == want)))
+                && targets.iter().any(|tid| {
+                    world.get_entity(tid).is_some_and(|e| {
+                        (e.monster_template_id > 0
+                            && (e.monster_template_id / 10 == want
+                                || e.monster_template_id == want))
+                            || e.monster_id == want
+                            || e.monster_id / 10 == want
+                    })
+                }))
         }
         "RPG.GameCore.ByCurrentSkillName" => {
             let mut wants: Vec<String> = Vec::new();
@@ -1729,6 +1756,55 @@ fn eval_predicate_raw(
         "RPG.GameCore.ByDieAnimFinished"
         | "RPG.GameCore.ByInTurnBasedGameModeState"
         | "RPG.GameCore.ByBattleMissionTalkFinish" => Ok(true),
+
+        "RPG.GameCore.ByCompareUnusedUltraSkillCount" => {
+            let include_insert_action = pred
+                .get("IncludeInsertAction")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cnt = world.unused_ultra_skill_count(include_insert_action) as f64;
+            let cmp_val = world.eval_dynamic_num(
+                pred.get("CompareValue").unwrap_or(&Value::Null),
+                ctx,
+                0.0,
+            );
+            let op = pred.get("CompareType").and_then(Value::as_str).unwrap_or("Equal");
+            compare_values(cnt, cmp_val, op)
+        }
+
+        "RPG.GameCore.ByCompareUnusedInsertAbilityCount" => {
+            let cnt = world.unused_insert_ability_count() as f64;
+            let cmp_val = world.eval_dynamic_num(
+                pred.get("CompareValue").unwrap_or(&Value::Null),
+                ctx,
+                0.0,
+            );
+            let op = pred.get("CompareType").and_then(Value::as_str).unwrap_or("Equal");
+            compare_values(cnt, cmp_val, op)
+        }
+
+        "RPG.GameCore.ByCompareNextUnusedInsertAction" => {
+            let Some((next_actor, next_kind, next_tags)) = world.next_unused_insert_action() else {
+                return Ok(false);
+            };
+            if let Some(caster_spec) = pred.get("CasterIs") {
+                let want_casters = resolve_target_type(world, Some(caster_spec), ctx);
+                if !want_casters.iter().any(|c| c == &next_actor) {
+                    return Ok(false);
+                }
+            }
+            if let Some(want_at) = pred.get("ActionTypeIs").and_then(Value::as_str) {
+                if !want_at.is_empty() && want_at != next_kind {
+                    return Ok(false);
+                }
+            }
+            if let Some(want_tag) = pred.get("CustomTagIs").and_then(Value::as_str) {
+                if !want_tag.is_empty() && !next_tags.iter().any(|t| t == want_tag) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         "RPG.GameCore.BySimulateSpeedUp"
         | "RPG.GameCore.ByIsAutoBattle"
         | "RPG.GameCore.ByInTimelinePerform"

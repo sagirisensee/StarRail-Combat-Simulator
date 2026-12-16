@@ -853,20 +853,17 @@ impl TurnSimulator {
             if valid.len() == 3 {
                 return vec![valid[1].1.clone()];
             }
-            if valid.len() == 2 {
+            if valid.len() == 2 && picked_names.len() >= 3 {
                 if valid[0].0 == 0 {
                     return vec![valid[0].1.clone()];
                 }
                 if valid[1].0 + 1 == picked_names.len() {
                     return vec![valid[1].1.clone()];
                 }
-                return vec![targets[0].clone()];
             }
-            if let Some((_, first)) = valid.into_iter().next() {
-                return vec![first];
-            }
-            return vec![targets[0].clone()];
         }
+        // When `valid.len() == 2 && picked_names.len() == 2` (or non-blast skills),
+        // trust the replay target list order (`selected_target` first).
         if let Some(first_alive) = targets
             .iter()
             .find(|tid| picked_names.iter().any(|n| *n == tid.as_str()))

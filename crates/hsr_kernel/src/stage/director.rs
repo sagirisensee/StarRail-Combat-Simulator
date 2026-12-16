@@ -562,6 +562,7 @@ impl TurnSimulator {
                 if legacy_mode {
                     e.distance_remaining = 10000.0;
                 } else if !e.is_enemy
+                    && e.battle_event_sub_type != "Elation"
                     && (e.current_hp > 0.0 || e.is_infinite_hp)
                     && e.base_speed > 0.0
                     && e.distance_remaining < 1e5

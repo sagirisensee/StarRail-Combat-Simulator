@@ -861,6 +861,29 @@ pub(crate) fn build_replay_plan(
                     let av_r = (sk.av * 100.0).round() / 100.0;
                     battle_event_action_plan.push((av_r, be_id, sk.skill_config_id as i32, tgt_name));
                 }
+            } else if sk.actor_uid > 0
+                && sk.actor_team == "Neutral"
+                && sk.caster_entity_type == "BattleEvent"
+                && sk.skill_config_id >= 1_000_000
+                && sk.selected_target.as_ref().is_some_and(|st| st.team == "Player" && st.uid > 0)
+            {
+                // Neutral battle-event entities (e.g. boss-spawned control events)
+                // act with their own explicit OnUseSkill record; replay their chosen
+                // action and ally target so forced action advances resolve correctly.
+                let tgt_name = sk
+                    .selected_target
+                    .as_ref()
+                    .and_then(|st| {
+                        if st.team == "Enemy" {
+                            enemy_uid_map.get(&st.uid).cloned()
+                        } else {
+                            player_uid_to_name.get(&st.uid).cloned()
+                        }
+                    })
+                    .unwrap_or_default();
+                let be_id = (sk.skill_config_id / 100) as i32;
+                let av_r = (sk.av * 100.0).round() / 100.0;
+                battle_event_action_plan.push((av_r, be_id, sk.skill_config_id as i32, tgt_name));
             }
             continue;
         }

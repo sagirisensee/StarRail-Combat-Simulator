@@ -111,6 +111,10 @@ pub const GOLDEN_CASES: &[GoldenCase] = &[
     case_default("420564_84", 420564, "battle_20261124_085116.jsonl"),
     case_default("420564_84", 420574, "battle_20261124_085908.jsonl"),
     case_default("420564_84", 420584, "battle_20261124_090259.jsonl"),
+    // 12. 30127101 / 30127121 / 30127122 (MoC 4.7)
+    case_default("30127101", 30127101, "battle_20261216_234105.jsonl"),
+    case_default("30127121", 30127121, "battle_20261216_234824.jsonl"),
+    case_default("30127122", 30127122, "battle_20261216_235051.jsonl"),
 ];
 
 /// Find a `GoldenCase` by exact filename, stem/tag, `stage_id/tag`, or unique substring.

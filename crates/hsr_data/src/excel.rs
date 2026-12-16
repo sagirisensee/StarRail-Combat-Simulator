@@ -464,6 +464,12 @@ impl ExcelTables {
                 map.insert(id, r);
             }
         }
+        for r in self.try_read_excel_rows("AvatarConfigLD.json").to_vec() {
+            let id = unwrap_excel_i64(r.get("AvatarID"), 0);
+            if id > 0 {
+                map.entry(id).or_insert(r);
+            }
+        }
         self.avatars = Some(map);
         Ok(())
     }
@@ -519,6 +525,13 @@ impl ExcelTables {
                 map.insert((aid, promo), r);
             }
         }
+        for r in self.try_read_excel_rows("AvatarPromotionConfigLD.json").to_vec() {
+            let aid = unwrap_excel_i64(r.get("AvatarID"), 0);
+            let promo = unwrap_excel_i64(r.get("Promotion"), 0);
+            if aid > 0 {
+                map.entry((aid, promo)).or_insert(r);
+            }
+        }
         self.avatar_promotions = Some(map);
         Ok(())
     }
@@ -527,7 +540,8 @@ impl ExcelTables {
         if self.avatar_skills.is_some() {
             return Ok(());
         }
-        let rows = self.read_excel_rows("AvatarSkillConfig.json")?.to_vec();
+        let mut rows = self.read_excel_rows("AvatarSkillConfig.json")?.to_vec();
+        rows.extend(self.try_read_excel_rows("AvatarSkillConfigLD.json").to_vec());
         let mut map = FxHashMap::default();
         let mut max_lv = FxHashMap::default();
         for r in rows {
@@ -549,7 +563,8 @@ impl ExcelTables {
         if self.avatar_trees.is_some() {
             return Ok(());
         }
-        let rows = self.read_excel_rows("AvatarSkillTreeConfig.json")?.to_vec();
+        let mut rows = self.read_excel_rows("AvatarSkillTreeConfig.json")?.to_vec();
+        rows.extend(self.try_read_excel_rows("AvatarSkillTreeConfigLD.json").to_vec());
         let mut by_key: FxHashMap<(i64, i64), FxHashMap<String, Vec<Value>>> = FxHashMap::default();
         let mut by_pid: FxHashMap<(i64, i64), FxHashMap<i64, Value>> = FxHashMap::default();
         for r in rows {
@@ -1081,14 +1096,16 @@ impl ExcelTables {
         }
         if self.avatar_maze_buffs.is_none() {
             let mut m = FxHashMap::default();
-            for r in self.try_read_excel_rows("AvatarMazeBuff.json").to_vec() {
-                let id = unwrap_excel_i64(r.get("ID"), 0);
-                if id <= 0 {
-                    continue;
-                }
-                let lv = unwrap_excel_i64(r.get("Lv"), 0);
-                if !m.contains_key(&id) || lv == 1 {
-                    m.insert(id, r);
+            for fname in ["AvatarMazeBuff.json", "AvatarMazeBuffLD.json"] {
+                for r in self.try_read_excel_rows(fname).to_vec() {
+                    let id = unwrap_excel_i64(r.get("ID"), 0);
+                    if id <= 0 {
+                        continue;
+                    }
+                    let lv = unwrap_excel_i64(r.get("Lv"), 0);
+                    if !m.contains_key(&id) || lv == 1 {
+                        m.insert(id, r);
+                    }
                 }
             }
             self.avatar_maze_buffs = Some(m);

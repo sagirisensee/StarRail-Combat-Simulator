@@ -437,22 +437,81 @@ impl BattleWorld {
         let cur_av = self.current_av;
         let mut tl = self.oracle.v2_modifier_timeline.borrow_mut();
         if !tl.is_empty() {
-            for entry in tl.iter_mut() {
-                let (m_av, is_resist, ref m_caster, ref m_owner, ref m_name, _m_layer, ref m_flags, ref mut used) = *entry;
-                if *used || (m_av - cur_av).abs() > 0.25 || m_owner != target_id {
+            let mut matched_idx: Option<(usize, bool)> = None;
+            for (i, entry) in tl.iter().enumerate() {
+                let (m_av, is_resist, ref m_caster, ref m_owner, ref m_name, _m_layer, ref m_flags, used) = *entry;
+                if used || (m_av - cur_av).abs() > 0.25 || m_owner != target_id {
                     continue;
                 }
                 if !m_caster.is_empty() && !caster_id.is_empty() && m_caster != caster_id {
                     continue;
                 }
                 if !is_resist && hint_mods.iter().any(|h| h == m_name) {
-                    *used = true;
-                    return true;
+                    matched_idx = Some((i, true));
+                    break;
                 }
                 if is_resist && self.resist_matches_mods(m_flags, hint_mods, ability_name) {
-                    *used = true;
-                    return false;
+                    // When a caster applies multiple distinct modifiers with identical
+                    // BehaviorFlags in the same action (e.g. Sub + Sub2), V2 logs can
+                    // emit `OnModifierResist` for a sibling modifier before flushing
+                    // `OnModifierAdd` for `hint_mods`. Only defer this resist if:
+                    // (1) an unused success for `hint_mods` exists at the exact same AV
+                    //     with no intervening same-flag success on `target_id`, AND
+                    // (2) the same caster applied a different modifier with matching flags
+                    //     to another target at the same AV that `target_id` did not receive.
+                    let mut immediate_succ_idx: Option<usize> = None;
+                    for (j, e2) in tl.iter().enumerate().skip(i + 1) {
+                        if e2.7 || (e2.0 - m_av).abs() > 0.01 || e2.3 != target_id {
+                            continue;
+                        }
+                        if !e2.2.is_empty() && !caster_id.is_empty() && e2.2 != caster_id {
+                            continue;
+                        }
+                        if !e2.1 {
+                            if hint_mods.iter().any(|h| h == &e2.4) {
+                                immediate_succ_idx = Some(j);
+                                break;
+                            }
+                            if self.resist_matches_mods(m_flags, &[e2.4.clone()], ability_name) {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(s_idx) = immediate_succ_idx {
+                        let base_ab = ability_name.split(':').next().unwrap_or(ability_name);
+                        let has_missing_sibling = !base_ab.is_empty()
+                            && self.bundle.abilities.get(base_ab).is_some_and(|ab| {
+                                ab.modifiers.keys().any(|sib_name| {
+                                    !hint_mods.iter().any(|h| h == sib_name)
+                                        && self.resist_matches_mods(
+                                            m_flags,
+                                            &[sib_name.clone()],
+                                            ability_name,
+                                        )
+                                        && !tl.iter().any(|e4| {
+                                            !e4.7
+                                                && !e4.1
+                                                && (e4.0 - m_av).abs() <= 0.01
+                                                && (e4.2.is_empty()
+                                                    || caster_id.is_empty()
+                                                    || e4.2 == caster_id)
+                                                && e4.3 == target_id
+                                                && e4.4 == *sib_name
+                                        })
+                                })
+                            });
+                        if has_missing_sibling {
+                            matched_idx = Some((s_idx, true));
+                            break;
+                        }
+                    }
+                    matched_idx = Some((i, false));
+                    break;
                 }
+            }
+            if let Some((idx, ok)) = matched_idx {
+                tl[idx].7 = true;
+                return ok;
             }
             return false;
         }
@@ -630,9 +689,10 @@ impl BattleWorld {
         caster_id: &str,
         target_id: &str,
         mod_name: &str,
+        ability_name: &str,
     ) -> bool {
         if !self.oracle.v2_modifier_timeline.borrow().is_empty() {
-            let hit = self.consume_v2_mod_outcome(caster_id, target_id, &[mod_name.to_string()], "");
+            let hit = self.consume_v2_mod_outcome(caster_id, target_id, &[mod_name.to_string()], ability_name);
             if hit {
                 let cur_av = self.current_av;
                 for entry in self.oracle.v2_modifier_oracle_events.iter_mut() {

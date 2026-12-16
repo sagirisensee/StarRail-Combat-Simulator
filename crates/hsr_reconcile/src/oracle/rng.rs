@@ -1412,6 +1412,7 @@ pub(crate) fn extract_retarget_and_aha_oracles(
     // 6. Enemy retarget oracle, BattleEvent retarget oracle, Aha plan
     let (avatar_bounce_insert_uids, servant_bounce_skill_ids) = collect_bounce_retarget_sets(loader);
     let mut enemy_retarget_oracle: Vec<(f64, String, String, bool, bool)> = Vec::new();
+    let mut enemy_bounce_ab_cache: FxHashMap<String, bool> = FxHashMap::default();
     let mut battle_event_retarget_oracle = Vec::new();
     let mut random_config_oracle: Vec<(f64, i32, usize, bool)> = Vec::new();
     let mut random_chance_oracle: Vec<(f64, i32, bool)> = Vec::new();
@@ -2137,6 +2138,38 @@ pub(crate) fn extract_retarget_and_aha_oracles(
                 if d.attacker_team == "Enemy" {
                     if cur_enemy_uid.is_none() && paused_enemy_uid == Some(d.attacker_uid) {
                         cur_enemy_uid = paused_enemy_uid.take();
+                    }
+                    if d.target_team == "Player"
+                        && d.attacker_uid > 0
+                        && !d.ability_name.is_empty()
+                    {
+                        let is_bounce = *enemy_bounce_ab_cache
+                            .entry(d.ability_name.clone())
+                            .or_insert_with(|| {
+                                ab_idx
+                                    .get_ability(&d.ability_name)
+                                    .is_some_and(|ab| {
+                                        let mut seen_tpls = FxHashSet::default();
+                                        has_random_single_retarget(ab_idx, ab, &mut seen_tpls)
+                                    })
+                            });
+                        if is_bounce {
+                            if let Some(c_name) = enemy_uid_map.get(&d.attacker_uid) {
+                                let v_name = player_uid_to_name
+                                    .get(&d.target_uid)
+                                    .cloned()
+                                    .unwrap_or_else(|| d.target_name.clone());
+                                if !c_name.is_empty() && !v_name.is_empty() {
+                                    enemy_retarget_oracle.push((
+                                        round2(d.av),
+                                        c_name.clone(),
+                                        v_name,
+                                        false,
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
                 if d.attacker_team != "Enemy" && d.attacker_team != "Neutral" {
