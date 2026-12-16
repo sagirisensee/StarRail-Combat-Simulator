@@ -53,9 +53,13 @@ export const BattlePage: React.FC = () => {
   }, [prompt]);
 
   const currentActorName =
-    prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action'
+    prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action' || prompt?.kind === 'auto_turn'
       ? prompt.actor
       : state?.active_actor ?? '';
+
+  const canFireAllyUltNow =
+    manualStepData?.status !== 'finished' &&
+    (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action' || prompt?.kind === 'auto_turn');
 
   const allTargetsForUnit = useMemo(() => {
     if (!prompt) return [];
@@ -272,6 +276,13 @@ export const BattlePage: React.FC = () => {
                     可释放: {prompt.ready_ults.map((u) => u.actor).join(' / ')}（点击下方排队施放或跳过）
                   </span>
                 </>
+              ) : prompt?.kind === 'auto_turn' ? (
+                <>
+                  <strong>
+                    即将行动：{prompt.actor}（{prompt.is_memosprite ? '忆灵自动行动' : '自动行动'}）
+                  </strong>
+                  <span>可先点击满能量角色的「释放终结技」抢先开大，或直接点击下方继续</span>
+                </>
               ) : (
                 <>
                   <strong>
@@ -304,23 +315,13 @@ export const BattlePage: React.FC = () => {
                   >
                     <div
                       onClick={(e) => {
-                        if (
-                          al.can_ult &&
-                          al.alive &&
-                          manualStepData?.status !== 'finished' &&
-                          (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action')
-                        ) {
+                        if (al.can_ult && al.alive && canFireAllyUltNow) {
                           e.stopPropagation();
                           handleTriggerAllyUlt(al);
                         }
                       }}
                       style={{
-                        cursor:
-                          al.can_ult &&
-                          al.alive &&
-                          (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action')
-                            ? 'pointer'
-                            : undefined,
+                        cursor: al.can_ult && al.alive && canFireAllyUltNow ? 'pointer' : undefined,
                       }}
                       title={al.can_ult ? `点击释放 ${al.name} 终结技` : undefined}
                     >
@@ -366,23 +367,20 @@ export const BattlePage: React.FC = () => {
                       )}
                     </div>
 
-                    {al.can_ult &&
-                      al.alive &&
-                      manualStepData?.status !== 'finished' &&
-                      (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action') && (
-                        <button
-                          type="button"
-                          className="ax-stage-btn is-ult"
-                          style={{ height: 26, padding: '0 10px', fontSize: 11.5, width: '100%', justifyContent: 'center' }}
-                          disabled={manualBusy}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleTriggerAllyUlt(al);
-                          }}
-                        >
-                          <Zap size={12} /> {pendingUltActor?.name === al.name ? '选择大招目标...' : '释放终结技'}
-                        </button>
-                      )}
+                    {al.can_ult && al.alive && canFireAllyUltNow && (
+                      <button
+                        type="button"
+                        className="ax-stage-btn is-ult"
+                        style={{ height: 26, padding: '0 10px', fontSize: 11.5, width: '100%', justifyContent: 'center' }}
+                        disabled={manualBusy}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleTriggerAllyUlt(al);
+                        }}
+                      >
+                        <Zap size={12} /> {pendingUltActor?.name === al.name ? '选择大招目标...' : '释放终结技'}
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -484,6 +482,22 @@ export const BattlePage: React.FC = () => {
                 onClick={() => setPendingUltActor(null)}
               >
                 取消
+              </button>
+            </div>
+          )}
+
+          {prompt?.kind === 'auto_turn' && (
+            <div className="ax-cmd-row" style={{ justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 12.5, color: 'var(--st-muted)' }}>
+                {prompt.actor} 为自动行动单位（不消耗战技点）。如需抢先开大，直接点上方高亮角色的「释放终结技」。
+              </span>
+              <button
+                type="button"
+                className="ax-stage-btn is-skill"
+                disabled={manualBusy}
+                onClick={() => void submitManualDecision({ kind: 'proceed' })}
+              >
+                继续（执行 {prompt.actor} 行动）
               </button>
             </div>
           )}
