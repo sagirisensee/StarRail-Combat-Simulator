@@ -18,7 +18,6 @@ import { useWorkspace } from '../state/workspace';
 export const UploadPage: React.FC = () => {
   const {
     backendOk,
-    samples,
     session,
     rawLogText,
     activeSampleFile,
@@ -28,7 +27,6 @@ export const UploadPage: React.FC = () => {
     reconcileReport,
     navigate,
     loadLogFile,
-    loadSampleLog,
     loadDemoSession,
     setCharDbFile,
     runReconcile,
@@ -178,47 +176,6 @@ export const UploadPage: React.FC = () => {
           </div>
         </div>
       </section>
-
-      {/* 在线样本日志快选 */}
-      {backendOk && samples.length > 0 && (
-        <section className="ax-card" style={{ padding: 16 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-            <div>
-              <strong style={{ fontSize: 14 }}>本地战斗记录快速载入 ({samples.length} 份)</strong>
-              <span style={{ marginLeft: 8, fontSize: 12, color: 'var(--ax-ink-muted)' }}>
-                点击任意记录直接载入配装并开始排轴
-              </span>
-            </div>
-          </div>
-          <div className="ax-samples-grid">
-            {samples.slice(0, 8).map((item) => (
-              <button
-                key={item.filename}
-                type="button"
-                className="ax-sample-item"
-                onClick={() => void loadSampleLog(item.filename)}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                  <strong style={{ fontSize: 13 }}>{item.stage_name || item.filename}</strong>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                    {item.challenge_mode && item.challenge_mode !== 'Other' && (
-                      <span className="ax-badge is-brand">
-                        {item.challenge_mode_label || challengeModeLabel(item.challenge_mode)}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--ax-ink-soft)' }}>
-                  {(item.team_names ?? []).join(' · ')}
-                </div>
-                <div style={{ fontSize: 11, color: 'var(--ax-ink-muted)', fontFamily: 'var(--ax-mono)' }}>
-                  {item.filename} ({item.size_kb ?? 0} KB)
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
 
       {/* 已载入会话总览与四角色卡 */}
       {session && (
