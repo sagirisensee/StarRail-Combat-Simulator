@@ -22,9 +22,9 @@ const NAV_ITEMS: Array<{ id: RoutePage; label: string; icon: React.ReactNode }> 
 ];
 
 const ROUTE_TITLES: Record<RoutePage, string> = {
-  upload: '实机日志入口 · 配装与对账校验',
-  timeline: '行动轴工坊 · 逐动编辑与自动搜轴',
-  battle: '手动排轴舞台 · 官方 VM 逐步决策',
+  upload: '导入战斗日志 · 查看配装',
+  timeline: '行动轴排轴工坊',
+  battle: '手动战斗排轴',
 };
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -168,30 +168,30 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   background: backendChecking ? 'var(--ax-gold)' : backendOk ? 'var(--ax-teal)' : 'var(--ax-ink-muted)',
                 }}
               />
-              {backendChecking ? '探测中...' : backendOk ? 'VM 引擎在线' : '离线静态模式'}
+              {backendChecking ? '连接中...' : backendOk ? '引擎已连接' : '离线预览'}
               <SlidersHorizontal size={12} />
             </button>
 
             {connOpen && (
               <form className="ax-popover-panel" onSubmit={handleSaveBackendUrl}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ fontSize: 13 }}>Python VM 引擎连接配置</strong>
+                  <strong style={{ fontSize: 13 }}>本地服务连接</strong>
                   <button type="button" className="ax-btn is-ghost is-sm" onClick={() => setConnOpen(false)}>
                     <X size={14} />
                   </button>
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
                   {backendOk
-                    ? `已就绪（索引能力数: ${abilitiesIndexed}）。支持官方 <0.0001% 对账、自动搜轴与逐动手动排轴。`
-                    : '未检测到运行中的后端。纯静态页面仍可离线解析 V2 日志、展示角色卡与导出轴文件。'}
+                    ? '已就绪，支持自动搜轴、重新模拟与手动排轴。'
+                    : '未连接本地服务，当前仅可离线查看角色面板与行动轴。'}
                 </div>
                 <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-                  <span>引擎地址（留空使用同源 ./api，本地默认 http://127.0.0.1:8765）</span>
+                  <span>服务地址（留空使用当前页面地址）</span>
                   <input
                     className="ax-input"
                     value={draftUrl}
                     onChange={(e) => setDraftUrl(e.target.value)}
-                    placeholder="http://127.0.0.1:8765"
+                    placeholder="http://127.0.0.1:8000"
                   />
                 </label>
                 <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
