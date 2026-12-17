@@ -4339,6 +4339,9 @@ impl BattleWorld {
             "RPG.GameCore.CreateBattleEvent" => {
                 self.exec_create_battle_event(map, ctx)?;
             }
+            "RPG.GameCore.ChangeBattleEventOwner" => {
+                self.exec_change_battle_event_owner(map, ctx)?;
+            }
             "RPG.GameCore.CreateServant" => {
                 self.exec_create_servant(map, ctx)?;
             }
@@ -9295,6 +9298,75 @@ mod tests {
         assert!(
             (phase_cnt - 1.0).abs() < 1e-6,
             "SetMonsterPhase must dispatch OnMonsterPhaseChanged once; got {phase_cnt}"
+        );
+    }
+
+    #[test]
+    fn test_change_battle_event_owner_updates_summoner_dynamics_and_event() {
+        let mut world = BattleWorld::new();
+        let ally_a = Entity::new(EntityId(1), "AllyA", 100.0, 3000.0, false);
+        let ally_b = Entity::new(EntityId(2), "AllyB", 100.0, 3000.0, false);
+        let mut be = Entity::new(EntityId(3), "BattleEvent_9901", 165.0, 1.0, false);
+        be.is_battle_event = true;
+        be.is_countdown = true;
+        be.master_name = Some("AllyA".to_string());
+        world.add_entity(ally_a);
+        world.add_entity(ally_b);
+        world.add_entity(be);
+
+        let ab_json = serde_json::json!({
+            "Name": "Ab_BEOwnerSpy",
+            "Modifiers": {
+                "M_BEOwnerSpy": {
+                    "_CallbackList": [
+                        {
+                            "Event": "OnOwnerChanged",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ModifierOwnerEntity.GetSummoner"},
+                                    "DynamicKey": {"Value": "OwnerChangedHit"},
+                                    "Value": {"FixedValue": {"Value": 1.0}}
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        std::sync::Arc::make_mut(&mut world.bundle)
+            .load_ability_json("Ab_BEOwnerSpy", &ab_json.to_string())
+            .unwrap();
+
+        let mut ctx = ExecutionContext::new("AllyA", "Ab_BEOwnerSpy");
+        let add_mod = serde_json::json!({
+            "$type": "RPG.GameCore.AddModifier",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "BattleEvent_9901"},
+            "ModifierName": {"Value": "M_BEOwnerSpy"}
+        });
+        world.execute_task(&add_mod, &mut ctx).unwrap();
+
+        ctx.ability_target_ids = vec!["AllyB".to_string()];
+        let change_owner = serde_json::json!({
+            "$type": "RPG.GameCore.ChangeBattleEventOwner",
+            "BattleEvent": {"$type": "RPG.GameCore.TargetAlias", "Alias": "BattleEvent_9901"},
+            "Owner": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AbilityTargetEntity"},
+            "DynamicValues": {
+                "MDF_Stance": {"FixedValue": {"Value": 20.0}}
+            }
+        });
+        world.execute_task(&change_owner, &mut ctx).unwrap();
+
+        let be_ent = world.get_entity("BattleEvent_9901").unwrap();
+        assert_eq!(be_ent.master_name.as_deref(), Some("AllyB"));
+        assert_eq!(
+            world.entity_dynamics.get(&("BattleEvent_9901".to_string(), dotnet_hash("MDF_Stance"))).copied(),
+            Some(20.0)
+        );
+        assert_eq!(
+            world.entity_dynamics.get(&("AllyB".to_string(), dotnet_hash("OwnerChangedHit"))).copied(),
+            Some(1.0),
+            "OnOwnerChanged must fire after updating summoner so ModifierOwnerEntity.GetSummoner resolves to AllyB"
         );
     }
 }

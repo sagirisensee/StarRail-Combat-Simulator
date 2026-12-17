@@ -1,17 +1,21 @@
-//! State-cloning Beam Search for Ultimate timing optimization.
+//! State-cloning Joint Decision Beam Search for Ultimate timing + per-turn E/A optimization.
 //!
 //! Unlike brittle `(wave, action_index)` delay anchors that can permanently deadlock
 //! when hit-energy or turn order shifts by 1 action, this module branches directly on
-//! live `TurnSimulator::clone()` states at every Ultimate-ready decision window:
-//! - Branch A (`Cast`): fire the ready Ultimate immediately;
-//! - Branch B (`Hold`): defer this actor's Ultimate until at least the next turn
-//!   (auto-reconsidered after the next turn executes — mathematically deadlock-free).
+//! live `TurnSimulator::clone()` states at every decision window:
+//! - Ultimate-ready windows:
+//!   - `Cast`: fire any ready ally's Ultimate immediately (including `FriendSelect` target choices);
+//!   - `Hold`: defer a ready ally's Ultimate (or all ready allies when 2+ are ready simultaneously)
+//!     until at least the next turn executes — mathematically deadlock-free.
+//! - Controllable player turns (when both `Skill` and `Basic` are legal):
+//!   - Branch on `Skill (E)` vs `Basic (A)` jointly with Ultimate timing so multi-step SP / energy /
+//!     buff synergies are discovered in a single search tree.
 //!
 //! Frontier pruning evaluates each candidate node via a parallel fast rollout
 //! (`auto_ult = true` to battle end), which gives exact end-of-battle lookahead and
 //! guarantees the returned trajectory is never worse than the `auto_ult = true` baseline.
 
-use crate::freerun::{collect_metrics, compare_rollouts_desc, RolloutMetrics};
+use crate::freerun::{collect_metrics, compare_rollouts_desc, RolloutMetrics, AV_TIE_EPS};
 use hsr_kernel::priority_table::ActionKind;
 use hsr_kernel::simulator::{BattleSummary, TurnSimulator};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -68,6 +72,8 @@ pub struct BeamSearchResult {
     pub best_summary: BattleSummary,
     pub best_sim: TurnSimulator,
     pub best_decisions: Vec<UltDecision>,
+    /// Per-turn `Skill <-> Basic` flips discovered jointly inside Beam Search.
+    pub best_turn_flips: Vec<ActionFlip>,
     pub evaluations: usize,
     pub windows_explored: usize,
     pub elapsed_ms: f64,
@@ -77,10 +83,27 @@ pub struct BeamSearchResult {
 struct BeamNode {
     sim: TurnSimulator,
     decisions: Vec<UltDecision>,
+    turn_flips: Vec<ActionFlip>,
     /// Actors explicitly held at the current step; cleared as soon as any turn or ult executes.
     held_here: FxHashSet<String>,
     turns_taken: usize,
+    player_turn_idx: usize,
+    /// Avoids spawning redundant E/A branches on same-AV multi-press micro-steps (e.g. Sparxie Skill21).
+    last_branched_turn: Option<(String, i64)>,
+    last_was_hold: bool,
+    last_was_turn_flip: bool,
     finished: bool,
+}
+
+enum DecisionWindow {
+    UltReady {
+        ready_actors: Vec<String>,
+    },
+    PlayerTurn {
+        actor: String,
+        default_kind: ActionKind,
+        alt_kind: ActionKind,
+    },
 }
 
 fn has_living_side(sim: &TurnSimulator, is_enemy: bool) -> bool {
@@ -117,13 +140,14 @@ fn first_ready_unheld_ult(sim: &TurnSimulator, held_here: &FxHashSet<String>) ->
 }
 
 /// Advance a `BeamNode` with `auto_ult = false` until either:
-/// - a living ally is ready to cast Ultimate (and not in `held_here`), returning `Ok(Some(actor))`; or
+/// - a living ally is ready to cast Ultimate (and not in `held_here`);
+/// - a controllable player avatar reaches a turn where both `Skill` and `Basic` are legal; or
 /// - the battle terminates (victory, defeat, AV budget, or max_turns), returning `Ok(None)`.
-fn advance_to_next_ult_window(
+fn advance_to_next_decision_window(
     node: &mut BeamNode,
     av_budget: f64,
     max_turns: usize,
-) -> Result<Option<String>, String> {
+) -> Result<Option<DecisionWindow>, String> {
     node.sim.auto_ult = false;
     node.sim.world.auto_ult = false;
 
@@ -132,8 +156,11 @@ fn advance_to_next_ult_window(
             node.finished = true;
             return Ok(None);
         }
-        if let Some(ready_actor) = first_ready_unheld_ult(&node.sim, &node.held_here) {
-            return Ok(Some(ready_actor));
+        let ready = all_ready_unheld_ults(&node.sim, &node.held_here);
+        if !ready.is_empty() {
+            return Ok(Some(DecisionWindow::UltReady {
+                ready_actors: ready,
+            }));
         }
         if node.turns_taken >= max_turns {
             node.finished = true;
@@ -145,17 +172,47 @@ fn advance_to_next_ult_window(
             return Ok(None);
         }
 
-        // Advance one turn with auto_ult disabled so ult windows are caught explicitly.
+        let prev_actor = node.sim.peek_next_actor();
+        if let Some(ref actor) = prev_actor {
+            if is_controllable_player_avatar(&node.sim, actor) {
+                let av_bucket = (next_av * 100.0).round() as i64;
+                let same_micro_step = node
+                    .last_branched_turn
+                    .as_ref()
+                    .is_some_and(|(a, b)| a == actor && *b == av_bucket);
+                if !same_micro_step {
+                    let default_kind = infer_default_player_action(&node.sim, actor);
+                    let can_skill = node.sim.world.can_consume_sp_with_boost(actor, 1);
+                    let alt_kind = match default_kind {
+                        ActionKind::Skill => Some(ActionKind::Basic),
+                        ActionKind::Basic if can_skill => Some(ActionKind::Skill),
+                        _ => None,
+                    };
+                    if let Some(alt) = alt_kind {
+                        return Ok(Some(DecisionWindow::PlayerTurn {
+                            actor: actor.clone(),
+                            default_kind,
+                            alt_kind: alt,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // Advance one turn with auto_ult disabled so ult/turn windows are caught explicitly.
         let prev_av = node.sim.world.current_av;
         let prev_wave = node.sim.world.current_wave;
-        let prev_actor = node.sim.peek_next_actor();
+        let was_player = prev_actor
+            .as_deref()
+            .is_some_and(|a| is_controllable_player_avatar(&node.sim, a));
         if node.sim.step(None, None)?.is_none() {
             node.finished = true;
             return Ok(None);
         }
         node.turns_taken += 1;
-        // Clear held ults when time advances, wave changes, or a different actor takes over
-        // (avoids burning 10+ beam windows on same-AV multi-press micro-steps like Sparxie Skill21).
+        if was_player {
+            node.player_turn_idx += 1;
+        }
         if node.sim.world.current_av > prev_av + 1e-4
             || node.sim.world.current_wave != prev_wave
             || prev_actor != node.sim.peek_next_actor()
@@ -166,6 +223,8 @@ fn advance_to_next_ult_window(
 }
 
 /// Complete a cloned `BeamNode` using fast `auto_ult = true` rollout to battle end.
+/// When `node.held_here` is non-empty, executes one turn with `auto_ult = false` first so
+/// lookahead reflects the actual effect of holding instead of immediately un-holding at the same AV.
 fn complete_rollout(
     node: &BeamNode,
     policies: &[(String, String)],
@@ -174,12 +233,26 @@ fn complete_rollout(
 ) -> Result<(RolloutMetrics, BattleSummary, TurnSimulator), String> {
     let t0 = Instant::now();
     let mut sim = node.sim.clone();
+    let mut turns_taken = node.turns_taken;
+    if !node.finished
+        && !node.held_here.is_empty()
+        && has_living_side(&sim, true)
+        && has_living_side(&sim, false)
+        && turns_taken < max_turns
+        && sim.peek_landing_av() <= av_budget + 1e-6
+    {
+        sim.auto_ult = false;
+        sim.world.auto_ult = false;
+        if sim.step(None, None)?.is_some() {
+            turns_taken += 1;
+        }
+    }
     sim.auto_ult = true;
     sim.world.auto_ult = true;
     let remaining = if node.finished {
         0
     } else {
-        max_turns.saturating_sub(node.turns_taken).max(1)
+        max_turns.saturating_sub(turns_taken).max(1)
     };
     let summary = sim.run_until_av(av_budget, remaining)?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -255,7 +328,8 @@ fn evaluate_frontier_parallel(
     Ok(results.into_inner().unwrap())
 }
 
-/// Run state-cloning Beam Search over Ultimate timing for a given `base_sim` and team policies.
+/// Run state-cloning Joint Decision Beam Search (Ultimate timing + per-turn E/A)
+/// for a given `base_sim` and team policies.
 pub fn beam_search_ult_timing(
     base_sim: &TurnSimulator,
     policies: Vec<(String, String)>,
@@ -276,7 +350,11 @@ pub fn beam_search_ult_timing_with_progress(
     let beam_width = cfg.beam_width.max(1);
 
     // Prepare root simulator with requested policies applied.
+    // Disable `auto_ult` BEFORE `start_battle(false)` so 0.00 AV opening ultimates are caught
+    // as explicit Beam decision windows instead of firing silently during battle startup.
     let mut root_sim = base_sim.clone();
+    root_sim.auto_ult = false;
+    root_sim.world.auto_ult = false;
     for (name, pol) in &policies {
         if let Some(e) = root_sim.world.get_entity_mut(name) {
             e.policy = pol.clone();
@@ -290,8 +368,13 @@ pub fn beam_search_ult_timing_with_progress(
     let root_node = BeamNode {
         sim: root_sim,
         decisions: Vec::new(),
+        turn_flips: Vec::new(),
         held_here: FxHashSet::default(),
         turns_taken: 0,
+        player_turn_idx: 0,
+        last_branched_turn: None,
+        last_was_hold: false,
+        last_was_turn_flip: false,
         finished: false,
     };
 
@@ -300,14 +383,18 @@ pub fn beam_search_ult_timing_with_progress(
         complete_rollout(&root_node, &policies, cfg.av_budget, cfg.max_turns)?;
     let mut best_metrics = baseline_metrics.clone();
     let mut best_decisions: Vec<UltDecision> = Vec::new();
+    let mut best_turn_flips: Vec<ActionFlip> = Vec::new();
     let mut evaluations = 1usize;
 
     let mut frontier: Vec<BeamNode> = vec![root_node];
     let mut windows_explored = 0usize;
+    // Joint Beam covers both Ult windows and controllable player turns, so expand the step cap
+    // proportionally while keeping early termination whenever the battle finishes.
+    let joint_step_limit = cfg.max_windows + (cfg.max_windows / 2).max(10);
 
-    for _ in 0..cfg.max_windows {
+    for _ in 0..joint_step_limit {
         let eff_av_budget = if best_metrics.victory {
-            (best_metrics.final_av + 35.0).min(cfg.av_budget)
+            (best_metrics.final_av + 20.0).min(cfg.av_budget)
         } else {
             cfg.av_budget
         };
@@ -318,8 +405,8 @@ pub fn beam_search_ult_timing_with_progress(
             if node.finished {
                 continue;
             }
-            match advance_to_next_ult_window(&mut node, eff_av_budget, cfg.max_turns)? {
-                Some(first_actor) => {
+            match advance_to_next_decision_window(&mut node, eff_av_budget, cfg.max_turns)? {
+                Some(DecisionWindow::UltReady { ready_actors }) => {
                     any_branched = true;
                     let cur_av = node.sim.world.current_av;
                     let cur_wave = node.sim.world.current_wave;
@@ -327,17 +414,18 @@ pub fn beam_search_ult_timing_with_progress(
 
                     // Branch A: Cast immediately. When 2+ allies are ready at the exact same AV,
                     // branch on casting ANY ready ally first (same-AV ult priority ordering).
-                    let ready_actors = all_ready_unheld_ults(&node.sim, &node.held_here);
-                    for actor in ready_actors {
-                        if has_friend_select_ult(&node.sim, &actor) {
-                            let allies = friend_select_ult_allies(&node.sim, &actor);
+                    for actor in &ready_actors {
+                        if has_friend_select_ult(&node.sim, actor) {
+                            let allies = friend_select_ult_allies(&node.sim, actor);
                             for ally in allies {
                                 let mut cast_node = node.clone();
                                 if cast_node
                                     .sim
-                                    .cast_ultimate(&actor, Some(vec![ally.clone()]))?
+                                    .cast_ultimate(actor, Some(vec![ally.clone()]))?
                                 {
                                     cast_node.held_here.clear();
+                                    cast_node.last_was_hold = false;
+                                    cast_node.last_was_turn_flip = false;
                                     cast_node.decisions.push(UltDecision {
                                         actor: actor.clone(),
                                         choice: UltChoice::Cast,
@@ -351,8 +439,10 @@ pub fn beam_search_ult_timing_with_progress(
                             }
                         } else {
                             let mut cast_node = node.clone();
-                            if cast_node.sim.cast_ultimate(&actor, None)? {
+                            if cast_node.sim.cast_ultimate(actor, None)? {
                                 cast_node.held_here.clear();
+                                cast_node.last_was_hold = false;
+                                cast_node.last_was_turn_flip = false;
                                 cast_node.decisions.push(UltDecision {
                                     actor: actor.clone(),
                                     choice: UltChoice::Cast,
@@ -366,18 +456,102 @@ pub fn beam_search_ult_timing_with_progress(
                         }
                     }
 
-                    // Branch B: Hold first_actor until at least the next turn executes (never deadlocks).
-                    let mut hold_node = node;
-                    hold_node.held_here.insert(first_actor.clone());
-                    hold_node.decisions.push(UltDecision {
-                        actor: first_actor,
-                        choice: UltChoice::Hold,
-                        target: None,
-                        av: cur_av,
-                        wave: cur_wave,
-                        turn_seq: cur_seq,
-                    });
-                    next_candidates.push(hold_node);
+                    // Branch B: Selective Hold. When 2+ allies are ready simultaneously, allow holding
+                    // each of the top 2 individually OR holding all ready allies at once.
+                    let hold_single_limit = ready_actors.len().min(2);
+                    for actor in ready_actors.iter().take(hold_single_limit) {
+                        let mut hold_node = node.clone();
+                        hold_node.held_here.insert(actor.clone());
+                        hold_node.last_was_hold = true;
+                        hold_node.last_was_turn_flip = false;
+                        hold_node.decisions.push(UltDecision {
+                            actor: actor.clone(),
+                            choice: UltChoice::Hold,
+                            target: None,
+                            av: cur_av,
+                            wave: cur_wave,
+                            turn_seq: cur_seq,
+                        });
+                        next_candidates.push(hold_node);
+                    }
+                    if ready_actors.len() >= 2 {
+                        let mut hold_all = node;
+                        hold_all.last_was_hold = true;
+                        hold_all.last_was_turn_flip = false;
+                        for actor in ready_actors {
+                            hold_all.held_here.insert(actor.clone());
+                            hold_all.decisions.push(UltDecision {
+                                actor,
+                                choice: UltChoice::Hold,
+                                target: None,
+                                av: cur_av,
+                                wave: cur_wave,
+                                turn_seq: cur_seq,
+                            });
+                        }
+                        next_candidates.push(hold_all);
+                    }
+                }
+                Some(DecisionWindow::PlayerTurn {
+                    actor,
+                    default_kind,
+                    alt_kind,
+                }) => {
+                    any_branched = true;
+                    let cur_av = node.sim.peek_landing_av();
+                    let cur_wave = node.sim.world.current_wave;
+                    let av_bucket = (cur_av * 100.0).round() as i64;
+                    let t_idx = node.player_turn_idx;
+
+                    // Branch 1: Follow policy default action.
+                    {
+                        let mut def_node = node.clone();
+                        let prev_av = def_node.sim.world.current_av;
+                        let prev_wave = def_node.sim.world.current_wave;
+                        if def_node.sim.step(Some(default_kind), None)?.is_some() {
+                            def_node.turns_taken += 1;
+                            def_node.player_turn_idx += 1;
+                            def_node.last_branched_turn = Some((actor.clone(), av_bucket));
+                            def_node.last_was_hold = false;
+                            def_node.last_was_turn_flip = false;
+                            if def_node.sim.world.current_av > prev_av + 1e-4
+                                || def_node.sim.world.current_wave != prev_wave
+                                || Some(actor.as_str()) != def_node.sim.peek_next_actor().as_deref()
+                            {
+                                def_node.held_here.clear();
+                            }
+                            next_candidates.push(def_node);
+                        }
+                    }
+
+                    // Branch 2: Flip Skill <-> Basic at this turn.
+                    {
+                        let mut alt_node = node;
+                        let prev_av = alt_node.sim.world.current_av;
+                        let prev_wave = alt_node.sim.world.current_wave;
+                        if alt_node.sim.step(Some(alt_kind), None)?.is_some() {
+                            alt_node.turns_taken += 1;
+                            alt_node.player_turn_idx += 1;
+                            alt_node.last_branched_turn = Some((actor.clone(), av_bucket));
+                            alt_node.last_was_hold = false;
+                            alt_node.last_was_turn_flip = true;
+                            alt_node.turn_flips.push(ActionFlip {
+                                turn_idx: t_idx,
+                                actor: actor.clone(),
+                                av: cur_av,
+                                wave: cur_wave,
+                                from: action_label(default_kind).to_string(),
+                                to: action_label(alt_kind).to_string(),
+                            });
+                            if alt_node.sim.world.current_av > prev_av + 1e-4
+                                || alt_node.sim.world.current_wave != prev_wave
+                                || Some(actor.as_str()) != alt_node.sim.peek_next_actor().as_deref()
+                            {
+                                alt_node.held_here.clear();
+                            }
+                            next_candidates.push(alt_node);
+                        }
+                    }
                 }
                 None => {
                     // Finished node: keep it in candidates so its final score is checked.
@@ -401,7 +575,7 @@ pub fn beam_search_ult_timing_with_progress(
         )?;
         evaluations += scored.len();
 
-        scored.sort_by(|a, b| compare_rollouts_desc(&a.1, &b.1));
+        scored.sort_by(|a, b| compare_rollouts_desc(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
 
         // Track global best finished trajectory across all depths (guaranteed >= baseline).
         if let Some((best_idx, m, sum, sim)) = scored.first() {
@@ -410,58 +584,77 @@ pub fn beam_search_ult_timing_with_progress(
                 best_summary = sum.clone();
                 best_sim = sim.clone();
                 best_decisions = next_candidates[*best_idx].decisions.clone();
+                best_turn_flips = next_candidates[*best_idx].turn_flips.clone();
             }
         }
 
         if let Some(cb) = on_window.as_deref_mut() {
-            if !cb(windows_explored, cfg.max_windows, evaluations, &best_metrics) {
+            if !cb(windows_explored, joint_step_limit, evaluations, &best_metrics) {
                 break;
             }
         }
 
-        // Deduplicate frontier by outcome signature so diverse lines survive pruning.
-        let mut seen_sigs: FxHashSet<(bool, i64, i64, usize)> = FxHashSet::default();
+        // Deduplicate frontier by outcome signature (including W1 clear AV) so diverse lines survive.
+        let mut seen_sigs: FxHashSet<(bool, i64, i64, i64, usize)> = FxHashSet::default();
         let mut pruned: Vec<BeamNode> = Vec::with_capacity(beam_width);
         let mut best_hold_fallback: Option<usize> = None;
+        let mut best_flip_fallback: Option<usize> = None;
         for (idx, m, _, _) in &scored {
             if next_candidates[*idx].finished {
                 continue;
             }
-            let is_hold = next_candidates[*idx]
-                .decisions
-                .last()
-                .is_some_and(|d| d.choice == UltChoice::Hold);
-            if is_hold && best_hold_fallback.is_none() {
+            if next_candidates[*idx].last_was_hold && best_hold_fallback.is_none() {
                 best_hold_fallback = Some(*idx);
+            }
+            if next_candidates[*idx].last_was_turn_flip && best_flip_fallback.is_none() {
+                best_flip_fallback = Some(*idx);
             }
             if pruned.len() >= beam_width {
                 continue;
             }
+            let w1_bucket = m
+                .wave_clear_avs
+                .first()
+                .map(|v| (v * 10.0).round() as i64)
+                .unwrap_or(-1);
             let sig = (
                 m.victory,
                 (m.final_av * 100.0).round() as i64,
-                (m.player_damage / 10.0).round() as i64,
+                w1_bucket,
+                (m.player_damage / 100.0).round() as i64,
                 m.ult_count,
             );
             if seen_sigs.insert(sig) {
                 pruned.push(next_candidates[*idx].clone());
             }
         }
-        // Preserve at least one Hold branch when beam_width >= 2 so multi-turn ult holds
-        // (waiting for break / phase transition / ally buff ult) can survive pruning.
+        // Preserve diversity: keep at least one Hold branch (when beam_width >= 2) and at least
+        // one flipped E/A branch (when beam_width >= 3) so multi-step synergies survive pruning.
         if beam_width >= 2
             && !pruned.is_empty()
-            && !pruned.iter().any(|n| {
-                n.decisions
-                    .last()
-                    .is_some_and(|d| d.choice == UltChoice::Hold)
-            })
+            && !pruned.iter().any(|n| n.last_was_hold)
         {
             if let Some(h_idx) = best_hold_fallback {
                 if pruned.len() >= beam_width {
                     pruned.pop();
                 }
                 pruned.push(next_candidates[h_idx].clone());
+            }
+        }
+        if beam_width >= 3
+            && !pruned.is_empty()
+            && !pruned.iter().any(|n| n.last_was_turn_flip)
+        {
+            if let Some(f_idx) = best_flip_fallback {
+                if pruned.len() >= beam_width {
+                    // Pop the last non-hold slot if possible.
+                    if let Some(pos) = pruned.iter().rposition(|n| !n.last_was_hold) {
+                        pruned.remove(pos);
+                    } else {
+                        pruned.pop();
+                    }
+                }
+                pruned.push(next_candidates[f_idx].clone());
             }
         }
         if pruned.is_empty() {
@@ -477,6 +670,7 @@ pub fn beam_search_ult_timing_with_progress(
         best_summary,
         best_sim,
         best_decisions,
+        best_turn_flips,
         evaluations,
         windows_explored,
         elapsed_ms,
@@ -544,9 +738,87 @@ fn action_label(k: ActionKind) -> &'static str {
     }
 }
 
+/// Replay remaining `ult_decisions[dec_cursor..]` (while honoring any `action_overrides` on
+/// subsequent controllable player turns), then finish the battle with `auto_ult = true`.
+fn replay_remaining_ult_decisions_and_finish(
+    csim: &mut TurnSimulator,
+    ult_decisions: &[UltDecision],
+    mut dec_cursor: usize,
+    mut held_here: FxHashSet<String>,
+    action_overrides: &FxHashMap<usize, ActionKind>,
+    mut player_turn_idx: usize,
+    mut turns_taken: usize,
+    av_budget: f64,
+    max_turns: usize,
+) -> Result<BattleSummary, String> {
+    while dec_cursor < ult_decisions.len() && turns_taken < max_turns {
+        if !has_living_side(csim, true) || !has_living_side(csim, false) {
+            break;
+        }
+        csim.auto_ult = false;
+        csim.world.auto_ult = false;
+        let mut ult_guard = 0usize;
+        while dec_cursor < ult_decisions.len() && ult_guard < 32 {
+            ult_guard += 1;
+            let Some(ready_actor) = first_ready_unheld_ult(csim, &held_here) else {
+                break;
+            };
+            let d = &ult_decisions[dec_cursor];
+            if d.actor == ready_actor {
+                dec_cursor += 1;
+                if d.choice == UltChoice::Cast {
+                    let tgt = d.target.as_ref().map(|t| vec![t.clone()]);
+                    if csim.cast_ultimate(&ready_actor, tgt)? {
+                        held_here.clear();
+                    } else {
+                        held_here.insert(ready_actor);
+                    }
+                } else {
+                    held_here.insert(ready_actor);
+                }
+            } else if csim.cast_ultimate(&ready_actor, None)? {
+                held_here.clear();
+            } else {
+                held_here.insert(ready_actor);
+            }
+        }
+        if !has_living_side(csim, true)
+            || !has_living_side(csim, false)
+            || csim.peek_landing_av() > av_budget + 1e-6
+        {
+            break;
+        }
+        let next_actor = csim.peek_next_actor();
+        let mut cur_override: Option<ActionKind> = None;
+        if let Some(ref actor) = next_actor {
+            if is_controllable_player_avatar(csim, actor) {
+                cur_override = action_overrides.get(&player_turn_idx).copied();
+                player_turn_idx += 1;
+            }
+        }
+        let prev_av = csim.world.current_av;
+        let prev_wave = csim.world.current_wave;
+        if csim.step(cur_override, None)?.is_none() {
+            break;
+        }
+        turns_taken += 1;
+        if csim.world.current_av > prev_av + 1e-4
+            || csim.world.current_wave != prev_wave
+            || next_actor != csim.peek_next_actor()
+        {
+            held_here.clear();
+        }
+    }
+    csim.auto_ult = true;
+    csim.world.auto_ult = true;
+    let rem_turns = max_turns.saturating_sub(turns_taken).max(1);
+    csim.run_until_av(av_budget, rem_turns)
+}
+
 /// Parallel coordinate-descent per-action `E <-> A` local refinement on top of a Beam winner.
 /// Clones the live `TurnSimulator` right before each controllable player turn, flips `Skill <-> Basic`,
-/// and evaluates all candidate flips in parallel with Branch & Bound `best_av` early stopping.
+/// replays remaining Beam `ult_decisions`, and evaluates all candidate flips in parallel with
+/// Branch & Bound `best_av` early stopping.
 pub fn refine_per_action_ea(
     base_sim: &TurnSimulator,
     policies: &[(String, String)],
@@ -563,6 +835,8 @@ pub fn refine_per_action_ea(
 
     for _round in 0..max_rounds.max(1) {
         let mut sim = base_sim.clone();
+        sim.auto_ult = false;
+        sim.world.auto_ult = false;
         for (name, pol) in policies {
             if let Some(e) = sim.world.get_entity_mut(name) {
                 e.policy = pol.clone();
@@ -578,9 +852,20 @@ pub fn refine_per_action_ea(
         let mut player_turn_idx = 0usize;
         let mut turns_taken = 0usize;
 
-        // (player_turn_idx, actor, av, wave, orig_kind, alt_kind, turns_taken, cloned_sim)
-        let mut candidates: Vec<(usize, String, f64, i32, ActionKind, ActionKind, usize, TurnSimulator)> =
-            Vec::new();
+        // (player_turn_idx, actor, av, wave, orig_kind, alt_kind, turns_taken, dec_cursor, held_here, cloned_sim)
+        #[allow(clippy::type_complexity)]
+        let mut candidates: Vec<(
+            usize,
+            String,
+            f64,
+            i32,
+            ActionKind,
+            ActionKind,
+            usize,
+            usize,
+            FxHashSet<String>,
+            TurnSimulator,
+        )> = Vec::new();
 
         let replay_budget = if best_metrics.victory {
             (best_metrics.final_av + 1.0).min(cfg.av_budget)
@@ -614,12 +899,10 @@ pub fn refine_per_action_ea(
                         } else {
                             held_here.insert(ready_actor);
                         }
+                    } else if sim.cast_ultimate(&ready_actor, None)? {
+                        held_here.clear();
                     } else {
-                        if sim.cast_ultimate(&ready_actor, None)? {
-                            held_here.clear();
-                        } else {
-                            held_here.insert(ready_actor);
-                        }
+                        held_here.insert(ready_actor);
                     }
                 }
             } else {
@@ -645,9 +928,10 @@ pub fn refine_per_action_ea(
                         .unwrap_or_else(|| infer_default_player_action(&sim, actor));
                     cur_override = action_overrides.get(&player_turn_idx).copied();
 
+                    let can_skill = sim.world.can_consume_sp_with_boost(actor, 1);
                     let alt_kind = match cur_kind {
                         ActionKind::Skill => Some(ActionKind::Basic),
-                        ActionKind::Basic if sim.world.sp.current_sp > 0 => Some(ActionKind::Skill),
+                        ActionKind::Basic if can_skill => Some(ActionKind::Skill),
                         _ => None,
                     };
                     if let Some(alt) = alt_kind {
@@ -659,6 +943,8 @@ pub fn refine_per_action_ea(
                             cur_kind,
                             alt,
                             turns_taken,
+                            dec_cursor,
+                            held_here.clone(),
                             sim.clone(),
                         ));
                     }
@@ -691,12 +977,22 @@ pub fn refine_per_action_ea(
         };
         let cutoff_bits = AtomicU64::new(init_cut.to_bits());
         let n_jobs = cfg.workers.max(1).min(candidates.len());
-        let work_queue: Mutex<
-            Vec<(usize, String, f64, i32, ActionKind, ActionKind, usize, TurnSimulator)>,
-        > = Mutex::new(candidates);
-        let scored: Mutex<Vec<(usize, String, f64, i32, ActionKind, ActionKind, RolloutMetrics, BattleSummary, TurnSimulator)>> =
-            Mutex::new(Vec::new());
+        let work_queue = Mutex::new(candidates);
+        let scored: Mutex<
+            Vec<(
+                usize,
+                String,
+                f64,
+                i32,
+                ActionKind,
+                ActionKind,
+                RolloutMetrics,
+                BattleSummary,
+                TurnSimulator,
+            )>,
+        > = Mutex::new(Vec::new());
         let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let overrides_ref = &action_overrides;
 
         std::thread::scope(|s| {
             for _ in 0..n_jobs {
@@ -711,13 +1007,26 @@ pub fn refine_per_action_ea(
                             break;
                         }
                         let item = { work_queue.lock().unwrap().pop() };
-                        let Some((t_idx, actor, av, wave, orig_k, alt_k, t_done, mut csim)) = item
+                        let Some((
+                            t_idx,
+                            actor,
+                            av,
+                            wave,
+                            orig_k,
+                            alt_k,
+                            t_done,
+                            c_dec_cursor,
+                            mut c_held_here,
+                            mut csim,
+                        )) = item
                         else {
                             break;
                         };
                         let t_s = Instant::now();
-                        csim.auto_ult = true;
-                        csim.world.auto_ult = true;
+                        csim.auto_ult = false;
+                        csim.world.auto_ult = false;
+                        let prev_av = csim.world.current_av;
+                        let prev_wave = csim.world.current_wave;
                         if let Err(e) = csim.step(Some(alt_k), None) {
                             let mut eg = first_err.lock().unwrap();
                             if eg.is_none() {
@@ -725,11 +1034,26 @@ pub fn refine_per_action_ea(
                             }
                             break;
                         }
+                        if csim.world.current_av > prev_av + 1e-4
+                            || csim.world.current_wave != prev_wave
+                            || Some(actor.as_str()) != csim.peek_next_actor().as_deref()
+                        {
+                            c_held_here.clear();
+                        }
                         let dyn_budget =
                             f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed))
                                 .min(cfg.av_budget);
-                        let rem_turns = cfg.max_turns.saturating_sub(t_done + 1).max(1);
-                        match csim.run_until_av(dyn_budget, rem_turns) {
+                        match replay_remaining_ult_decisions_and_finish(
+                            &mut csim,
+                            ult_decisions,
+                            c_dec_cursor,
+                            c_held_here,
+                            overrides_ref,
+                            t_idx + 1,
+                            t_done + 1,
+                            dyn_budget,
+                            cfg.max_turns,
+                        ) {
                             Ok(sum) => {
                                 if sum.victory {
                                     let nc = (sum.final_av + 0.05).min(cfg.av_budget);
@@ -828,11 +1152,17 @@ fn has_friend_select_skill(sim: &TurnSimulator, actor: &str) -> bool {
 }
 
 fn has_friend_select_ult(sim: &TurnSimulator, actor: &str) -> bool {
+    let ult_sk_key = sim
+        .world
+        .control_skill_mapping
+        .get(&(actor.to_string(), "ControlSkill03".to_string()))
+        .map(String::as_str)
+        .unwrap_or("Skill03");
     sim.skill_sets.get(actor).is_some_and(|ss| {
         !ss.ult_ability.is_empty()
             && ss
                 .skill_target_infos
-                .get(&ss.ult_ability)
+                .get(ult_sk_key)
                 .and_then(|ti| ti.get("TargetType"))
                 .and_then(serde_json::Value::as_str)
                 == Some("FriendSelect")
@@ -901,6 +1231,8 @@ pub fn sweep_joint_ally_targets(
 ) -> Result<JointTargetSweepResult, String> {
     let t0 = Instant::now();
     let mut prep_sim = base_sim.clone();
+    prep_sim.auto_ult = false;
+    prep_sim.world.auto_ult = false;
     for (name, pol) in policies {
         if let Some(e) = prep_sim.world.get_entity_mut(name) {
             e.policy = pol.clone();
@@ -1060,13 +1392,103 @@ pub fn sweep_joint_ally_targets(
 
 pub struct EnemyTargetSweepResult {
     pub best_policy: Option<String>,
+    /// Optional per-wave enemy target overrides (`wave -> policy`, e.g. `1 -> "lowest_hp"`).
+    pub best_wave_policies: FxHashMap<i32, String>,
+    /// Optional per-actor enemy target overrides (`actor_name -> policy`).
+    pub best_actor_policies: FxHashMap<String, String>,
     pub best_metrics: RolloutMetrics,
     pub evaluations: usize,
     pub elapsed_ms: f64,
 }
 
-/// Fast 4-eval parallel sweep of team-wide `enemy_target_policy` (`unbroken`, `broken`,
-/// `lowest_hp`, `center`) against the default `boss` focus BEFORE Beam Search.
+impl EnemyTargetSweepResult {
+    pub fn has_changes(&self) -> bool {
+        self.best_policy.is_some()
+            || !self.best_wave_policies.is_empty()
+            || !self.best_actor_policies.is_empty()
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref p) = self.best_policy {
+            parts.push(p.clone());
+        }
+        if !self.best_wave_policies.is_empty() {
+            let mut ws: Vec<(i32, &String)> = self
+                .best_wave_policies
+                .iter()
+                .map(|(&w, p)| (w, p))
+                .collect();
+            ws.sort_by_key(|(w, _)| *w);
+            for (w, p) in ws {
+                parts.push(format!("W{w}:{p}"));
+            }
+        }
+        if !self.best_actor_policies.is_empty() {
+            let mut acts: Vec<(&String, &String)> = self.best_actor_policies.iter().collect();
+            acts.sort_by_key(|(a, _)| *a);
+            for (a, p) in acts {
+                parts.push(format!("{a}:{p}"));
+            }
+        }
+        if parts.is_empty() {
+            "boss".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// Apply global, per-wave, and per-actor enemy target policies discovered by
+/// `sweep_enemy_target_policy` onto a `TurnSimulator`.
+pub fn apply_enemy_target_sweep(sim: &mut TurnSimulator, es: &EnemyTargetSweepResult) {
+    for e in &mut sim.world.entities {
+        if e.is_enemy || e.is_countdown || e.is_battle_event {
+            continue;
+        }
+        if let Some(ref mode) = es.best_policy {
+            e.enemy_target_policy = Some(mode.clone());
+        }
+        for (&wave, mode) in &es.best_wave_policies {
+            e.wave_enemy_target_policies.insert(wave, mode.clone());
+        }
+        if let Some(actor_mode) = es.best_actor_policies.get(&e.name) {
+            e.wave_enemy_target_policies.clear();
+            e.enemy_target_policy = Some(actor_mode.clone());
+        }
+    }
+}
+
+fn is_meaningful_target_gain(cand: &RolloutMetrics, base: &RolloutMetrics) -> bool {
+    if compare_rollouts_desc(cand, base) != Ordering::Less {
+        return false;
+    }
+    if cand.victory && !base.victory {
+        return true;
+    }
+    if cand.victory && base.victory {
+        if cand.final_av + AV_TIE_EPS < base.final_av {
+            return true;
+        }
+        for (&cw, &bw) in cand.wave_clear_avs.iter().zip(base.wave_clear_avs.iter()) {
+            if cw + 0.05 < bw {
+                return true;
+            }
+        }
+        return cand.player_damage > base.player_damage * 1.01;
+    }
+    if !cand.defeat && !base.victory {
+        return cand.final_wave > base.final_wave
+            || cand.remaining_enemy_hp_ratio + 0.005 < base.remaining_enemy_hp_ratio
+            || cand.player_damage > base.player_damage * 1.01;
+    }
+    false
+}
+
+/// Parallel sweep of enemy target focus BEFORE Beam Search:
+/// 1) Global team-wide modes (`unbroken`, `broken`, `lowest_hp`, `center`) vs `boss`;
+/// 2) Per-wave overrides (`Wave 1` / `Wave 2`) when battle spans 2+ waves;
+/// 3) Per-actor overrides (e.g. sub-DPS focusing `unbroken`/`lowest_hp` while main DPS focuses `boss`).
 pub fn sweep_enemy_target_policy(
     base_sim: &TurnSimulator,
     policies: &[(String, String)],
@@ -1075,6 +1497,8 @@ pub fn sweep_enemy_target_policy(
 ) -> Result<EnemyTargetSweepResult, String> {
     let t0 = Instant::now();
     let mut prep_sim = base_sim.clone();
+    prep_sim.auto_ult = false;
+    prep_sim.world.auto_ult = false;
     for (name, pol) in policies {
         if let Some(e) = prep_sim.world.get_entity_mut(name) {
             e.policy = pol.clone();
@@ -1085,108 +1509,212 @@ pub fn sweep_enemy_target_policy(
         prep_sim.start_battle(false)?;
     }
 
-    let modes: Vec<&'static str> = vec!["unbroken", "broken", "lowest_hp", "center"];
-    let total_evals = modes.len();
-    let init_cut = if baseline.victory {
-        (baseline.final_av + 0.05).min(cfg.av_budget)
-    } else {
-        cfg.av_budget
-    };
-    let cutoff_bits = AtomicU64::new(init_cut.to_bits());
-    let work_queue: Mutex<Vec<&'static str>> = Mutex::new(modes);
-    let scored: Mutex<Vec<(&'static str, RolloutMetrics)>> = Mutex::new(Vec::new());
-    let first_err: Mutex<Option<String>> = Mutex::new(None);
-    let n_jobs = cfg.workers.max(1).min(total_evals);
+    let mut total_evals = 0usize;
+    let mut best_policy: Option<String> = None;
+    let mut best_wave_policies: FxHashMap<i32, String> = FxHashMap::default();
+    let mut best_actor_policies: FxHashMap<String, String> = FxHashMap::default();
+    let mut best_metrics = baseline.clone();
 
-    std::thread::scope(|s| {
-        for _ in 0..n_jobs {
-            let work_queue = &work_queue;
-            let scored = &scored;
-            let first_err = &first_err;
-            let cutoff_bits = &cutoff_bits;
-            let worker_base = prep_sim.clone();
-            std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(s, move || loop {
-                    if first_err.lock().unwrap().is_some() {
-                        break;
-                    }
-                    let Some(mode) = ({ work_queue.lock().unwrap().pop() }) else {
-                        break;
-                    };
-                    let t_s = Instant::now();
-                    let mut csim = worker_base.clone();
-                    for e in &mut csim.world.entities {
-                        if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
-                            e.enemy_target_policy = Some(mode.to_string());
-                        }
-                    }
-                    csim.auto_ult = true;
-                    csim.world.auto_ult = true;
-                    let dyn_budget =
-                        f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed))
-                            .min(cfg.av_budget);
-                    match csim.run_until_av(dyn_budget, cfg.max_turns) {
-                        Ok(summary) => {
-                            let m = collect_metrics(
-                                &csim,
-                                &summary,
-                                policies.to_vec(),
-                                t_s.elapsed().as_secs_f64() * 1000.0,
-                            );
-                            if m.victory {
-                                let cand_cut = (m.final_av + 0.05).min(cfg.av_budget);
-                                let mut cur = cutoff_bits.load(AtomicOrdering::Relaxed);
-                                while cand_cut < f64::from_bits(cur) {
-                                    match cutoff_bits.compare_exchange_weak(
-                                        cur,
-                                        cand_cut.to_bits(),
-                                        AtomicOrdering::Relaxed,
-                                        AtomicOrdering::Relaxed,
-                                    ) {
-                                        Ok(_) => break,
-                                        Err(prev) => cur = prev,
-                                    }
-                                }
-                            }
-                            scored.lock().unwrap().push((mode, m));
-                        }
-                        Err(e) => {
-                            let mut eg = first_err.lock().unwrap();
-                            if eg.is_none() {
-                                *eg = Some(e);
-                            }
+    // Helper to evaluate a batch of `(tag, mutator)` configs in parallel with Branch & Bound.
+    let eval_batch = |batch_base: &TurnSimulator,
+                      cur_best: &RolloutMetrics,
+                      items: Vec<(String, Box<dyn Fn(&mut TurnSimulator) + Send + Sync>)>|
+     -> Result<Vec<(String, RolloutMetrics)>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let init_cut = if cur_best.victory {
+            (cur_best.final_av + 0.05).min(cfg.av_budget)
+        } else {
+            cfg.av_budget
+        };
+        let cutoff_bits = AtomicU64::new(init_cut.to_bits());
+        let n_jobs = cfg.workers.max(1).min(items.len());
+        let work_queue = Mutex::new(items);
+        let scored: Mutex<Vec<(String, RolloutMetrics)>> = Mutex::new(Vec::new());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+        std::thread::scope(|s| {
+            for _ in 0..n_jobs {
+                let work_queue = &work_queue;
+                let scored = &scored;
+                let first_err = &first_err;
+                let cutoff_bits = &cutoff_bits;
+                let worker_base = batch_base.clone();
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(s, move || loop {
+                        if first_err.lock().unwrap().is_some() {
                             break;
                         }
-                    }
-                })
-                .expect("spawn enemy target sweep worker");
-        }
-    });
+                        let Some((tag, apply_fn)) = ({ work_queue.lock().unwrap().pop() }) else {
+                            break;
+                        };
+                        let t_s = Instant::now();
+                        let mut csim = worker_base.clone();
+                        apply_fn(&mut csim);
+                        csim.auto_ult = true;
+                        csim.world.auto_ult = true;
+                        let dyn_budget =
+                            f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed))
+                                .min(cfg.av_budget);
+                        match csim.run_until_av(dyn_budget, cfg.max_turns) {
+                            Ok(summary) => {
+                                let m = collect_metrics(
+                                    &csim,
+                                    &summary,
+                                    policies.to_vec(),
+                                    t_s.elapsed().as_secs_f64() * 1000.0,
+                                );
+                                if m.victory {
+                                    let cand_cut = (m.final_av + 0.05).min(cfg.av_budget);
+                                    let mut cur = cutoff_bits.load(AtomicOrdering::Relaxed);
+                                    while cand_cut < f64::from_bits(cur) {
+                                        match cutoff_bits.compare_exchange_weak(
+                                            cur,
+                                            cand_cut.to_bits(),
+                                            AtomicOrdering::Relaxed,
+                                            AtomicOrdering::Relaxed,
+                                        ) {
+                                            Ok(_) => break,
+                                            Err(prev) => cur = prev,
+                                        }
+                                    }
+                                }
+                                scored.lock().unwrap().push((tag, m));
+                            }
+                            Err(e) => {
+                                let mut eg = first_err.lock().unwrap();
+                                if eg.is_none() {
+                                    *eg = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    })
+                    .expect("spawn enemy target sweep worker");
+            }
+        });
 
-    if let Some(e) = first_err.into_inner().unwrap() {
-        return Err(e);
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        let mut results = scored.into_inner().unwrap();
+        results.sort_by(|a, b| compare_rollouts_desc(&a.1, &b.1));
+        Ok(results)
+    };
+
+    // Stage 1: Global team-wide enemy target policy (4 evals).
+    let global_modes: [&'static str; 4] = ["unbroken", "broken", "lowest_hp", "center"];
+    let stage1_items: Vec<(String, Box<dyn Fn(&mut TurnSimulator) + Send + Sync>)> = global_modes
+        .iter()
+        .map(|&mode| {
+            let f: Box<dyn Fn(&mut TurnSimulator) + Send + Sync> = Box::new(move |csim| {
+                for e in &mut csim.world.entities {
+                    if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
+                        e.enemy_target_policy = Some(mode.to_string());
+                    }
+                }
+            });
+            (mode.to_string(), f)
+        })
+        .collect();
+    total_evals += stage1_items.len();
+    let stage1_res = eval_batch(&prep_sim, &best_metrics, stage1_items)?;
+    if let Some((mode, m)) = stage1_res.into_iter().next() {
+        if is_meaningful_target_gain(&m, &best_metrics) {
+            best_policy = Some(mode.clone());
+            best_metrics = m;
+            for e in &mut prep_sim.world.entities {
+                if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
+                    e.enemy_target_policy = Some(mode.clone());
+                }
+            }
+        }
     }
 
-    let mut results = scored.into_inner().unwrap();
-    results.sort_by(|a, b| compare_rollouts_desc(&a.1, &b.1));
-    let mut best_policy: Option<String> = None;
-    let mut best_metrics = baseline.clone();
-    if let Some((mode, m)) = results.into_iter().next() {
-        let meaningful_gain = (m.victory && !best_metrics.victory)
-            || (m.victory && best_metrics.victory && m.final_av + 0.05 < best_metrics.final_av)
-            || (!m.victory
-                && !best_metrics.victory
-                && !m.defeat
-                && m.player_damage > best_metrics.player_damage * 1.01);
-        if meaningful_gain && compare_rollouts_desc(&m, &best_metrics) == Ordering::Less {
-            best_policy = Some(mode.to_string());
-            best_metrics = m;
+    // Stage 2: Per-wave enemy target override (Wave 1 vs Wave 2+) when multi-wave.
+    let base_mode_str = best_policy.as_deref().unwrap_or("boss").to_string();
+    if best_metrics.final_wave >= 2 || baseline.final_wave >= 2 {
+        let wave_modes: [&'static str; 4] = ["boss", "unbroken", "lowest_hp", "center"];
+        for target_wave in [1i32, 2i32] {
+            let mut stage2_items: Vec<(String, Box<dyn Fn(&mut TurnSimulator) + Send + Sync>)> =
+                Vec::new();
+            for &mode in &wave_modes {
+                if mode == base_mode_str {
+                    continue;
+                }
+                let f: Box<dyn Fn(&mut TurnSimulator) + Send + Sync> = Box::new(move |csim| {
+                    for e in &mut csim.world.entities {
+                        if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
+                            e.wave_enemy_target_policies
+                                .insert(target_wave, mode.to_string());
+                        }
+                    }
+                });
+                stage2_items.push((mode.to_string(), f));
+            }
+            total_evals += stage2_items.len();
+            let stage2_res = eval_batch(&prep_sim, &best_metrics, stage2_items)?;
+            if let Some((mode, m)) = stage2_res.into_iter().next() {
+                if is_meaningful_target_gain(&m, &best_metrics) {
+                    best_wave_policies.insert(target_wave, mode.clone());
+                    best_metrics = m;
+                    for e in &mut prep_sim.world.entities {
+                        if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
+                            e.wave_enemy_target_policies
+                                .insert(target_wave, mode.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 3: Per-actor enemy target override (single best actor override on top of Stage 1/2).
+    let team_actors: Vec<String> = prep_sim
+        .world
+        .entities
+        .iter()
+        .filter(|e| is_controllable_player_avatar(&prep_sim, &e.name))
+        .map(|e| e.name.clone())
+        .collect();
+    if !team_actors.is_empty() {
+        let actor_modes: [&'static str; 4] = ["boss", "unbroken", "lowest_hp", "center"];
+        let mut stage3_items: Vec<(String, Box<dyn Fn(&mut TurnSimulator) + Send + Sync>)> =
+            Vec::new();
+        for actor in &team_actors {
+            for &mode in &actor_modes {
+                if best_wave_policies.is_empty() && mode == base_mode_str {
+                    continue;
+                }
+                let a_clone = actor.clone();
+                let tag = format!("{actor}\x1f{mode}");
+                let f: Box<dyn Fn(&mut TurnSimulator) + Send + Sync> = Box::new(move |csim| {
+                    if let Some(e) = csim.world.get_entity_mut(&a_clone) {
+                        e.wave_enemy_target_policies.clear();
+                        e.enemy_target_policy = Some(mode.to_string());
+                    }
+                });
+                stage3_items.push((tag, f));
+            }
+        }
+        total_evals += stage3_items.len();
+        let stage3_res = eval_batch(&prep_sim, &best_metrics, stage3_items)?;
+        if let Some((tag, m)) = stage3_res.into_iter().next() {
+            if is_meaningful_target_gain(&m, &best_metrics) {
+                if let Some((actor, mode)) = tag.split_once('\x1f') {
+                    best_actor_policies.insert(actor.to_string(), mode.to_string());
+                    best_metrics = m;
+                }
+            }
         }
     }
 
     Ok(EnemyTargetSweepResult {
         best_policy,
+        best_wave_policies,
+        best_actor_policies,
         best_metrics,
         evaluations: total_evals,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -1210,6 +1738,8 @@ pub fn refine_ally_targets(
     let mut total_evals = 0usize;
 
     let mut prep_sim = base_sim.clone();
+    prep_sim.auto_ult = false;
+    prep_sim.world.auto_ult = false;
     for (name, pol) in policies {
         if let Some(e) = prep_sim.world.get_entity_mut(name) {
             e.policy = pol.clone();

@@ -1805,6 +1805,21 @@ fn eval_predicate_raw(
             }
             Ok(true)
         }
+        "RPG.GameCore.ByIsTargetAbleToAction" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            if targets.is_empty() {
+                return Ok(false);
+            }
+            Ok(targets.iter().all(|tid| {
+                world.get_entity(tid).is_some_and(|e| {
+                    !e.vm_limbo_pending
+                        && !e.in_deathrattle_limbo
+                        && !e.is_departed
+                        && (e.current_hp > 0.0 || e.is_infinite_hp)
+                }) && !world.has_behavior_flag(tid, "DisableAction", None)
+                    && !world.has_behavior_flag(tid, "STAT_CTRL", None)
+            }))
+        }
         "RPG.GameCore.BySimulateSpeedUp"
         | "RPG.GameCore.ByIsAutoBattle"
         | "RPG.GameCore.ByInTimelinePerform"
@@ -2138,5 +2153,122 @@ mod tests {
             "ReferenceModifierName": "M_RefFallback"
         });
         assert!(eval_predicate(&w, Some(&pred_with_ref), &ctx_empty).unwrap());
+    }
+
+    #[test]
+    fn test_by_is_target_able_to_action() {
+        struct FlagPredWorld {
+            entities: Vec<TargetEntityView>,
+            flags: rustc_hash::FxHashSet<(String, String)>,
+        }
+        impl TargetWorld for FlagPredWorld {
+            fn entities(&self) -> &[TargetEntityView] {
+                &self.entities
+            }
+        }
+        impl PredicateWorld for FlagPredWorld {
+            fn get_dynamic_value(&self, _: &str, _: i32, _: &ExecutionContext) -> f64 {
+                0.0
+            }
+            fn has_modifier(&self, _: &str, _: &str, _: Option<&str>) -> bool {
+                false
+            }
+            fn has_behavior_flag(
+                &self,
+                owner_id: &str,
+                flag: &str,
+                _: Option<&FxHashSet<String>>,
+            ) -> bool {
+                self.flags.contains(&(owner_id.to_string(), flag.to_string()))
+            }
+            fn read_modifier_value(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<u64>,
+            ) -> Option<f64> {
+                None
+            }
+            fn read_modifier_dynamic(&self, _: u64, _: i32) -> f64 {
+                0.0
+            }
+            fn is_modifier_alive(&self, _: u64) -> bool {
+                true
+            }
+            fn count_status_by_type(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&FxHashSet<String>>,
+            ) -> usize {
+                0
+            }
+            fn current_sp(&self) -> i32 {
+                0
+            }
+        }
+
+        let mut flags = rustc_hash::FxHashSet::default();
+        flags.insert(("FrozenBoss".to_string(), "DisableAction".to_string()));
+        flags.insert(("CtrlBoss".to_string(), "STAT_CTRL".to_string()));
+        let w = FlagPredWorld {
+            entities: vec![
+                TargetEntityView {
+                    name: "ReadyBoss".to_string(),
+                    is_enemy: true,
+                    current_hp: 100.0,
+                    max_hp: 100.0,
+                    ..Default::default()
+                },
+                TargetEntityView {
+                    name: "FrozenBoss".to_string(),
+                    is_enemy: true,
+                    current_hp: 100.0,
+                    max_hp: 100.0,
+                    ..Default::default()
+                },
+                TargetEntityView {
+                    name: "CtrlBoss".to_string(),
+                    is_enemy: true,
+                    current_hp: 100.0,
+                    max_hp: 100.0,
+                    ..Default::default()
+                },
+                TargetEntityView {
+                    name: "DeadBoss".to_string(),
+                    is_enemy: true,
+                    current_hp: 0.0,
+                    max_hp: 100.0,
+                    ..Default::default()
+                },
+            ],
+            flags,
+        };
+
+        let pred = json!({
+            "$type": "RPG.GameCore.ByIsTargetAbleToAction",
+            "TargetType": {"Alias": "ModifierOwnerEntity"}
+        });
+        let pred_inv = json!({
+            "$type": "RPG.GameCore.ByIsTargetAbleToAction",
+            "TargetType": {"Alias": "ModifierOwnerEntity"},
+            "Inverse": true
+        });
+
+        let mut ctx = ExecutionContext::new("ReadyBoss", "Ab");
+        ctx.modifier_owner_id = Some("ReadyBoss".to_string());
+        assert!(eval_predicate(&w, Some(&pred), &ctx).unwrap());
+        assert!(!eval_predicate(&w, Some(&pred_inv), &ctx).unwrap());
+
+        ctx.modifier_owner_id = Some("FrozenBoss".to_string());
+        assert!(!eval_predicate(&w, Some(&pred), &ctx).unwrap());
+        assert!(eval_predicate(&w, Some(&pred_inv), &ctx).unwrap());
+
+        ctx.modifier_owner_id = Some("CtrlBoss".to_string());
+        assert!(!eval_predicate(&w, Some(&pred), &ctx).unwrap());
+
+        ctx.modifier_owner_id = Some("DeadBoss".to_string());
+        assert!(!eval_predicate(&w, Some(&pred), &ctx).unwrap());
     }
 }

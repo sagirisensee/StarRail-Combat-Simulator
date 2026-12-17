@@ -557,13 +557,9 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
     }
     if let Ok(es) = sweep_enemy_target_policy(&targeted_base, &best_m.policies, &best_m, &beam_cfg)
     {
-        if let Some(mode) = es.best_policy {
-            for e in &mut targeted_base.world.entities {
-                if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
-                    e.enemy_target_policy = Some(mode.clone());
-                }
-            }
-            best_enemy_aim = Some(mode);
+        if es.has_changes() {
+            crate::beam::apply_enemy_target_sweep(&mut targeted_base, &es);
+            best_enemy_aim = es.best_policy.clone();
             best_m = es.best_metrics;
         }
     }

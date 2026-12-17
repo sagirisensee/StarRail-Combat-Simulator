@@ -1606,6 +1606,8 @@ fn handle_optimize_sse(
         final_av: base_summary.final_av,
         final_cycle: cycle_for_mode(base_summary.final_av, &challenge_mode),
         final_wave: base_summary.final_wave,
+        wave_clear_avs: Vec::new(),
+        remaining_enemy_hp_ratio: if base_summary.victory { 0.0 } else { 1.0 },
         total_turns: base_summary.total_turns,
         total_actions: base_summary.total_actions,
         ult_count: baseline_resp["meta"]["ult_count"].as_u64().unwrap_or(0) as usize,
@@ -1743,45 +1745,14 @@ fn handle_optimize_sse(
                             } else if dyn_av_budget < av_budget - 1e-6 {
                                 early_stops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
-                            let mut non_player: FxHashSet<&str> = FxHashSet::default();
-                            for e in &sim.world.entities {
-                                if e.is_enemy || e.is_countdown {
-                                    non_player.insert(e.name.as_str());
-                                }
-                            }
-                            let mut pdmg = 0.0_f64;
-                            let mut phits = 0usize;
-                            for rec in &sim.world.damage_log {
-                                if !non_player.contains(rec.attacker_id.as_str()) {
-                                    pdmg += rec.breakdown.final_damage;
-                                    phits += 1;
-                                }
-                            }
-                            let m = RolloutMetrics {
-                                policies: grid[idx].clone(),
-                                victory: sum.victory,
-                                defeat: sum.defeat,
-                                final_av: sum.final_av,
-                                final_cycle: cycle_for_mode(sum.final_av, cm_ref),
-                                final_wave: sum.final_wave,
-                                total_turns: sum.total_turns,
-                                total_actions: sum.total_actions,
-                                ult_count: sim
-                                    .turn_log
-                                    .iter()
-                                    .filter(|t| t.action_kind == "Ultimate")
-                                    .count(),
-                                player_damage: pdmg,
-                                player_hits: phits,
-                                total_damage: sum.total_damage,
-                                dpav100: if sum.final_av > 1e-6 {
-                                    pdmg / sum.final_av * 100.0
-                                } else {
-                                    pdmg
-                                },
-                                by_actor_damage: BTreeMap::new(),
-                                elapsed_ms: t_sim.elapsed().as_secs_f64() * 1000.0,
-                            };
+                            let mut m = crate::freerun::collect_metrics(
+                                &sim,
+                                &sum,
+                                grid[idx].clone(),
+                                t_sim.elapsed().as_secs_f64() * 1000.0,
+                            );
+                            m.final_cycle = cycle_for_mode(sum.final_av, cm_ref);
+                            m.by_actor_damage.clear();
                             {
                                 let mut bg = best_so_far.lock().unwrap();
                                 if compare_rollouts_desc(&m, &bg) == std::cmp::Ordering::Less {
@@ -1911,7 +1882,7 @@ fn handle_optimize_sse(
             }
         }
     }
-    // Phase 1.6: Fast 4-eval enemy target focus sweep (unbroken / broken / lowest_hp / center).
+    // Phase 1.6: Fast enemy target focus sweep (global + per-wave + per-actor).
     if let Ok(es) = crate::beam::sweep_enemy_target_policy(
         &targeted_base_sim,
         &best.policies,
@@ -1919,20 +1890,16 @@ fn handle_optimize_sse(
         &beam_cfg,
     ) {
         total_evals += es.evaluations;
-        if let Some(ref mode) = es.best_policy {
-            best = es.best_metrics;
+        if es.has_changes() {
+            best = es.best_metrics.clone();
             best.final_cycle = cycle_for_mode(best.final_av, &challenge_mode);
-            for e in &mut targeted_base_sim.world.entities {
-                if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
-                    e.enemy_target_policy = Some(mode.clone());
-                }
-            }
+            crate::beam::apply_enemy_target_sweep(&mut targeted_base_sim, &es);
             joint_target_diffs.push(json!({
                 "member": "全队",
                 "field": "aim",
                 "label": "敌方集火策略",
                 "before": "boss",
-                "after": mode,
+                "after": es.describe(),
                 "kind": "changed",
             }));
         }
