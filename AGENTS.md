@@ -33,7 +33,7 @@ cargo build --release -p hsr_cli
 
 ### 2.1 日志对账与分流（`hsr reconcile` / `hsr triage` / `hsr inspect`）
 ```bash
-# 1) 全量 31 条 V2 实机日志并行对账（8 核 ~6s，零钉齐，< 0.0001%）
+# 1) 全量 33 条 V2 实机日志并行对账（8 核 ~6s，零钉齐，< 0.0001%）
 ./target/release/hsr reconcile --all
 
 # 2) 单关聚焦调试（截断 AV + 打印乘区与时间线）
@@ -85,7 +85,7 @@ cargo build --release -p hsr_cli
   - **单一队列事实源**：`TurnInsertAbility` / `TurnInsertAction` / `StartElationTime` 直写 `scheduler.staging_intents` + `world.scheduled_payloads`；
   - **强类型 `DeathState` 状态机**：只走官方 `ConfigAbility`（`Local_SPAdd` + `OnListenCharacterDie`）单一路径；
   - **严格门禁**：新增表现层节点进 `vm/prunable.rs` / `hsr_data/src/prunable.rs` 白名单，机械算子进 `vm/ops/{combat,modifier,turn,stage,dynamic}.rs` 原生实现。
-- **`crates/hsr_reconcile`**：纯 V2 JSONL 解析、机械随机真值提取（`oracle/{mod,enemy,replay,rng}.rs`）、31 条黄金用例表（`golden_cases.rs`）与自动对账/分流（`reconciler.rs` / `triage.rs`）。
+- **`crates/hsr_reconcile`**：纯 V2 JSONL 解析、机械随机真值提取（`oracle/{mod,enemy,replay,rng}.rs`）、33 条黄金用例表（`golden_cases.rs`）与自动对账/分流（`reconciler.rs` / `triage.rs`）。
 - **`crates/hsr_cli`**：`reconcile` / `triage` / `inspect` / `query` / `freerun` / `beam` / `bench` / `serve` 统一入口。
 
 ---
@@ -111,7 +111,7 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
    ```bash
    cargo test --workspace
    ```
-2. **全量 31 条 V2 实机日志严格零钉齐对账**：
+2. **全量 33 条 V2 实机日志严格零钉齐对账**：
    ```bash
    ./target/release/hsr reconcile --all
    ```
