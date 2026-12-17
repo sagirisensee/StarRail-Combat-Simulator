@@ -82,6 +82,7 @@ pub struct PendingInsertAction {
     pub pred_ctx: ExecutionContext,
     pub abort_on_wave_clear: bool,
     pub emit_insert_events: bool,
+    pub can_insert_ultra_skill: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -464,6 +465,7 @@ pub struct BattleWorld {
     pub pending_limbo_after_dying: Vec<(String, String)>,
     pub include_limbo: bool,
     pub include_phase_limbo: bool,
+    pub include_pending_dead_enemies: bool,
     pub prepare_attack_fired: FxHashSet<(u64, String)>,
     pub before_being_attacked_fired: FxHashSet<(u64, String, String)>,
     pub attack_blocked_targets: FxHashSet<String>,
@@ -641,6 +643,7 @@ impl BattleWorld {
             pending_limbo_after_dying: Vec::new(),
             include_limbo: false,
             include_phase_limbo: false,
+            include_pending_dead_enemies: false,
             prepare_attack_fired: FxHashSet::default(),
             before_being_attacked_fired: FxHashSet::default(),
             attack_blocked_targets: FxHashSet::default(),
@@ -825,11 +828,17 @@ impl BattleWorld {
         self.sync_views();
     }
 
-    pub fn dispatch_listen_bp_change(&mut self, actor_id: &str, delta: i32) -> Result<(), String> {
-        if delta != 0 {
+    pub fn dispatch_listen_bp_change(
+        &mut self,
+        actor_id: &str,
+        actual_delta: i32,
+        unclamped_delta: i32,
+    ) -> Result<(), String> {
+        if actual_delta != 0 || unclamped_delta != 0 {
             let mut bp_ctx = ExecutionContext::new(actor_id.to_string(), String::new());
             bp_ctx.param_entity_id = Some(actor_id.to_string());
-            bp_ctx.change_value = delta as f64;
+            bp_ctx.change_value = actual_delta as f64;
+            bp_ctx.change_raw_delta = unclamped_delta as f64;
             self.dispatch_event("OnListenBpChange", None, &mut bp_ctx)?;
         }
         Ok(())
@@ -2786,11 +2795,10 @@ impl BattleWorld {
                     .or_else(|| map.get("Key"))
                     .and_then(parse_hash_from_value)
                     .unwrap_or(0);
-                let raw = ctx.change_value;
-                let val = if map.get("ValueType").and_then(Value::as_str) == Some("AbsDelta") {
-                    raw.abs()
-                } else {
-                    raw
+                let val = match map.get("ValueType").and_then(Value::as_str) {
+                    Some("AbsDelta") => ctx.change_value.abs(),
+                    Some("UnclampedDelta") | Some("RawDelta") => ctx.change_raw_delta,
+                    _ => ctx.change_value,
                 };
                 self.write_dynamic_scoped(map, ctx, kh, val)?;
             }
@@ -4207,16 +4215,23 @@ impl BattleWorld {
                     "Sub" | "Minus" => -raw,
                     _ => raw,
                 };
-                if delta > 0 {
-                    self.sp.generate(delta, &ctx.caster_id, &ctx.ability_name, self.current_av);
+                let actual_delta = if delta > 0 {
+                    self.sp.generate(delta, &ctx.caster_id, &ctx.ability_name, self.current_av)
                 } else if delta < 0 {
-                    self.consume_sp_with_boost(&ctx.caster_id, -delta, &ctx.ability_name);
-                }
+                    if self.consume_sp_with_boost(&ctx.caster_id, -delta, &ctx.ability_name) {
+                        delta
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
                 if delta != 0 {
                     let mut sp_ctx = ExecutionContext::new(ctx.caster_id.clone(), ctx.ability_name.clone());
-                    sp_ctx.change_value = delta as f64;
+                    sp_ctx.change_value = actual_delta as f64;
+                    sp_ctx.change_raw_delta = delta as f64;
                     self.dispatch_event("OnSPChange", Some(&ctx.caster_id), &mut sp_ctx)?;
-                    self.dispatch_listen_bp_change(&ctx.caster_id, delta)?;
+                    self.dispatch_listen_bp_change(&ctx.caster_id, actual_delta, delta)?;
                 }
             }
             "RPG.GameCore.ModifyTeamBoostPointMax" => {
@@ -5896,8 +5911,8 @@ impl BattleWorld {
                         _ => None,
                     };
                     if let Some(act_kind) = act_kind_opt {
-                        let follow_same_tag = map
-                            .get("FollowSameTagNormalAction")
+                        let can_insert_ultra_skill = map
+                            .get("CanInsertUltraSkill")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         let cat = if map.get("AutoCast").and_then(Value::as_bool).unwrap_or(false) {
@@ -5918,12 +5933,6 @@ impl BattleWorld {
                         let active_pred = map.get("ActivePredicate").cloned();
                         let on_abort = map.get("OnInsertAbort").cloned();
                         for actor_id in actors {
-                            // `FollowSameTagNormalAction` follows the normal
-                            // action tag; it must not recursively extend its
-                            // own insert chain while already inside one.
-                            if follow_same_tag && self.in_insert_action {
-                                continue;
-                            }
                             if actor_id.is_empty() || actor_id == "__LEVEL__" {
                                 continue;
                             }
@@ -5962,6 +5971,7 @@ impl BattleWorld {
                                 pred_ctx: ctx.clone(),
                                 abort_on_wave_clear: false,
                                 emit_insert_events: true,
+                                can_insert_ultra_skill,
                             });
                         }
                     }
@@ -5985,6 +5995,10 @@ impl BattleWorld {
                     } else {
                         ActionScheduleCategory::ReservedExtraTurn
                     };
+                    let can_insert_ultra_skill = map
+                        .get("CanInsertUltraSkill")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let active_pred = map.get("ActivePredicate").cloned();
                     let on_abort = map.get("OnInsertAbort").cloned();
                     for actor_id in actors {
@@ -6020,6 +6034,7 @@ impl BattleWorld {
                             pred_ctx: ctx.clone(),
                             abort_on_wave_clear: true,
                             emit_insert_events: true,
+                            can_insert_ultra_skill,
                         });
                     }
                 }
@@ -7838,6 +7853,12 @@ impl BattleWorld {
                             }
                         }
                     }
+                } else if cap == 1
+                    && enemy_cands.len() == 1
+                    && self.has_enemy_retarget_oracle()
+                {
+                    let acting_caster = ctx.caster_id.as_str();
+                    let _ = self.pick_bound_followup_retarget_oracle(acting_caster, &enemy_cands);
                 } else if enemy_cands.is_empty() && light_cands.len() > cap {
                     let mut picked = self.pick_ally_retarget_oracle(pick_caster, &light_cands);
                     if picked.is_none() && self.has_enemy_retarget_oracle() {
@@ -8949,7 +8970,7 @@ mod tests {
         world.current_av = 54.1589;
         world.current_turn_entity = Some("AllyA".to_string());
         world.current_turn_id = 1;
-        world.dispatch_listen_bp_change("AllyA", 1).unwrap();
+        world.dispatch_listen_bp_change("AllyA", 1, 1).unwrap();
         assert!(
             world.modifier_engine.has_modifier("AllyB", "M_OneTurnBuff", None),
             "M_OneTurnBuff should be active on AllyB after AllyA's BP change"
@@ -8963,6 +8984,168 @@ mod tests {
         assert!(
             !world.modifier_engine.has_modifier("AllyB", "M_OneTurnBuff", None),
             "1-turn buff applied during AllyA's action at the same AV must expire at AllyB's TurnEnd"
+        );
+    }
+
+    #[test]
+    fn test_depleted_personal_shield_destroys_modifier_and_fires_lifecycle() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "Tank", 100.0, 2000.0, false));
+
+        let ab_json = serde_json::json!({
+            "Name": "Ab_ShieldLifecycleTest",
+            "Modifiers": {
+                "M_ShieldBuff": {
+                    "Stacking": "Unique",
+                    "_CallbackList": [
+                        {
+                            "Event": "OnDestroy",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ModifierOwnerEntity"},
+                                    "DynamicKey": "ShieldDestroyed",
+                                    "Value": {"IsDynamic": false, "FixedValue": {"Value": 1}}
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        std::sync::Arc::make_mut(&mut world.bundle)
+            .load_ability_json("Ab_ShieldLifecycleTest", &ab_json.to_string())
+            .unwrap();
+
+        let mut ctx = ExecutionContext::new("Tank", "Ab_ShieldLifecycleTest");
+        let add_mod = serde_json::json!({
+            "$type": "RPG.GameCore.AddModifier",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "ModifierName": {"Value": "M_ShieldBuff"}
+        });
+        world.execute_task(&add_mod, &mut ctx).unwrap();
+
+        // Attach a personal shield value of 500 to M_ShieldBuff and sync entity shield.
+        let uid = *world
+            .modifier_engine
+            .by_owner
+            .get("Tank")
+            .unwrap()
+            .first()
+            .unwrap();
+        world
+            .modifier_engine
+            .by_uid
+            .get_mut(&uid)
+            .unwrap()
+            .shield_value = 500.0;
+        world.get_entity_mut("Tank").unwrap().shield = 500.0;
+
+        // Absorb 600 damage -> shield fully depleted (500 absorbed, 100 remaining).
+        let (absorbed, remaining) = world.absorb_entity_shield("Tank", 600.0, false).unwrap();
+        assert!((remaining - 100.0).abs() < 1e-6, "expected 100 remaining, got {remaining}");
+        assert!((absorbed - 500.0).abs() < 1e-6, "expected 500 absorbed, got {absorbed}");
+        assert!(
+            !world.modifier_engine.has_modifier("Tank", "M_ShieldBuff", None),
+            "depleted personal shield modifier uid={uid} should be destroyed"
+        );
+        let destroyed_flag = world
+            .entity_dynamics
+            .get(&("Tank".to_string(), dotnet_hash("ShieldDestroyed")))
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            (destroyed_flag - 1.0).abs() < 1e-6,
+            "OnDestroy callback must fire when personal shield is depleted"
+        );
+    }
+
+    #[test]
+    fn test_set_dynamic_value_by_bp_change_unclamped_delta() {
+        let mut world = BattleWorld::new();
+        world.sp.max_sp = 5;
+        world.sp.current_sp = 4;
+        world.add_entity(Entity::new(EntityId(1), "Sparkle", 100.0, 1000.0, false));
+
+        let ab_json = serde_json::json!({
+            "Name": "Ab_BpDeltaTest",
+            "Modifiers": {
+                "M_BpDeltaListener": {
+                    "_CallbackList": [
+                        {
+                            "Event": "OnListenBpChange",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByBPChange",
+                                    "DynamicKey": "ActualDelta"
+                                },
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValueByBPChange",
+                                    "DynamicKey": "RawDelta",
+                                    "ValueType": "UnclampedDelta"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        std::sync::Arc::make_mut(&mut world.bundle)
+            .load_ability_json("Ab_BpDeltaTest", &ab_json.to_string())
+            .unwrap();
+
+        let mut ctx = ExecutionContext::new("Sparkle", "Ab_BpDeltaTest");
+        let add_mod = serde_json::json!({
+            "$type": "RPG.GameCore.AddModifier",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "ModifierName": {"Value": "M_BpDeltaListener"}
+        });
+        world.execute_task(&add_mod, &mut ctx).unwrap();
+
+        // Adding +4 SP when at 4/5 yields actual=+1, unclamped=+4.
+        world.dispatch_listen_bp_change("Sparkle", 1, 4).unwrap();
+        let actual = world
+            .entity_dynamics
+            .get(&("Sparkle".to_string(), dotnet_hash("ActualDelta")))
+            .copied()
+            .unwrap_or(-1.0);
+        let raw = world
+            .entity_dynamics
+            .get(&("Sparkle".to_string(), dotnet_hash("RawDelta")))
+            .copied()
+            .unwrap_or(-1.0);
+        assert!((actual - 1.0).abs() < 1e-6, "expected ActualDelta=1.0, got {actual}");
+        assert!((raw - 4.0).abs() < 1e-6, "expected RawDelta=4.0, got {raw}");
+    }
+
+    #[test]
+    fn test_pending_dead_enemies_included_during_multi_hit_attack() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "Attacker", 100.0, 1000.0, false));
+        world.add_entity(Entity::new(EntityId(2), "EnemyA", 100.0, 1000.0, true));
+        world.add_entity(Entity::new(EntityId(3), "EnemyB", 100.0, 1000.0, true));
+
+        // Simulate EnemyA killed by an earlier hit within the same attack (pending death).
+        world.get_entity_mut("EnemyA").unwrap().current_hp = 0.0;
+        world.sync_views();
+        world
+            .pending_dying_entities
+            .push(("EnemyA".to_string(), "Attacker".to_string()));
+
+        let ctx = ExecutionContext::new("Attacker", "");
+        let target_all = serde_json::json!({"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"});
+
+        world.include_pending_dead_enemies = false;
+        let normal_targets =
+            crate::vm::target_alias::resolve_target_type(&world, Some(&target_all), &ctx);
+        assert_eq!(normal_targets, vec!["EnemyB".to_string()]);
+
+        world.include_pending_dead_enemies = true;
+        let multi_hit_targets =
+            crate::vm::target_alias::resolve_target_type(&world, Some(&target_all), &ctx);
+        assert_eq!(
+            multi_hit_targets,
+            vec!["EnemyA".to_string(), "EnemyB".to_string()]
         );
     }
 }

@@ -721,16 +721,22 @@ impl BattleWorld {
         sname: &str,
         bp: &SummonMonsterBlueprint,
     ) -> Result<(), String> {
+        let pre_max_hp = self.calculate_entity_stat(sname, StatType::MaxHpPercent, false, None);
         let mut create_ctx = ExecutionContext::new(sname, "");
         create_ctx.param_entity_id = Some(sname.to_string());
         self.dispatch_event("OnListenCharacterCreate", None, &mut create_ctx)?;
         self.attach_halos_to_new_entity(sname)?;
 
-        // Align full HP to buffed MaxHP after OnListenCharacterCreate and halos
+        // Scale HP proportionally only if MaxHP increased during OnListenCharacterCreate / halos,
+        // preserving any HP loss applied by OnListenCharacterCreate (e.g. LoseHPByRatio).
         let new_max_hp = self.calculate_entity_stat(sname, StatType::MaxHpPercent, false, None);
-        if let Some(e) = self.get_entity_mut(sname) {
-            if new_max_hp > e.current_hp {
-                e.current_hp = new_max_hp;
+        if new_max_hp > pre_max_hp + 1e-6 {
+            if let Some(e) = self.get_entity_mut(sname) {
+                if pre_max_hp > 0.0 {
+                    e.current_hp = (e.current_hp * (new_max_hp / pre_max_hp)).min(new_max_hp);
+                } else {
+                    e.current_hp = new_max_hp;
+                }
             }
         }
 

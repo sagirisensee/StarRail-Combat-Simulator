@@ -73,20 +73,28 @@ impl BattleWorld {
                 }
                 rem -= absorbed;
                 total_absorbed += absorbed;
-                let mut rem_abs = absorbed;
+                let mut depleted_uids: Vec<u64> = Vec::new();
                 let mod_uids = self.modifier_engine.get_owner_modifier_uids(tid, None);
                 for uid in mod_uids {
-                    if rem_abs <= 0.0 {
-                        break;
-                    }
                     if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
                         if !m.destroyed && m.shield_value > 0.0 {
-                            let used = m.shield_value.min(rem_abs);
-                            m.shield_value = (m.shield_value - used).max(0.0);
-                            rem_abs -= used;
+                            let new_shd = (m.shield_value - absorbed).max(0.0);
+                            m.shield_value = new_shd;
+                            if new_shd <= 1e-9 {
+                                m.shield_value = 0.0;
+                                depleted_uids.push(uid);
+                            }
                         }
                     }
                 }
+                let mut ev_ctx = ExecutionContext::new("", "");
+                ev_ctx.param_entity_id = Some(tid.to_string());
+                ev_ctx.change_value = -absorbed;
+                self.dispatch_event("OnListenShieldChange", None, &mut ev_ctx)?;
+                for uid in depleted_uids {
+                    self.destroy_modifier_with_lifecycle(uid)?;
+                }
+                self.sync_entity_shield(tid);
             }
         }
         if allow_team_shield && rem > 0.0 && !is_enemy && !is_countdown {
@@ -284,15 +292,20 @@ impl BattleWorld {
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
         self.sync_views();
-        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
-        if targets.is_empty() {
-            return Ok(());
-        }
         let atk_prop = map.get("AttackProperty").and_then(Value::as_object);
         let formula_type = atk_prop
             .and_then(|p| p.get("FormulaType"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let prev_include_pending_dead = self.include_pending_dead_enemies;
+        if !self.pending_dying_entities.is_empty() && formula_type != "ByBreakDamage" {
+            self.include_pending_dead_enemies = true;
+        }
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        self.include_pending_dead_enemies = prev_include_pending_dead;
+        if targets.is_empty() {
+            return Ok(());
+        }
         let final_formula = atk_prop
             .and_then(|p| p.get("FinalFormulaType"))
             .and_then(Value::as_str)
@@ -401,6 +414,7 @@ impl BattleWorld {
         prep_ctx.attack_target_ids = targets.clone();
         prep_ctx.current_attack_type = atk_type.clone();
         let mut first_hit_dmg_boost_offset = 0.0_f64;
+        let mut first_hit_atk_offset = 0.0_f64;
         if is_primary_attack {
             let acc_targets = self
                 .attack_targets_by_attacker
@@ -417,7 +431,13 @@ impl BattleWorld {
                     .insert((self.attack_seq, attacker_id.clone()));
             if first_hit_in_scope {
                 self.dispatch_event("OnAttackerPrepareAttackData", Some(&attacker_id), &mut prep_ctx)?;
+                let pre_ba_atk = self.calculate_entity_stat(&attacker_id, StatType::AtkBase, false, None);
                 self.dispatch_event("OnBeforeAttack", Some(&attacker_id), &mut prep_ctx)?;
+                let post_ba_atk = self.calculate_entity_stat(&attacker_id, StatType::AtkBase, false, None);
+                let ba_atk_delta = post_ba_atk - pre_ba_atk;
+                if ba_atk_delta.abs() > 1e-12 {
+                    first_hit_atk_offset = -ba_atk_delta;
+                }
                 let pre_lba_dmg = self.calculate_entity_stat(&attacker_id, StatType::DmgBoost, false, None);
                 let mut lba_ctx = prep_ctx.clone();
                 lba_ctx.param_entity_id = Some(attacker_id.clone());
@@ -1115,7 +1135,12 @@ impl BattleWorld {
             } else if formula_type == "ByDefence" || dmg_prop_name == "Defence" {
                 self.calculate_entity_stat(&prop_src_id, StatType::Def, false, None)
             } else {
-                self.calculate_entity_stat(&prop_src_id, StatType::AtkBase, false, None)
+                let atk = self.calculate_entity_stat(&prop_src_id, StatType::AtkBase, false, None);
+                if prop_src_id == attacker_id && first_hit_atk_offset.abs() > 1e-12 {
+                    atk + first_hit_atk_offset
+                } else {
+                    atk
+                }
             };
             let base_crit_rate = if let Some(snap) = caster_snap.as_ref() {
                 snap.crit_rate

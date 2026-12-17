@@ -258,6 +258,9 @@ pub trait TargetWorld {
     fn include_phase_limbo(&self) -> bool {
         false
     }
+    fn include_pending_dead_enemies(&self) -> bool {
+        false
+    }
     fn has_any_modifier(&self, entity_id: &str) -> bool {
         let _ = entity_id;
         false
@@ -332,6 +335,9 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     }
     fn include_phase_limbo(&self) -> bool {
         self.0.include_phase_limbo()
+    }
+    fn include_pending_dead_enemies(&self) -> bool {
+        self.0.include_pending_dead_enemies()
     }
     fn has_any_modifier(&self, entity_id: &str) -> bool {
         self.0.has_any_modifier(entity_id)
@@ -437,7 +443,7 @@ fn alive_enemies_ext(
         include_countdown,
         spatial_order,
         has_limbo_suffix,
-        false,
+        world.include_pending_dead_enemies(),
     )
 }
 

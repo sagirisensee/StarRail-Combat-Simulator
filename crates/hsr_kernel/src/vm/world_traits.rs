@@ -73,6 +73,10 @@ impl TargetWorld for BattleWorld {
         self.include_phase_limbo
     }
 
+    fn include_pending_dead_enemies(&self) -> bool {
+        self.include_pending_dead_enemies
+    }
+
     fn has_any_modifier(&self, entity_id: &str) -> bool {
         self.modifier_engine
             .by_owner
@@ -540,8 +544,7 @@ impl PredicateWorld for BattleWorld {
 
     fn unused_ultra_skill_count(&self, include_insert_action: bool) -> usize {
         self.scheduler
-            .staging_intents
-            .iter()
+            .all_pending_intents()
             .filter(|it| {
                 matches!(it.category, ActionScheduleCategory::Ultimate)
                     || (include_insert_action
@@ -557,8 +560,7 @@ impl PredicateWorld for BattleWorld {
 
     fn unused_insert_ability_count(&self) -> usize {
         self.scheduler
-            .staging_intents
-            .iter()
+            .all_pending_intents()
             .filter(|it| {
                 matches!(
                     it.category,
@@ -572,8 +574,7 @@ impl PredicateWorld for BattleWorld {
 
     fn next_unused_insert_action(&self) -> Option<(String, String, Vec<String>)> {
         self.scheduler
-            .staging_intents
-            .iter()
+            .all_pending_intents()
             .filter_map(|it| {
                 if let Some(crate::vm::executor::ScheduledPayload::InsertAction { action }) =
                     self.scheduled_payloads.get(&it.payload_id)

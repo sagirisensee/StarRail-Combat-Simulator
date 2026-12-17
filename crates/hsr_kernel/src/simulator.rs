@@ -1481,12 +1481,29 @@ impl TurnSimulator {
     }
 
 
-    /// Apply active `skill_property_overrides` (`BPNeed`) to an actor's base SP delta.
+    /// Apply per-skill `entity_skill_props` (`BPNeed`/`BPAdd`) and active
+    /// `skill_property_overrides` (`BPNeed`) to an actor's base SP delta.
     pub(crate) fn resolve_sp_delta(&self, actor_id: &str, sk_key: &str, base_sp_delta: i32) -> i32 {
-        if base_sp_delta >= 0 {
-            return base_sp_delta;
+        let mut eff_base = base_sp_delta;
+        if let Some(props) = self
+            .world
+            .entity_skill_props
+            .get(&(actor_id.to_string(), sk_key.to_string()))
+        {
+            let bp_need = props.get("BPNeed").copied().unwrap_or(0.0).round_ties_even() as i32;
+            let bp_add = props.get("BPAdd").copied().unwrap_or(0.0).round_ties_even() as i32;
+            if bp_need > 0 {
+                eff_base = -bp_need;
+            } else if bp_add > 0 {
+                eff_base = bp_add;
+            } else if props.contains_key("BPNeed") || props.contains_key("BPAdd") {
+                eff_base = 0;
+            }
         }
-        let mut sp_cost = -base_sp_delta;
+        if eff_base >= 0 {
+            return eff_base;
+        }
+        let mut sp_cost = -eff_base;
         if let Some(ovs) = self.world.skill_property_overrides.get(actor_id) {
             for ov in ovs {
                 if ov.property_type == "BPNeed"
@@ -1612,6 +1629,33 @@ impl TurnSimulator {
         for _ in 0..MAX_SCHEDULED_ACTIONS_PER_DRAIN {
             let sw = self.build_scheduler_world();
             self.world.scheduler.commit_staging_wave(&sw);
+            let next_allows_ult = self
+                .world
+                .scheduler
+                .peek_next_immediate_payload_id()
+                .and_then(|pid| self.world.scheduled_payloads.get(&pid))
+                .is_some_and(|p| matches!(p, ScheduledPayload::InsertAction { action } if action.can_insert_ultra_skill));
+            if next_allows_ult {
+                if self.replay_plan.is_some() {
+                    self.replay_on_drain_boundary();
+                }
+                if let Some(ult_intent) = self.world.scheduler.pop_pending_ultimate() {
+                    if let Some(ScheduledPayload::Ultimate {
+                        actor_name,
+                        target_ids,
+                    }) = self.world.scheduled_payloads.remove(&ult_intent.payload_id)
+                    {
+                        self.pending_ult_actors.remove(&actor_name);
+                        if self.execute_ultimate_now(&actor_name, target_ids)? {
+                            executed += 1;
+                        }
+                        if self.can_transition_wave() {
+                            self.transition_to_next_wave()?;
+                        }
+                        continue;
+                    }
+                }
+            }
             match self.world.scheduler.pop_next_intent(&sw) {
                 PopResult::Intent(intent) => {
                     let Some(payload) = self.world.scheduled_payloads.remove(&intent.payload_id) else {
