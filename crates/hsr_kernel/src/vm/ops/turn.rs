@@ -1992,6 +1992,24 @@ impl BattleWorld {
                 }
             }
 
+            "RPG.GameCore.ReduceStanceRatio" => {
+                self.sync_views();
+                let targets = self.resolve_targets_or_owner_fallback(map.get("TargetType"), ctx);
+                let ratio = self
+                    .eval_dynamic_value(map.get("ReduceValue"), ctx, 0.0)
+                    .clamp(0.0, 1.0);
+                if ratio > 0.0 {
+                    for tid in targets {
+                        if let Some(e) = self.get_entity_mut(&tid) {
+                            if e.max_toughness > 0.0 && !e.is_broken {
+                                let delta = e.max_toughness * ratio;
+                                e.current_toughness = (e.current_toughness - delta).max(0.0);
+                            }
+                        }
+                    }
+                }
+            }
+
             _ => {}
         }
         Ok(())
