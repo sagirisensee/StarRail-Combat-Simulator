@@ -17,6 +17,8 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "CGHBOOLNOOJ",
     "CLMMOEFOCNP",
     "CNLIMBPHJNP",
+    // Monster_XP_Elite02_03_Ability.json: split-inheritance meta-scoring (50/100 after SummonMonster)
+    "DCMCOOMJFNC",
     "DGLBGFADHII",
     "EJLHBEGHAME",
     "EJPOBFLDHIA",
@@ -26,6 +28,8 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "FFMONJGCKDI",
     "GCACHGBMAKD",
     "IFHFADIDGGD",
+    // Monster_XP_Elite02_03_Ability.json: PassiveSkill_ScoreAssign meta-scoring weight (34)
+    "IHJOIKOLCBG",
     "KBFMLFJCDEI",
     "KLJDOJPBEJC",
     "LAPKGFCDPCD",

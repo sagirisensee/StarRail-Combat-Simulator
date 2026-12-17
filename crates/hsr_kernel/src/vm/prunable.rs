@@ -26,6 +26,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "CGHBOOLNOOJ",
     "CLMMOEFOCNP",
     "CNLIMBPHJNP",
+    // Monster_XP_Elite02_03_Ability.json: split-inheritance meta-scoring (50/100 after SummonMonster)
     "DCMCOOMJFNC",
     "DGLBGFADHII",
     "EJLHBEGHAME",
@@ -36,6 +37,7 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "FFMONJGCKDI",
     "GCACHGBMAKD",
     "IFHFADIDGGD",
+    // Monster_XP_Elite02_03_Ability.json: PassiveSkill_ScoreAssign meta-scoring weight (34)
     "IHJOIKOLCBG",
     "KBFMLFJCDEI",
     "KLJDOJPBEJC",
@@ -444,5 +446,27 @@ mod tests {
         assert!(!is_known_noop_task("RPG.GameCore.StackCrazyAIBehavior"));
         assert!(!is_known_noop_task("HCKGHEOLECJ"));
         assert!(!is_known_noop_task("RPG.GameCore.TotallyUnknownMechanicalNode"));
+    }
+
+    #[test]
+    fn prunable_tables_stay_synced_with_hsr_data() {
+        for w in hsr_data::prunable::PRUNABLE_PRESENTATION_TYPES.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "hsr_data::prunable::PRUNABLE_PRESENTATION_TYPES not sorted: {} >= {}",
+                w[0],
+                w[1]
+            );
+        }
+        for &t in hsr_data::prunable::PRUNABLE_PRESENTATION_TYPES {
+            assert!(
+                is_prunable_presentation_task(t),
+                "hsr_data prunable type `{t}` missing from hsr_kernel::vm::prunable"
+            );
+        }
+        for t in ["DCMCOOMJFNC", "IHJOIKOLCBG"] {
+            assert!(hsr_data::prunable::is_prunable_type(t));
+            assert!(is_prunable_presentation_task(t));
+        }
     }
 }
