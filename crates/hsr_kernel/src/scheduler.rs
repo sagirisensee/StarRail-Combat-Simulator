@@ -282,6 +282,37 @@ impl ActionScheduler {
             })
     }
 
+    pub fn pop_pending_ultimate(&mut self) -> Option<ScheduledActionIntent> {
+        if let Some(pos) = self
+            .reserved_queue
+            .iter()
+            .position(|it| it.category == ActionScheduleCategory::Ultimate)
+        {
+            return self.reserved_queue.remove(pos);
+        }
+        if let Some(pos) = self
+            .staging_intents
+            .iter()
+            .position(|it| it.category == ActionScheduleCategory::Ultimate)
+        {
+            return Some(self.staging_intents.remove(pos));
+        }
+        None
+    }
+
+    pub fn peek_next_immediate_payload_id(&self) -> Option<u64> {
+        self.immediate_queue.front().map(|it| it.payload_id)
+    }
+
+    pub fn all_pending_intents(&self) -> impl Iterator<Item = &ScheduledActionIntent> {
+        self.staging_intents
+            .iter()
+            .chain(self.immediate_queue.iter())
+            .chain(self.followup_queue.iter())
+            .chain(self.reserved_queue.iter())
+            .chain(self.voyage_queue.iter())
+    }
+
     pub fn has_pending_non_limbo_insert(&self, actor_id: &str) -> bool {
         // Only check committed queues (immediate/followup). `staging_intents` holds
         // inserts emitted during the current attack/event (e.g. `OnAfterBeingAttacked`),

@@ -137,11 +137,11 @@ impl TurnSimulator {
             let eff_sp = self.resolve_sp_delta(actor_id, &sk_key, ss.skill_sp_delta);
             if eff_sp < 0 {
                 if self.world.consume_sp_with_boost(actor_id, -eff_sp, "Skill") {
-                    let _ = self.world.dispatch_listen_bp_change(actor_id, eff_sp);
+                    let _ = self.world.dispatch_listen_bp_change(actor_id, eff_sp, eff_sp);
                 }
             } else if eff_sp > 0 {
                 let gained = self.world.sp.generate(eff_sp, actor_id, "Skill", self.world.current_av);
-                let _ = self.world.dispatch_listen_bp_change(actor_id, gained);
+                let _ = self.world.dispatch_listen_bp_change(actor_id, gained, eff_sp);
             }
             self.consume_non_persistent_skill_overrides(actor_id, &sk_key);
             ("Skill".to_string(), ab, "BPSkill".to_string(), sk_key)
@@ -162,10 +162,10 @@ impl TurnSimulator {
             let eff_sp = self.resolve_sp_delta(actor_id, &sk_key, ss.basic_sp_delta);
             if eff_sp > 0 {
                 let gained = self.world.sp.generate(eff_sp, actor_id, "Basic", self.world.current_av);
-                let _ = self.world.dispatch_listen_bp_change(actor_id, gained);
+                let _ = self.world.dispatch_listen_bp_change(actor_id, gained, eff_sp);
             } else if eff_sp < 0 {
                 if self.world.consume_sp_with_boost(actor_id, -eff_sp, "Basic") {
-                    let _ = self.world.dispatch_listen_bp_change(actor_id, eff_sp);
+                    let _ = self.world.dispatch_listen_bp_change(actor_id, eff_sp, eff_sp);
                 }
             }
             self.consume_non_persistent_skill_overrides(actor_id, &sk_key);
@@ -911,7 +911,7 @@ impl TurnSimulator {
                             -eff_skill_sp,
                             "Skill",
                         ) {
-                            let _ = self.world.dispatch_listen_bp_change(&actor_name, eff_skill_sp);
+                            let _ = self.world.dispatch_listen_bp_change(&actor_name, eff_skill_sp, eff_skill_sp);
                         }
                     } else if eff_skill_sp > 0 {
                         let gained = self.world.sp.generate(
@@ -920,7 +920,7 @@ impl TurnSimulator {
                             "Skill",
                             self.world.current_av,
                         );
-                        let _ = self.world.dispatch_listen_bp_change(&actor_name, gained);
+                        let _ = self.world.dispatch_listen_bp_change(&actor_name, gained, eff_skill_sp);
                     }
                     self.consume_non_persistent_skill_overrides(&actor_name, &skill_sk_key);
                     ("Skill".to_string(), resolved_skill_ab, "BPSkill".to_string())
@@ -932,14 +932,14 @@ impl TurnSimulator {
                             "Basic",
                             self.world.current_av,
                         );
-                        let _ = self.world.dispatch_listen_bp_change(&actor_name, gained);
+                        let _ = self.world.dispatch_listen_bp_change(&actor_name, gained, eff_basic_sp);
                     } else if eff_basic_sp < 0 {
                         if self.world.consume_sp_with_boost(
                             &actor_name,
                             -eff_basic_sp,
                             "Basic",
                         ) {
-                            let _ = self.world.dispatch_listen_bp_change(&actor_name, eff_basic_sp);
+                            let _ = self.world.dispatch_listen_bp_change(&actor_name, eff_basic_sp, eff_basic_sp);
                         }
                     }
                     self.consume_non_persistent_skill_overrides(&actor_name, &basic_sk_key);
@@ -1459,6 +1459,8 @@ impl TurnSimulator {
             (!e.is_countdown || e.is_battle_event) && (e.current_hp > 0.0 || e.is_infinite_hp)
         });
         if run_phase2 {
+            self.world
+                .dispatch_event("OnListenTurnPhase2Begin", None, &mut te_ctx)?;
             self.world
                 .dispatch_event("OnPhase2", Some(actor_name), &mut te_ctx)?;
             self.drain_scheduler()?;

@@ -751,8 +751,14 @@ impl TurnSimulator {
                 && (now_av - entry.av).abs() <= 0.5
                 && cur_turn.as_deref() != Some(u_owner.as_str())
             {
+                let owner_already_fired = plan.turn_meta.iter().any(|tm| {
+                    tm.turn_seq == entry.turn_seq
+                        && tm.actor == *u_owner
+                        && plan.fired_master.contains(&tm.master_idx)
+                });
                 if plan.turn_meta.iter().any(|tm| {
-                    (tm.master_idx < entry.master_idx || tm.actor == *u_owner)
+                    (tm.master_idx < entry.master_idx
+                        || (!owner_already_fired && tm.actor == *u_owner))
                         && !plan.fired_master.contains(&tm.master_idx)
                         && tm.turn_seq == entry.turn_seq
                 }) {
