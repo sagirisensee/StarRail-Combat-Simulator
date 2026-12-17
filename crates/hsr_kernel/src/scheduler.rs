@@ -599,6 +599,9 @@ impl ActionScheduler {
 
         // 2. Tier 1: Follow-Up queue (with empty-field monster-insert fence)
         if let Some(fu_head) = self.followup_queue.front() {
+            if self.continuous_action_hold() {
+                return PopResult::Blocked;
+            }
             if let Some(imm_head) = self.immediate_queue.front() {
                 if self.intent_rank(imm_head) <= MONSTER_INSERT_ABILITY_MAX_RANK
                     && fu_head.actor_id != "__LEVEL__"
@@ -872,5 +875,34 @@ mod tests {
         assert_eq!(removed, 1);
         assert_eq!(sched.count_pending_actions("Hero", "Ab_FollowUp"), 0);
         assert!(sched.has_pending_elation_insert());
+    }
+
+    #[test]
+    fn test_continuous_action_hold_blocks_followup_queue() {
+        let world = MockWorld {
+            entities: vec![ally("Hero", None)],
+            wave_ready: false,
+        };
+        let mut sched = ActionScheduler::new();
+        let fua = mk_intent(
+            40,
+            "Hero",
+            ActionScheduleCategory::FollowUp,
+            FollowUpPhase::Normal,
+            Some("Character_ChainSkill"),
+        );
+        sched.enqueue(&world, fua);
+        sched.commit_staging_wave(&world);
+
+        // Active continuous action hold must block Tier 1 followup_queue until released.
+        sched.acquire_continuous_action_hold();
+        assert!(matches!(sched.pop_next_intent(&world), PopResult::Blocked));
+
+        sched.release_continuous_action_hold();
+        let popped = match sched.pop_next_intent(&world) {
+            PopResult::Intent(it) => it.payload_id,
+            other => panic!("expected FollowUp intent after hold release, got {other:?}"),
+        };
+        assert_eq!(popped, 40);
     }
 }

@@ -5614,7 +5614,8 @@ impl BattleWorld {
             | "RPG.GameCore.InitShield"
             | "RPG.GameCore.ModifyShield"
             | "RPG.GameCore.ModifyShieldMax"
-            | "RPG.GameCore.DamageStance") => {
+            | "RPG.GameCore.DamageStance"
+            | "RPG.GameCore.ReduceStanceRatio") => {
                 self.execute_batch3_task(b3, map, ctx)?;
             }
 
@@ -6281,19 +6282,6 @@ impl BattleWorld {
                     if new_phase == old_phase {
                         continue;
                     }
-                    // Pre-phase custom event (EnumIndex=4, Value=13)
-                    let mut pre_ctx = ExecutionContext::new(tid.clone(), "");
-                    pre_ctx.modifier_owner_id = Some(tid.clone());
-                    let pre_ev = serde_json::json!({
-                        "$type": "RPG.GameCore.TriggerModifierCustomEvent",
-                        "TargetType": {
-                            "$type": "RPG.GameCore.TargetAlias",
-                            "Alias": "BattleAllEntity.GetAliveOrLimbo"
-                        },
-                        "IncludeLimbo": true,
-                        "EventType": {"EnumIndex": 4, "Value": 13}
-                    });
-                    self.execute_tasks(&[pre_ev], &mut pre_ctx)?;
 
                     let mut new_hp = old_hp;
                     let mut now_broken = was_broken_before;
@@ -6396,19 +6384,6 @@ impl BattleWorld {
                         self.sync_views();
                     }
                     ph_res?;
-                    let mut post_ctx = ExecutionContext::new(tid.clone(), "");
-                    post_ctx.modifier_owner_id = Some(tid.clone());
-                    post_ctx.param_entity_id = Some(tid.clone());
-                    let post_ev = serde_json::json!({
-                        "$type": "RPG.GameCore.TriggerModifierCustomEvent",
-                        "TargetType": {
-                            "$type": "RPG.GameCore.TargetAlias",
-                            "Alias": "Caster"
-                        },
-                        "IncludeLimbo": true,
-                        "EventType": {"EnumIndex": 4, "Value": 8}
-                    });
-                    self.execute_tasks(&[post_ev], &mut post_ctx)?;
                     self.recompute_dirty_hp_ratio(&tid)?;
                 }
             }
@@ -9146,6 +9121,119 @@ mod tests {
         assert_eq!(
             multi_hit_targets,
             vec!["EnemyA".to_string(), "EnemyB".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_reduce_stance_ratio_reduces_by_max_toughness_ratio() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "Attacker", 100.0, 1000.0, false));
+        let mut boss = Entity::new(EntityId(2), "Boss", 100.0, 10000.0, true);
+        boss.max_toughness = 720.0;
+        boss.current_toughness = 720.0;
+        world.add_entity(boss);
+
+        let mut ctx = ExecutionContext::new("Attacker", "");
+        let task = serde_json::json!({
+            "$type": "RPG.GameCore.ReduceStanceRatio",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"},
+            "ReduceValue": {"IsDynamic": false, "FixedValue": {"Value": 0.25}}
+        });
+        world.execute_task(&task, &mut ctx).unwrap();
+
+        let cur = world.get_entity("Boss").unwrap().current_toughness;
+        assert!(
+            (cur - 540.0).abs() < 1e-6,
+            "expected current_toughness=540.0 after 25% ReduceStanceRatio on 720, got {cur}"
+        );
+    }
+
+    #[test]
+    fn test_set_monster_phase_does_not_emit_duplicate_custom_events() {
+        let mut world = BattleWorld::new();
+        let mut boss = Entity::new(EntityId(1), "Boss", 100.0, 1000.0, true);
+        boss.monster_phase = 1;
+        boss.phase_max_hps = vec![1000.0, 2000.0];
+        boss.phase_max_toughnesses = vec![300.0, 600.0];
+        boss.current_hp = 0.0;
+        world.add_entity(boss);
+
+        let ab_json = serde_json::json!({
+            "Name": "Ab_PhaseCustomEventSpy",
+            "Modifiers": {
+                "M_PhaseSpy": {
+                    "BehaviorFlagList": ["1006", "CustomEvent_MonsterChangePhaseTrigger", "KeepOnDeathrattle"],
+                    "_CallbackList": [
+                        {
+                            "Event": "OnCustomEvent",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ModifierOwnerEntity"},
+                                    "ContextScope": "TargetEntity",
+                                    "DynamicKey": {"Value": "CustomEventCount"},
+                                    "Value": {"IsDynamic": false, "FixedValue": {"Value": 1.0}},
+                                    "ModifyFunction": "Add"
+                                }
+                            ]
+                        },
+                        {
+                            "Event": "OnMonsterPhaseChanged",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.SetDynamicValue",
+                                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ModifierOwnerEntity"},
+                                    "ContextScope": "TargetEntity",
+                                    "DynamicKey": {"Value": "PhaseChangedCount"},
+                                    "Value": {"IsDynamic": false, "FixedValue": {"Value": 1.0}},
+                                    "ModifyFunction": "Add"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        std::sync::Arc::make_mut(&mut world.bundle)
+            .load_ability_json("Ab_PhaseCustomEventSpy", &ab_json.to_string())
+            .unwrap();
+
+        let mut ctx = ExecutionContext::new("Boss", "Ab_PhaseCustomEventSpy");
+        let add_mod = serde_json::json!({
+            "$type": "RPG.GameCore.AddModifier",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "AliveOnly": false,
+            "ModifierName": {"Value": "M_PhaseSpy"}
+        });
+        world.execute_task(&add_mod, &mut ctx).unwrap();
+
+        let set_phase = serde_json::json!({
+            "$type": "RPG.GameCore.SetMonsterPhase",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "SetMode": "Inc"
+        });
+        world.execute_task(&set_phase, &mut ctx).unwrap();
+
+        let b = world.get_entity("Boss").unwrap();
+        assert_eq!(b.monster_phase, 2);
+        assert!((b.current_hp - 2000.0).abs() < 1e-6);
+        let custom_cnt = world
+            .entity_dynamics
+            .get(&("Boss".to_string(), dotnet_hash("CustomEventCount")))
+            .copied()
+            .unwrap_or(0.0);
+        let phase_cnt = world
+            .entity_dynamics
+            .get(&("Boss".to_string(), dotnet_hash("PhaseChangedCount")))
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            custom_cnt.abs() < 1e-6,
+            "SetMonsterPhase must not synthetically fire CustomEvent 13/8 (owned by Monster_ChangePhase); got {custom_cnt}"
+        );
+        assert!(
+            (phase_cnt - 1.0).abs() < 1e-6,
+            "SetMonsterPhase must dispatch OnMonsterPhaseChanged once; got {phase_cnt}"
         );
     }
 }

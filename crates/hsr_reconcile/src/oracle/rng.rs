@@ -1475,7 +1475,7 @@ pub(crate) fn extract_retarget_and_aha_oracles(
         let mut enemy_direct_hit_euids: FxHashSet<i64> = FxHashSet::default();
 
         let is_bp_draw_delta = |val: i64| -> bool {
-            val == 1 || ((2..=32).contains(&val) && (val - 2) % 6 == 0)
+            val == 1 || ((2..=32).contains(&val) && val % 2 == 0)
         };
         let round2 = |x: f64| -> f64 { (x * 100.0).round() / 100.0 };
 

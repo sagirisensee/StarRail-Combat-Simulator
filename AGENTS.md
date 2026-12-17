@@ -115,6 +115,6 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
    ```bash
    ./target/release/hsr reconcile --all
    ```
-   （验收标准：`31/31 PASS (< 0.0001%)`、`unhandled=0(0)`、零 AV 漂移）
+   （验收标准：`33/33 PASS (< 0.0001%)`、`unhandled=0(0)`、零 AV 漂移）
 3. **Windows 一键回归脚本**：`.\scripts\rust_check.ps1`
 4. **干净提交并推送远端**：确认 `git status` 无遗留临时文件后 `git commit` 并 `git push` 当前分支。

@@ -883,7 +883,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
         "LightTeamEntity" => vec!["__LIGHT_TEAM__".to_string()],
         "BattleAllEntity" => {
             let mut all = alive_allies(world, ctx, true, true);
-            all.extend(alive_enemies(world, ctx, true, true, false));
+            all.extend(alive_enemies_ext(world, ctx, true, true, false, has_limbo_suffix));
             dedup_preserve(all)
         }
         "LightTeamLeftWithoutServant" => alive_avatars(world, ctx, false)
@@ -1995,11 +1995,15 @@ mod tests {
 
     struct MockWorld {
         entities: Vec<TargetEntityView>,
+        has_mods: Vec<String>,
     }
 
     impl TargetWorld for MockWorld {
         fn entities(&self) -> &[TargetEntityView] {
             &self.entities
+        }
+        fn has_any_modifier(&self, entity_id: &str) -> bool {
+            self.has_mods.iter().any(|id| id == entity_id)
         }
     }
 
@@ -2025,6 +2029,7 @@ mod tests {
                 mk_ent("E1", true, 900.0, false, None),
                 mk_ent("E2", true, 300.0, false, None),
             ],
+            has_mods: Vec::new(),
         };
         let mut ctx = ExecutionContext::new("A", "Ab");
         ctx.ability_target_ids = vec!["E1".to_string()];
@@ -2040,6 +2045,26 @@ mod tests {
         assert_eq!(
             resolve_target_alias(&w, "Caster.GetServant + AbilityTargetAdjoinEntity", &ctx),
             vec!["MemoA".to_string(), "E2".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_battle_all_entity_get_alive_or_limbo_includes_phase_limbo_enemy() {
+        let mut boss = mk_ent("Boss", true, 1.0, false, None);
+        boss.vm_limbo_pending = true;
+        let w = MockWorld {
+            entities: vec![mk_ent("A", false, 800.0, false, None), boss],
+            has_mods: vec!["Boss".to_string()],
+        };
+        let ctx = ExecutionContext::new("Boss", "Monster_ChangePhase");
+
+        assert_eq!(
+            resolve_target_alias(&w, "BattleAllEntity", &ctx),
+            vec!["A".to_string()]
+        );
+        assert_eq!(
+            resolve_target_alias(&w, "BattleAllEntity.GetAliveOrLimbo", &ctx),
+            vec!["A".to_string(), "Boss".to_string()]
         );
     }
 }

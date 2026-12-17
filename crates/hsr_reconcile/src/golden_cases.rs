@@ -1,4 +1,4 @@
-//! Registry of all 11 suites / 27 V2 golden battle logs (1-to-1 with `simulator/vm/reconcile/golden_cases.py`).
+//! Registry of all 12 suites / 33 V2 golden battle logs.
 
 use std::path::{Path, PathBuf};
 
@@ -111,12 +111,13 @@ pub const GOLDEN_CASES: &[GoldenCase] = &[
     case_default("420564_84", 420564, "battle_20261124_085116.jsonl"),
     case_default("420564_84", 420574, "battle_20261124_085908.jsonl"),
     case_default("420564_84", 420584, "battle_20261124_090259.jsonl"),
-    // 12. 30127101 / 30127102 / 30127111 / 30127121 / 30127122 (MoC 4.7)
+    // 12. 30127101 / 30127102 / 30127111 / 30127121 / 30127122 / 30127123 (MoC 4.7)
     case_default("30127101", 30127101, "battle_20261216_234105.jsonl"),
     case_default("30127121", 30127121, "battle_20261216_234824.jsonl"),
     case_default("30127122", 30127122, "battle_20261216_235051.jsonl"),
     case_default("30127102", 30127102, "battle_20261216_234205.jsonl"),
     case_default("30127111", 30127111, "battle_20261216_234336.jsonl"),
+    case_default("30127123", 30127123, "battle_20261217_051552.jsonl"),
 ];
 
 /// Find a `GoldenCase` by exact filename, stem/tag, `stage_id/tag`, or unique substring.
