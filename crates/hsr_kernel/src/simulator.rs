@@ -1535,6 +1535,9 @@ impl TurnSimulator {
 
 
     pub fn enqueue_ready_ultimates(&mut self) -> Vec<String> {
+        if !self.has_living_side(true) {
+            return Vec::new();
+        }
         let ready: Vec<String> = self
             .world
             .entities
@@ -2353,6 +2356,12 @@ impl TurnSimulator {
                             continue;
                         }
                     }
+                    if self.auto_ult
+                        && !self.world.scheduler.continuous_action_hold()
+                        && !self.enqueue_ready_ultimates().is_empty()
+                    {
+                        continue;
+                    }
                     break;
                 }
                 PopResult::Blocked => break,
@@ -2519,5 +2528,22 @@ mod tests {
         assert!((sa.total_damage - sb.total_damage).abs() < 1e-9);
         assert_eq!(sa.total_turns, sb.total_turns);
         assert_eq!(sa.total_actions, sb.total_actions);
+    }
+
+    #[test]
+    fn test_enqueue_ready_ultimates_skips_when_no_living_enemies() {
+        let mut sim = sample_battle();
+        sim.auto_ult = true;
+        if let Some(dps) = sim.world.get_entity_mut("DPS") {
+            dps.energy = dps.max_energy;
+        }
+        if let Some(mob) = sim.world.get_entity_mut("Wave1_Mob") {
+            mob.current_hp = 0.0;
+        }
+        let enqueued = sim.enqueue_ready_ultimates();
+        assert!(
+            enqueued.is_empty(),
+            "auto_ult must not enqueue ultimates when 0 living enemies remain; got {enqueued:?}"
+        );
     }
 }

@@ -1003,6 +1003,48 @@ impl BattleWorld {
         Ok(())
     }
 
+    pub(crate) fn exec_change_battle_event_owner(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views();
+        let be_targets = resolve_target_type(self, map.get("BattleEvent"), ctx);
+        if be_targets.is_empty() {
+            return Ok(());
+        }
+        let Some(new_owner) = resolve_target_type(self, map.get("Owner"), ctx)
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        let mut dyn_updates: Vec<(i32, f64)> = Vec::new();
+        if let Some(Value::Object(dmap)) = map.get("DynamicValues") {
+            for (dk, dv) in dmap {
+                let dh = dk.parse::<i32>().unwrap_or_else(|_| dotnet_hash(dk));
+                dyn_updates.push((dh, self.eval_dynamic_value(Some(dv), ctx, 0.0)));
+            }
+        }
+        for be_id in be_targets {
+            if let Some(ent) = self.get_entity_mut(&be_id) {
+                ent.master_name = Some(new_owner.clone());
+            } else {
+                continue;
+            }
+            for &(dh, dv) in &dyn_updates {
+                self.entity_dynamics.insert((be_id.clone(), dh), dv);
+            }
+            self.sync_views();
+            let mut ev_ctx = ExecutionContext::new(&be_id, &ctx.ability_name);
+            ev_ctx.modifier_owner_id = Some(be_id.clone());
+            ev_ctx.param_entity_id = Some(new_owner.clone());
+            self.dispatch_event("OnOwnerChanged", Some(&be_id), &mut ev_ctx)?;
+        }
+        self.sync_views();
+        Ok(())
+    }
+
     pub(crate) fn exec_create_servant(
         &mut self,
         map: &serde_json::Map<String, Value>,

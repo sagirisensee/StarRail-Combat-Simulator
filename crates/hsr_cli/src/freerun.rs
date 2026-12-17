@@ -127,6 +127,10 @@ pub struct RolloutMetrics {
     pub final_av: f64,
     pub final_cycle: i32,
     pub final_wave: i32,
+    /// AV at which each completed wave transitioned (e.g. `[47.87]` when Wave 1 cleared at 47.87 AV).
+    pub wave_clear_avs: Vec<f64>,
+    /// Total remaining living enemy HP ratio in `[0.0, 1.0]` (`0.0` on victory).
+    pub remaining_enemy_hp_ratio: f64,
     pub total_turns: i64,
     pub total_actions: u64,
     pub ult_count: usize,
@@ -138,16 +142,42 @@ pub struct RolloutMetrics {
     pub elapsed_ms: f64,
 }
 
-/// Rank two rollouts: victory > defeat, faster clear AV on victory, then higher player damage.
+/// Floating-point AV tolerance (0.001 AV) so sub-millisecond AV noise never overrides
+/// earlier wave clears or higher damage.
+pub const AV_TIE_EPS: f64 = 1e-3;
+
+/// Rank two rollouts:
+/// 1. victory > timeout > defeat
+/// 2. on victory: faster `final_av` (with `AV_TIE_EPS`), then faster intermediate `wave_clear_avs`, then higher `player_damage`
+/// 3. on timeout: higher `final_wave`, then lower `remaining_enemy_hp_ratio`, then higher `player_damage`
 pub fn compare_rollouts_desc(a: &RolloutMetrics, b: &RolloutMetrics) -> Ordering {
     b.victory
         .cmp(&a.victory)
         .then_with(|| a.defeat.cmp(&b.defeat))
         .then_with(|| {
             if a.victory && b.victory {
-                a.final_av
-                    .partial_cmp(&b.final_av)
-                    .unwrap_or(Ordering::Equal)
+                if (a.final_av - b.final_av).abs() > AV_TIE_EPS {
+                    return a
+                        .final_av
+                        .partial_cmp(&b.final_av)
+                        .unwrap_or(Ordering::Equal);
+                }
+                for (&wa, &wb) in a.wave_clear_avs.iter().zip(b.wave_clear_avs.iter()) {
+                    if (wa - wb).abs() > AV_TIE_EPS {
+                        return wa.partial_cmp(&wb).unwrap_or(Ordering::Equal);
+                    }
+                }
+                Ordering::Equal
+            } else if !a.victory && !b.victory && !a.defeat && !b.defeat {
+                b.final_wave.cmp(&a.final_wave).then_with(|| {
+                    if (a.remaining_enemy_hp_ratio - b.remaining_enemy_hp_ratio).abs() > 1e-4 {
+                        a.remaining_enemy_hp_ratio
+                            .partial_cmp(&b.remaining_enemy_hp_ratio)
+                            .unwrap_or(Ordering::Equal)
+                    } else {
+                        Ordering::Equal
+                    }
+                })
             } else {
                 Ordering::Equal
             }
@@ -200,6 +230,42 @@ pub(crate) fn collect_metrics(
         .iter()
         .filter(|t| t.action_kind == "Ultimate")
         .count();
+    let mut wave_clear_avs: Vec<f64> = Vec::new();
+    let mut prev_wave: Option<i32> = None;
+    let mut prev_av = 0.0_f64;
+    for ev in &sim.turn_log {
+        if let Some(pw) = prev_wave {
+            if ev.wave > pw {
+                wave_clear_avs.push(prev_av);
+            }
+        }
+        prev_wave = Some(ev.wave);
+        prev_av = ev.av;
+    }
+    let remaining_enemy_hp_ratio = if summary.victory {
+        0.0
+    } else {
+        let mut cur_hp = 0.0_f64;
+        let mut max_hp = 0.0_f64;
+        for e in &sim.world.entities {
+            if e.is_enemy
+                && !e.is_countdown
+                && !e.is_battle_event
+                && !e.is_stage_controller
+                && !e.is_unselectable
+                && !e.is_departed
+                && e.base_max_hp > 0.0
+            {
+                cur_hp += e.current_hp.max(0.0);
+                max_hp += e.base_max_hp;
+            }
+        }
+        if max_hp > 1e-6 {
+            (cur_hp / max_hp).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
     let dpav100 = if summary.final_av > 1e-6 {
         player_damage / summary.final_av * 100.0
     } else {
@@ -212,6 +278,8 @@ pub(crate) fn collect_metrics(
         final_av: summary.final_av,
         final_cycle: summary.final_cycle,
         final_wave: summary.final_wave,
+        wave_clear_avs,
+        remaining_enemy_hp_ratio,
         total_turns: summary.total_turns,
         total_actions: summary.total_actions,
         ult_count,
@@ -701,6 +769,29 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             } else {
                 println!("  Held Ult Windows   : (none — immediate auto_ult is already optimal)");
             }
+            let actual_parts: Vec<String> = best
+                .policies
+                .iter()
+                .map(|(n, _)| {
+                    format!(
+                        "{}: {}",
+                        n,
+                        crate::llm::format_actual_action_sequence(&res.best_sim, n)
+                    )
+                })
+                .collect();
+            println!("  Actual Actions     : {}", actual_parts.join(" | "));
+            let audit = hsr_kernel::audit::audit_turn_log(&res.best_sim);
+            println!(
+                "  Legality Audit     : {} (errors={}, warnings={}, notices={})",
+                if audit.passed { "PASS" } else { "FAIL" },
+                audit.error_count,
+                audit.warning_count,
+                audit.notice_count
+            );
+            for iss in &audit.issues {
+                println!("    [{:?}/{}] {}", iss.severity, iss.code, iss.message);
+            }
             if args.timeline {
                 println!("  Timeline ({} actions):", res.best_sim.turn_log.len());
                 for ev in &res.best_sim.turn_log {
@@ -716,6 +807,57 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         ev.ability_name
                     );
                 }
+            }
+            if let Some(ref json_path) = args.json_out {
+                let timeline_json: Vec<Value> = res
+                    .best_sim
+                    .turn_log
+                    .iter()
+                    .map(|ev| {
+                        json!({
+                            "turn_id": ev.turn_id,
+                            "action_seq": ev.action_seq,
+                            "wave": ev.wave,
+                            "av": ev.av,
+                            "cycle": ev.cycle,
+                            "actor": ev.actor_name,
+                            "kind": ev.action_kind,
+                            "ability": ev.ability_name,
+                            "sp_after": ev.sp_after,
+                            "damage": ev.damage_dealt,
+                            "targets": ev.targets,
+                        })
+                    })
+                    .collect();
+                let mut payload = json!({
+                    "mode": "beam",
+                    "source": label,
+                    "stage_id": spec.stage_id,
+                    "max_av": max_av,
+                    "beam_width": cfg.beam_width,
+                    "windows_explored": res.windows_explored,
+                    "evaluations": res.evaluations,
+                    "index_ms": idx_ms,
+                    "build_ms": build_ms,
+                    "elapsed_ms": res.elapsed_ms,
+                    "baseline": metrics_to_json(base),
+                    "best": metrics_to_json(best),
+                    "holds": holds,
+                    "timeline": timeline_json,
+                });
+                if let Some(obj) = payload.as_object_mut() {
+                    if let Ok(audit_val) = serde_json::to_value(&audit) {
+                        obj.insert("audit".to_string(), audit_val);
+                    }
+                }
+                if let Err(e) = std::fs::write(
+                    json_path,
+                    serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                ) {
+                    eprintln!("Failed to write JSON {}: {e}", json_path.display());
+                    return 1;
+                }
+                println!("  Saved JSON report -> {}", json_path.display());
             }
             return 0;
         }
@@ -1025,63 +1167,65 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             }
             let mut targeted_base = base_sim.clone();
             let mut pre_beam_winner = (*winner).clone();
-            if let Ok(js) = crate::beam::sweep_joint_ally_targets(
+            match crate::beam::sweep_joint_ally_targets(
                 &targeted_base,
                 &winner.policies,
                 &pre_beam_winner,
                 &cfg,
             ) {
-                if !js.best_targets.is_empty() {
-                    for (sup, ally) in &js.best_targets {
-                        if let Some(e) = targeted_base.world.get_entity_mut(sup) {
-                            e.default_ally_target = Some(ally.clone());
+                Ok(js) => {
+                    if !js.best_targets.is_empty() {
+                        for (sup, ally) in &js.best_targets {
+                            if let Some(e) = targeted_base.world.get_entity_mut(sup) {
+                                e.default_ally_target = Some(ally.clone());
+                            }
                         }
+                        let mut pairs: Vec<String> = js
+                            .best_targets
+                            .iter()
+                            .map(|(k, v)| format!("{k}->{v}"))
+                            .collect();
+                        pairs.sort();
+                        println!(
+                            "  Joint Target Sweep (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | targets=[{}]",
+                            js.evaluations,
+                            js.elapsed_ms,
+                            js.best_metrics.player_damage,
+                            js.best_metrics.player_damage - pre_beam_winner.player_damage,
+                            js.best_metrics.final_av,
+                            js.best_metrics.final_av - pre_beam_winner.final_av,
+                            js.best_metrics.victory,
+                            pairs.join(", ")
+                        );
+                        pre_beam_winner = js.best_metrics;
                     }
-                    let mut pairs: Vec<String> = js
-                        .best_targets
-                        .iter()
-                        .map(|(k, v)| format!("{k}->{v}"))
-                        .collect();
-                    pairs.sort();
-                    println!(
-                        "  Joint Target Sweep (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | targets=[{}]",
-                        js.evaluations,
-                        js.elapsed_ms,
-                        js.best_metrics.player_damage,
-                        js.best_metrics.player_damage - pre_beam_winner.player_damage,
-                        js.best_metrics.final_av,
-                        js.best_metrics.final_av - pre_beam_winner.final_av,
-                        js.best_metrics.victory,
-                        pairs.join(", ")
-                    );
-                    pre_beam_winner = js.best_metrics;
                 }
+                Err(e) => eprintln!("  Joint Target Sweep failed: {e}"),
             }
-            if let Ok(es) = crate::beam::sweep_enemy_target_policy(
+            match crate::beam::sweep_enemy_target_policy(
                 &targeted_base,
                 &winner.policies,
                 &pre_beam_winner,
                 &cfg,
             ) {
-                if let Some(ref mode) = es.best_policy {
-                    for e in &mut targeted_base.world.entities {
-                        if !e.is_enemy && !e.is_countdown && !e.is_battle_event {
-                            e.enemy_target_policy = Some(mode.clone());
-                        }
+                Ok(es) => {
+                    if es.has_changes() {
+                        crate::beam::apply_enemy_target_sweep(&mut targeted_base, &es);
+                        println!(
+                            "  Enemy Target Sweep (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | aim={}",
+                            es.evaluations,
+                            es.elapsed_ms,
+                            es.best_metrics.player_damage,
+                            es.best_metrics.player_damage - pre_beam_winner.player_damage,
+                            es.best_metrics.final_av,
+                            es.best_metrics.final_av - pre_beam_winner.final_av,
+                            es.best_metrics.victory,
+                            es.describe()
+                        );
+                        pre_beam_winner = es.best_metrics;
                     }
-                    println!(
-                        "  Enemy Target Sweep (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | aim={}",
-                        es.evaluations,
-                        es.elapsed_ms,
-                        es.best_metrics.player_damage,
-                        es.best_metrics.player_damage - pre_beam_winner.player_damage,
-                        es.best_metrics.final_av,
-                        es.best_metrics.final_av - pre_beam_winner.final_av,
-                        es.best_metrics.victory,
-                        mode
-                    );
-                    pre_beam_winner = es.best_metrics;
                 }
+                Err(e) => eprintln!("  Enemy Target Sweep failed: {e}"),
             }
             match crate::beam::beam_search_ult_timing(
                 &targeted_base,
@@ -1089,7 +1233,8 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 &cfg,
             ) {
                 Ok(bres) => {
-                    let b = &bres.best_metrics;
+                    let b_dmg = bres.best_metrics.player_damage;
+                    let b_av = bres.best_metrics.final_av;
                     let holds: Vec<String> = bres
                         .best_decisions
                         .iter()
@@ -1109,60 +1254,90 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             }
                         })
                         .collect();
+                    let ea_flips: Vec<String> = bres
+                        .best_turn_flips
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{}#{}({}->{},av={:.1})",
+                                f.actor,
+                                f.turn_idx + 1,
+                                f.from,
+                                f.to,
+                                f.av
+                            )
+                        })
+                        .collect();
                     println!(
-                        "  Beam Ult Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}] | ult_targets=[{}]",
+                        "  Joint Beam Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}] | ea_flips=[{}] | ult_targets=[{}]",
                         cfg.beam_width,
                         bres.evaluations,
                         bres.elapsed_ms,
-                        b.player_damage,
-                        b.player_damage - pre_beam_winner.player_damage,
-                        b.final_av,
-                        b.final_av - pre_beam_winner.final_av,
-                        b.victory,
+                        b_dmg,
+                        b_dmg - pre_beam_winner.player_damage,
+                        b_av,
+                        b_av - pre_beam_winner.final_av,
+                        bres.best_metrics.victory,
                         holds.join(", "),
+                        ea_flips.join(", "),
                         ult_tgts.join(", ")
                     );
-                    if let Ok(rres) = crate::beam::refine_per_action_ea(
+
+                    let mut final_m = bres.best_metrics;
+                    let mut final_sum = bres.best_summary;
+                    let mut final_sim = bres.best_sim;
+
+                    match crate::beam::refine_per_action_ea(
                         &targeted_base,
                         &pre_beam_winner.policies,
                         &bres.best_decisions,
-                        (bres.best_metrics.clone(), bres.best_summary, bres.best_sim),
+                        (final_m.clone(), final_sum.clone(), final_sim.clone()),
                         &cfg,
                         2,
                     ) {
-                        let rb = &rres.best_metrics;
-                        let flips: Vec<String> = rres
-                            .flips
-                            .iter()
-                            .map(|f| {
-                                format!(
-                                    "{}#{}({}->{},av={:.1})",
-                                    f.actor,
-                                    f.turn_idx + 1,
-                                    f.from,
-                                    f.to,
-                                    f.av
-                                )
-                            })
-                            .collect();
-                        println!(
-                            "  Per-Action E<->A Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
-                            rres.evaluations,
-                            rres.elapsed_ms,
-                            rb.player_damage,
-                            rb.player_damage - b.player_damage,
-                            rb.final_av,
-                            rb.final_av - b.final_av,
-                            rb.victory,
-                            flips.join(", ")
-                        );
-                        if let Ok(tres) = crate::beam::refine_ally_targets(
-                            &targeted_base,
-                            &pre_beam_winner.policies,
-                            &bres.best_decisions,
-                            (rres.best_metrics.clone(), rres.best_summary, rres.best_sim),
-                            &cfg,
-                        ) {
+                        Ok(rres) => {
+                            let rb = &rres.best_metrics;
+                            let flips: Vec<String> = rres
+                                .flips
+                                .iter()
+                                .map(|f| {
+                                    format!(
+                                        "{}#{}({}->{},av={:.1})",
+                                        f.actor,
+                                        f.turn_idx + 1,
+                                        f.from,
+                                        f.to,
+                                        f.av
+                                    )
+                                })
+                                .collect();
+                            println!(
+                                "  Per-Action E<->A Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
+                                rres.evaluations,
+                                rres.elapsed_ms,
+                                rb.player_damage,
+                                rb.player_damage - final_m.player_damage,
+                                rb.final_av,
+                                rb.final_av - final_m.final_av,
+                                rb.victory,
+                                flips.join(", ")
+                            );
+                            final_m = rres.best_metrics;
+                            final_sum = rres.best_summary;
+                            final_sim = rres.best_sim;
+                        }
+                        Err(e) => eprintln!("  Per-Action E<->A Refine failed: {e}"),
+                    }
+
+                    let mut global_changes: Vec<(String, String)> = Vec::new();
+                    match crate::beam::refine_ally_targets(
+                        &targeted_base,
+                        &pre_beam_winner.policies,
+                        &bres.best_decisions,
+                        (final_m.clone(), final_sum.clone(), final_sim.clone()),
+                        &cfg,
+                    ) {
+                        Ok(tres) => {
                             let tb = &tres.best_metrics;
                             let chs: Vec<String> = tres
                                 .changes
@@ -1174,79 +1349,84 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                 tres.evaluations,
                                 tres.elapsed_ms,
                                 tb.player_damage,
-                                tb.player_damage - rb.player_damage,
+                                tb.player_damage - final_m.player_damage,
                                 tb.final_av,
-                                tb.final_av - rb.final_av,
+                                tb.final_av - final_m.final_av,
                                 tb.victory,
                                 chs.join(", ")
                             );
-                            let mut final_m = tres.best_metrics;
-                            let mut final_sim = tres.best_sim;
-
-                            let global_changes: Vec<(&str, &str)> = tres
+                            global_changes = tres
                                 .changes
                                 .iter()
                                 .filter(|c| c.scope == "全局单体目标")
-                                .map(|c| (c.actor.as_str(), c.target.as_str()))
+                                .map(|c| (c.actor.clone(), c.target.clone()))
                                 .collect();
-                            if !global_changes.is_empty() {
-                                let mut retargeted_base = targeted_base.clone();
-                                for (sup, ally) in &global_changes {
-                                    if let Some(e) = retargeted_base.world.get_entity_mut(sup) {
-                                        e.default_ally_target = Some((*ally).to_string());
-                                    }
-                                }
-                                let p5_cfg = crate::beam::BeamConfig {
-                                    beam_width: cfg.beam_width.min(4),
-                                    max_windows: cfg.max_windows.min(20),
-                                    av_budget: if final_m.victory {
-                                        (final_m.final_av + 15.0).min(cfg.av_budget)
-                                    } else {
-                                        cfg.av_budget
-                                    },
-                                    max_turns: cfg.max_turns,
-                                    workers: cfg.workers,
-                                };
-                                if let Ok(p5) = crate::beam::beam_search_ult_timing(
-                                    &retargeted_base,
-                                    pre_beam_winner.policies.clone(),
-                                    &p5_cfg,
-                                ) {
-                                    if compare_rollouts_desc(&p5.best_metrics, &final_m)
-                                        == Ordering::Less
-                                    {
-                                        let p5_holds: Vec<String> = p5
-                                            .best_decisions
-                                            .iter()
-                                            .filter(|d| d.choice == crate::beam::UltChoice::Hold)
-                                            .map(|d| format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave))
-                                            .collect();
-                                        println!(
-                                            "  Post-Target Beam Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
-                                            p5_cfg.beam_width,
-                                            p5.evaluations,
-                                            p5.elapsed_ms,
-                                            p5.best_metrics.player_damage,
-                                            p5.best_metrics.player_damage - final_m.player_damage,
-                                            p5.best_metrics.final_av,
-                                            p5.best_metrics.final_av - final_m.final_av,
-                                            p5.best_metrics.victory,
-                                            p5_holds.join(", ")
-                                        );
-                                        final_m = p5.best_metrics;
-                                        final_sim = p5.best_sim;
-                                    }
-                                }
-                            }
-                            let is_better = refined_best
-                                .as_ref()
-                                .map_or(true, |(cur, _)| {
-                                    compare_rollouts_desc(&final_m, cur) == Ordering::Less
-                                });
-                            if is_better {
-                                refined_best = Some((final_m, final_sim));
+                            final_m = tres.best_metrics;
+                            final_sim = tres.best_sim;
+                        }
+                        Err(e) => eprintln!("  FriendSelect Target Refine failed: {e}"),
+                    }
+
+                    if !global_changes.is_empty() {
+                        let mut retargeted_base = targeted_base.clone();
+                        for (sup, ally) in &global_changes {
+                            if let Some(e) = retargeted_base.world.get_entity_mut(sup) {
+                                e.default_ally_target = Some(ally.clone());
                             }
                         }
+                        let p5_cfg = crate::beam::BeamConfig {
+                            beam_width: cfg.beam_width.min(4),
+                            max_windows: cfg.max_windows.min(20),
+                            av_budget: if final_m.victory {
+                                (final_m.final_av + 15.0).min(cfg.av_budget)
+                            } else {
+                                cfg.av_budget
+                            },
+                            max_turns: cfg.max_turns,
+                            workers: cfg.workers,
+                        };
+                        match crate::beam::beam_search_ult_timing(
+                            &retargeted_base,
+                            pre_beam_winner.policies.clone(),
+                            &p5_cfg,
+                        ) {
+                            Ok(p5) => {
+                                if compare_rollouts_desc(&p5.best_metrics, &final_m)
+                                    == Ordering::Less
+                                {
+                                    let p5_holds: Vec<String> = p5
+                                        .best_decisions
+                                        .iter()
+                                        .filter(|d| d.choice == crate::beam::UltChoice::Hold)
+                                        .map(|d| format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave))
+                                        .collect();
+                                    println!(
+                                        "  Post-Target Beam Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
+                                        p5_cfg.beam_width,
+                                        p5.evaluations,
+                                        p5.elapsed_ms,
+                                        p5.best_metrics.player_damage,
+                                        p5.best_metrics.player_damage - final_m.player_damage,
+                                        p5.best_metrics.final_av,
+                                        p5.best_metrics.final_av - final_m.final_av,
+                                        p5.best_metrics.victory,
+                                        p5_holds.join(", ")
+                                    );
+                                    final_m = p5.best_metrics;
+                                    final_sim = p5.best_sim;
+                                }
+                            }
+                            Err(e) => eprintln!("  Post-Target Beam Polish failed: {e}"),
+                        }
+                    }
+
+                    let is_better = refined_best
+                        .as_ref()
+                        .map_or(true, |(cur, _)| {
+                            compare_rollouts_desc(&final_m, cur) == Ordering::Less
+                        });
+                    if is_better {
+                        refined_best = Some((final_m, final_sim));
                     }
                 }
                 Err(e) => eprintln!("  Beam Ult Polish failed: {e}"),
@@ -1854,6 +2034,8 @@ mod tests {
             final_av,
             final_cycle: 0,
             final_wave: 1,
+            wave_clear_avs: vec![],
+            remaining_enemy_hp_ratio: if victory { 0.0 } else { 0.5 },
             total_turns: 10,
             total_actions: 12,
             ult_count: 2,
@@ -1875,5 +2057,22 @@ mod tests {
         assert!(list[1].victory && (list[1].final_av - 120.0).abs() < 1e-6);
         assert!(!list[2].victory && (list[2].player_damage - 900_000.0).abs() < 1e-6);
         assert!(!list[3].victory && (list[3].player_damage - 400_000.0).abs() < 1e-6);
+
+        // Sub-1e-3 AV floating-point noise must not override higher damage or earlier wave clear.
+        let mut noisy_low_dmg = make(true, 140.0600, 38_000_000.0);
+        noisy_low_dmg.wave_clear_avs = vec![47.87];
+        let mut clean_high_dmg = make(true, 140.0604, 52_000_000.0);
+        clean_high_dmg.wave_clear_avs = vec![47.87];
+        assert_eq!(
+            compare_rollouts_desc(&clean_high_dmg, &noisy_low_dmg),
+            Ordering::Less
+        );
+
+        let mut faster_w1 = make(true, 140.0604, 40_000_000.0);
+        faster_w1.wave_clear_avs = vec![35.50];
+        assert_eq!(
+            compare_rollouts_desc(&faster_w1, &clean_high_dmg),
+            Ordering::Less
+        );
     }
 }

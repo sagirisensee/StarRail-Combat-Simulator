@@ -1239,6 +1239,9 @@ impl TurnSimulator {
             }
             if !self.world.scheduler.continuous_action_hold() {
                 self.trigger_auto_use_ultra_skills()?;
+                if self.auto_ult {
+                    self.enqueue_ready_ultimates();
+                }
                 self.drain_scheduler()?;
             }
         } else if self.replay_plan.is_some() {
