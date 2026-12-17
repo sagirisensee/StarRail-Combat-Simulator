@@ -456,7 +456,6 @@ pub struct BattleWorld {
     pub(crate) next_payload_id: u64,
     pub(crate) scheduled_payloads: FxHashMap<u64, ScheduledPayload>,
     pub in_insert_action: bool,
-    pub in_bp_change_listener: bool,
     pub pending_deathrattle_together: i32,
 
     pub attack_scope_depth: u32,
@@ -635,7 +634,6 @@ impl BattleWorld {
             next_payload_id: 1,
             scheduled_payloads: FxHashMap::default(),
             in_insert_action: false,
-            in_bp_change_listener: false,
             pending_deathrattle_together: 0,
             attack_scope_depth: 0,
             attack_seq: 0,
@@ -832,11 +830,7 @@ impl BattleWorld {
             let mut bp_ctx = ExecutionContext::new(actor_id.to_string(), String::new());
             bp_ctx.param_entity_id = Some(actor_id.to_string());
             bp_ctx.change_value = delta as f64;
-            let prev_bp_listener = self.in_bp_change_listener;
-            self.in_bp_change_listener = true;
-            let bp_res = self.dispatch_event("OnListenBpChange", None, &mut bp_ctx);
-            self.in_bp_change_listener = prev_bp_listener;
-            bp_res?;
+            self.dispatch_event("OnListenBpChange", None, &mut bp_ctx)?;
         }
         Ok(())
     }
@@ -2784,16 +2778,7 @@ impl BattleWorld {
                     .get("DynamicKey")
                     .and_then(parse_hash_from_value)
                     .unwrap_or(0);
-                let tid = ctx
-                    .modifier_owner_id
-                    .clone()
-                    .unwrap_or_else(|| ctx.caster_id.clone());
-                self.sync_views();
-                let val = self
-                    .get_entity(&tid)
-                    .map(|e| e.distance_remaining)
-                    .unwrap_or(0.0);
-                self.write_dynamic_scoped(map, ctx, kh, val)?;
+                self.write_dynamic_scoped(map, ctx, kh, self.current_av)?;
             }
             "RPG.GameCore.SetDynamicValueByBPChange" => {
                 let kh = map
@@ -2814,7 +2799,10 @@ impl BattleWorld {
                     .get("DynamicKey")
                     .and_then(parse_hash_from_value)
                     .unwrap_or(0);
-                let val = self.sp.current_sp as f64;
+                let val = match map.get("ValueType").and_then(Value::as_str) {
+                    Some("Dirty") => 0.0,
+                    _ => self.sp.current_sp as f64,
+                };
                 self.write_dynamic_scoped(map, ctx, kh, val)?;
             }
             "RPG.GameCore.SetDynamicValueByMaxBP" => {
@@ -8835,5 +8823,146 @@ mod tests {
         let minion = world.get_entity("Minion").expect("minion should exist");
         assert!((minion.current_hp - 1.0).abs() < 1e-6);
         assert!(world.modifier_engine.has_modifier("Minion", "M_LockReachedMark", None));
+    }
+
+    #[test]
+    fn test_set_dynamic_value_by_delay_cumulate_uses_global_elapsed_av() {
+        let mut world = BattleWorld::new();
+        world.current_av = 182.5;
+        let mut hero = Entity::new(EntityId(1), "Hero", 100.0, 1000.0, false);
+        hero.distance_remaining = 4321.0;
+        world.add_entity(hero);
+
+        let task = serde_json::json!({
+            "$type": "RPG.GameCore.SetDynamicValueByDelayCumulate",
+            "DynamicKey": "DelayVal"
+        });
+        let h_delay = dotnet_hash("DelayVal");
+
+        let mut hero_ctx = ExecutionContext::new("Hero", "");
+        world.execute_task(&task, &mut hero_ctx).unwrap();
+        let hero_val = world
+            .entity_dynamics
+            .get(&("Hero".to_string(), h_delay))
+            .copied()
+            .unwrap_or(-1.0);
+        assert!(
+            (hero_val - 182.5).abs() < 1e-6,
+            "expected global elapsed AV 182.5, got {hero_val}"
+        );
+
+        let mut level_ctx = ExecutionContext::new("__LEVEL__", "");
+        world.execute_task(&task, &mut level_ctx).unwrap();
+        let level_val = world
+            .entity_dynamics
+            .get(&("__LEVEL__".to_string(), h_delay))
+            .copied()
+            .unwrap_or(-1.0);
+        assert!(
+            (level_val - 182.5).abs() < 1e-6,
+            "expected global elapsed AV 182.5 on __LEVEL__, got {level_val}"
+        );
+    }
+
+    #[test]
+    fn test_set_dynamic_value_by_current_bp_handles_dirty_value_type() {
+        let mut world = BattleWorld::new();
+        world.sp.max_sp = 9;
+        world.sp.current_sp = 7;
+        world.add_entity(Entity::new(EntityId(1), "Hero", 100.0, 1000.0, false));
+
+        let mut ctx = ExecutionContext::new("Hero", "");
+        let task_normal = serde_json::json!({
+            "$type": "RPG.GameCore.SetDynamicValueByCurrentBP",
+            "DynamicKey": "CurBP"
+        });
+        let task_dirty = serde_json::json!({
+            "$type": "RPG.GameCore.SetDynamicValueByCurrentBP",
+            "DynamicKey": "DirtyBP",
+            "ValueType": "Dirty"
+        });
+        world.execute_task(&task_normal, &mut ctx).unwrap();
+        world.execute_task(&task_dirty, &mut ctx).unwrap();
+
+        let h_cur = dotnet_hash("CurBP");
+        let h_dirty = dotnet_hash("DirtyBP");
+        let cur_val = world
+            .entity_dynamics
+            .get(&("Hero".to_string(), h_cur))
+            .copied()
+            .unwrap_or(-1.0);
+        let dirty_val = world
+            .entity_dynamics
+            .get(&("Hero".to_string(), h_dirty))
+            .copied()
+            .unwrap_or(-1.0);
+        assert!((cur_val - 7.0).abs() < 1e-6, "expected CurBP=7.0, got {cur_val}");
+        assert!(
+            (dirty_val - 0.0).abs() < 1e-6,
+            "expected DirtyBP=0.0, got {dirty_val}"
+        );
+    }
+
+    #[test]
+    fn test_same_av_cross_ally_bp_listener_buff_expires_on_owner_turn_end() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "AllyA", 100.0, 1000.0, false));
+        world.add_entity(Entity::new(EntityId(2), "AllyB", 100.0, 1000.0, false));
+
+        let ab_json = serde_json::json!({
+            "Name": "Ab_BpListenerCounterexample",
+            "Modifiers": {
+                "M_BpWatcher": {
+                    "_CallbackList": [
+                        {
+                            "Event": "OnListenBpChange",
+                            "CallbackConfig": [
+                                {
+                                    "$type": "RPG.GameCore.AddModifier",
+                                    "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ModifierOwnerEntity"},
+                                    "ModifierName": {"Value": "M_OneTurnBuff"},
+                                    "LifeTime": {"IsDynamic": false, "FixedValue": {"Value": 1}}
+                                }
+                            ]
+                        }
+                    ]
+                },
+                "M_OneTurnBuff": {
+                    "Stacking": "ReplaceByCaster",
+                    "LifeStepMoment": "TurnEnd"
+                }
+            }
+        });
+        std::sync::Arc::make_mut(&mut world.bundle)
+            .load_ability_json("Ab_BpListenerCounterexample", &ab_json.to_string())
+            .unwrap();
+
+        let mut setup_ctx = ExecutionContext::new("AllyB", "Ab_BpListenerCounterexample");
+        let add_watcher = serde_json::json!({
+            "$type": "RPG.GameCore.AddModifier",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "ModifierName": {"Value": "M_BpWatcher"}
+        });
+        world.execute_task(&add_watcher, &mut setup_ctx).unwrap();
+
+        // AllyA acts at AV 54.1589 and changes BP, applying a 1-turn buff to AllyB.
+        world.current_av = 54.1589;
+        world.current_turn_entity = Some("AllyA".to_string());
+        world.current_turn_id = 1;
+        world.dispatch_listen_bp_change("AllyA", 1).unwrap();
+        assert!(
+            world.modifier_engine.has_modifier("AllyB", "M_OneTurnBuff", None),
+            "M_OneTurnBuff should be active on AllyB after AllyA's BP change"
+        );
+
+        // AllyB immediately takes a full turn at the exact same AV 54.1589 and reaches TurnEnd.
+        // The 1-turn buff granted outside AllyB's own turn MUST tick down and expire.
+        world.current_turn_entity = Some("AllyB".to_string());
+        world.current_turn_id = 2;
+        world.tick_life_step_with_lifecycle("TurnEnd", "AllyB").unwrap();
+        assert!(
+            !world.modifier_engine.has_modifier("AllyB", "M_OneTurnBuff", None),
+            "1-turn buff applied during AllyA's action at the same AV must expire at AllyB's TurnEnd"
+        );
     }
 }

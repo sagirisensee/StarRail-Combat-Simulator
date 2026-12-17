@@ -2,7 +2,7 @@
 
 > 本仓库已完成纯 Rust 迁移（根工作区 `Cargo.toml` + `crates/{hsr_data,hsr_kernel,hsr_reconcile,hsr_cli}` + `web/`）。旧 Python 引擎（`simulator/`）与 FastAPI 后端（`server/`）已正式退役，仅保留独立的 Windows 实机录包脚本 `record_battle.py`。
 
-## 1. 对账效率与执行铁律（五大防踩坑红线 ⚡）
+## 1. 对账效率与执行铁律（七大防踩坑红线 ⚡）
 
 1. **严禁编写 ad-hoc 探索脚本**：**严禁**手写一次性脚本遍历官方 JSON 或手工解析配置表。反查官方配置 / Hash / Excel 统一使用 `hsr query`，日志对账与诊察统一使用 `hsr reconcile` / `hsr triage` / `hsr inspect`。
 2. **单关绝对聚焦（严禁多线开工）**：一次**只能聚焦推进 1 个关卡 / 1 份实机日志**。在前一个关卡实现全量 `< 0.0001%` 归零前，严禁在同一次会话中交叉对账其他关卡。
@@ -15,6 +15,12 @@
    - `hsr_kernel` 内严禁出现具体角色名、中文怪名、玩家 UID 或单场随机序列；
    - 回放对账永久禁用 `replay_pin_next_player_turn`，任何 AV 漂移（`> 0.015`）直接报错暴露；
    - 默认 `strict_unknown_tasks = true`，未知机械节点直接报错，严禁静默 no-op。
+6. **新算子与可选枚举必须多点核验官方 JSON 语义（严禁望文生义）**：
+   - 实现或修改任何 `RPG.GameCore.*` 算子前，必须先核验官方 `TurnBasedGameData` 中**至少 2–3 处真实调用点**，确认其**真实语义、目标作用域（实体 vs `__LEVEL__`）、量纲单位**以及全部可选枚举字段（如 `ValueType: "Dirty"` / `"AbsDelta"` / `"UnclampedDelta"`）。
+   - 严禁凭字段名臆测语义（例如把全局累计耗时 `DelayCumulate` 误当成实体剩余跑道 `distance_remaining`，或忽略 `SetDynamicValueByCurrentBP` 的 `ValueType: "Dirty"` 导致溢出回点失效）；新增算子及关键枚举分支必须补齐单元测试。
+7. **严禁针对单一回调或 AV 窗口打“症状补丁”（生命周期/调度改动必须反例自证）**：
+   - 严禁通过局部回调标志（如 `in_*_listener`）或 AV 浮点窗口（如 `|applied_av - current_av| <= eps`）强行绕过 `TurnEnd` / `skip_turn_end_uids` 等核心生命周期状态机。
+   - 遇到 Buff 缺失或回合结束异常，**必须先按实机日志事件序（`OnTurnEnd` / `OnStatChange` / `OnModifierAdd`）查清真机里究竟是“未过期”还是“过期后由其他机制重新施加”**；任何对生命周期状态机或调度排序的改动，落地前必须构造**跨角色/同 AV 反例单元测试**证明不破坏通用规则。
 
 ---
 
@@ -27,7 +33,7 @@ cargo build --release -p hsr_cli
 
 ### 2.1 日志对账与分流（`hsr reconcile` / `hsr triage` / `hsr inspect`）
 ```bash
-# 1) 全量 27 条 V2 实机日志并行对账（8 核 ~8s，零钉齐，< 0.0001%）
+# 1) 全量 31 条 V2 实机日志并行对账（8 核 ~6s，零钉齐，< 0.0001%）
 ./target/release/hsr reconcile --all
 
 # 2) 单关聚焦调试（截断 AV + 打印乘区与时间线）
@@ -79,7 +85,7 @@ cargo build --release -p hsr_cli
   - **单一队列事实源**：`TurnInsertAbility` / `TurnInsertAction` / `StartElationTime` 直写 `scheduler.staging_intents` + `world.scheduled_payloads`；
   - **强类型 `DeathState` 状态机**：只走官方 `ConfigAbility`（`Local_SPAdd` + `OnListenCharacterDie`）单一路径；
   - **严格门禁**：新增表现层节点进 `vm/prunable.rs` / `hsr_data/src/prunable.rs` 白名单，机械算子进 `vm/ops/{combat,modifier,turn,stage,dynamic}.rs` 原生实现。
-- **`crates/hsr_reconcile`**：纯 V2 JSONL 解析、机械随机真值提取（`oracle/{mod,enemy,replay,rng}.rs`）、27 条黄金用例表（`cases.rs`）与自动对账/分流（`reconciler.rs` / `triage.rs`）。
+- **`crates/hsr_reconcile`**：纯 V2 JSONL 解析、机械随机真值提取（`oracle/{mod,enemy,replay,rng}.rs`）、31 条黄金用例表（`golden_cases.rs`）与自动对账/分流（`reconciler.rs` / `triage.rs`）。
 - **`crates/hsr_cli`**：`reconcile` / `triage` / `inspect` / `query` / `freerun` / `beam` / `bench` / `serve` 统一入口。
 
 ---
@@ -105,10 +111,10 @@ $$\text{ElationDmg} = \text{ElationBase}(Lv) \times \text{Pct} \times (1 + \text
    ```bash
    cargo test --workspace
    ```
-2. **全量 27 条 V2 实机日志严格零钉齐对账**：
+2. **全量 31 条 V2 实机日志严格零钉齐对账**：
    ```bash
    ./target/release/hsr reconcile --all
    ```
-   （验收标准：`27/27 PASS (< 0.0001%)`、`unhandled=0(0)`、零 AV 漂移）
+   （验收标准：`31/31 PASS (< 0.0001%)`、`unhandled=0(0)`、零 AV 漂移）
 3. **Windows 一键回归脚本**：`.\scripts\rust_check.ps1`
 4. **干净提交并推送远端**：确认 `git status` 无遗留临时文件后 `git commit` 并 `git push` 当前分支。
