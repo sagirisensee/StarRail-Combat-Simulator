@@ -597,41 +597,42 @@ impl ActionScheduler {
             other => return other,
         }
 
-        // 2. Tier 1: Follow-Up queue (with empty-field monster-insert fence)
-        if let Some(fu_head) = self.followup_queue.front() {
-            if self.continuous_action_hold() {
-                return PopResult::Blocked;
-            }
-            if let Some(imm_head) = self.immediate_queue.front() {
-                if self.intent_rank(imm_head) <= MONSTER_INSERT_ABILITY_MAX_RANK
-                    && fu_head.actor_id != "__LEVEL__"
-                {
-                    if let Some((_, fu_ent)) = Self::find_entity(world, &fu_head.actor_id) {
-                        if !fu_ent.is_enemy {
-                            let has_living_enemy = world
-                                .entities()
-                                .iter()
-                                .any(|e| e.is_living_selectable_enemy());
-                            if !has_living_enemy {
-                                match self.pop_immediate_with_deathrattle_fence(
-                                    world,
-                                    Some(MONSTER_INSERT_ABILITY_MAX_RANK + 1),
-                                ) {
-                                    PopResult::Empty => {}
-                                    other => return other,
+        // 2. Tier 1: Follow-Up queue (deferred during continuous_action_hold without starving Tier 2 Ultimate)
+        if !self.continuous_action_hold() {
+            if let Some(fu_head) = self.followup_queue.front() {
+                if let Some(imm_head) = self.immediate_queue.front() {
+                    if self.intent_rank(imm_head) <= MONSTER_INSERT_ABILITY_MAX_RANK
+                        && fu_head.actor_id != "__LEVEL__"
+                    {
+                        if let Some((_, fu_ent)) = Self::find_entity(world, &fu_head.actor_id) {
+                            if !fu_ent.is_enemy {
+                                let has_living_enemy = world
+                                    .entities()
+                                    .iter()
+                                    .any(|e| e.is_living_selectable_enemy());
+                                if !has_living_enemy {
+                                    match self.pop_immediate_with_deathrattle_fence(
+                                        world,
+                                        Some(MONSTER_INSERT_ABILITY_MAX_RANK + 1),
+                                    ) {
+                                        PopResult::Empty => {}
+                                        other => return other,
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                return PopResult::Intent(self.followup_queue.pop_front().unwrap());
             }
-            return PopResult::Intent(self.followup_queue.pop_front().unwrap());
         }
 
-        // 3. Post-FollowUp immediate band (rank >= 95)
-        match self.pop_immediate_with_deathrattle_fence(world, None) {
-            PopResult::Empty => {}
-            other => return other,
+        // 3. Post-FollowUp immediate band (rank >= 95): must not overtake a held Tier 1 Follow-Up
+        if !(self.continuous_action_hold() && !self.followup_queue.is_empty()) {
+            match self.pop_immediate_with_deathrattle_fence(world, None) {
+                PopResult::Empty => {}
+                other => return other,
+            }
         }
 
         // 4. Tier 2 & Tier 3 wave-clear fence
@@ -663,6 +664,10 @@ impl ActionScheduler {
                 return PopResult::Blocked;
             }
             return PopResult::Intent(self.voyage_queue.pop_front().unwrap());
+        }
+
+        if self.continuous_action_hold() && !self.followup_queue.is_empty() {
+            return PopResult::Blocked;
         }
 
         PopResult::Empty
@@ -878,31 +883,114 @@ mod tests {
     }
 
     #[test]
-    fn test_continuous_action_hold_blocks_followup_queue() {
+    fn test_continuous_action_hold_defers_cross_actor_followup_without_blocking_ultimate() {
         let world = MockWorld {
-            entities: vec![ally("Hero", None)],
+            entities: vec![
+                ally("ActorA", None),
+                ally("ActorB", Some(FollowUpPhase::Normal)),
+                ally("ActorC", None),
+                enemy("Mob", true, false),
+            ],
             wave_ready: false,
         };
         let mut sched = ActionScheduler::new();
-        let fua = mk_intent(
+        // Same-AV cross-actor counterexample: ActorA holds a continuous action chain while
+        // ActorB has a queued FollowUp (Tier 1) and ActorC has a queued Ultimate (Tier 2).
+        let fua_b = mk_intent(
             40,
-            "Hero",
+            "ActorB",
             ActionScheduleCategory::FollowUp,
             FollowUpPhase::Normal,
             Some("Character_ChainSkill"),
         );
-        sched.enqueue(&world, fua);
+        let ult_c = mk_intent(
+            41,
+            "ActorC",
+            ActionScheduleCategory::Ultimate,
+            FollowUpPhase::Normal,
+            None,
+        );
+        sched.enqueue(&world, fua_b);
+        sched.enqueue(&world, ult_c);
+        let post_fu_imm = mk_intent(
+            42,
+            "Mob",
+            ActionScheduleCategory::ImmediateExtraTurn,
+            FollowUpPhase::Normal,
+            Some("MonsterSummon"),
+        );
+        sched.enqueue(&world, post_fu_imm);
         sched.commit_staging_wave(&world);
 
-        // Active continuous action hold must block Tier 1 followup_queue until released.
         sched.acquire_continuous_action_hold();
+        // 1. ActorC's Ultimate MUST NOT be starved by ActorB's held FollowUp,
+        //    and lower-priority post-FollowUp immediate (rank >= 95) MUST NOT overtake the held FollowUp.
+        let first = match sched.pop_next_intent(&world) {
+            PopResult::Intent(it) => it.payload_id,
+            other => panic!("expected ActorC Ultimate during continuous hold, got {other:?}"),
+        };
+        assert_eq!(first, 41);
+
+        // 2. With Ultimate drained, both ActorB's FollowUp and Mob's post-FollowUp immediate stay Blocked.
         assert!(matches!(sched.pop_next_intent(&world), PopResult::Blocked));
 
+        // 3. Releasing ActorA's hold pops ActorB's FollowUp before Mob's post-FollowUp immediate.
         sched.release_continuous_action_hold();
-        let popped = match sched.pop_next_intent(&world) {
+        let second = match sched.pop_next_intent(&world) {
             PopResult::Intent(it) => it.payload_id,
-            other => panic!("expected FollowUp intent after hold release, got {other:?}"),
+            other => panic!("expected ActorB FollowUp after hold release, got {other:?}"),
         };
-        assert_eq!(popped, 40);
+        let third = match sched.pop_next_intent(&world) {
+            PopResult::Intent(it) => it.payload_id,
+            other => panic!("expected Mob post-FollowUp immediate third, got {other:?}"),
+        };
+        assert_eq!((second, third), (40, 42));
+    }
+
+    #[test]
+    fn test_continuous_action_hold_preserves_tier1_followup_over_tier2_extra_turn_after_release() {
+        let world = MockWorld {
+            entities: vec![
+                ally("ActorA", None),
+                ally("ActorB", Some(FollowUpPhase::Normal)),
+                ally("ActorC", None),
+                enemy("Mob", true, false),
+            ],
+            wave_ready: false,
+        };
+        let mut sched = ActionScheduler::new();
+        let fua_b = mk_intent(
+            50,
+            "ActorB",
+            ActionScheduleCategory::FollowUp,
+            FollowUpPhase::Normal,
+            Some("Character_ChainSkill"),
+        );
+        let extra_c = mk_intent(
+            51,
+            "ActorC",
+            ActionScheduleCategory::ReservedExtraTurn,
+            FollowUpPhase::Normal,
+            None,
+        );
+        sched.enqueue(&world, fua_b);
+        sched.enqueue(&world, extra_c);
+        sched.commit_staging_wave(&world);
+
+        sched.acquire_continuous_action_hold();
+        // Neither FollowUp nor ReservedExtraTurn may pop under continuous action hold.
+        assert!(matches!(sched.pop_next_intent(&world), PopResult::Blocked));
+
+        // Once released, Tier 1 FollowUp (ActorB) still outranks Tier 2 ReservedExtraTurn (ActorC).
+        sched.release_continuous_action_hold();
+        let first = match sched.pop_next_intent(&world) {
+            PopResult::Intent(it) => it.payload_id,
+            other => panic!("expected ActorB FollowUp first after release, got {other:?}"),
+        };
+        let second = match sched.pop_next_intent(&world) {
+            PopResult::Intent(it) => it.payload_id,
+            other => panic!("expected ActorC ReservedExtraTurn second, got {other:?}"),
+        };
+        assert_eq!((first, second), (50, 51));
     }
 }

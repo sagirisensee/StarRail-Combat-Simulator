@@ -1474,9 +1474,7 @@ pub(crate) fn extract_retarget_and_aha_oracles(
         let mut enemy_hp_mirror_ghosts: FxHashSet<i64> = FxHashSet::default();
         let mut enemy_direct_hit_euids: FxHashSet<i64> = FxHashSet::default();
 
-        let is_bp_draw_delta = |val: i64| -> bool {
-            val == 1 || ((2..=32).contains(&val) && val % 2 == 0)
-        };
+
         let round2 = |x: f64| -> f64 { (x * 100.0).round() / 100.0 };
 
         let mut cur_enemy_uid: Option<i64> = None;
@@ -2853,5 +2851,38 @@ pub(crate) fn extract_retarget_and_aha_oracles(
         random_chance_oracle,
         ally_retarget_oracle,
         replay_aha_plan,
+    }
+}
+
+/// Official BP-draw Elation Point (EP) delta predicate for `Avatar_Sparxie_00` (`Skill02` / UID 1501).
+///
+/// Derived from `Avatar_Sparxie_00_Ability.json` + `AvatarSkillConfig.json`:
+/// - `Avatar_Sparxie_00_Skill02_MinorPrize` (branch 1): `Skill21` (`150109`) `ParamList[1]` = `1` EP.
+/// - `Avatar_Sparxie_00_Skill02_GrandPrize` (branch 0): `Skill21` (`150109`) `ParamList[2]` (`2` EP)
+///   plus `Nihilux_AhaArrival_GrandPrizeExtraEP = min(floor(_CurrentEchoPoint / 10) * 1, MaxExtra)`,
+///   where `SkillAha` (`150129`) `ParamList[3]` is `8` (Lv1 -> `2..=10`) or `12` (Lv2 -> `2..=14`).
+///
+/// Exact legal EP delta range is therefore `1..=14` (`1` = MinorPrize, `2..=14` = GrandPrize).
+#[inline]
+fn is_bp_draw_delta(val: i64) -> bool {
+    (1..=14).contains(&val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_bp_draw_delta;
+
+    #[test]
+    fn bp_draw_delta_matches_official_sparxie_skill21_and_skillaha_formula() {
+        // MinorPrize (branch 1): 1 EP
+        assert!(is_bp_draw_delta(1));
+        // GrandPrize (branch 0): 2 + floor(_CurrentEchoPoint / 10) clamped to +8 (Lv1) or +12 (Lv2) => 2..=14
+        for ep in 2..=14 {
+            assert!(is_bp_draw_delta(ep), "expected legal GrandPrize EP delta {ep}");
+        }
+        // Out-of-formula values must be rejected (including 18 from non-draw SpecialSP deltas)
+        for bad in [-2, -1, 0, 15, 16, 18, 20, 32] {
+            assert!(!is_bp_draw_delta(bad), "expected out-of-range EP delta {bad} to be rejected");
+        }
     }
 }

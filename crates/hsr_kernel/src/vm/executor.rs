@@ -9146,6 +9146,67 @@ mod tests {
             (cur - 540.0).abs() < 1e-6,
             "expected current_toughness=540.0 after 25% ReduceStanceRatio on 720, got {cur}"
         );
+
+        // 0.99 fixed ratio (as in Monster_W4_Herta_00_Ability.json) clamps to 0 when exceeding remaining toughness
+        let task_99 = serde_json::json!({
+            "$type": "RPG.GameCore.ReduceStanceRatio",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"},
+            "ReduceValue": {"IsDynamic": false, "FixedValue": {"Value": 0.99}}
+        });
+        world.execute_task(&task_99, &mut ctx).unwrap();
+        assert!(world.get_entity("Boss").unwrap().current_toughness.abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_reduce_stance_ratio_dynamic_expr_and_broken_boundary() {
+        let mut world = BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "Attacker", 100.0, 1000.0, false));
+        let mut alive = Entity::new(EntityId(2), "EnemyA", 100.0, 10000.0, true);
+        alive.max_toughness = 300.0;
+        alive.current_toughness = 300.0;
+        world.add_entity(alive);
+        let mut broken = Entity::new(EntityId(3), "EnemyB", 100.0, 10000.0, true);
+        broken.max_toughness = 300.0;
+        broken.current_toughness = 50.0;
+        broken.is_broken = true;
+        world.add_entity(broken);
+
+        // Dynamic PostfixExpr reading dynamic float "StanceCut" = 0.99 on Attacker
+        let h_cut = dotnet_hash("StanceCut");
+        world
+            .entity_dynamics
+            .insert(("Attacker".to_string(), h_cut), 0.99);
+        // OpCodes: [1, 0, 17] (PUSH_VAR 0, RET) -> base64 "AQAR"
+        let mut ctx = ExecutionContext::new("Attacker", "");
+        let task_dyn = serde_json::json!({
+            "$type": "RPG.GameCore.ReduceStanceRatio",
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"},
+            "ReduceValue": {
+                "IsDynamic": true,
+                "PostfixExpr": {
+                    "OpCodes": "AQAR",
+                    "FixedValues": [],
+                    "DynamicHashes": [h_cut]
+                }
+            }
+        });
+        world.execute_task(&task_dyn, &mut ctx).unwrap();
+
+        let ea = world.get_entity("EnemyA").unwrap();
+        assert!(
+            (ea.current_toughness - 3.0).abs() < 1e-6,
+            "expected EnemyA toughness=3.0 (1% of 300 after 0.99 dynamic cut), got {}",
+            ea.current_toughness
+        );
+        assert!(!ea.is_broken, "0.99 ReduceStanceRatio must not break toughness");
+
+        // Already-broken target must remain untouched
+        let eb = world.get_entity("EnemyB").unwrap();
+        assert!(
+            (eb.current_toughness - 50.0).abs() < 1e-6,
+            "broken target must not be modified by ReduceStanceRatio, got {}",
+            eb.current_toughness
+        );
     }
 
     #[test]
