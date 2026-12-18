@@ -1273,6 +1273,106 @@ pub fn resolve_stage_invasion(
     })
 }
 
+/// Return selectable stage buff IDs (e.g. the 3-choice buffs in PF / AS / Peak Boss) for `stage_id`.
+pub fn resolve_selectable_stage_buffs(tables: &mut ExcelTables, stage_id: i64) -> Vec<i64> {
+    if stage_id <= 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push_id = |id: i64| {
+        if id > 0 && !out.contains(&id) {
+            out.push(id);
+        }
+    };
+
+    // 1. Pure Fiction (PF): ChallengeStoryMazeConfig.GroupID -> ChallengeStoryGroupExtra.BuffList
+    let mut pf_group_id: Option<i64> = None;
+    for row in tables.try_read_excel_rows("ChallengeStoryMazeConfig.json") {
+        let m1 = row
+            .get("EventIDList1")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| unwrap_excel_i64(Some(x), 0) == stage_id));
+        let m2 = row
+            .get("EventIDList2")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| unwrap_excel_i64(Some(x), 0) == stage_id));
+        if m1 || m2 {
+            let gid = unwrap_excel_i64(row.get("GroupID"), 0);
+            if gid > 0 {
+                pf_group_id = Some(gid);
+                break;
+            }
+        }
+    }
+    if let Some(gid) = pf_group_id {
+        for grow in tables.try_read_excel_rows("ChallengeStoryGroupExtra.json") {
+            if unwrap_excel_i64(grow.get("GroupID"), 0) == gid {
+                if let Some(arr) = grow.get("BuffList").and_then(Value::as_array) {
+                    for x in arr {
+                        push_id(unwrap_excel_i64(Some(x), 0));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // 2. Apocalyptic Shadow (AS): ChallengeBossMazeConfig.(GroupID, EventIDList1/2) -> ChallengeBossGroupExtra.BuffList1/2
+    let mut as_match: Option<(i64, bool)> = None;
+    for row in tables.try_read_excel_rows("ChallengeBossMazeConfig.json") {
+        let m1 = row
+            .get("EventIDList1")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| unwrap_excel_i64(Some(x), 0) == stage_id));
+        let m2 = row
+            .get("EventIDList2")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| unwrap_excel_i64(Some(x), 0) == stage_id));
+        if m1 || m2 {
+            let gid = unwrap_excel_i64(row.get("GroupID"), 0);
+            if gid > 0 {
+                as_match = Some((gid, m1));
+                break;
+            }
+        }
+    }
+    if let Some((gid, is_node1)) = as_match {
+        let key = if is_node1 { "BuffList1" } else { "BuffList2" };
+        for grow in tables.try_read_excel_rows("ChallengeBossGroupExtra.json") {
+            if unwrap_excel_i64(grow.get("GroupID"), 0) == gid {
+                if let Some(arr) = grow.get(key).and_then(Value::as_array) {
+                    for x in arr {
+                        push_id(unwrap_excel_i64(Some(x), 0));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // 3. Peak Boss (AA): ChallengePeakBossConfig.(EventIDList/HardEventIDList) -> BuffList
+    for row in tables.try_read_excel_rows("ChallengePeakBossConfig.json") {
+        let m1 = row
+            .get("EventIDList")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| unwrap_excel_i64(Some(x), 0) == stage_id));
+        let m2 = row
+            .get("HardEventIDList")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| unwrap_excel_i64(Some(x), 0) == stage_id));
+        if m1 || m2 {
+            if let Some(arr) = row.get("BuffList").and_then(Value::as_array) {
+                for x in arr {
+                    push_id(unwrap_excel_i64(Some(x), 0));
+                }
+            }
+            break;
+        }
+    }
+
+    out
+}
+
 pub fn load_stage(
     tables: &mut ExcelTables,
     ability_index: &AbilityIndex,

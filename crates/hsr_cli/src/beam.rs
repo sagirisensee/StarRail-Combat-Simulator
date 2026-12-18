@@ -30,10 +30,29 @@ pub enum UltChoice {
     Hold,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldRule {
+    /// Hold until the next turn executes (1-step hold).
+    NextTurn,
+    /// Hold until `target_actor` is about to take their turn, or `remaining_player_turns` elapses.
+    UntilBeforeActorTurn {
+        target_actor: String,
+        remaining_player_turns: usize,
+    },
+    /// Hold until `target_actor` finishes `remaining_target_turns` turns, or `remaining_player_turns` elapses.
+    UntilAfterActorTurn {
+        target_actor: String,
+        remaining_target_turns: usize,
+        remaining_player_turns: usize,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct UltDecision {
     pub actor: String,
     pub choice: UltChoice,
+    /// Optional hold rule when `choice == UltChoice::Hold`.
+    pub hold_rule: Option<HoldRule>,
     /// Optional explicit single-ally target for `FriendSelect` ultimates (e.g. Pearl Skill03).
     pub target: Option<String>,
     pub av: f64,
@@ -86,8 +105,8 @@ struct BeamNode {
     sim: TurnSimulator,
     decisions: Vec<UltDecision>,
     turn_flips: Vec<ActionFlip>,
-    /// Actors explicitly held at the current step; cleared as soon as any turn or ult executes.
-    held_here: FxHashSet<String>,
+    /// Actors explicitly held at the current step (1-turn or multi-turn target-anchored rules).
+    held_rules: FxHashMap<String, HoldRule>,
     turns_taken: usize,
     player_turn_idx: usize,
     /// Avoids spawning redundant E/A branches on same-AV multi-press micro-steps (e.g. Sparxie Skill21).
@@ -119,7 +138,13 @@ fn has_living_side(sim: &TurnSimulator, is_enemy: bool) -> bool {
     })
 }
 
-fn all_ready_unheld_ults(sim: &TurnSimulator, held_here: &FxHashSet<String>) -> Vec<String> {
+fn is_living_actor(sim: &TurnSimulator, name: &str) -> bool {
+    sim.world.get_entity(name).is_some_and(|e| {
+        !e.is_departed && (e.current_hp > 0.0 || e.is_infinite_hp)
+    })
+}
+
+fn all_ready_unheld_ults(sim: &TurnSimulator, held_rules: &FxHashMap<String, HoldRule>) -> Vec<String> {
     let mut out = Vec::new();
     for e in &sim.world.entities {
         if !e.is_enemy
@@ -128,7 +153,7 @@ fn all_ready_unheld_ults(sim: &TurnSimulator, held_here: &FxHashSet<String>) -> 
             && !e.is_stage_controller
             && !e.is_departed
             && (e.current_hp > 0.0 || e.is_infinite_hp)
-            && !held_here.contains(&e.name)
+            && !held_rules.contains_key(&e.name)
             && sim.can_cast_ultimate(&e.name)
         {
             out.push(e.name.clone());
@@ -137,12 +162,128 @@ fn all_ready_unheld_ults(sim: &TurnSimulator, held_here: &FxHashSet<String>) -> 
     out
 }
 
-fn first_ready_unheld_ult(sim: &TurnSimulator, held_here: &FxHashSet<String>) -> Option<String> {
-    all_ready_unheld_ults(sim, held_here).into_iter().next()
+fn first_ready_unheld_ult(
+    sim: &TurnSimulator,
+    held_rules: &FxHashMap<String, HoldRule>,
+) -> Option<String> {
+    all_ready_unheld_ults(sim, held_rules).into_iter().next()
+}
+
+fn clear_next_turn_holds(held_rules: &mut FxHashMap<String, HoldRule>) {
+    held_rules.retain(|_, r| !matches!(r, HoldRule::NextTurn));
+}
+
+fn release_holds_before_step(
+    sim: &mut TurnSimulator,
+    held_rules: &mut FxHashMap<String, HoldRule>,
+) {
+    if held_rules.is_empty() {
+        return;
+    }
+    let next_actor = sim.peek_next_actor();
+    held_rules.retain(|_, rule| match rule {
+        HoldRule::NextTurn => true,
+        HoldRule::UntilBeforeActorTurn {
+            target_actor,
+            remaining_player_turns,
+        } => {
+            *remaining_player_turns > 0
+                && is_living_actor(sim, target_actor)
+                && next_actor.as_deref() != Some(target_actor.as_str())
+        }
+        HoldRule::UntilAfterActorTurn {
+            target_actor,
+            remaining_target_turns,
+            remaining_player_turns,
+        } => {
+            *remaining_target_turns > 0
+                && *remaining_player_turns > 0
+                && is_living_actor(sim, target_actor)
+        }
+    });
+}
+
+fn tick_holds_after_step(
+    sim: &mut TurnSimulator,
+    held_rules: &mut FxHashMap<String, HoldRule>,
+    acted_actor: Option<&str>,
+    was_player: bool,
+    prev_av: f64,
+    prev_wave: i32,
+) {
+    if held_rules.is_empty() {
+        return;
+    }
+    let turn_advanced = sim.world.current_av > prev_av + 1e-4
+        || sim.world.current_wave != prev_wave
+        || acted_actor != sim.peek_next_actor().as_deref();
+    held_rules.retain(|_, rule| match rule {
+        HoldRule::NextTurn => !turn_advanced,
+        HoldRule::UntilBeforeActorTurn {
+            target_actor,
+            remaining_player_turns,
+        } => {
+            if was_player && turn_advanced {
+                *remaining_player_turns = remaining_player_turns.saturating_sub(1);
+            }
+            *remaining_player_turns > 0 && is_living_actor(sim, target_actor)
+        }
+        HoldRule::UntilAfterActorTurn {
+            target_actor,
+            remaining_target_turns,
+            remaining_player_turns,
+        } => {
+            if acted_actor == Some(target_actor.as_str()) {
+                *remaining_target_turns = remaining_target_turns.saturating_sub(1);
+            }
+            if was_player && turn_advanced {
+                *remaining_player_turns = remaining_player_turns.saturating_sub(1);
+            }
+            *remaining_target_turns > 0
+                && *remaining_player_turns > 0
+                && is_living_actor(sim, target_actor)
+        }
+    });
+}
+
+fn insert_hold_from_decision(
+    held_rules: &mut FxHashMap<String, HoldRule>,
+    actor: String,
+    decision: Option<&UltDecision>,
+) {
+    let rule = decision
+        .and_then(|d| d.hold_rule.clone())
+        .unwrap_or(HoldRule::NextTurn);
+    held_rules.insert(actor, rule);
+}
+
+fn upcoming_allies_by_av(sim: &TurnSimulator, exclude_actor: &str) -> Vec<String> {
+    let mut cands: Vec<(f64, String)> = sim
+        .world
+        .entities
+        .iter()
+        .filter(|e| {
+            !e.is_enemy
+                && !e.is_countdown
+                && !e.is_battle_event
+                && !e.is_stage_controller
+                && !e.is_departed
+                && (e.current_hp > 0.0 || e.is_infinite_hp)
+                && e.name != exclude_actor
+                && is_controllable_player_avatar(sim, &e.name)
+        })
+        .map(|e| {
+            let spd = e.base_speed.max(1.0);
+            let eta = e.distance_remaining.max(0.0) / spd;
+            (eta, e.name.clone())
+        })
+        .collect();
+    cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    cands.into_iter().map(|(_, n)| n).collect()
 }
 
 /// Advance a `BeamNode` with `auto_ult = false` until either:
-/// - a living ally is ready to cast Ultimate (and not in `held_here`);
+/// - a living ally is ready to cast Ultimate (and not suppressed by `held_rules`);
 /// - a controllable player avatar reaches a turn where both `Skill` and `Basic` are legal; or
 /// - the battle terminates (victory, defeat, AV budget, or max_turns), returning `Ok(None)`.
 fn advance_to_next_decision_window(
@@ -158,7 +299,8 @@ fn advance_to_next_decision_window(
             node.finished = true;
             return Ok(None);
         }
-        let ready = all_ready_unheld_ults(&node.sim, &node.held_here);
+        release_holds_before_step(&mut node.sim, &mut node.held_rules);
+        let ready = all_ready_unheld_ults(&node.sim, &node.held_rules);
         if !ready.is_empty() {
             return Ok(Some(DecisionWindow::UltReady {
                 ready_actors: ready,
@@ -215,18 +357,20 @@ fn advance_to_next_decision_window(
         if was_player {
             node.player_turn_idx += 1;
         }
-        if node.sim.world.current_av > prev_av + 1e-4
-            || node.sim.world.current_wave != prev_wave
-            || prev_actor != node.sim.peek_next_actor()
-        {
-            node.held_here.clear();
-        }
+        tick_holds_after_step(
+            &mut node.sim,
+            &mut node.held_rules,
+            prev_actor.as_deref(),
+            was_player,
+            prev_av,
+            prev_wave,
+        );
     }
 }
 
 /// Complete a cloned `BeamNode` using fast `auto_ult = true` rollout to battle end.
-/// When `node.held_here` is non-empty, executes one turn with `auto_ult = false` first so
-/// lookahead reflects the actual effect of holding instead of immediately un-holding at the same AV.
+/// While `node.held_rules` is non-empty, executes turns with held actors suppressed (while
+/// casting any other unheld ready ultimates) until all hold rules release or expire.
 fn complete_rollout(
     node: &BeamNode,
     policies: &[(String, String)],
@@ -236,8 +380,9 @@ fn complete_rollout(
     let t0 = Instant::now();
     let mut sim = node.sim.clone();
     let mut turns_taken = node.turns_taken;
-    if !node.finished
-        && !node.held_here.is_empty()
+    let mut held_rules = node.held_rules.clone();
+    while !node.finished
+        && !held_rules.is_empty()
         && has_living_side(&sim, true)
         && has_living_side(&sim, false)
         && turns_taken < max_turns
@@ -245,8 +390,44 @@ fn complete_rollout(
     {
         sim.auto_ult = false;
         sim.world.auto_ult = false;
+        release_holds_before_step(&mut sim, &mut held_rules);
+        let mut ult_guard = 0usize;
+        while ult_guard < 16 {
+            ult_guard += 1;
+            let Some(u) = first_ready_unheld_ult(&sim, &held_rules) else {
+                break;
+            };
+            if sim.cast_ultimate(&u, None)? {
+                clear_next_turn_holds(&mut held_rules);
+            } else {
+                held_rules.insert(u, HoldRule::NextTurn);
+            }
+        }
+        if held_rules.is_empty()
+            || !has_living_side(&sim, true)
+            || !has_living_side(&sim, false)
+            || sim.peek_landing_av() > av_budget + 1e-6
+        {
+            break;
+        }
+        let prev_av = sim.world.current_av;
+        let prev_wave = sim.world.current_wave;
+        let prev_actor = sim.peek_next_actor();
+        let was_player = prev_actor
+            .as_deref()
+            .is_some_and(|a| is_controllable_player_avatar(&sim, a));
         if sim.step(None, None)?.is_some() {
             turns_taken += 1;
+            tick_holds_after_step(
+                &mut sim,
+                &mut held_rules,
+                prev_actor.as_deref(),
+                was_player,
+                prev_av,
+                prev_wave,
+            );
+        } else {
+            break;
         }
     }
     sim.auto_ult = true;
@@ -371,7 +552,7 @@ pub fn beam_search_ult_timing_with_progress(
         sim: root_sim,
         decisions: Vec::new(),
         turn_flips: Vec::new(),
-        held_here: FxHashSet::default(),
+        held_rules: FxHashMap::default(),
         turns_taken: 0,
         player_turn_idx: 0,
         last_branched_turn: None,
@@ -390,9 +571,11 @@ pub fn beam_search_ult_timing_with_progress(
 
     let mut frontier: Vec<BeamNode> = vec![root_node];
     let mut windows_explored = 0usize;
-    // Joint Beam covers both Ult windows and controllable player turns, so expand the step cap
-    // proportionally while keeping early termination whenever the battle finishes.
-    let joint_step_limit = cfg.max_windows + (cfg.max_windows / 2).max(10);
+    // Joint Beam covers both Ult windows and controllable player turns; scale step budget
+    // with av_budget so long 250-450 AV battles still branch in late waves.
+    let av_scale = (cfg.av_budget / 160.0).clamp(1.0, 2.5);
+    let joint_step_limit = ((cfg.max_windows as f64) * av_scale).round() as usize
+        + (cfg.max_windows / 2).max(10);
 
     for _ in 0..joint_step_limit {
         let eff_av_budget = if best_metrics.victory {
@@ -425,12 +608,13 @@ pub fn beam_search_ult_timing_with_progress(
                                     .sim
                                     .cast_ultimate(actor, Some(vec![ally.clone()]))?
                                 {
-                                    cast_node.held_here.clear();
+                                    clear_next_turn_holds(&mut cast_node.held_rules);
                                     cast_node.last_was_hold = false;
                                     cast_node.last_was_turn_flip = false;
                                     cast_node.decisions.push(UltDecision {
                                         actor: actor.clone(),
                                         choice: UltChoice::Cast,
+                                        hold_rule: None,
                                         target: Some(ally),
                                         av: cur_av,
                                         wave: cur_wave,
@@ -442,12 +626,13 @@ pub fn beam_search_ult_timing_with_progress(
                         } else {
                             let mut cast_node = node.clone();
                             if cast_node.sim.cast_ultimate(actor, None)? {
-                                cast_node.held_here.clear();
+                                clear_next_turn_holds(&mut cast_node.held_rules);
                                 cast_node.last_was_hold = false;
                                 cast_node.last_was_turn_flip = false;
                                 cast_node.decisions.push(UltDecision {
                                     actor: actor.clone(),
                                     choice: UltChoice::Cast,
+                                    hold_rule: None,
                                     target: None,
                                     av: cur_av,
                                     wave: cur_wave,
@@ -458,33 +643,111 @@ pub fn beam_search_ult_timing_with_progress(
                         }
                     }
 
-                    // Branch B: Selective Hold. When 2+ allies are ready simultaneously, allow holding
-                    // each of the top 2 individually OR holding all ready allies at once.
+                    // Branch B: Selective Hold (1-turn + target-anchored multi-turn holds).
                     let hold_single_limit = ready_actors.len().min(2);
                     for actor in ready_actors.iter().take(hold_single_limit) {
                         let mut hold_node = node.clone();
-                        hold_node.held_here.insert(actor.clone());
+                        hold_node
+                            .held_rules
+                            .insert(actor.clone(), HoldRule::NextTurn);
                         hold_node.last_was_hold = true;
                         hold_node.last_was_turn_flip = false;
                         hold_node.decisions.push(UltDecision {
                             actor: actor.clone(),
                             choice: UltChoice::Hold,
+                            hold_rule: Some(HoldRule::NextTurn),
                             target: None,
                             av: cur_av,
                             wave: cur_wave,
                             turn_seq: cur_seq,
                         });
                         next_candidates.push(hold_node);
+
+                        if beam_width >= 4 {
+                            let upcoming = upcoming_allies_by_av(&node.sim, actor);
+                            let next_actor_now = node.sim.peek_next_actor();
+                            if let Some(tgt) = upcoming.first() {
+                                if next_actor_now.as_deref() != Some(tgt.as_str()) {
+                                    let rule = HoldRule::UntilBeforeActorTurn {
+                                        target_actor: tgt.clone(),
+                                        remaining_player_turns: 4,
+                                    };
+                                    let mut h_before = node.clone();
+                                    h_before.held_rules.insert(actor.clone(), rule.clone());
+                                    h_before.last_was_hold = true;
+                                    h_before.last_was_turn_flip = false;
+                                    h_before.decisions.push(UltDecision {
+                                        actor: actor.clone(),
+                                        choice: UltChoice::Hold,
+                                        hold_rule: Some(rule),
+                                        target: None,
+                                        av: cur_av,
+                                        wave: cur_wave,
+                                        turn_seq: cur_seq,
+                                    });
+                                    next_candidates.push(h_before);
+                                }
+                                let rule_after = HoldRule::UntilAfterActorTurn {
+                                    target_actor: tgt.clone(),
+                                    remaining_target_turns: 1,
+                                    remaining_player_turns: 4,
+                                };
+                                let mut h_after = node.clone();
+                                h_after
+                                    .held_rules
+                                    .insert(actor.clone(), rule_after.clone());
+                                h_after.last_was_hold = true;
+                                h_after.last_was_turn_flip = false;
+                                h_after.decisions.push(UltDecision {
+                                    actor: actor.clone(),
+                                    choice: UltChoice::Hold,
+                                    hold_rule: Some(rule_after),
+                                    target: None,
+                                    av: cur_av,
+                                    wave: cur_wave,
+                                    turn_seq: cur_seq,
+                                });
+                                next_candidates.push(h_after);
+                            }
+                            if ready_actors.len() == 1 {
+                                if let Some(tgt2) = upcoming.get(1) {
+                                    let rule_after2 = HoldRule::UntilAfterActorTurn {
+                                        target_actor: tgt2.clone(),
+                                        remaining_target_turns: 1,
+                                        remaining_player_turns: 5,
+                                    };
+                                    let mut h_after2 = node.clone();
+                                    h_after2
+                                        .held_rules
+                                        .insert(actor.clone(), rule_after2.clone());
+                                    h_after2.last_was_hold = true;
+                                    h_after2.last_was_turn_flip = false;
+                                    h_after2.decisions.push(UltDecision {
+                                        actor: actor.clone(),
+                                        choice: UltChoice::Hold,
+                                        hold_rule: Some(rule_after2),
+                                        target: None,
+                                        av: cur_av,
+                                        wave: cur_wave,
+                                        turn_seq: cur_seq,
+                                    });
+                                    next_candidates.push(h_after2);
+                                }
+                            }
+                        }
                     }
                     if ready_actors.len() >= 2 {
                         let mut hold_all = node;
                         hold_all.last_was_hold = true;
                         hold_all.last_was_turn_flip = false;
                         for actor in ready_actors {
-                            hold_all.held_here.insert(actor.clone());
+                            hold_all
+                                .held_rules
+                                .insert(actor.clone(), HoldRule::NextTurn);
                             hold_all.decisions.push(UltDecision {
                                 actor,
                                 choice: UltChoice::Hold,
+                                hold_rule: Some(HoldRule::NextTurn),
                                 target: None,
                                 av: cur_av,
                                 wave: cur_wave,
@@ -516,12 +779,14 @@ pub fn beam_search_ult_timing_with_progress(
                             def_node.last_branched_turn = Some((actor.clone(), av_bucket));
                             def_node.last_was_hold = false;
                             def_node.last_was_turn_flip = false;
-                            if def_node.sim.world.current_av > prev_av + 1e-4
-                                || def_node.sim.world.current_wave != prev_wave
-                                || Some(actor.as_str()) != def_node.sim.peek_next_actor().as_deref()
-                            {
-                                def_node.held_here.clear();
-                            }
+                            tick_holds_after_step(
+                                &mut def_node.sim,
+                                &mut def_node.held_rules,
+                                Some(actor.as_str()),
+                                true,
+                                prev_av,
+                                prev_wave,
+                            );
                             next_candidates.push(def_node);
                         }
                     }
@@ -545,12 +810,14 @@ pub fn beam_search_ult_timing_with_progress(
                                 from: action_label(default_kind).to_string(),
                                 to: action_label(alt_kind).to_string(),
                             });
-                            if alt_node.sim.world.current_av > prev_av + 1e-4
-                                || alt_node.sim.world.current_wave != prev_wave
-                                || Some(actor.as_str()) != alt_node.sim.peek_next_actor().as_deref()
-                            {
-                                alt_node.held_here.clear();
-                            }
+                            tick_holds_after_step(
+                                &mut alt_node.sim,
+                                &mut alt_node.held_rules,
+                                Some(actor.as_str()),
+                                true,
+                                prev_av,
+                                prev_wave,
+                            );
                             next_candidates.push(alt_node);
                         }
                     }
@@ -746,42 +1013,43 @@ fn replay_remaining_ult_decisions_and_finish(
     csim: &mut TurnSimulator,
     ult_decisions: &[UltDecision],
     mut dec_cursor: usize,
-    mut held_here: FxHashSet<String>,
+    mut held_rules: FxHashMap<String, HoldRule>,
     action_overrides: &FxHashMap<usize, ActionKind>,
     mut player_turn_idx: usize,
     mut turns_taken: usize,
     av_budget: f64,
     max_turns: usize,
 ) -> Result<BattleSummary, String> {
-    while dec_cursor < ult_decisions.len() && turns_taken < max_turns {
+    while (dec_cursor < ult_decisions.len() || !held_rules.is_empty()) && turns_taken < max_turns {
         if !has_living_side(csim, true) || !has_living_side(csim, false) {
             break;
         }
         csim.auto_ult = false;
         csim.world.auto_ult = false;
+        release_holds_before_step(csim, &mut held_rules);
         let mut ult_guard = 0usize;
-        while dec_cursor < ult_decisions.len() && ult_guard < 32 {
+        while ult_guard < 32 {
             ult_guard += 1;
-            let Some(ready_actor) = first_ready_unheld_ult(csim, &held_here) else {
+            let Some(ready_actor) = first_ready_unheld_ult(csim, &held_rules) else {
                 break;
             };
-            let d = &ult_decisions[dec_cursor];
-            if d.actor == ready_actor {
+            if dec_cursor < ult_decisions.len() && ult_decisions[dec_cursor].actor == ready_actor {
+                let d = &ult_decisions[dec_cursor];
                 dec_cursor += 1;
                 if d.choice == UltChoice::Cast {
                     let tgt = d.target.as_ref().map(|t| vec![t.clone()]);
                     if csim.cast_ultimate(&ready_actor, tgt)? {
-                        held_here.clear();
+                        clear_next_turn_holds(&mut held_rules);
                     } else {
-                        held_here.insert(ready_actor);
+                        held_rules.insert(ready_actor, HoldRule::NextTurn);
                     }
                 } else {
-                    held_here.insert(ready_actor);
+                    insert_hold_from_decision(&mut held_rules, ready_actor, Some(d));
                 }
             } else if csim.cast_ultimate(&ready_actor, None)? {
-                held_here.clear();
+                clear_next_turn_holds(&mut held_rules);
             } else {
-                held_here.insert(ready_actor);
+                held_rules.insert(ready_actor, HoldRule::NextTurn);
             }
         }
         if !has_living_side(csim, true)
@@ -792,8 +1060,10 @@ fn replay_remaining_ult_decisions_and_finish(
         }
         let next_actor = csim.peek_next_actor();
         let mut cur_override: Option<ActionKind> = None;
+        let mut was_player = false;
         if let Some(ref actor) = next_actor {
             if is_controllable_player_avatar(csim, actor) {
+                was_player = true;
                 cur_override = action_overrides.get(&player_turn_idx).copied();
                 player_turn_idx += 1;
             }
@@ -804,12 +1074,14 @@ fn replay_remaining_ult_decisions_and_finish(
             break;
         }
         turns_taken += 1;
-        if csim.world.current_av > prev_av + 1e-4
-            || csim.world.current_wave != prev_wave
-            || next_actor != csim.peek_next_actor()
-        {
-            held_here.clear();
-        }
+        tick_holds_after_step(
+            csim,
+            &mut held_rules,
+            next_actor.as_deref(),
+            was_player,
+            prev_av,
+            prev_wave,
+        );
     }
     csim.auto_ult = true;
     csim.world.auto_ult = true;
@@ -829,11 +1101,41 @@ pub fn refine_per_action_ea(
     cfg: &BeamConfig,
     max_rounds: usize,
 ) -> Result<PerActionRefineResult, String> {
+    refine_per_action_ea_with_flips(base_sim, policies, ult_decisions, &[], initial_best, cfg, max_rounds)
+}
+
+/// Same as `refine_per_action_ea`, seeding `action_overrides` with `initial_flips` from Joint Beam
+/// and also evaluating paired SP-conserving `[Skill->Basic, Basic->Skill]` swaps.
+pub fn refine_per_action_ea_with_flips(
+    base_sim: &TurnSimulator,
+    policies: &[(String, String)],
+    ult_decisions: &[UltDecision],
+    initial_flips: &[ActionFlip],
+    initial_best: (RolloutMetrics, BattleSummary, TurnSimulator),
+    cfg: &BeamConfig,
+    max_rounds: usize,
+) -> Result<PerActionRefineResult, String> {
     let t0 = Instant::now();
     let (mut best_metrics, mut best_summary, mut best_sim) = initial_best;
     let mut action_overrides: FxHashMap<usize, ActionKind> = FxHashMap::default();
+    for f in initial_flips {
+        let k = if f.to.contains("普攻") || f.to == "A" {
+            ActionKind::Basic
+        } else {
+            ActionKind::Skill
+        };
+        action_overrides.insert(f.turn_idx, k);
+    }
     let mut flips: Vec<ActionFlip> = Vec::new();
     let mut total_evals = 0usize;
+
+    struct RefineCandidate {
+        flips: Vec<(usize, String, f64, i32, ActionKind, ActionKind)>,
+        turns_taken: usize,
+        dec_cursor: usize,
+        held_rules: FxHashMap<String, HoldRule>,
+        sim: TurnSimulator,
+    }
 
     for _round in 0..max_rounds.max(1) {
         let mut sim = base_sim.clone();
@@ -850,22 +1152,20 @@ pub fn refine_per_action_ea(
         }
 
         let mut dec_cursor = 0usize;
-        let mut held_here: FxHashSet<String> = FxHashSet::default();
+        let mut held_rules: FxHashMap<String, HoldRule> = FxHashMap::default();
         let mut player_turn_idx = 0usize;
         let mut turns_taken = 0usize;
 
-        // (player_turn_idx, actor, av, wave, orig_kind, alt_kind, turns_taken, dec_cursor, held_here, cloned_sim)
-        #[allow(clippy::type_complexity)]
-        let mut candidates: Vec<(
+        let mut candidates: Vec<RefineCandidate> = Vec::new();
+        // Recent Skill turns for paired SP-conserving [Skill->Basic, Basic->Skill] swaps.
+        let mut recent_skills: Vec<(
             usize,
             String,
             f64,
             i32,
-            ActionKind,
-            ActionKind,
             usize,
             usize,
-            FxHashSet<String>,
+            FxHashMap<String, HoldRule>,
             TurnSimulator,
         )> = Vec::new();
 
@@ -875,36 +1175,39 @@ pub fn refine_per_action_ea(
             cfg.av_budget
         };
 
-        while turns_taken < cfg.max_turns && candidates.len() < 48 {
+        while turns_taken < cfg.max_turns && candidates.len() < 72 {
             if !has_living_side(&sim, true) || !has_living_side(&sim, false) {
                 break;
             }
-            if dec_cursor < ult_decisions.len() {
+            release_holds_before_step(&mut sim, &mut held_rules);
+            if dec_cursor < ult_decisions.len() || !held_rules.is_empty() {
                 sim.auto_ult = false;
                 sim.world.auto_ult = false;
                 let mut ult_guard = 0usize;
-                while dec_cursor < ult_decisions.len() && ult_guard < 32 {
+                while ult_guard < 32 {
                     ult_guard += 1;
-                    let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_here) else {
+                    let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_rules) else {
                         break;
                     };
-                    let d = &ult_decisions[dec_cursor];
-                    if d.actor == ready_actor {
+                    if dec_cursor < ult_decisions.len()
+                        && ult_decisions[dec_cursor].actor == ready_actor
+                    {
+                        let d = &ult_decisions[dec_cursor];
                         dec_cursor += 1;
                         if d.choice == UltChoice::Cast {
                             let tgt = d.target.as_ref().map(|t| vec![t.clone()]);
                             if sim.cast_ultimate(&ready_actor, tgt)? {
-                                held_here.clear();
+                                clear_next_turn_holds(&mut held_rules);
                             } else {
-                                held_here.insert(ready_actor);
+                                held_rules.insert(ready_actor, HoldRule::NextTurn);
                             }
                         } else {
-                            held_here.insert(ready_actor);
+                            insert_hold_from_decision(&mut held_rules, ready_actor, Some(d));
                         }
                     } else if sim.cast_ultimate(&ready_actor, None)? {
-                        held_here.clear();
+                        clear_next_turn_holds(&mut held_rules);
                     } else {
-                        held_here.insert(ready_actor);
+                        held_rules.insert(ready_actor, HoldRule::NextTurn);
                     }
                 }
             } else {
@@ -921,15 +1224,19 @@ pub fn refine_per_action_ea(
 
             let next_actor = sim.peek_next_actor();
             let mut cur_override: Option<ActionKind> = None;
+            let mut was_player = false;
 
             if let Some(ref actor) = next_actor {
                 if is_controllable_player_avatar(&sim, actor) {
+                    was_player = true;
                     let cur_kind = action_overrides
                         .get(&player_turn_idx)
                         .copied()
                         .unwrap_or_else(|| infer_default_player_action(&sim, actor));
                     cur_override = action_overrides.get(&player_turn_idx).copied();
 
+                    let cur_av = sim.peek_landing_av();
+                    let cur_wave = sim.world.current_wave;
                     let can_skill = sim.world.can_consume_sp_with_boost(actor, 1);
                     let alt_kind = match cur_kind {
                         ActionKind::Skill => Some(ActionKind::Basic),
@@ -937,18 +1244,67 @@ pub fn refine_per_action_ea(
                         _ => None,
                     };
                     if let Some(alt) = alt_kind {
-                        candidates.push((
-                            player_turn_idx,
-                            actor.clone(),
-                            sim.peek_landing_av(),
-                            sim.world.current_wave,
-                            cur_kind,
-                            alt,
+                        candidates.push(RefineCandidate {
+                            flips: vec![(
+                                player_turn_idx,
+                                actor.clone(),
+                                cur_av,
+                                cur_wave,
+                                cur_kind,
+                                alt,
+                            )],
                             turns_taken,
                             dec_cursor,
-                            held_here.clone(),
+                            held_rules: held_rules.clone(),
+                            sim: sim.clone(),
+                        });
+                    }
+                    if cur_kind == ActionKind::Skill {
+                        recent_skills.push((
+                            player_turn_idx,
+                            actor.clone(),
+                            cur_av,
+                            cur_wave,
+                            turns_taken,
+                            dec_cursor,
+                            held_rules.clone(),
                             sim.clone(),
                         ));
+                        if recent_skills.len() > 3 {
+                            recent_skills.remove(0);
+                        }
+                    } else if cur_kind == ActionKind::Basic {
+                        for (s_idx, s_actor, s_av, s_wave, s_tdone, s_dec, s_held, s_sim) in
+                            recent_skills.iter().rev().take(2)
+                        {
+                            if candidates.len() >= 72 {
+                                break;
+                            }
+                            candidates.push(RefineCandidate {
+                                flips: vec![
+                                    (
+                                        *s_idx,
+                                        s_actor.clone(),
+                                        *s_av,
+                                        *s_wave,
+                                        ActionKind::Skill,
+                                        ActionKind::Basic,
+                                    ),
+                                    (
+                                        player_turn_idx,
+                                        actor.clone(),
+                                        cur_av,
+                                        cur_wave,
+                                        ActionKind::Basic,
+                                        ActionKind::Skill,
+                                    ),
+                                ],
+                                turns_taken: *s_tdone,
+                                dec_cursor: *s_dec,
+                                held_rules: s_held.clone(),
+                                sim: s_sim.clone(),
+                            });
+                        }
                     }
                     player_turn_idx += 1;
                 }
@@ -960,12 +1316,14 @@ pub fn refine_per_action_ea(
                 break;
             }
             turns_taken += 1;
-            if sim.world.current_av > prev_av + 1e-4
-                || sim.world.current_wave != prev_wave
-                || next_actor != sim.peek_next_actor()
-            {
-                held_here.clear();
-            }
+            tick_holds_after_step(
+                &mut sim,
+                &mut held_rules,
+                next_actor.as_deref(),
+                was_player,
+                prev_av,
+                prev_wave,
+            );
         }
 
         if candidates.is_empty() {
@@ -982,12 +1340,7 @@ pub fn refine_per_action_ea(
         let work_queue = Mutex::new(candidates);
         let scored: Mutex<
             Vec<(
-                usize,
-                String,
-                f64,
-                i32,
-                ActionKind,
-                ActionKind,
+                Vec<(usize, String, f64, i32, ActionKind, ActionKind)>,
                 RolloutMetrics,
                 BattleSummary,
                 TurnSimulator,
@@ -1009,22 +1362,13 @@ pub fn refine_per_action_ea(
                             break;
                         }
                         let item = { work_queue.lock().unwrap().pop() };
-                        let Some((
-                            t_idx,
-                            actor,
-                            av,
-                            wave,
-                            orig_k,
-                            alt_k,
-                            t_done,
-                            c_dec_cursor,
-                            mut c_held_here,
-                            mut csim,
-                        )) = item
-                        else {
+                        let Some(cand) = item else {
                             break;
                         };
                         let t_s = Instant::now();
+                        let (t_idx, ref actor, _, _, _, alt_k) = cand.flips[0];
+                        let mut csim = cand.sim;
+                        let mut c_held_rules = cand.held_rules;
                         csim.auto_ult = false;
                         csim.world.auto_ult = false;
                         let prev_av = csim.world.current_av;
@@ -1036,11 +1380,17 @@ pub fn refine_per_action_ea(
                             }
                             break;
                         }
-                        if csim.world.current_av > prev_av + 1e-4
-                            || csim.world.current_wave != prev_wave
-                            || Some(actor.as_str()) != csim.peek_next_actor().as_deref()
-                        {
-                            c_held_here.clear();
+                        tick_holds_after_step(
+                            &mut csim,
+                            &mut c_held_rules,
+                            Some(actor.as_str()),
+                            true,
+                            prev_av,
+                            prev_wave,
+                        );
+                        let mut merged_overrides = overrides_ref.clone();
+                        for f in cand.flips.iter().skip(1) {
+                            merged_overrides.insert(f.0, f.5);
                         }
                         let dyn_budget =
                             f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed))
@@ -1048,11 +1398,11 @@ pub fn refine_per_action_ea(
                         match replay_remaining_ult_decisions_and_finish(
                             &mut csim,
                             ult_decisions,
-                            c_dec_cursor,
-                            c_held_here,
-                            overrides_ref,
+                            cand.dec_cursor,
+                            c_held_rules,
+                            &merged_overrides,
                             t_idx + 1,
-                            t_done + 1,
+                            cand.turns_taken + 1,
                             dyn_budget,
                             cfg.max_turns,
                         ) {
@@ -1067,9 +1417,7 @@ pub fn refine_per_action_ea(
                                 }
                                 let ems = t_s.elapsed().as_secs_f64() * 1000.0;
                                 let m = collect_metrics(&csim, &sum, policies.to_vec(), ems);
-                                scored.lock().unwrap().push((
-                                    t_idx, actor, av, wave, orig_k, alt_k, m, sum, csim,
-                                ));
+                                scored.lock().unwrap().push((cand.flips, m, sum, csim));
                             }
                             Err(e) => {
                                 let mut eg = first_err.lock().unwrap();
@@ -1090,24 +1438,24 @@ pub fn refine_per_action_ea(
 
         let mut results = scored.into_inner().unwrap();
         total_evals += results.len();
-        results.sort_by(|a, b| compare_rollouts_desc(&a.6, &b.6));
+        results.sort_by(|a, b| compare_rollouts_desc(&a.1, &b.1));
 
-        let Some((t_idx, actor, av, wave, orig_k, alt_k, m, sum, csim)) =
-            results.into_iter().next()
-        else {
+        let Some((cand_flips, m, sum, csim)) = results.into_iter().next() else {
             break;
         };
 
         if compare_rollouts_desc(&m, &best_metrics) == Ordering::Less {
-            action_overrides.insert(t_idx, alt_k);
-            flips.push(ActionFlip {
-                turn_idx: t_idx,
-                actor,
-                av,
-                wave,
-                from: action_label(orig_k).to_string(),
-                to: action_label(alt_k).to_string(),
-            });
+            for (t_idx, actor, av, wave, orig_k, alt_k) in cand_flips {
+                action_overrides.insert(t_idx, alt_k);
+                flips.push(ActionFlip {
+                    turn_idx: t_idx,
+                    actor,
+                    av,
+                    wave,
+                    from: action_label(orig_k).to_string(),
+                    to: action_label(alt_k).to_string(),
+                });
+            }
             best_metrics = m;
             best_summary = sum;
             best_sim = csim;
@@ -1122,6 +1470,355 @@ pub fn refine_per_action_ea(
         best_sim,
         flips,
         evaluations: total_evals,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// 2-move nearby-pair lookahead search:
+/// Evaluates pairs of nearby controllable player turn flips `(t_i, t_j)` within a 4-turn
+/// sliding window in parallel with dynamic `best_av` cutoff and optional wall-clock deadline.
+pub fn refine_two_move_lookahead(
+    base_sim: &TurnSimulator,
+    policies: &[(String, String)],
+    ult_decisions: &[UltDecision],
+    initial_flips: &[ActionFlip],
+    initial_best: (RolloutMetrics, BattleSummary, TurnSimulator),
+    cfg: &BeamConfig,
+    deadline: Option<Instant>,
+) -> Result<PerActionRefineResult, String> {
+    let t0 = Instant::now();
+    let (mut best_metrics, mut best_summary, mut best_sim) = initial_best;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Ok(PerActionRefineResult {
+            best_metrics,
+            best_summary,
+            best_sim,
+            flips: Vec::new(),
+            evaluations: 0,
+            elapsed_ms: 0.0,
+        });
+    }
+
+    let mut action_overrides: FxHashMap<usize, ActionKind> = FxHashMap::default();
+    for f in initial_flips {
+        let k = if f.to.contains("普攻") || f.to == "A" {
+            ActionKind::Basic
+        } else {
+            ActionKind::Skill
+        };
+        action_overrides.insert(f.turn_idx, k);
+    }
+
+    let mut sim = base_sim.clone();
+    sim.auto_ult = false;
+    sim.world.auto_ult = false;
+    for (name, pol) in policies {
+        if let Some(e) = sim.world.get_entity_mut(name) {
+            e.policy = pol.clone();
+            e.policy_index = 0;
+        }
+    }
+    if !sim.battle_started {
+        sim.start_battle(false)?;
+    }
+
+    struct TurnSnap {
+        turn_idx: usize,
+        actor: String,
+        av: f64,
+        wave: i32,
+        orig_k: ActionKind,
+        alt_k: ActionKind,
+        turns_taken: usize,
+        dec_cursor: usize,
+        held_rules: FxHashMap<String, HoldRule>,
+        sim: TurnSimulator,
+    }
+
+    let mut snaps: Vec<TurnSnap> = Vec::new();
+    let mut dec_cursor = 0usize;
+    let mut held_rules: FxHashMap<String, HoldRule> = FxHashMap::default();
+    let mut player_turn_idx = 0usize;
+    let mut turns_taken = 0usize;
+    let replay_budget = if best_metrics.victory {
+        (best_metrics.final_av + 1.0).min(cfg.av_budget)
+    } else {
+        cfg.av_budget
+    };
+
+    while turns_taken < cfg.max_turns && snaps.len() < 36 {
+        if !has_living_side(&sim, true) || !has_living_side(&sim, false) {
+            break;
+        }
+        release_holds_before_step(&mut sim, &mut held_rules);
+        if dec_cursor < ult_decisions.len() || !held_rules.is_empty() {
+            sim.auto_ult = false;
+            sim.world.auto_ult = false;
+            let mut ult_guard = 0usize;
+            while ult_guard < 32 {
+                ult_guard += 1;
+                let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_rules) else {
+                    break;
+                };
+                if dec_cursor < ult_decisions.len()
+                    && ult_decisions[dec_cursor].actor == ready_actor
+                {
+                    let d = &ult_decisions[dec_cursor];
+                    dec_cursor += 1;
+                    if d.choice == UltChoice::Cast {
+                        let tgt = d.target.as_ref().map(|t| vec![t.clone()]);
+                        if sim.cast_ultimate(&ready_actor, tgt)? {
+                            clear_next_turn_holds(&mut held_rules);
+                        } else {
+                            held_rules.insert(ready_actor, HoldRule::NextTurn);
+                        }
+                    } else {
+                        insert_hold_from_decision(&mut held_rules, ready_actor, Some(d));
+                    }
+                } else if sim.cast_ultimate(&ready_actor, None)? {
+                    clear_next_turn_holds(&mut held_rules);
+                } else {
+                    held_rules.insert(ready_actor, HoldRule::NextTurn);
+                }
+            }
+        } else {
+            sim.auto_ult = true;
+            sim.world.auto_ult = true;
+        }
+        if !has_living_side(&sim, true)
+            || !has_living_side(&sim, false)
+            || sim.peek_landing_av() > replay_budget + 1e-6
+        {
+            break;
+        }
+        let next_actor = sim.peek_next_actor();
+        let mut cur_override: Option<ActionKind> = None;
+        let mut was_player = false;
+        if let Some(ref actor) = next_actor {
+            if is_controllable_player_avatar(&sim, actor) {
+                was_player = true;
+                let cur_kind = action_overrides
+                    .get(&player_turn_idx)
+                    .copied()
+                    .unwrap_or_else(|| infer_default_player_action(&sim, actor));
+                cur_override = action_overrides.get(&player_turn_idx).copied();
+                let alt_kind = match cur_kind {
+                    ActionKind::Skill => Some(ActionKind::Basic),
+                    ActionKind::Basic => Some(ActionKind::Skill),
+                    _ => None,
+                };
+                if let Some(alt_k) = alt_kind {
+                    snaps.push(TurnSnap {
+                        turn_idx: player_turn_idx,
+                        actor: actor.clone(),
+                        av: sim.peek_landing_av(),
+                        wave: sim.world.current_wave,
+                        orig_k: cur_kind,
+                        alt_k,
+                        turns_taken,
+                        dec_cursor,
+                        held_rules: held_rules.clone(),
+                        sim: sim.clone(),
+                    });
+                }
+                player_turn_idx += 1;
+            }
+        }
+        let prev_av = sim.world.current_av;
+        let prev_wave = sim.world.current_wave;
+        if sim.step(cur_override, None)?.is_none() {
+            break;
+        }
+        turns_taken += 1;
+        tick_holds_after_step(
+            &mut sim,
+            &mut held_rules,
+            next_actor.as_deref(),
+            was_player,
+            prev_av,
+            prev_wave,
+        );
+    }
+
+    // Build owned pair jobs (TurnSimulator is Send, not Sync).
+    struct PairJob {
+        i: usize,
+        j: usize,
+        si_turn_idx: usize,
+        si_actor: String,
+        si_alt_k: ActionKind,
+        si_turns_taken: usize,
+        si_dec_cursor: usize,
+        si_held_rules: FxHashMap<String, HoldRule>,
+        si_sim: TurnSimulator,
+        sj_turn_idx: usize,
+        sj_alt_k: ActionKind,
+    }
+    let mut pair_jobs: Vec<PairJob> = Vec::new();
+    for i in 0..snaps.len() {
+        for j in (i + 1)..=(i + 4).min(snaps.len().saturating_sub(1)) {
+            if pair_jobs.len() >= 96 {
+                break;
+            }
+            let si = &snaps[i];
+            let sj = &snaps[j];
+            pair_jobs.push(PairJob {
+                i,
+                j,
+                si_turn_idx: si.turn_idx,
+                si_actor: si.actor.clone(),
+                si_alt_k: si.alt_k,
+                si_turns_taken: si.turns_taken,
+                si_dec_cursor: si.dec_cursor,
+                si_held_rules: si.held_rules.clone(),
+                si_sim: si.sim.clone(),
+                sj_turn_idx: sj.turn_idx,
+                sj_alt_k: sj.alt_k,
+            });
+        }
+        if pair_jobs.len() >= 96 {
+            break;
+        }
+    }
+
+    if pair_jobs.is_empty() {
+        return Ok(PerActionRefineResult {
+            best_metrics,
+            best_summary,
+            best_sim,
+            flips: Vec::new(),
+            evaluations: 0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let init_cut = if best_metrics.victory {
+        (best_metrics.final_av + 0.05).min(cfg.av_budget)
+    } else {
+        cfg.av_budget
+    };
+    let cutoff_bits = AtomicU64::new(init_cut.to_bits());
+    let n_jobs = cfg.workers.max(1).min(pair_jobs.len());
+    let work_queue = Mutex::new(pair_jobs);
+    let scored: Mutex<Vec<(usize, usize, RolloutMetrics, BattleSummary, TurnSimulator)>> =
+        Mutex::new(Vec::new());
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let overrides_ref = &action_overrides;
+
+    std::thread::scope(|s| {
+        for _ in 0..n_jobs {
+            let work_queue = &work_queue;
+            let scored = &scored;
+            let first_err = &first_err;
+            let cutoff_bits = &cutoff_bits;
+            std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(s, move || loop {
+                    if first_err.lock().unwrap().is_some()
+                        || deadline.is_some_and(|d| Instant::now() >= d)
+                    {
+                        break;
+                    }
+                    let Some(job) = ({ work_queue.lock().unwrap().pop() }) else {
+                        break;
+                    };
+                    let t_s = Instant::now();
+                    let mut csim = job.si_sim;
+                    let mut c_held = job.si_held_rules;
+                    csim.auto_ult = false;
+                    csim.world.auto_ult = false;
+                    let prev_av = csim.world.current_av;
+                    let prev_wave = csim.world.current_wave;
+                    if let Err(e) = csim.step(Some(job.si_alt_k), None) {
+                        let mut eg = first_err.lock().unwrap();
+                        if eg.is_none() {
+                            *eg = Some(e);
+                        }
+                        break;
+                    }
+                    tick_holds_after_step(
+                        &mut csim,
+                        &mut c_held,
+                        Some(job.si_actor.as_str()),
+                        true,
+                        prev_av,
+                        prev_wave,
+                    );
+                    let mut merged = overrides_ref.clone();
+                    merged.insert(job.sj_turn_idx, job.sj_alt_k);
+                    let dyn_budget =
+                        f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed))
+                            .min(cfg.av_budget);
+                    match replay_remaining_ult_decisions_and_finish(
+                        &mut csim,
+                        ult_decisions,
+                        job.si_dec_cursor,
+                        c_held,
+                        &merged,
+                        job.si_turn_idx + 1,
+                        job.si_turns_taken + 1,
+                        dyn_budget,
+                        cfg.max_turns,
+                    ) {
+                        Ok(sum) => {
+                            if sum.victory {
+                                let nc = (sum.final_av + 0.05).min(cfg.av_budget);
+                                let prev =
+                                    f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed));
+                                if nc < prev {
+                                    cutoff_bits.store(nc.to_bits(), AtomicOrdering::Relaxed);
+                                }
+                            }
+                            let ems = t_s.elapsed().as_secs_f64() * 1000.0;
+                            let m = collect_metrics(&csim, &sum, policies.to_vec(), ems);
+                            scored.lock().unwrap().push((job.i, job.j, m, sum, csim));
+                        }
+                        Err(e) => {
+                            let mut eg = first_err.lock().unwrap();
+                            if eg.is_none() {
+                                *eg = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn 2-move lookahead worker");
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut results = scored.into_inner().unwrap();
+    let evals = results.len();
+    results.sort_by(|a, b| compare_rollouts_desc(&a.2, &b.2));
+
+    let mut flips = Vec::new();
+    if let Some((i, j, m, sum, csim)) = results.into_iter().next() {
+        if compare_rollouts_desc(&m, &best_metrics) == Ordering::Less {
+            for idx in [i, j] {
+                let sn = &snaps[idx];
+                flips.push(ActionFlip {
+                    turn_idx: sn.turn_idx,
+                    actor: sn.actor.clone(),
+                    av: sn.av,
+                    wave: sn.wave,
+                    from: action_label(sn.orig_k).to_string(),
+                    to: action_label(sn.alt_k).to_string(),
+                });
+            }
+            best_metrics = m;
+            best_summary = sum;
+            best_sim = csim;
+        }
+    }
+
+    Ok(PerActionRefineResult {
+        best_metrics,
+        best_summary,
+        best_sim,
+        flips,
+        evaluations: evals,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -1825,30 +2522,37 @@ pub fn refine_ally_targets(
                                 .min(cfg.av_budget);
                         // Replay Beam ult decisions if any, then auto_ult to end.
                         let mut dec_cursor = 0usize;
-                        let mut held_here: FxHashSet<String> = FxHashSet::default();
+                        let mut held_rules: FxHashMap<String, HoldRule> = FxHashMap::default();
                         let mut turns_taken = 0usize;
                         let mut err_opt: Option<String> = None;
-                        while dec_cursor < ult_decisions.len() && turns_taken < cfg.max_turns {
+                        while (dec_cursor < ult_decisions.len() || !held_rules.is_empty())
+                            && turns_taken < cfg.max_turns
+                        {
                             if !has_living_side(&csim, true) || !has_living_side(&csim, false) {
                                 break;
                             }
                             csim.auto_ult = false;
                             csim.world.auto_ult = false;
+                            release_holds_before_step(&mut csim, &mut held_rules);
                             let mut ult_guard = 0usize;
-                            while dec_cursor < ult_decisions.len() && ult_guard < 32 {
+                            while ult_guard < 32 {
                                 ult_guard += 1;
-                                let Some(ready_actor) = first_ready_unheld_ult(&csim, &held_here) else {
+                                let Some(ready_actor) = first_ready_unheld_ult(&csim, &held_rules)
+                                else {
                                     break;
                                 };
-                                let d = &ult_decisions[dec_cursor];
-                                if d.actor == ready_actor {
+                                if dec_cursor < ult_decisions.len()
+                                    && ult_decisions[dec_cursor].actor == ready_actor
+                                {
+                                    let d = &ult_decisions[dec_cursor];
                                     dec_cursor += 1;
                                     if d.choice == UltChoice::Cast {
                                         let tgt = d.target.as_ref().map(|t| vec![t.clone()]);
                                         match csim.cast_ultimate(&ready_actor, tgt) {
-                                            Ok(true) => held_here.clear(),
+                                            Ok(true) => clear_next_turn_holds(&mut held_rules),
                                             Ok(false) => {
-                                                held_here.insert(ready_actor);
+                                                held_rules
+                                                    .insert(ready_actor, HoldRule::NextTurn);
                                             }
                                             Err(e) => {
                                                 err_opt = Some(e);
@@ -1856,13 +2560,17 @@ pub fn refine_ally_targets(
                                             }
                                         }
                                     } else {
-                                        held_here.insert(ready_actor);
+                                        insert_hold_from_decision(
+                                            &mut held_rules,
+                                            ready_actor,
+                                            Some(d),
+                                        );
                                     }
                                 } else {
                                     match csim.cast_ultimate(&ready_actor, None) {
-                                        Ok(true) => held_here.clear(),
+                                        Ok(true) => clear_next_turn_holds(&mut held_rules),
                                         Ok(false) => {
-                                            held_here.insert(ready_actor);
+                                            held_rules.insert(ready_actor, HoldRule::NextTurn);
                                         }
                                         Err(e) => {
                                             err_opt = Some(e);
@@ -1881,15 +2589,20 @@ pub fn refine_ally_targets(
                             let prev_av = csim.world.current_av;
                             let prev_wave = csim.world.current_wave;
                             let prev_actor = csim.peek_next_actor();
+                            let was_player = prev_actor
+                                .as_deref()
+                                .is_some_and(|a| is_controllable_player_avatar(&csim, a));
                             match csim.step(None, None) {
                                 Ok(Some(_)) => {
                                     turns_taken += 1;
-                                    if csim.world.current_av > prev_av + 1e-4
-                                        || csim.world.current_wave != prev_wave
-                                        || prev_actor != csim.peek_next_actor()
-                                    {
-                                        held_here.clear();
-                                    }
+                                    tick_holds_after_step(
+                                        &mut csim,
+                                        &mut held_rules,
+                                        prev_actor.as_deref(),
+                                        was_player,
+                                        prev_av,
+                                        prev_wave,
+                                    );
                                 }
                                 Ok(None) => break,
                                 Err(e) => {
@@ -1977,7 +2690,7 @@ pub fn refine_ally_targets(
             cfg.av_budget
         };
         let mut dec_cursor = 0usize;
-        let mut held_here: FxHashSet<String> = FxHashSet::default();
+        let mut held_rules: FxHashMap<String, HoldRule> = FxHashMap::default();
         let mut turns_taken = 0usize;
         let mut ult_counts: FxHashMap<String, usize> = FxHashMap::default();
         // (actor, ult_nth, av, wave, target_ally, turns_taken, cloned_sim)
@@ -1990,18 +2703,21 @@ pub fn refine_ally_targets(
             if !has_living_side(&sim, true) || !has_living_side(&sim, false) {
                 break;
             }
+            release_holds_before_step(&mut sim, &mut held_rules);
             let mut ult_guard = 0usize;
             while ult_guard < 32 {
                 ult_guard += 1;
-                let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_here) else {
+                let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_rules) else {
                     break;
                 };
                 let mut should_cast = true;
                 let mut explicit_tgt: Option<String> = None;
+                let mut hold_dec: Option<UltDecision> = None;
                 if dec_cursor < ult_decisions.len() && ult_decisions[dec_cursor].actor == ready_actor
                 {
                     should_cast = ult_decisions[dec_cursor].choice == UltChoice::Cast;
                     explicit_tgt = ult_decisions[dec_cursor].target.clone();
+                    hold_dec = Some(ult_decisions[dec_cursor].clone());
                     dec_cursor += 1;
                 }
                 if should_cast {
@@ -2034,12 +2750,12 @@ pub fn refine_ally_targets(
                     }
                     let tgt_arg = explicit_tgt.map(|t| vec![t]);
                     if sim.cast_ultimate(&ready_actor, tgt_arg)? {
-                        held_here.clear();
+                        clear_next_turn_holds(&mut held_rules);
                     } else {
-                        held_here.insert(ready_actor);
+                        held_rules.insert(ready_actor, HoldRule::NextTurn);
                     }
                 } else {
-                    held_here.insert(ready_actor);
+                    insert_hold_from_decision(&mut held_rules, ready_actor, hold_dec.as_ref());
                 }
             }
             if !has_living_side(&sim, true)
@@ -2051,16 +2767,21 @@ pub fn refine_ally_targets(
             let prev_av = sim.world.current_av;
             let prev_wave = sim.world.current_wave;
             let prev_actor = sim.peek_next_actor();
+            let was_player = prev_actor
+                .as_deref()
+                .is_some_and(|a| is_controllable_player_avatar(&sim, a));
             if sim.step(None, None)?.is_none() {
                 break;
             }
             turns_taken += 1;
-            if sim.world.current_av > prev_av + 1e-4
-                || sim.world.current_wave != prev_wave
-                || prev_actor != sim.peek_next_actor()
-            {
-                held_here.clear();
-            }
+            tick_holds_after_step(
+                &mut sim,
+                &mut held_rules,
+                prev_actor.as_deref(),
+                was_player,
+                prev_av,
+                prev_wave,
+            );
         }
 
         if !candidates.is_empty() {
