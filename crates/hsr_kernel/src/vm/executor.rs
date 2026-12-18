@@ -3133,6 +3133,55 @@ impl BattleWorld {
                     self.destroy_modifier_with_lifecycle(uid)?;
                 }
             }
+            "RPG.GameCore.SetBpFeature" => {
+                self.sync_views();
+                let mod_name = {
+                    let s = str_val(
+                        map.get("SpecialBpFeature")
+                            .and_then(Value::as_object)
+                            .and_then(|o| o.get("ModifierName")),
+                    );
+                    if s.is_empty() {
+                        str_val(map.get("ModifierName"))
+                    } else {
+                        s
+                    }
+                };
+                if !mod_name.is_empty() {
+                    let targets: Vec<String> = if map.contains_key("TargetType") {
+                        resolve_target_type(self, map.get("TargetType"), ctx)
+                    } else {
+                        let owner = ctx
+                            .modifier_owner_id
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(ctx.caster_id.as_str());
+                        if owner.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![owner.to_string()]
+                        }
+                    };
+                    for tid in targets {
+                        let mut add_ctx = ctx.clone();
+                        add_ctx.ability_target_ids = vec![tid.clone()];
+                        let _ = self.add_modifier_with_lifecycle(
+                            &tid,
+                            &mod_name,
+                            &mod_name,
+                            None,
+                            None,
+                            None,
+                            false,
+                            None,
+                            false,
+                            FxHashMap::default(),
+                            FxHashMap::default(),
+                            &add_ctx,
+                        )?;
+                    }
+                }
+            }
             "RPG.GameCore.RemoveBpFeature" => {
                 // Special BP modes are represented by a named feature modifier on
                 // the ability owner. Tearing the feature down executes the same
@@ -9367,6 +9416,52 @@ mod tests {
             world.entity_dynamics.get(&("AllyB".to_string(), dotnet_hash("OwnerChangedHit"))).copied(),
             Some(1.0),
             "OnOwnerChanged must fire after updating summoner so ModifierOwnerEntity.GetSummoner resolves to AllyB"
+        );
+    }
+
+    #[test]
+    fn test_set_and_remove_bp_feature() {
+        let mut world = BattleWorld::new();
+        let boss = Entity::new(crate::entity::EntityId(1), "BossSam", 100.0, 1000.0, true);
+        world.add_entity(boss);
+        let ab_json = serde_json::json!({
+            "Name": "Ab_BpFeatureTest",
+            "Modifiers": {
+                "M_BurningBP": {}
+            }
+        });
+        std::sync::Arc::make_mut(&mut world.bundle)
+            .load_ability_json("Ab_BpFeatureTest", &ab_json.to_string())
+            .unwrap();
+
+        let mut ctx = ExecutionContext::new("BossSam", "Ab_BpFeatureTest");
+        let set_task = serde_json::json!({
+            "$type": "RPG.GameCore.SetBpFeature",
+            "SpecialBpFeature": {
+                "ModifierName": "M_BurningBP",
+                "DisplayStyle": "SamBurning"
+            }
+        });
+        world.execute_task(&set_task, &mut ctx).unwrap();
+        assert!(
+            !world
+                .modifier_engine
+                .get_owner_modifier_uids("BossSam", Some("M_BurningBP"))
+                .is_empty(),
+            "SetBpFeature should attach SpecialBpFeature.ModifierName to owner"
+        );
+
+        let rm_task = serde_json::json!({
+            "$type": "RPG.GameCore.RemoveBpFeature",
+            "ModifierNameOfSpeicalBp": "M_BurningBP"
+        });
+        world.execute_task(&rm_task, &mut ctx).unwrap();
+        assert!(
+            world
+                .modifier_engine
+                .get_owner_modifier_uids("BossSam", Some("M_BurningBP"))
+                .is_empty(),
+            "RemoveBpFeature should destroy the attached BP feature modifier"
         );
     }
 }
