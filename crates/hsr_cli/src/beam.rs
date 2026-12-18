@@ -63,6 +63,39 @@ pub struct UltDecision {
     pub turn_seq: usize,
 }
 
+/// Equipment-driven action-advance search priors derived from `BattleSetupSpec`
+/// (purely for search branching priority; all outcomes remain verified by `hsr_kernel`).
+#[derive(Debug, Clone, Default)]
+pub struct SolverPriors {
+    /// Actors with self-advance-on-Ult builds (e.g. Eagle 4pc `110`):
+    /// anchor `UntilAfterActorTurn { target_actor: self }` so Ult lands right after their own turn.
+    pub self_aa_on_ult_actors: FxHashSet<String>,
+    /// Actors with team-wide advance/speed-on-Ult builds (e.g. DDD `21018`, Messenger 4pc `114`):
+    /// expand `UntilAfterActorTurn` to both the 1st and 2nd upcoming allies even in multi-ready windows.
+    pub team_aa_on_ult_actors: FxHashSet<String>,
+}
+
+impl SolverPriors {
+    pub fn from_setup(spec: &hsr_kernel::builder::BattleSetupSpec) -> Self {
+        let mut out = Self::default();
+        for m in &spec.team {
+            if m.relic_sets.iter().any(|&(sid, req)| sid == 110 && req >= 4) {
+                out.self_aa_on_ult_actors.insert(m.name.clone());
+            }
+            if m.light_cone_id == Some(21018)
+                || m.relic_sets.iter().any(|&(sid, req)| sid == 114 && req >= 4)
+            {
+                out.team_aa_on_ult_actors.insert(m.name.clone());
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.self_aa_on_ult_actors.is_empty() && self.team_aa_on_ult_actors.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BeamConfig {
     pub beam_width: usize,
@@ -70,6 +103,7 @@ pub struct BeamConfig {
     pub av_budget: f64,
     pub max_turns: usize,
     pub workers: usize,
+    pub priors: SolverPriors,
 }
 
 impl Default for BeamConfig {
@@ -83,6 +117,7 @@ impl Default for BeamConfig {
                 .map(|n| n.get())
                 .unwrap_or(4)
                 .clamp(1, 8),
+            priors: SolverPriors::default(),
         }
     }
 }
@@ -531,28 +566,6 @@ pub fn beam_search_ult_timing(
 
 /// Same as `beam_search_ult_timing`, with an optional per-window progress callback
 /// `cb(window_explored, max_windows, evaluations, &best_metrics) -> bool` (return `false` to cancel).
-fn current_wave_enemy_hp_ratio(sim: &TurnSimulator) -> f64 {
-    let mut cur_hp = 0.0f64;
-    let mut max_hp = 0.0f64;
-    for e in &sim.world.entities {
-        if e.is_enemy
-            && e.is_alive_or_limbo()
-            && !e.is_countdown
-            && !e.is_battle_event
-            && e.base_max_hp.is_finite()
-            && e.base_max_hp > 0.0
-        {
-            cur_hp += e.current_hp.max(0.0);
-            max_hp += e.base_max_hp;
-        }
-    }
-    if max_hp > 0.0 {
-        cur_hp / max_hp
-    } else {
-        1.0
-    }
-}
-
 pub fn beam_search_ult_timing_with_progress(
     base_sim: &TurnSimulator,
     policies: Vec<(String, String)>,
@@ -739,7 +752,38 @@ pub fn beam_search_ult_timing_with_progress(
                                 });
                                 next_candidates.push(h_after);
                             }
-                            if ready_actors.len() == 1 {
+                            if cfg.priors.self_aa_on_ult_actors.contains(actor) {
+                                let dist_rem = node
+                                    .sim
+                                    .world
+                                    .get_entity(actor)
+                                    .map(|e| e.distance_remaining)
+                                    .unwrap_or(10000.0);
+                                if dist_rem < 9000.0 {
+                                    let rule_self = HoldRule::UntilAfterActorTurn {
+                                        target_actor: actor.clone(),
+                                        remaining_target_turns: 1,
+                                        remaining_player_turns: 4,
+                                    };
+                                    let mut h_self = node.clone();
+                                    h_self.held_rules.insert(actor.clone(), rule_self.clone());
+                                    h_self.last_was_hold = true;
+                                    h_self.last_was_turn_flip = false;
+                                    h_self.decisions.push(UltDecision {
+                                        actor: actor.clone(),
+                                        choice: UltChoice::Hold,
+                                        hold_rule: Some(rule_self),
+                                        target: None,
+                                        av: cur_av,
+                                        wave: cur_wave,
+                                        turn_seq: cur_seq,
+                                    });
+                                    next_candidates.push(h_self);
+                                }
+                            }
+                            if ready_actors.len() == 1
+                                || cfg.priors.team_aa_on_ult_actors.contains(actor)
+                            {
                                 if let Some(tgt2) = upcoming.get(1) {
                                     let rule_after2 = HoldRule::UntilAfterActorTurn {
                                         target_actor: tgt2.clone(),
@@ -764,9 +808,7 @@ pub fn beam_search_ult_timing_with_progress(
                                     next_candidates.push(h_after2);
                                 }
                             }
-                            if node.sim.world.pending_wave_count > 0
-                                && current_wave_enemy_hp_ratio(&node.sim) <= 0.55
-                            {
+                            if node.sim.world.pending_wave_count > 0 {
                                 let rule_wave = HoldRule::UntilNextWave {
                                     start_wave: cur_wave,
                                 };
@@ -2013,6 +2055,29 @@ pub fn refine_ult_delays(
                             remaining_target_turns: 1,
                             remaining_player_turns: 4,
                         });
+                    }
+                    if cfg.priors.self_aa_on_ult_actors.contains(&ready_actor) {
+                        let dist_rem = sim
+                            .world
+                            .get_entity(&ready_actor)
+                            .map(|e| e.distance_remaining)
+                            .unwrap_or(10000.0);
+                        if dist_rem < 9000.0 {
+                            cand_rules.push(HoldRule::UntilAfterActorTurn {
+                                target_actor: ready_actor.clone(),
+                                remaining_target_turns: 1,
+                                remaining_player_turns: 4,
+                            });
+                        }
+                    }
+                    if cfg.priors.team_aa_on_ult_actors.contains(&ready_actor) {
+                        if let Some(tgt2) = upcoming.get(1) {
+                            cand_rules.push(HoldRule::UntilAfterActorTurn {
+                                target_actor: tgt2.clone(),
+                                remaining_target_turns: 1,
+                                remaining_player_turns: 5,
+                            });
+                        }
                     }
                     if sim.world.pending_wave_count > 0 {
                         cand_rules.push(HoldRule::UntilNextWave {
@@ -3341,6 +3406,7 @@ mod tests {
                     av_budget: 120.0,
                     max_turns: 120,
                     workers: 2,
+                    priors: SolverPriors::default(),
                 };
                 let res =
                     beam_search_ult_timing(&base_sim, policies, &cfg).expect("beam search");
@@ -3353,5 +3419,32 @@ mod tests {
             })
             .expect("spawn test thread");
         handle.join().expect("join test thread");
+    }
+
+    #[test]
+    fn test_solver_priors_detects_aa_equipment() {
+        use hsr_kernel::builder::{BattleSetupSpec, TeamMemberSetup};
+        let mk = |name: &str, lc: Option<i64>, relics: Vec<(i64, i64)>| TeamMemberSetup {
+            name: name.to_string(),
+            light_cone_id: lc,
+            relic_sets: relics,
+            ..Default::default()
+        };
+        let spec = BattleSetupSpec {
+            stage_id: 1,
+            team: vec![
+                mk("Eagle4", None, vec![(110, 4)]),
+                mk("Eagle2Only", None, vec![(110, 2)]),
+                mk("DddHolder", Some(21018), vec![]),
+                mk("Messenger4", None, vec![(114, 4)]),
+            ],
+            ..Default::default()
+        };
+        let priors = SolverPriors::from_setup(&spec);
+        assert!(priors.self_aa_on_ult_actors.contains("Eagle4"));
+        assert!(!priors.self_aa_on_ult_actors.contains("Eagle2Only"));
+        assert!(priors.team_aa_on_ult_actors.contains("DddHolder"));
+        assert!(priors.team_aa_on_ult_actors.contains("Messenger4"));
+        assert!(!priors.is_empty());
     }
 }

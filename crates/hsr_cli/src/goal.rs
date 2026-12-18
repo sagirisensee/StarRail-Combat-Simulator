@@ -538,6 +538,7 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
         av_budget: max_av,
         max_turns: args.max_turns,
         workers: args.jobs,
+        priors: crate::beam::SolverPriors::from_setup(&spec),
     };
 
     let mut best_ally_targets: FxHashMap<String, String> = FxHashMap::default();
@@ -802,6 +803,7 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
         av_budget: max_av,
         max_turns: args.max_turns,
         workers: args.jobs,
+        priors: crate::beam::SolverPriors::default(),
     };
 
     let mut evaluated: Vec<EvaluatedProposal> = Vec::new();
@@ -824,6 +826,8 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
             } else {
                 polished_paid += 1;
             }
+            let mut cand_polish_cfg = polish_cfg.clone();
+            cand_polish_cfg.priors = crate::beam::SolverPriors::from_setup(&prop.spec);
             match eval_candidate_polished(
                 &data_root,
                 &ability_index,
@@ -831,7 +835,7 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
                 &best_m.policies,
                 &best_ally_targets,
                 best_enemy_aim.as_deref(),
-                &polish_cfg,
+                &cand_polish_cfg,
             ) {
                 Ok(pm) if compare_rollouts_desc(&pm, &fast_m) == Ordering::Less => (pm, true),
                 _ => (fast_m, true),

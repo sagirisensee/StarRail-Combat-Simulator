@@ -147,8 +147,9 @@ pub struct RolloutMetrics {
 pub const AV_TIE_EPS: f64 = 1e-3;
 
 /// Selects up to `limit` diverse seeds from sorted `ranked` rollouts:
-/// always keeps `ranked[0]`, prefers candidates with either a distinct AV/victory outcome or
-/// >= 2 differing member policies from all selected seeds, then falls back to distinct signatures.
+/// always keeps `ranked[0]`; Pass 1 picks distinct `(victory, av_cents)` outcomes;
+/// Pass 2 falls back to candidates differing in >= 2 member policies;
+/// Pass 3 falls back to distinct `(victory, av_cents, dmg_100)` signatures.
 fn select_diverse_seeds<'a>(ranked: &'a [RolloutMetrics], limit: usize) -> Vec<&'a RolloutMetrics> {
     if ranked.is_empty() || limit == 0 {
         return Vec::new();
@@ -167,6 +168,7 @@ fn select_diverse_seeds<'a>(ranked: &'a [RolloutMetrics], limit: usize) -> Vec<&
     let mut seen_sigs: FxHashSet<(bool, i64, i64)> = FxHashSet::default();
     seen_sigs.insert(sig_of(&ranked[0]));
 
+    // Pass 1: strictly distinct (victory, av_cents) outcomes.
     for cand in ranked.iter().skip(1) {
         if seeds.len() >= limit {
             break;
@@ -175,20 +177,38 @@ fn select_diverse_seeds<'a>(ranked: &'a [RolloutMetrics], limit: usize) -> Vec<&
         let distinct_av = seeds
             .iter()
             .all(|s| (s.victory, (s.final_av * 100.0).round() as i64) != cand_av);
-        let diverse_pol = seeds.iter().all(|s| {
-            cand.policies
-                .iter()
-                .zip(s.policies.iter())
-                .filter(|(a, b)| a != b)
-                .count()
-                >= 2
-        });
-        if distinct_av || diverse_pol {
+        if distinct_av {
             seen_sigs.insert(sig_of(cand));
             seeds.push(cand);
         }
     }
 
+    // Pass 2: fallback to >= 2 differing member policies (not already in seen_sigs).
+    if seeds.len() < limit {
+        for cand in ranked.iter().skip(1) {
+            if seeds.len() >= limit {
+                break;
+            }
+            let sig = sig_of(cand);
+            if seen_sigs.contains(&sig) {
+                continue;
+            }
+            let diverse_pol = seeds.iter().all(|s| {
+                cand.policies
+                    .iter()
+                    .zip(s.policies.iter())
+                    .filter(|(a, b)| a != b)
+                    .count()
+                    >= 2
+            });
+            if diverse_pol {
+                seen_sigs.insert(sig);
+                seeds.push(cand);
+            }
+        }
+    }
+
+    // Pass 3: final fallback to distinct (victory, av_cents, dmg_100) signatures.
     if seeds.len() < limit {
         for cand in ranked.iter().skip(1) {
             if seeds.len() >= limit {
@@ -1529,12 +1549,36 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         // Select up to `beam_seeds` diverse seeds from Phase 1.
         let seeds = select_diverse_seeds(&ranked, args.beam_seeds.max(1));
 
+        let solver_priors = crate::beam::SolverPriors::from_setup(&spec);
+        if !solver_priors.is_empty() {
+            let mut tags: Vec<String> = Vec::new();
+            if !solver_priors.self_aa_on_ult_actors.is_empty() {
+                let mut names: Vec<&str> = solver_priors
+                    .self_aa_on_ult_actors
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                names.sort();
+                tags.push(format!("selfAA=[{}]", names.join(",")));
+            }
+            if !solver_priors.team_aa_on_ult_actors.is_empty() {
+                let mut names: Vec<&str> = solver_priors
+                    .team_aa_on_ult_actors
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                names.sort();
+                tags.push(format!("teamAA=[{}]", names.join(",")));
+            }
+            println!("  Equipment AA Priors: {}", tags.join(" "));
+        }
         let cfg = crate::beam::BeamConfig {
             beam_width: args.beam_width,
             max_windows: args.max_windows,
             av_budget: max_av,
             max_turns: args.max_turns,
             workers: n_jobs,
+            priors: solver_priors.clone(),
         };
 
         for (seed_idx, winner) in seeds.iter().enumerate() {
@@ -1903,6 +1947,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             },
                             max_turns: cfg.max_turns,
                             workers: cfg.workers,
+                            priors: cfg.priors.clone(),
                         };
                         match crate::beam::beam_search_ult_timing(
                             &retargeted_base,
@@ -2144,6 +2189,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             av_budget: max_av,
                             max_turns: args.max_turns,
                             workers: n_jobs,
+                            priors: crate::beam::SolverPriors::from_setup(&spec),
                         };
                         for round in 1..=args.ai_rounds {
                             let cur_audit = hsr_kernel::audit::audit_turn_log(&best_sim);

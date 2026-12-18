@@ -1847,6 +1847,7 @@ fn handle_optimize_sse(
         av_budget,
         max_turns: max_steps,
         workers: n_jobs,
+        priors: crate::beam::SolverPriors::from_setup(&spec),
     };
 
     let mut beam_hold_diffs: Vec<Value> = Vec::new();
@@ -2120,6 +2121,7 @@ fn handle_optimize_sse(
                     },
                     max_turns: beam_cfg.max_turns,
                     workers: beam_cfg.workers,
+                    priors: beam_cfg.priors.clone(),
                 };
                 if let Ok(p5) = crate::beam::beam_search_ult_timing(
                     &retargeted_base,
