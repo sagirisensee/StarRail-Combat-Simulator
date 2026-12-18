@@ -146,6 +146,62 @@ pub struct RolloutMetrics {
 /// earlier wave clears or higher damage.
 pub const AV_TIE_EPS: f64 = 1e-3;
 
+/// Selects up to `limit` diverse seeds from sorted `ranked` rollouts:
+/// always keeps `ranked[0]`, prefers candidates with either a distinct AV/victory outcome or
+/// >= 2 differing member policies from all selected seeds, then falls back to distinct signatures.
+fn select_diverse_seeds<'a>(ranked: &'a [RolloutMetrics], limit: usize) -> Vec<&'a RolloutMetrics> {
+    if ranked.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut seeds: Vec<&'a RolloutMetrics> = vec![&ranked[0]];
+    if limit == 1 {
+        return seeds;
+    }
+    let sig_of = |m: &RolloutMetrics| {
+        (
+            m.victory,
+            (m.final_av * 100.0).round() as i64,
+            (m.player_damage / 100.0).round() as i64,
+        )
+    };
+    let mut seen_sigs: FxHashSet<(bool, i64, i64)> = FxHashSet::default();
+    seen_sigs.insert(sig_of(&ranked[0]));
+
+    for cand in ranked.iter().skip(1) {
+        if seeds.len() >= limit {
+            break;
+        }
+        let cand_av = (cand.victory, (cand.final_av * 100.0).round() as i64);
+        let distinct_av = seeds
+            .iter()
+            .all(|s| (s.victory, (s.final_av * 100.0).round() as i64) != cand_av);
+        let diverse_pol = seeds.iter().all(|s| {
+            cand.policies
+                .iter()
+                .zip(s.policies.iter())
+                .filter(|(a, b)| a != b)
+                .count()
+                >= 2
+        });
+        if distinct_av || diverse_pol {
+            seen_sigs.insert(sig_of(cand));
+            seeds.push(cand);
+        }
+    }
+
+    if seeds.len() < limit {
+        for cand in ranked.iter().skip(1) {
+            if seeds.len() >= limit {
+                break;
+            }
+            if seen_sigs.insert(sig_of(cand)) {
+                seeds.push(cand);
+            }
+        }
+    }
+    seeds
+}
+
 /// Rank two rollouts:
 /// 1. victory > timeout > defeat
 /// 2. on victory: faster `final_av` (with `AV_TIE_EPS`), then faster intermediate `wave_clear_avs`, then higher `player_damage`
@@ -667,7 +723,7 @@ fn score_spec_variant(
         return Err(e);
     }
     let mut ranked = results.into_inner().unwrap();
-    ranked.sort_by(compare_rollouts_desc);
+    ranked.sort_by(|a, b| compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies)));
     let best = ranked
         .into_iter()
         .next()
@@ -1416,7 +1472,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
 
     let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
     let mut ranked = results.into_inner().unwrap();
-    ranked.sort_by(compare_rollouts_desc);
+    ranked.sort_by(|a, b| compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies)));
 
     let sims_per_sec = if search_ms > 0.0 {
         ranked.len() as f64 / (search_ms / 1000.0)
@@ -1470,25 +1526,8 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
     let mut best_flips: Vec<crate::beam::ActionFlip> = Vec::new();
 
     if !ranked.is_empty() {
-        // Select up to `beam_seeds` distinct-outcome seeds from Phase 1 (avoiding identical-AV/damage ties).
-        let mut seeds: Vec<&RolloutMetrics> = Vec::new();
-        let mut seen_seed_sigs: FxHashSet<(bool, i64, i64)> = FxHashSet::default();
-        for cand in &ranked {
-            let sig = (
-                cand.victory,
-                (cand.final_av * 100.0).round() as i64,
-                (cand.player_damage / 100.0).round() as i64,
-            );
-            if seen_seed_sigs.insert(sig) {
-                seeds.push(cand);
-                if seeds.len() >= args.beam_seeds.max(1) {
-                    break;
-                }
-            }
-        }
-        if seeds.is_empty() {
-            seeds.push(&ranked[0]);
-        }
+        // Select up to `beam_seeds` diverse seeds from Phase 1.
+        let seeds = select_diverse_seeds(&ranked, args.beam_seeds.max(1));
 
         let cfg = crate::beam::BeamConfig {
             beam_width: args.beam_width,
@@ -1968,26 +2007,11 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 }
             });
             let mut orig_ranked = orig_res.into_inner().unwrap();
-            orig_ranked.sort_by(compare_rollouts_desc);
+            orig_ranked.sort_by(|a, b| {
+                compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies))
+            });
             if !orig_ranked.is_empty() {
-                let mut orig_seeds: Vec<&RolloutMetrics> = Vec::new();
-                let mut seen_orig_sigs: FxHashSet<(bool, i64, i64)> = FxHashSet::default();
-                for cand in &orig_ranked {
-                    let sig = (
-                        cand.victory,
-                        (cand.final_av * 100.0).round() as i64,
-                        (cand.player_damage / 100.0).round() as i64,
-                    );
-                    if seen_orig_sigs.insert(sig) {
-                        orig_seeds.push(cand);
-                        if orig_seeds.len() >= args.beam_seeds.max(1) {
-                            break;
-                        }
-                    }
-                }
-                if orig_seeds.is_empty() {
-                    orig_seeds.push(&orig_ranked[0]);
-                }
+                let orig_seeds = select_diverse_seeds(&orig_ranked, args.beam_seeds.max(1));
 
                 let mut orig_best: Option<(
                     RolloutMetrics,
