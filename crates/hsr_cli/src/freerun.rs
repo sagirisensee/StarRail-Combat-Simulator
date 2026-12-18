@@ -956,6 +956,12 @@ fn summarize_human_strategy(
                         d.actor, d.av, d.wave, target_actor
                     ));
                 }
+                Some(crate::beam::HoldRule::UntilNextWave { .. }) => {
+                    lines.push(format!(
+                        "{} @ {:.1} AV (W{})：留大至下一波次释放",
+                        d.actor, d.av, d.wave
+                    ));
+                }
                 _ => {
                     let start_av = d.av;
                     let mut end_av = d.av;
@@ -1296,6 +1302,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
     }
 
     // Unified comprehensive auto-solver mode (--auto)
+    let orig_base_sim = base_sim.clone();
     let mut opening_diffs: Vec<String> = Vec::new();
     if args.optimize_opening || args.optimize_buffs {
         let probe_jobs = args
@@ -1597,6 +1604,9 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                 target_actor,
                                 ..
                             }) => format!("{}@av={:.1}(w{},after:{})", d.actor, d.av, d.wave, target_actor),
+                            Some(crate::beam::HoldRule::UntilNextWave { .. }) => {
+                                format!("{}@av={:.1}(w{},next_wave)", d.actor, d.av, d.wave)
+                            }
                             _ => format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave),
                         })
                         .collect();
@@ -1740,6 +1750,65 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         Err(e) => eprintln!("  2-Move Lookahead Refine failed: {e}"),
                     }
 
+                    match crate::beam::refine_ult_delays(
+                        &targeted_base,
+                        &pre_beam_winner.policies,
+                        &seed_decisions,
+                        &combined_flips,
+                        (final_m.clone(), final_sum.clone(), final_sim.clone()),
+                        &cfg,
+                        deadline,
+                    ) {
+                        Ok(ures) => {
+                            if !ures.added_holds.is_empty() {
+                                let ub = &ures.best_metrics;
+                                let uholds: Vec<String> = ures
+                                    .added_holds
+                                    .iter()
+                                    .map(|d| match &d.hold_rule {
+                                        Some(crate::beam::HoldRule::UntilBeforeActorTurn {
+                                            target_actor,
+                                            ..
+                                        }) => format!(
+                                            "{}@av={:.1}(w{},before:{})",
+                                            d.actor, d.av, d.wave, target_actor
+                                        ),
+                                        Some(crate::beam::HoldRule::UntilAfterActorTurn {
+                                            target_actor,
+                                            ..
+                                        }) => format!(
+                                            "{}@av={:.1}(w{},after:{})",
+                                            d.actor, d.av, d.wave, target_actor
+                                        ),
+                                        Some(crate::beam::HoldRule::UntilNextWave { .. }) => {
+                                            format!(
+                                                "{}@av={:.1}(w{},next_wave)",
+                                                d.actor, d.av, d.wave
+                                            )
+                                        }
+                                        _ => format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave),
+                                    })
+                                    .collect();
+                                println!(
+                                    "  Post-Beam Ult Delay Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
+                                    ures.evaluations,
+                                    ures.elapsed_ms,
+                                    ub.player_damage,
+                                    ub.player_damage - final_m.player_damage,
+                                    ub.final_av,
+                                    ub.final_av - final_m.final_av,
+                                    ub.victory,
+                                    uholds.join(", ")
+                                );
+                                seed_decisions.extend(ures.added_holds);
+                                final_m = ures.best_metrics;
+                                final_sum = ures.best_summary;
+                                final_sim = ures.best_sim;
+                            }
+                        }
+                        Err(e) => eprintln!("  Post-Beam Ult Delay Refine failed: {e}"),
+                    }
+
                     let mut global_changes: Vec<(String, String)> = Vec::new();
                     match crate::beam::refine_ally_targets(
                         &targeted_base,
@@ -1845,6 +1914,187 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                     }
                 }
                 Err(e) => eprintln!("  Beam Ult Polish failed: {e}"),
+            }
+        }
+        if !opening_diffs.is_empty() && deadline.is_none_or(|d| Instant::now() < d) {
+            // Monotonic guard: also verify the best policy on the original log opening/buffs
+            // so coarse opening probing never causes a regression vs baseline opening.
+            let orig_probe_pols: Vec<Vec<(String, String)>> = if deadline.is_some() {
+                let mut v: Vec<Vec<(String, String)>> = ranked
+                    .iter()
+                    .take(8)
+                    .map(|m| m.policies.clone())
+                    .collect();
+                for p in grid.iter().take(24) {
+                    if !v.contains(p) {
+                        v.push(p.clone());
+                    }
+                }
+                v
+            } else {
+                grid.clone()
+            };
+            let orig_next = Mutex::new(0usize);
+            let orig_res: Mutex<Vec<RolloutMetrics>> =
+                Mutex::new(Vec::with_capacity(orig_probe_pols.len()));
+            std::thread::scope(|s| {
+                for _ in 0..n_jobs.min(orig_probe_pols.len().max(1)).max(1) {
+                    let orig_next = &orig_next;
+                    let orig_res = &orig_res;
+                    let orig_probe_pols = &orig_probe_pols;
+                    let wb = orig_base_sim.clone();
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(s, move || loop {
+                            let idx = {
+                                let mut g = orig_next.lock().unwrap();
+                                if *g >= orig_probe_pols.len() {
+                                    break;
+                                }
+                                let c = *g;
+                                *g += 1;
+                                c
+                            };
+                            if let Ok((m, _)) = evaluate_cloned_rollout(
+                                &wb,
+                                orig_probe_pols[idx].clone(),
+                                max_av,
+                                args.max_turns,
+                            ) {
+                                orig_res.lock().unwrap().push(m);
+                            }
+                        })
+                        .expect("spawn monotonic guard probe");
+                }
+            });
+            let mut orig_ranked = orig_res.into_inner().unwrap();
+            orig_ranked.sort_by(compare_rollouts_desc);
+            if !orig_ranked.is_empty() {
+                let mut orig_seeds: Vec<&RolloutMetrics> = Vec::new();
+                let mut seen_orig_sigs: FxHashSet<(bool, i64, i64)> = FxHashSet::default();
+                for cand in &orig_ranked {
+                    let sig = (
+                        cand.victory,
+                        (cand.final_av * 100.0).round() as i64,
+                        (cand.player_damage / 100.0).round() as i64,
+                    );
+                    if seen_orig_sigs.insert(sig) {
+                        orig_seeds.push(cand);
+                        if orig_seeds.len() >= args.beam_seeds.max(1) {
+                            break;
+                        }
+                    }
+                }
+                if orig_seeds.is_empty() {
+                    orig_seeds.push(&orig_ranked[0]);
+                }
+
+                let mut orig_best: Option<(
+                    RolloutMetrics,
+                    TurnSimulator,
+                    Vec<crate::beam::UltDecision>,
+                    Vec<crate::beam::ActionFlip>,
+                )> = None;
+                for orig_winner in orig_seeds {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        break;
+                    }
+                    let mut orig_targeted = orig_base_sim.clone();
+                    let mut orig_pre = orig_winner.clone();
+                    if let Ok(js) = crate::beam::sweep_joint_ally_targets(
+                        &orig_targeted,
+                        &orig_pre.policies,
+                        &orig_pre,
+                        &cfg,
+                    ) {
+                        for (sup, ally) in &js.best_targets {
+                            if let Some(e) = orig_targeted.world.get_entity_mut(sup) {
+                                e.default_ally_target = Some(ally.clone());
+                            }
+                        }
+                        orig_pre = js.best_metrics;
+                    }
+                    if let Ok(es) = crate::beam::sweep_enemy_target_policy(
+                        &orig_targeted,
+                        &orig_pre.policies,
+                        &orig_pre,
+                        &cfg,
+                    ) {
+                        if es.has_changes() {
+                            crate::beam::apply_enemy_target_sweep(&mut orig_targeted, &es);
+                            orig_pre = es.best_metrics;
+                        }
+                    }
+                    let mut ob_cb = |_: usize, _: usize, _: usize, _: &RolloutMetrics| {
+                        deadline.is_none_or(|d| Instant::now() < d)
+                    };
+                    if let Ok(ob) = crate::beam::beam_search_ult_timing_with_progress(
+                        &orig_targeted,
+                        orig_pre.policies.clone(),
+                        &cfg,
+                        Some(&mut ob_cb),
+                    ) {
+                        let mut om = ob.best_metrics;
+                        let mut osum = ob.best_summary;
+                        let mut osim = ob.best_sim;
+                        let mut odec = ob.best_decisions;
+                        let mut oflips = ob.best_turn_flips;
+                        if let Ok(orres) = crate::beam::refine_per_action_ea_with_flips(
+                            &orig_targeted,
+                            &orig_pre.policies,
+                            &odec,
+                            &oflips,
+                            (om.clone(), osum.clone(), osim.clone()),
+                            &cfg,
+                            2,
+                        ) {
+                            if !orres.flips.is_empty() {
+                                oflips.extend(orres.flips);
+                            }
+                            om = orres.best_metrics;
+                            osum = orres.best_summary;
+                            osim = orres.best_sim;
+                        }
+                        if let Ok(oures) = crate::beam::refine_ult_delays(
+                            &orig_targeted,
+                            &orig_pre.policies,
+                            &odec,
+                            &oflips,
+                            (om.clone(), osum.clone(), osim.clone()),
+                            &cfg,
+                            deadline,
+                        ) {
+                            if !oures.added_holds.is_empty() {
+                                odec.extend(oures.added_holds);
+                                om = oures.best_metrics;
+                                osim = oures.best_sim;
+                            }
+                        }
+                        let is_better_orig = orig_best
+                            .as_ref()
+                            .is_none_or(|(cur, _, _, _)| {
+                                compare_rollouts_desc(&om, cur) == Ordering::Less
+                            });
+                        if is_better_orig {
+                            orig_best = Some((om, osim, odec, oflips));
+                        }
+                    }
+                }
+                if let Some((om, osim, odec, oflips)) = orig_best {
+                    let beats_opt = refined_best.as_ref().map_or(true, |(cur, _)| {
+                        compare_rollouts_desc(&om, cur) == Ordering::Less
+                    });
+                    if beats_opt {
+                        println!(
+                            "  [Monotonic Guard] 原日志开局更优 (dmg={:.0} av={:.2} win={})，已自动切回原开局条件",
+                            om.player_damage, om.final_av, om.victory
+                        );
+                        refined_best = Some((om, osim));
+                        best_decisions = odec;
+                        best_flips = oflips;
+                        opening_diffs.clear();
+                    }
+                }
             }
         }
         if seeds.len() > 1 {
