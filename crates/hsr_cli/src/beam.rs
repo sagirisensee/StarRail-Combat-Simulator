@@ -111,7 +111,7 @@ pub struct BeamConfig {
 impl Default for BeamConfig {
     fn default() -> Self {
         Self {
-            beam_width: 6,
+            beam_width: 8,
             max_windows: 28,
             av_budget: 450.0,
             max_turns: 400,
