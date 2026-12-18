@@ -1350,8 +1350,23 @@ pub fn resolve_selectable_stage_buffs(tables: &mut ExcelTables, stage_id: i64) -
         }
     }
 
-    // 3. Peak Boss (AA): ChallengePeakBossConfig.(EventIDList/HardEventIDList) -> BuffList
+    // 3. Peak Boss (AA): ChallengePeakConfig.(EventIDList -> ID) & ChallengePeakBossConfig.(ID/EventIDList/HardEventIDList) -> BuffList
+    let mut peak_id: Option<i64> = None;
+    for row in tables.try_read_excel_rows("ChallengePeakConfig.json") {
+        let matched = row
+            .get("EventIDList")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| unwrap_excel_i64(Some(x), 0) == stage_id));
+        if matched {
+            let pid = unwrap_excel_i64(row.get("ID"), 0);
+            if pid > 0 {
+                peak_id = Some(pid);
+                break;
+            }
+        }
+    }
     for row in tables.try_read_excel_rows("ChallengePeakBossConfig.json") {
+        let m0 = peak_id.is_some_and(|pid| unwrap_excel_i64(row.get("ID"), 0) == pid);
         let m1 = row
             .get("EventIDList")
             .and_then(Value::as_array)
@@ -1360,7 +1375,7 @@ pub fn resolve_selectable_stage_buffs(tables: &mut ExcelTables, stage_id: i64) -
             .get("HardEventIDList")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|x| unwrap_excel_i64(Some(x), 0) == stage_id));
-        if m1 || m2 {
+        if m0 || m1 || m2 {
             if let Some(arr) = row.get("BuffList").and_then(Value::as_array) {
                 for x in arr {
                     push_id(unwrap_excel_i64(Some(x), 0));
@@ -2253,3 +2268,24 @@ pub fn normalize_elem(raw: &str) -> &'static str {
 
 #[allow(dead_code)]
 fn _unused(_p: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_resolve_selectable_stage_buffs_peak_normal() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("data")
+            .join("TurnBasedGameData");
+        if !root.join("ExcelOutput").is_dir() {
+            return;
+        }
+        let mut tables = ExcelTables::new(&root);
+        let buffs = resolve_selectable_stage_buffs(&mut tables, 30510021);
+        assert_eq!(buffs, vec![3033082, 3033083, 3033084]);
+    }
+}

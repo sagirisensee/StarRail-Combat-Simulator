@@ -658,6 +658,15 @@ impl BattleWorld {
                     });
                     return vec![candidates[0].name.clone()];
                 }
+                "adds" => {
+                    candidates.sort_by(|a, b| {
+                        a.is_boss
+                            .cmp(&b.is_boss)
+                            .then_with(|| a.base_max_hp.total_cmp(&b.base_max_hp))
+                            .then_with(|| a.current_hp.total_cmp(&b.current_hp))
+                    });
+                    return vec![candidates[0].name.clone()];
+                }
                 _ => {
                     candidates.sort_by(|a, b| {
                         b.is_boss

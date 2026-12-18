@@ -531,6 +531,28 @@ pub fn beam_search_ult_timing(
 
 /// Same as `beam_search_ult_timing`, with an optional per-window progress callback
 /// `cb(window_explored, max_windows, evaluations, &best_metrics) -> bool` (return `false` to cancel).
+fn current_wave_enemy_hp_ratio(sim: &TurnSimulator) -> f64 {
+    let mut cur_hp = 0.0f64;
+    let mut max_hp = 0.0f64;
+    for e in &sim.world.entities {
+        if e.is_enemy
+            && e.is_alive_or_limbo()
+            && !e.is_countdown
+            && !e.is_battle_event
+            && e.base_max_hp.is_finite()
+            && e.base_max_hp > 0.0
+        {
+            cur_hp += e.current_hp.max(0.0);
+            max_hp += e.base_max_hp;
+        }
+    }
+    if max_hp > 0.0 {
+        cur_hp / max_hp
+    } else {
+        1.0
+    }
+}
+
 pub fn beam_search_ult_timing_with_progress(
     base_sim: &TurnSimulator,
     policies: Vec<(String, String)>,
@@ -742,7 +764,9 @@ pub fn beam_search_ult_timing_with_progress(
                                     next_candidates.push(h_after2);
                                 }
                             }
-                            if node.sim.world.pending_wave_count > 0 {
+                            if node.sim.world.pending_wave_count > 0
+                                && current_wave_enemy_hp_ratio(&node.sim) <= 0.55
+                            {
                                 let rule_wave = HoldRule::UntilNextWave {
                                     start_wave: cur_wave,
                                 };
@@ -2676,12 +2700,12 @@ pub fn sweep_enemy_target_policy(
             return Err(e);
         }
         let mut results = scored.into_inner().unwrap();
-        results.sort_by(|a, b| compare_rollouts_desc(&a.1, &b.1));
+        results.sort_by(|a, b| compare_rollouts_desc(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
         Ok(results)
     };
 
-    // Stage 1: Global team-wide enemy target policy (4 evals).
-    let global_modes: [&'static str; 4] = ["unbroken", "broken", "lowest_hp", "center"];
+    // Stage 1: Global team-wide enemy target policy (5 evals).
+    let global_modes: [&'static str; 5] = ["unbroken", "broken", "lowest_hp", "center", "adds"];
     let stage1_items: Vec<(String, Box<dyn Fn(&mut TurnSimulator) + Send + Sync>)> = global_modes
         .iter()
         .map(|&mode| {
@@ -2712,7 +2736,7 @@ pub fn sweep_enemy_target_policy(
     // Stage 2: Per-wave enemy target override (Wave 1 vs Wave 2+) when multi-wave.
     let base_mode_str = best_policy.as_deref().unwrap_or("boss").to_string();
     if best_metrics.final_wave >= 2 || baseline.final_wave >= 2 {
-        let wave_modes: [&'static str; 4] = ["boss", "unbroken", "lowest_hp", "center"];
+        let wave_modes: [&'static str; 5] = ["boss", "unbroken", "lowest_hp", "center", "adds"];
         for target_wave in [1i32, 2i32] {
             let mut stage2_items: Vec<(String, Box<dyn Fn(&mut TurnSimulator) + Send + Sync>)> =
                 Vec::new();
