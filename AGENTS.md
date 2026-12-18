@@ -66,13 +66,16 @@ cargo build --release -p hsr_cli
 # 1) 单次自由模拟
 ./target/release/hsr freerun <log_substr> --av 200 --timeline
 
-# 2) 全队轮转网格搜索 + 防死锁终结技时机 Beam Search
-./target/release/hsr freerun <log_substr> --search --beam --beam-width 6 --av 200 --top 5
+# 2) 唯一综合自动搜轴（轮转网格 + 敌友目标扫描 + 联合 Beam + 逐动精修）
+./target/release/hsr freerun <log_substr> --auto --av 200 --top 5
 
-# 3) 吞吐量与 TurnSimulator::clone() 确定性基准
+# 3) 目标驱动自动排轴 + 配速/遗器/光锥/星魂反推
+./target/release/hsr goal <log_substr> --target-cycle 0
+
+# 4) 吞吐量与 TurnSimulator::clone() 确定性基准
 ./target/release/hsr bench <log_substr> --iters 16 --av 200
 
-# 4) 启动纯 Rust Web 服务（托管 web/dist + 全量 9 个 API 端点）
+# 5) 启动纯 Rust Web 服务（托管 web/dist + 全量 9 个 API 端点）
 ./target/release/hsr serve --port 8000
 ```
 
@@ -86,7 +89,7 @@ cargo build --release -p hsr_cli
   - **强类型 `DeathState` 状态机**：只走官方 `ConfigAbility`（`Local_SPAdd` + `OnListenCharacterDie`）单一路径；
   - **严格门禁**：新增表现层节点进 `vm/prunable.rs` / `hsr_data/src/prunable.rs` 白名单，机械算子进 `vm/ops/{combat,modifier,turn,stage,dynamic}.rs` 原生实现。
 - **`crates/hsr_reconcile`**：纯 V2 JSONL 解析、机械随机真值提取（`oracle/{mod,enemy,replay,rng}.rs`）、33 条黄金用例表（`golden_cases.rs`）与自动对账/分流（`reconciler.rs` / `triage.rs`）。
-- **`crates/hsr_cli`**：`reconcile` / `triage` / `inspect` / `query` / `freerun` / `beam` / `bench` / `serve` 统一入口。
+- **`crates/hsr_cli`**：`reconcile` / `triage` / `inspect` / `query` / `freerun` / `goal` / `bench` / `serve` 统一入口。
 
 ---
 

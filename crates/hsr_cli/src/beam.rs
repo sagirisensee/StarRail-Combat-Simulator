@@ -67,6 +67,7 @@ impl Default for BeamConfig {
 }
 
 pub struct BeamSearchResult {
+    #[allow(dead_code)]
     pub baseline_metrics: RolloutMetrics,
     pub best_metrics: RolloutMetrics,
     pub best_summary: BattleSummary,
@@ -75,6 +76,7 @@ pub struct BeamSearchResult {
     /// Per-turn `Skill <-> Basic` flips discovered jointly inside Beam Search.
     pub best_turn_flips: Vec<ActionFlip>,
     pub evaluations: usize,
+    #[allow(dead_code)]
     pub windows_explored: usize,
     pub elapsed_ms: f64,
 }

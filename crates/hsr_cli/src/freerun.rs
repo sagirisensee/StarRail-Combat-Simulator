@@ -324,8 +324,7 @@ pub struct FreerunArgs {
     pub policy_overrides: Vec<(String, String)>,
     pub timeline: bool,
     pub json_out: Option<PathBuf>,
-    pub search: bool,
-    pub beam: bool,
+    pub auto: bool,
     pub beam_width: usize,
     pub beam_seeds: usize,
     pub max_windows: usize,
@@ -350,8 +349,7 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
         policy_overrides: Vec::new(),
         timeline: false,
         json_out: None,
-        search: false,
-        beam: false,
+        auto: false,
         beam_width: 6,
         beam_seeds: 2,
         max_windows: 28,
@@ -409,8 +407,7 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
                 let v = raw.get(i).ok_or("missing value for --json")?;
                 out.json_out = Some(PathBuf::from(v));
             }
-            "--search" => out.search = true,
-            "--beam" => out.beam = true,
+            "--auto" | "--search" | "--beam" => out.auto = true,
             "--beam-width" => {
                 i += 1;
                 let v = raw.get(i).ok_or("missing value for --beam-width")?;
@@ -706,161 +703,12 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         }
     }
 
-    if !args.search {
+    if !args.auto {
         let policies: Vec<(String, String)> = spec
             .team
             .iter()
             .map(|m| (m.name.clone(), m.policy.clone()))
             .collect();
-
-        if args.beam {
-            let workers = args.jobs.unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .clamp(1, 8)
-            });
-            let cfg = crate::beam::BeamConfig {
-                beam_width: args.beam_width,
-                max_windows: args.max_windows,
-                av_budget: max_av,
-                max_turns: args.max_turns,
-                workers,
-            };
-            let res = match crate::beam::beam_search_ult_timing(&base_sim, policies, &cfg) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("Beam search failed: {e}");
-                    return 1;
-                }
-            };
-            let base = &res.baseline_metrics;
-            let best = &res.best_metrics;
-            let holds: Vec<String> = res
-                .best_decisions
-                .iter()
-                .filter(|d| d.choice == crate::beam::UltChoice::Hold)
-                .map(|d| format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave))
-                .collect();
-            println!(
-                "FreeRun Beam Search [{label}] stage={} width={} windows={} evals={} wall={:.1}ms",
-                spec.stage_id,
-                cfg.beam_width,
-                res.windows_explored,
-                res.evaluations,
-                res.elapsed_ms
-            );
-            println!(
-                "  Baseline (auto_ult): dmg={:.0} av={:.2} c{} w{} win={}",
-                base.player_damage, base.final_av, base.final_cycle, base.final_wave, base.victory
-            );
-            println!(
-                "  Beam Best          : dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) c{} w{} win={}",
-                best.player_damage,
-                best.player_damage - base.player_damage,
-                best.final_av,
-                best.final_av - base.final_av,
-                best.final_cycle,
-                best.final_wave,
-                best.victory
-            );
-            if !holds.is_empty() {
-                println!("  Held Ult Windows   : {}", holds.join(", "));
-            } else {
-                println!("  Held Ult Windows   : (none — immediate auto_ult is already optimal)");
-            }
-            let actual_parts: Vec<String> = best
-                .policies
-                .iter()
-                .map(|(n, _)| {
-                    format!(
-                        "{}: {}",
-                        n,
-                        crate::llm::format_actual_action_sequence(&res.best_sim, n)
-                    )
-                })
-                .collect();
-            println!("  Actual Actions     : {}", actual_parts.join(" | "));
-            let audit = hsr_kernel::audit::audit_turn_log(&res.best_sim);
-            println!(
-                "  Legality Audit     : {} (errors={}, warnings={}, notices={})",
-                if audit.passed { "PASS" } else { "FAIL" },
-                audit.error_count,
-                audit.warning_count,
-                audit.notice_count
-            );
-            for iss in &audit.issues {
-                println!("    [{:?}/{}] {}", iss.severity, iss.code, iss.message);
-            }
-            if args.timeline {
-                println!("  Timeline ({} actions):", res.best_sim.turn_log.len());
-                for ev in &res.best_sim.turn_log {
-                    println!(
-                        "    av={:7.2} c{} w{} {:<12} {:<10} sp={} dmg={:10.0}  {}",
-                        ev.av,
-                        ev.cycle,
-                        ev.wave,
-                        ev.actor_name,
-                        ev.action_kind,
-                        ev.sp_after,
-                        ev.damage_dealt,
-                        ev.ability_name
-                    );
-                }
-            }
-            if let Some(ref json_path) = args.json_out {
-                let timeline_json: Vec<Value> = res
-                    .best_sim
-                    .turn_log
-                    .iter()
-                    .map(|ev| {
-                        json!({
-                            "turn_id": ev.turn_id,
-                            "action_seq": ev.action_seq,
-                            "wave": ev.wave,
-                            "av": ev.av,
-                            "cycle": ev.cycle,
-                            "actor": ev.actor_name,
-                            "kind": ev.action_kind,
-                            "ability": ev.ability_name,
-                            "sp_after": ev.sp_after,
-                            "damage": ev.damage_dealt,
-                            "targets": ev.targets,
-                        })
-                    })
-                    .collect();
-                let mut payload = json!({
-                    "mode": "beam",
-                    "source": label,
-                    "stage_id": spec.stage_id,
-                    "max_av": max_av,
-                    "beam_width": cfg.beam_width,
-                    "windows_explored": res.windows_explored,
-                    "evaluations": res.evaluations,
-                    "index_ms": idx_ms,
-                    "build_ms": build_ms,
-                    "elapsed_ms": res.elapsed_ms,
-                    "baseline": metrics_to_json(base),
-                    "best": metrics_to_json(best),
-                    "holds": holds,
-                    "timeline": timeline_json,
-                });
-                if let Some(obj) = payload.as_object_mut() {
-                    if let Ok(audit_val) = serde_json::to_value(&audit) {
-                        obj.insert("audit".to_string(), audit_val);
-                    }
-                }
-                if let Err(e) = std::fs::write(
-                    json_path,
-                    serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                ) {
-                    eprintln!("Failed to write JSON {}: {e}", json_path.display());
-                    return 1;
-                }
-                println!("  Saved JSON report -> {}", json_path.display());
-            }
-            return 0;
-        }
 
         let (metrics, sim) =
             match evaluate_cloned_rollout(&base_sim, policies, max_av, args.max_turns) {
@@ -1007,7 +855,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         return 0;
     }
 
-    // Parallel rotation policy search mode (--search)
+    // Unified comprehensive auto-solver mode (--auto)
     let grid = generate_policy_grid(&team_names, &args.candidate_policies, &pinned);
     let total_combos = grid.len();
     let n_jobs = args
@@ -1120,7 +968,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
 
     let mut refined_best: Option<(RolloutMetrics, TurnSimulator)> = None;
 
-    if args.beam && !ranked.is_empty() {
+    if !ranked.is_empty() {
         // Select up to `beam_seeds` distinct-outcome seeds from Phase 1 (avoiding identical-AV/damage ties).
         let mut seeds: Vec<&RolloutMetrics> = Vec::new();
         let mut seen_seed_sigs: FxHashSet<(bool, i64, i64)> = FxHashSet::default();
@@ -2074,5 +1922,17 @@ mod tests {
             compare_rollouts_desc(&faster_w1, &clean_high_dmg),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn test_parse_freerun_args_unifies_auto_search_beam() {
+        let a = parse_freerun_args(&["--auto".to_string()]).expect("parse --auto");
+        assert!(a.auto);
+        let b = parse_freerun_args(&["--beam".to_string()]).expect("parse --beam");
+        assert!(b.auto);
+        let s = parse_freerun_args(&["--search".to_string()]).expect("parse --search");
+        assert!(s.auto);
+        let d = parse_freerun_args(&[]).expect("parse default");
+        assert!(!d.auto);
     }
 }
