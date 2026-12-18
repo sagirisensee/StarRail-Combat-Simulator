@@ -82,7 +82,9 @@ impl SolverPriors {
             if m.relic_sets.iter().any(|&(sid, req)| sid == 110 && req >= 4) {
                 out.self_aa_on_ult_actors.insert(m.name.clone());
             }
-            if m.light_cone_id == Some(21018)
+            if (m.avatar_id == 1225 && m.eidolon >= 2)
+                || m.avatar_id == 1309
+                || m.light_cone_id == Some(21018)
                 || m.relic_sets.iter().any(|&(sid, req)| sid == 114 && req >= 4)
             {
                 out.team_aa_on_ult_actors.insert(m.name.clone());
@@ -999,10 +1001,28 @@ pub fn beam_search_ult_timing_with_progress(
             }
         }
 
-        // Deduplicate frontier by outcome signature (including W1 clear AV) so diverse lines survive.
+        // Deduplicate frontier by outcome signature (including W1 clear AV) and cap identical
+        // `(victory, final_av, w1_bucket)` buckets at 2 so overkill-damage twins cannot
+        // monopolize all beam slots, backfilling from overflow only if distinct buckets < beam_width.
+        let is_anchor_hold = |n: &BeamNode| {
+            n.decisions.last().is_some_and(|d| {
+                d.choice == UltChoice::Hold
+                    && matches!(
+                        d.hold_rule,
+                        Some(
+                            HoldRule::UntilBeforeActorTurn { .. }
+                                | HoldRule::UntilAfterActorTurn { .. }
+                                | HoldRule::UntilNextWave { .. }
+                        )
+                    )
+            })
+        };
         let mut seen_sigs: FxHashSet<(bool, i64, i64, i64, usize)> = FxHashSet::default();
+        let mut av_bucket_counts: FxHashMap<(bool, i64, i64), usize> = FxHashMap::default();
+        let mut bucket_overflow: Vec<usize> = Vec::new();
         let mut pruned: Vec<BeamNode> = Vec::with_capacity(beam_width);
         let mut best_hold_fallback: Option<usize> = None;
+        let mut best_anchor_hold_fallback: Option<usize> = None;
         let mut best_flip_fallback: Option<usize> = None;
         for (idx, m, _, _) in &scored {
             if next_candidates[*idx].finished {
@@ -1010,6 +1030,9 @@ pub fn beam_search_ult_timing_with_progress(
             }
             if next_candidates[*idx].last_was_hold && best_hold_fallback.is_none() {
                 best_hold_fallback = Some(*idx);
+            }
+            if best_anchor_hold_fallback.is_none() && is_anchor_hold(&next_candidates[*idx]) {
+                best_anchor_hold_fallback = Some(*idx);
             }
             if next_candidates[*idx].last_was_turn_flip && best_flip_fallback.is_none() {
                 best_flip_fallback = Some(*idx);
@@ -1022,19 +1045,31 @@ pub fn beam_search_ult_timing_with_progress(
                 .first()
                 .map(|v| (v * 10.0).round() as i64)
                 .unwrap_or(-1);
+            let av_bucket = (m.victory, (m.final_av * 100.0).round() as i64, w1_bucket);
             let sig = (
                 m.victory,
-                (m.final_av * 100.0).round() as i64,
+                av_bucket.1,
                 w1_bucket,
                 (m.player_damage / 100.0).round() as i64,
                 m.ult_count,
             );
             if seen_sigs.insert(sig) {
-                pruned.push(next_candidates[*idx].clone());
+                if *av_bucket_counts.get(&av_bucket).unwrap_or(&0) >= 2 {
+                    bucket_overflow.push(*idx);
+                } else {
+                    *av_bucket_counts.entry(av_bucket).or_insert(0) += 1;
+                    pruned.push(next_candidates[*idx].clone());
+                }
             }
         }
-        // Preserve diversity: keep at least one Hold branch (when beam_width >= 2) and at least
-        // one flipped E/A branch (when beam_width >= 3) so multi-step synergies survive pruning.
+        for idx in bucket_overflow {
+            if pruned.len() >= beam_width {
+                break;
+            }
+            pruned.push(next_candidates[idx].clone());
+        }
+        // Preserve diversity: keep at least one Hold branch (when beam_width >= 2), at least one
+        // flipped E/A branch (when beam_width >= 3), and at least one anchor Hold (when beam_width >= 4).
         if beam_width >= 2
             && !pruned.is_empty()
             && !pruned.iter().any(|n| n.last_was_hold)
@@ -1060,6 +1095,24 @@ pub fn beam_search_ult_timing_with_progress(
                     }
                 }
                 pruned.push(next_candidates[f_idx].clone());
+            }
+        }
+        if beam_width >= 4
+            && !pruned.is_empty()
+            && !pruned.iter().any(is_anchor_hold)
+        {
+            if let Some(ah_idx) = best_anchor_hold_fallback {
+                if pruned.len() >= beam_width {
+                    if let Some(pos) = pruned
+                        .iter()
+                        .rposition(|n| !n.last_was_hold && !n.last_was_turn_flip)
+                    {
+                        pruned.remove(pos);
+                    } else {
+                        pruned.pop();
+                    }
+                }
+                pruned.push(next_candidates[ah_idx].clone());
             }
         }
         if pruned.is_empty() {
@@ -2077,13 +2130,13 @@ pub fn refine_ult_delays(
             cfg.av_budget
         };
 
-        while turns_taken < cfg.max_turns && ults_seen < 24 && jobs.len() < 72 {
+        while turns_taken < cfg.max_turns && ults_seen < 24 && jobs.len() < 96 {
             if !has_living_side(&sim, true) || !has_living_side(&sim, false) {
                 break;
             }
             release_holds_before_step(&mut sim, &mut held_rules);
             let mut ult_guard = 0usize;
-            while ult_guard < 32 && ults_seen < 24 && jobs.len() < 72 {
+            while ult_guard < 32 && ults_seen < 24 && jobs.len() < 96 {
                 ult_guard += 1;
                 let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_rules) else {
                     break;
@@ -2153,7 +2206,10 @@ pub fn refine_ult_delays(
                             ));
                         }
                     }
-                    if is_friend_sel || cfg.priors.team_aa_on_ult_actors.contains(&ready_actor) {
+                    if ults_seen <= 8
+                        || is_friend_sel
+                        || cfg.priors.team_aa_on_ult_actors.contains(&ready_actor)
+                    {
                         if let Some(tgt2) = upcoming.get(1) {
                             cand_rules.push((
                                 HoldRule::UntilAfterActorTurn {
@@ -2179,7 +2235,7 @@ pub fn refine_ult_delays(
                     }
 
                     for (rule, pending_target) in cand_rules {
-                        if jobs.len() >= 72 {
+                        if jobs.len() >= 96 {
                             break;
                         }
                         jobs.push(UltDelayJob {
@@ -3523,19 +3579,26 @@ mod tests {
     #[test]
     fn test_solver_priors_detects_aa_equipment() {
         use hsr_kernel::builder::{BattleSetupSpec, TeamMemberSetup};
-        let mk = |name: &str, lc: Option<i64>, relics: Vec<(i64, i64)>| TeamMemberSetup {
-            name: name.to_string(),
-            light_cone_id: lc,
-            relic_sets: relics,
-            ..Default::default()
+        let mk = |name: &str, avatar_id: i64, eidolon: i64, lc: Option<i64>, relics: Vec<(i64, i64)>| {
+            TeamMemberSetup {
+                avatar_id,
+                eidolon,
+                name: name.to_string(),
+                light_cone_id: lc,
+                relic_sets: relics,
+                ..Default::default()
+            }
         };
         let spec = BattleSetupSpec {
             stage_id: 1,
             team: vec![
-                mk("Eagle4", None, vec![(110, 4)]),
-                mk("Eagle2Only", None, vec![(110, 2)]),
-                mk("DddHolder", Some(21018), vec![]),
-                mk("Messenger4", None, vec![(114, 4)]),
+                mk("Eagle4", 1001, 0, None, vec![(110, 4)]),
+                mk("Eagle2Only", 1001, 0, None, vec![(110, 2)]),
+                mk("DddHolder", 1001, 0, Some(21018), vec![]),
+                mk("Messenger4", 1001, 0, None, vec![(114, 4)]),
+                mk("FugueE2", 1225, 2, None, vec![]),
+                mk("FugueE0", 1225, 0, None, vec![]),
+                mk("Robin", 1309, 0, None, vec![]),
             ],
             ..Default::default()
         };
@@ -3544,6 +3607,9 @@ mod tests {
         assert!(!priors.self_aa_on_ult_actors.contains("Eagle2Only"));
         assert!(priors.team_aa_on_ult_actors.contains("DddHolder"));
         assert!(priors.team_aa_on_ult_actors.contains("Messenger4"));
+        assert!(priors.team_aa_on_ult_actors.contains("FugueE2"));
+        assert!(!priors.team_aa_on_ult_actors.contains("FugueE0"));
+        assert!(priors.team_aa_on_ult_actors.contains("Robin"));
         assert!(!priors.is_empty());
     }
 }
