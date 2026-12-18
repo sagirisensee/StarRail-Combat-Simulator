@@ -265,10 +265,11 @@ pub fn compare_rollouts_desc(a: &RolloutMetrics, b: &RolloutMetrics) -> Ordering
                 .unwrap_or(Ordering::Equal)
         })
         .then_with(|| {
-            // Deterministic tie-breaker: prefer shorter, more active policies (E > A > EA > EAA)
-            // so equal-AV/damage rollouts never depend on worker completion order.
+            // Deterministic tie-breaker: prefer shorter, more active explicit policies (E > A > S > EA > EAA)
+            // so equal-AV/damage rollouts never depend on worker completion order or let adaptive "S" displace "E".
+            let rank_key = |p: &str| -> (usize, bool) { (p.len(), p == "S") };
             for ((_, pa), (_, pb)) in a.policies.iter().zip(b.policies.iter()) {
-                let ord = pa.len().cmp(&pb.len()).then_with(|| pb.cmp(pa));
+                let ord = rank_key(pa).cmp(&rank_key(pb)).then_with(|| pb.cmp(pa));
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -1613,9 +1614,24 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 }
             });
             let smart_metrics = s_res.into_inner().unwrap();
-            let smart_evals = smart_metrics.len();
-            ranked.extend(smart_metrics);
-            ranked.sort_by(|a, b| compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies)));
+            let distinct_smart: Vec<RolloutMetrics> = smart_metrics
+                .into_iter()
+                .filter(|m| {
+                    !ranked.iter().any(|existing| {
+                        existing.victory == m.victory
+                            && existing.defeat == m.defeat
+                            && (existing.final_av - m.final_av).abs() <= AV_TIE_EPS
+                            && (existing.player_damage - m.player_damage).abs() < 1.0
+                    })
+                })
+                .collect();
+            let smart_evals = smart_cands.len();
+            if !distinct_smart.is_empty() {
+                ranked.extend(distinct_smart);
+                ranked.sort_by(|a, b| {
+                    compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies))
+                });
+            }
             if compare_rollouts_desc(&ranked[0], &prev_best) == Ordering::Less {
                 let pol_str: Vec<String> = ranked[0]
                     .policies
