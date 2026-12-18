@@ -432,7 +432,7 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
         budget_secs: None,
         optimize_opening: false,
         optimize_buffs: false,
-        beam_width: 6,
+        beam_width: 8,
         beam_seeds: 2,
         max_windows: 28,
         candidate_policies: vec![
