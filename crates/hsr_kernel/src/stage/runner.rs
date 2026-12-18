@@ -824,19 +824,10 @@ impl TurnSimulator {
             } else if is_countdown {
                 ("Countdown".to_string(), String::new(), "Skill".to_string())
             } else {
-                let intent_char = if policy.is_empty() {
-                    'E'
-                } else {
-                    policy
-                        .as_bytes()
-                        .get(policy_idx % policy.len())
-                        .copied()
-                        .unwrap_or(b'E') as char
-                };
                 let want_skill = match action_override {
                     Some(ActionKind::Skill) => true,
                     Some(ActionKind::Basic) | Some(ActionKind::MemospriteSkill) => false,
-                    _ => intent_char == 'E' || intent_char == 'e',
+                    _ => self.eval_policy_want_skill(&actor_name, &policy, policy_idx),
                 };
                 let ss = self
                     .skill_sets

@@ -28,6 +28,7 @@ pub fn normalize_policy(raw: &str) -> Result<String, String> {
         "skill-every-3" => Some("EAA"),
         "basic-every-2" => Some("AE"),
         "basic-every-3" => Some("AEA"),
+        "s" | "smart" | "smart-support" | "smart_support" | "support" => Some("S"),
         _ => None,
     };
     if let Some(p) = preset {
@@ -405,6 +406,7 @@ pub struct FreerunArgs {
     pub optimize_opening: bool,
     pub optimize_buffs: bool,
     pub beam_width: usize,
+    pub beam_width_explicit: bool,
     pub beam_seeds: usize,
     pub max_windows: usize,
     pub candidate_policies: Vec<String>,
@@ -432,7 +434,8 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
         budget_secs: None,
         optimize_opening: false,
         optimize_buffs: false,
-        beam_width: 8,
+        beam_width: 6,
+        beam_width_explicit: false,
         beam_seeds: 2,
         max_windows: 28,
         candidate_policies: vec![
@@ -510,6 +513,7 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
                 out.beam_width = v
                     .parse()
                     .map_err(|_| format!("invalid --beam-width: {v}"))?;
+                out.beam_width_explicit = true;
             }
             "--beam-seeds" => {
                 i += 1;
@@ -1545,6 +1549,93 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
     let mut best_decisions: Vec<crate::beam::UltDecision> = Vec::new();
     let mut best_flips: Vec<crate::beam::ActionFlip> = Vec::new();
 
+    if !ranked.is_empty() && deadline.is_none_or(|d| Instant::now() < d) {
+        let mut smart_cands: Vec<Vec<(String, String)>> = Vec::new();
+        for top_m in ranked.iter().take(2) {
+            for (i, (name, pol)) in top_m.policies.iter().enumerate() {
+                if pinned.contains_key(name) || pol == "S" {
+                    continue;
+                }
+                let is_controllable = base_sim.world.get_entity(name).is_some_and(|e| {
+                    !e.is_memosprite && !e.is_departed && !e.is_countdown
+                });
+                if !is_controllable {
+                    continue;
+                }
+                let mut cand = top_m.policies.clone();
+                cand[i].1 = "S".to_string();
+                if !grid.contains(&cand) && !smart_cands.contains(&cand) {
+                    smart_cands.push(cand);
+                    if smart_cands.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+            if smart_cands.len() >= 8 {
+                break;
+            }
+        }
+        if !smart_cands.is_empty() {
+            let t_smart = Instant::now();
+            let prev_best = ranked[0].clone();
+            let s_next = Mutex::new(0usize);
+            let s_res: Mutex<Vec<RolloutMetrics>> =
+                Mutex::new(Vec::with_capacity(smart_cands.len()));
+            let s_jobs = n_jobs.min(smart_cands.len()).max(1);
+            std::thread::scope(|s| {
+                for _ in 0..s_jobs {
+                    let s_next = &s_next;
+                    let s_res = &s_res;
+                    let smart_cands = &smart_cands;
+                    let wb = base_sim.clone();
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(s, move || loop {
+                            let idx = {
+                                let mut g = s_next.lock().unwrap();
+                                if *g >= smart_cands.len() {
+                                    break;
+                                }
+                                let cur = *g;
+                                *g += 1;
+                                cur
+                            };
+                            if let Ok((m, _)) = evaluate_cloned_rollout(
+                                &wb,
+                                smart_cands[idx].clone(),
+                                max_av,
+                                args.max_turns,
+                            ) {
+                                s_res.lock().unwrap().push(m);
+                            }
+                        })
+                        .expect("spawn smart-support sweep worker");
+                }
+            });
+            let smart_metrics = s_res.into_inner().unwrap();
+            let smart_evals = smart_metrics.len();
+            ranked.extend(smart_metrics);
+            ranked.sort_by(|a, b| compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies)));
+            if compare_rollouts_desc(&ranked[0], &prev_best) == Ordering::Less {
+                let pol_str: Vec<String> = ranked[0]
+                    .policies
+                    .iter()
+                    .map(|(n, p)| format!("{n}={p}"))
+                    .collect();
+                println!(
+                    "  Smart-Support Sweep (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) | {}",
+                    smart_evals,
+                    t_smart.elapsed().as_secs_f64() * 1000.0,
+                    ranked[0].player_damage,
+                    ranked[0].player_damage - prev_best.player_damage,
+                    ranked[0].final_av,
+                    ranked[0].final_av - prev_best.final_av,
+                    pol_str.join(" ")
+                );
+            }
+        }
+    }
+
     if !ranked.is_empty() {
         // Select up to `beam_seeds` diverse seeds from Phase 1.
         let seeds = select_diverse_seeds(&ranked, args.beam_seeds.max(1));
@@ -1585,6 +1676,14 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
+            let mut seed_cfg = cfg.clone();
+            if !args.beam_width_explicit && seeds.len() > 1 {
+                seed_cfg.beam_width = if seed_idx == 0 {
+                    args.beam_width
+                } else {
+                    (args.beam_width + 2).min(10)
+                };
+            }
             if seeds.len() > 1 {
                 let pol_s: Vec<String> = winner
                     .policies
@@ -1592,9 +1691,10 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                     .map(|(n, p)| format!("{n}={p}"))
                     .collect();
                 println!(
-                    "  --- Beam Seed {}/{} (av={:.2}, dmg={:.0} | {}) ---",
+                    "  --- Beam Seed {}/{} (w={}, av={:.2}, dmg={:.0} | {}) ---",
                     seed_idx + 1,
                     seeds.len(),
+                    seed_cfg.beam_width,
                     winner.final_av,
                     winner.player_damage,
                     pol_s.join(" ")
@@ -1606,7 +1706,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 &targeted_base,
                 &winner.policies,
                 &pre_beam_winner,
-                &cfg,
+                &seed_cfg,
             ) {
                 Ok(js) => {
                     if !js.best_targets.is_empty() {
@@ -1641,7 +1741,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 &targeted_base,
                 &winner.policies,
                 &pre_beam_winner,
-                &cfg,
+                &seed_cfg,
             ) {
                 Ok(es) => {
                     if es.has_changes() {
@@ -1668,7 +1768,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             match crate::beam::beam_search_ult_timing_with_progress(
                 &targeted_base,
                 pre_beam_winner.policies.clone(),
-                &cfg,
+                &seed_cfg,
                 Some(&mut beam_cb),
             ) {
                 Ok(bres) => {
@@ -1722,7 +1822,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         .collect();
                     println!(
                         "  Joint Beam Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}] | ea_flips=[{}] | ult_targets=[{}]",
-                        cfg.beam_width,
+                        seed_cfg.beam_width,
                         bres.evaluations,
                         bres.elapsed_ms,
                         b_dmg,
@@ -1747,7 +1847,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         &bres.best_decisions,
                         &combined_flips,
                         (final_m.clone(), final_sum.clone(), final_sim.clone()),
-                        &cfg,
+                        &seed_cfg,
                         2,
                     ) {
                         Ok(rres) => {
@@ -1793,7 +1893,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         &bres.best_decisions,
                         &combined_flips,
                         (final_m.clone(), final_sum.clone(), final_sim.clone()),
-                        &cfg,
+                        &seed_cfg,
                         deadline,
                     ) {
                         Ok(lres) => {
@@ -1839,7 +1939,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         &seed_decisions,
                         &combined_flips,
                         (final_m.clone(), final_sum.clone(), final_sim.clone()),
-                        &cfg,
+                        &seed_cfg,
                         deadline,
                     ) {
                         Ok(ures) => {
@@ -1898,7 +1998,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         &pre_beam_winner.policies,
                         &bres.best_decisions,
                         (final_m.clone(), final_sum.clone(), final_sim.clone()),
-                        &cfg,
+                        &seed_cfg,
                     ) {
                         Ok(tres) => {
                             let tb = &tres.best_metrics;
@@ -1938,16 +2038,16 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             }
                         }
                         let p5_cfg = crate::beam::BeamConfig {
-                            beam_width: cfg.beam_width.min(4),
-                            max_windows: cfg.max_windows.min(20),
+                            beam_width: seed_cfg.beam_width.min(4),
+                            max_windows: seed_cfg.max_windows.min(20),
                             av_budget: if final_m.victory {
-                                (final_m.final_av + 15.0).min(cfg.av_budget)
+                                (final_m.final_av + 15.0).min(seed_cfg.av_budget)
                             } else {
-                                cfg.av_budget
+                                seed_cfg.av_budget
                             },
-                            max_turns: cfg.max_turns,
-                            workers: cfg.workers,
-                            priors: cfg.priors.clone(),
+                            max_turns: seed_cfg.max_turns,
+                            workers: seed_cfg.workers,
+                            priors: seed_cfg.priors.clone(),
                         };
                         match crate::beam::beam_search_ult_timing(
                             &retargeted_base,
@@ -2064,9 +2164,18 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                     Vec<crate::beam::UltDecision>,
                     Vec<crate::beam::ActionFlip>,
                 )> = None;
-                for orig_winner in orig_seeds {
+                let orig_seed_len = orig_seeds.len();
+                for (orig_seed_idx, orig_winner) in orig_seeds.into_iter().enumerate() {
                     if deadline.is_some_and(|d| Instant::now() >= d) {
                         break;
+                    }
+                    let mut orig_seed_cfg = cfg.clone();
+                    if !args.beam_width_explicit && orig_seed_len > 1 {
+                        orig_seed_cfg.beam_width = if orig_seed_idx == 0 {
+                            args.beam_width
+                        } else {
+                            (args.beam_width + 2).min(10)
+                        };
                     }
                     let mut orig_targeted = orig_base_sim.clone();
                     let mut orig_pre = orig_winner.clone();
@@ -2074,7 +2183,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         &orig_targeted,
                         &orig_pre.policies,
                         &orig_pre,
-                        &cfg,
+                        &orig_seed_cfg,
                     ) {
                         for (sup, ally) in &js.best_targets {
                             if let Some(e) = orig_targeted.world.get_entity_mut(sup) {
@@ -2087,7 +2196,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         &orig_targeted,
                         &orig_pre.policies,
                         &orig_pre,
-                        &cfg,
+                        &orig_seed_cfg,
                     ) {
                         if es.has_changes() {
                             crate::beam::apply_enemy_target_sweep(&mut orig_targeted, &es);
@@ -2100,7 +2209,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                     if let Ok(ob) = crate::beam::beam_search_ult_timing_with_progress(
                         &orig_targeted,
                         orig_pre.policies.clone(),
-                        &cfg,
+                        &orig_seed_cfg,
                         Some(&mut ob_cb),
                     ) {
                         let mut om = ob.best_metrics;
@@ -2114,7 +2223,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             &odec,
                             &oflips,
                             (om.clone(), osum.clone(), osim.clone()),
-                            &cfg,
+                            &orig_seed_cfg,
                             2,
                         ) {
                             if !orres.flips.is_empty() {
@@ -2130,7 +2239,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             &odec,
                             &oflips,
                             (om.clone(), osum.clone(), osim.clone()),
-                            &cfg,
+                            &orig_seed_cfg,
                             deadline,
                         ) {
                             if !oures.added_holds.is_empty() {
@@ -2758,6 +2867,9 @@ mod tests {
         assert_eq!(normalize_policy("basic-every-2").unwrap(), "AE");
         assert_eq!(normalize_policy("basic-every-3").unwrap(), "AEA");
         assert_eq!(normalize_policy(" eea ").unwrap(), "EEA");
+        assert_eq!(normalize_policy("s").unwrap(), "S");
+        assert_eq!(normalize_policy("support").unwrap(), "S");
+        assert_eq!(normalize_policy("smart-support").unwrap(), "S");
         assert!(normalize_policy("").is_err());
         assert!(normalize_policy("EXA").is_err());
     }
