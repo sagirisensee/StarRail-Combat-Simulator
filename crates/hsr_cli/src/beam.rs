@@ -111,7 +111,7 @@ pub struct BeamConfig {
 impl Default for BeamConfig {
     fn default() -> Self {
         Self {
-            beam_width: 8,
+            beam_width: 6,
             max_windows: 28,
             av_budget: 450.0,
             max_turns: 400,
@@ -1159,17 +1159,8 @@ fn infer_default_player_action(sim: &TurnSimulator, actor: &str) -> ActionKind {
     let Some(e) = sim.world.get_entity(actor) else {
         return ActionKind::Basic;
     };
-    let pol = e.policy.trim().to_ascii_uppercase();
-    let want_skill = if pol.is_empty() || pol == "ALWAYS_SKILL" || pol == "E" {
-        true
-    } else if pol == "ALWAYS_BASIC" || pol == "A" {
-        false
-    } else {
-        let bytes = pol.as_bytes();
-        let ch = bytes[e.policy_index % bytes.len()] as char;
-        ch == 'E'
-    };
-    if want_skill && sim.world.sp.current_sp > 0 {
+    let want_skill = sim.eval_policy_want_skill(actor, &e.policy, e.policy_index);
+    if want_skill && sim.world.can_consume_sp_with_boost(actor, 1) {
         ActionKind::Skill
     } else {
         ActionKind::Basic
@@ -2045,118 +2036,90 @@ pub struct UltDelayRefineResult {
     pub elapsed_ms: f64,
 }
 
-/// Full-timeline post-Beam Ultimate delay refinement pass:
-/// Scans all Cast ultimates (including late-battle 3rd–5th ults beyond Beam's `max_windows` cap)
-/// and tests delaying each one via `NextTurn`, `UntilBeforeActorTurn`, `UntilAfterActorTurn`,
-/// and `UntilNextWave` in parallel with dynamic `best_av` cutoff and optional deadline.
-pub fn refine_ult_delays(
-    base_sim: &TurnSimulator,
-    policies: &[(String, String)],
-    ult_decisions: &[UltDecision],
-    initial_flips: &[ActionFlip],
-    initial_best: (RolloutMetrics, BattleSummary, TurnSimulator),
+#[derive(Clone)]
+struct UltDelayJob {
+    job_id: usize,
+    actor: String,
+    rule: HoldRule,
+    pending_target: Option<String>,
+    av: f64,
+    wave: i32,
+    turn_seq: usize,
+    replace_dec_idx: Option<usize>,
+    next_dec_cursor: usize,
+    player_turn_idx: usize,
+    turns_taken: usize,
+    held_rules: FxHashMap<String, HoldRule>,
+    pending_targets: FxHashMap<String, String>,
+    sim: TurnSimulator,
+}
+
+struct ScoredUltDelayJob {
+    job_id: usize,
+    dec: UltDecision,
+    replace_dec_idx: Option<usize>,
+    metrics: RolloutMetrics,
+    summary: BattleSummary,
+    sim: TurnSimulator,
+}
+
+fn hold_rule_discriminant(rule: &HoldRule) -> u8 {
+    match rule {
+        HoldRule::UntilNextWave { .. } => 0,
+        HoldRule::UntilAfterActorTurn { .. } => 1,
+        HoldRule::UntilBeforeActorTurn { .. } => 2,
+        HoldRule::NextTurn => 3,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_ult_delay_jobs(
+    start_sim: TurnSimulator,
+    cur_decisions: &[UltDecision],
+    mut dec_cursor: usize,
+    mut held_rules: FxHashMap<String, HoldRule>,
+    mut pending_targets: FxHashMap<String, String>,
+    action_overrides: &FxHashMap<usize, ActionKind>,
+    mut player_turn_idx: usize,
+    mut turns_taken: usize,
+    replay_budget: f64,
     cfg: &BeamConfig,
-    deadline: Option<Instant>,
-) -> Result<UltDelayRefineResult, String> {
-    let t0 = Instant::now();
-    let (mut best_metrics, mut best_summary, mut best_sim) = initial_best;
-    let mut added_holds: Vec<UltDecision> = Vec::new();
-    let mut total_evals = 0usize;
+    exclude_actor: Option<&str>,
+    max_jobs: usize,
+    only_job_ids: Option<&FxHashSet<usize>>,
+) -> Result<Vec<UltDelayJob>, String> {
+    let mut sim = start_sim;
+    let mut ults_seen = 0usize;
+    let mut next_job_id = 0usize;
+    let mut jobs: Vec<UltDelayJob> = Vec::new();
 
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        return Ok(UltDelayRefineResult {
-            best_metrics,
-            best_summary,
-            best_sim,
-            added_holds,
-            evaluations: 0,
-            elapsed_ms: 0.0,
-        });
-    }
-
-    let mut action_overrides: FxHashMap<usize, ActionKind> = FxHashMap::default();
-    for f in initial_flips {
-        let k = if f.to.contains("普攻") || f.to == "A" {
-            ActionKind::Basic
-        } else {
-            ActionKind::Skill
-        };
-        action_overrides.insert(f.turn_idx, k);
-    }
-    let mut cur_decisions = ult_decisions.to_vec();
-
-    struct UltDelayJob {
-        actor: String,
-        rule: HoldRule,
-        pending_target: Option<String>,
-        av: f64,
-        wave: i32,
-        turn_seq: usize,
-        replace_dec_idx: Option<usize>,
-        next_dec_cursor: usize,
-        player_turn_idx: usize,
-        turns_taken: usize,
-        held_rules: FxHashMap<String, HoldRule>,
-        sim: TurnSimulator,
-    }
-
-    for _round in 0..2 {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+    while turns_taken < cfg.max_turns && ults_seen < 24 && next_job_id < max_jobs {
+        if !has_living_side(&sim, true) || !has_living_side(&sim, false) {
             break;
         }
-        let mut sim = base_sim.clone();
-        sim.auto_ult = false;
-        sim.world.auto_ult = false;
-        for (name, pol) in policies {
-            if let Some(e) = sim.world.get_entity_mut(name) {
-                e.policy = pol.clone();
-                e.policy_index = 0;
-            }
-        }
-        if !sim.battle_started {
-            sim.start_battle(false)?;
-        }
-
-        let mut dec_cursor = 0usize;
-        let mut held_rules: FxHashMap<String, HoldRule> = FxHashMap::default();
-        let mut player_turn_idx = 0usize;
-        let mut turns_taken = 0usize;
-        let mut ults_seen = 0usize;
-        let mut jobs: Vec<UltDelayJob> = Vec::new();
-
-        let replay_budget = if best_metrics.victory {
-            (best_metrics.final_av + 1.0).min(cfg.av_budget)
-        } else {
-            cfg.av_budget
-        };
-
-        while turns_taken < cfg.max_turns && ults_seen < 24 && jobs.len() < 96 {
-            if !has_living_side(&sim, true) || !has_living_side(&sim, false) {
+        release_holds_before_step(&mut sim, &mut held_rules);
+        let mut ult_guard = 0usize;
+        while ult_guard < 32 && ults_seen < 24 && next_job_id < max_jobs {
+            ult_guard += 1;
+            let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_rules) else {
                 break;
+            };
+            let mut should_cast = true;
+            let mut explicit_tgt: Option<String> = None;
+            let mut hold_dec: Option<UltDecision> = None;
+            let mut matched_dec_idx: Option<usize> = None;
+            if dec_cursor < cur_decisions.len() && cur_decisions[dec_cursor].actor == ready_actor {
+                let d = &cur_decisions[dec_cursor];
+                matched_dec_idx = Some(dec_cursor);
+                should_cast = d.choice == UltChoice::Cast;
+                explicit_tgt = d.target.clone();
+                hold_dec = Some(d.clone());
+                dec_cursor += 1;
             }
-            release_holds_before_step(&mut sim, &mut held_rules);
-            let mut ult_guard = 0usize;
-            while ult_guard < 32 && ults_seen < 24 && jobs.len() < 96 {
-                ult_guard += 1;
-                let Some(ready_actor) = first_ready_unheld_ult(&sim, &held_rules) else {
-                    break;
-                };
-                let mut should_cast = true;
-                let mut explicit_tgt: Option<String> = None;
-                let mut hold_dec: Option<UltDecision> = None;
-                let mut matched_dec_idx: Option<usize> = None;
-                if dec_cursor < cur_decisions.len() && cur_decisions[dec_cursor].actor == ready_actor
-                {
-                    let d = &cur_decisions[dec_cursor];
-                    matched_dec_idx = Some(dec_cursor);
-                    should_cast = d.choice == UltChoice::Cast;
-                    explicit_tgt = d.target.clone();
-                    hold_dec = Some(d.clone());
-                    dec_cursor += 1;
-                }
 
-                if should_cast {
-                    ults_seen += 1;
+            if should_cast {
+                ults_seen += 1;
+                if exclude_actor != Some(ready_actor.as_str()) {
                     let cur_av = sim.world.current_av;
                     let cur_wave = sim.world.current_wave;
                     let cur_seq = sim.turn_log.len();
@@ -2235,187 +2198,306 @@ pub fn refine_ult_delays(
                     }
 
                     for (rule, pending_target) in cand_rules {
-                        if jobs.len() >= 96 {
+                        if next_job_id >= max_jobs {
                             break;
                         }
-                        jobs.push(UltDelayJob {
-                            actor: ready_actor.clone(),
-                            rule,
-                            pending_target,
-                            av: cur_av,
-                            wave: cur_wave,
-                            turn_seq: cur_seq,
-                            replace_dec_idx: matched_dec_idx,
-                            next_dec_cursor: dec_cursor,
-                            player_turn_idx,
-                            turns_taken,
-                            held_rules: held_rules.clone(),
-                            sim: sim.clone(),
-                        });
+                        let jid = next_job_id;
+                        next_job_id += 1;
+                        if only_job_ids.is_none_or(|wanted| wanted.contains(&jid)) {
+                            jobs.push(UltDelayJob {
+                                job_id: jid,
+                                actor: ready_actor.clone(),
+                                rule,
+                                pending_target,
+                                av: cur_av,
+                                wave: cur_wave,
+                                turn_seq: cur_seq,
+                                replace_dec_idx: matched_dec_idx,
+                                next_dec_cursor: dec_cursor,
+                                player_turn_idx,
+                                turns_taken,
+                                held_rules: held_rules.clone(),
+                                pending_targets: pending_targets.clone(),
+                                sim: sim.clone(),
+                            });
+                        }
                     }
+                }
 
-                    let tgt_arg = explicit_tgt.map(|t| vec![t]);
-                    if sim.cast_ultimate(&ready_actor, tgt_arg)? {
-                        clear_next_turn_holds(&mut held_rules);
-                    } else {
-                        held_rules.insert(ready_actor, HoldRule::NextTurn);
-                    }
+                let tgt_arg = explicit_tgt
+                    .or_else(|| pending_targets.get(&ready_actor).cloned())
+                    .map(|t| vec![t]);
+                pending_targets.remove(&ready_actor);
+                if sim.cast_ultimate(&ready_actor, tgt_arg)? {
+                    clear_next_turn_holds(&mut held_rules);
                 } else {
-                    insert_hold_from_decision(&mut held_rules, ready_actor, hold_dec.as_ref());
+                    held_rules.insert(ready_actor, HoldRule::NextTurn);
                 }
-            }
-
-            if !has_living_side(&sim, true)
-                || !has_living_side(&sim, false)
-                || sim.peek_landing_av() > replay_budget + 1e-6
-            {
-                break;
-            }
-            let next_actor = sim.peek_next_actor();
-            let mut cur_override: Option<ActionKind> = None;
-            let mut was_player = false;
-            if let Some(ref actor) = next_actor {
-                if is_controllable_player_avatar(&sim, actor) {
-                    was_player = true;
-                    cur_override = action_overrides.get(&player_turn_idx).copied();
-                    player_turn_idx += 1;
+            } else {
+                if let Some(ref pt) = hold_dec.as_ref().and_then(|d| d.target.as_ref()) {
+                    pending_targets.insert(ready_actor.clone(), (*pt).clone());
                 }
+                insert_hold_from_decision(&mut held_rules, ready_actor, hold_dec.as_ref());
             }
-            let prev_av = sim.world.current_av;
-            let prev_wave = sim.world.current_wave;
-            if sim.step(cur_override, None)?.is_none() {
-                break;
-            }
-            turns_taken += 1;
-            tick_holds_after_step(
-                &mut sim,
-                &mut held_rules,
-                next_actor.as_deref(),
-                was_player,
-                prev_av,
-                prev_wave,
-            );
         }
 
+        if !has_living_side(&sim, true)
+            || !has_living_side(&sim, false)
+            || sim.peek_landing_av() > replay_budget + 1e-6
+        {
+            break;
+        }
+        let next_actor = sim.peek_next_actor();
+        let mut cur_override: Option<ActionKind> = None;
+        let mut was_player = false;
+        if let Some(ref actor) = next_actor {
+            if is_controllable_player_avatar(&sim, actor) {
+                was_player = true;
+                cur_override = action_overrides.get(&player_turn_idx).copied();
+                player_turn_idx += 1;
+            }
+        }
+        let prev_av = sim.world.current_av;
+        let prev_wave = sim.world.current_wave;
+        if sim.step(cur_override, None)?.is_none() {
+            break;
+        }
+        turns_taken += 1;
+        tick_holds_after_step(
+            &mut sim,
+            &mut held_rules,
+            next_actor.as_deref(),
+            was_player,
+            prev_av,
+            prev_wave,
+        );
+    }
+
+    Ok(jobs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_ult_delay_jobs(
+    jobs: Vec<UltDelayJob>,
+    cur_decisions: &[UltDecision],
+    action_overrides: &FxHashMap<usize, ActionKind>,
+    policies: &[(String, String)],
+    cfg: &BeamConfig,
+    best_metrics: &RolloutMetrics,
+    deadline: Option<Instant>,
+) -> Result<Vec<ScoredUltDelayJob>, String> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let init_cut = if best_metrics.victory {
+        (best_metrics.final_av + 0.05).min(cfg.av_budget)
+    } else {
+        cfg.av_budget
+    };
+    let cutoff_bits = AtomicU64::new(init_cut.to_bits());
+    let n_jobs = cfg.workers.max(1).min(jobs.len());
+    let work_queue = Mutex::new(jobs);
+    let scored: Mutex<Vec<ScoredUltDelayJob>> = Mutex::new(Vec::new());
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    std::thread::scope(|s| {
+        for _ in 0..n_jobs {
+            let work_queue = &work_queue;
+            let scored = &scored;
+            let first_err = &first_err;
+            let cutoff_bits = &cutoff_bits;
+            std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(s, move || loop {
+                    if first_err.lock().unwrap().is_some()
+                        || deadline.is_some_and(|d| Instant::now() >= d)
+                    {
+                        break;
+                    }
+                    let Some(job) = ({ work_queue.lock().unwrap().pop() }) else {
+                        break;
+                    };
+                    let t_s = Instant::now();
+                    let mut csim = job.sim;
+                    let mut c_held = job.held_rules;
+                    c_held.insert(job.actor.clone(), job.rule.clone());
+                    let mut c_pending = job.pending_targets;
+                    if let Some(ref pt) = job.pending_target {
+                        c_pending.insert(job.actor.clone(), pt.clone());
+                    }
+                    let dyn_budget =
+                        f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed)).min(cfg.av_budget);
+                    match replay_remaining_ult_decisions_and_finish(
+                        &mut csim,
+                        cur_decisions,
+                        job.next_dec_cursor,
+                        c_held,
+                        c_pending,
+                        action_overrides,
+                        job.player_turn_idx,
+                        job.turns_taken,
+                        dyn_budget,
+                        cfg.max_turns,
+                    ) {
+                        Ok(sum) => {
+                            if sum.victory {
+                                let nc = (sum.final_av + 0.05).min(cfg.av_budget);
+                                let prev = f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed));
+                                if nc < prev {
+                                    cutoff_bits.store(nc.to_bits(), AtomicOrdering::Relaxed);
+                                }
+                            }
+                            let ems = t_s.elapsed().as_secs_f64() * 1000.0;
+                            let m = collect_metrics(&csim, &sum, policies.to_vec(), ems);
+                            let dec = UltDecision {
+                                actor: job.actor,
+                                choice: UltChoice::Hold,
+                                hold_rule: Some(job.rule),
+                                target: job.pending_target,
+                                av: job.av,
+                                wave: job.wave,
+                                turn_seq: job.turn_seq,
+                            };
+                            scored.lock().unwrap().push(ScoredUltDelayJob {
+                                job_id: job.job_id,
+                                dec,
+                                replace_dec_idx: job.replace_dec_idx,
+                                metrics: m,
+                                summary: sum,
+                                sim: csim,
+                            });
+                        }
+                        Err(e) => {
+                            let mut eg = first_err.lock().unwrap();
+                            if eg.is_none() {
+                                *eg = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn ult delay refine worker");
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    let mut results = scored.into_inner().unwrap();
+    results.sort_by(|a, b| {
+        compare_rollouts_desc(&a.metrics, &b.metrics).then_with(|| a.job_id.cmp(&b.job_id))
+    });
+    Ok(results)
+}
+
+/// Scans the post-Beam timeline for each cast Ultimate before final `FriendSelect` assignment
+/// and tests delaying each one via `NextTurn`, `UntilBeforeActorTurn`, `UntilAfterActorTurn`,
+/// and `UntilNextWave` in parallel with dynamic `best_av` cutoff and optional deadline.
+/// When single-step holds plateau, runs a bounded paired 2-Ult LNS pass over top near-miss holds.
+pub fn refine_ult_delays(
+    base_sim: &TurnSimulator,
+    policies: &[(String, String)],
+    ult_decisions: &[UltDecision],
+    initial_flips: &[ActionFlip],
+    initial_best: (RolloutMetrics, BattleSummary, TurnSimulator),
+    cfg: &BeamConfig,
+    deadline: Option<Instant>,
+) -> Result<UltDelayRefineResult, String> {
+    let t0 = Instant::now();
+    let (mut best_metrics, mut best_summary, mut best_sim) = initial_best;
+    let mut added_holds: Vec<UltDecision> = Vec::new();
+    let mut total_evals = 0usize;
+
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Ok(UltDelayRefineResult {
+            best_metrics,
+            best_summary,
+            best_sim,
+            added_holds,
+            evaluations: 0,
+            elapsed_ms: 0.0,
+        });
+    }
+
+    let mut action_overrides: FxHashMap<usize, ActionKind> = FxHashMap::default();
+    for f in initial_flips {
+        let k = if f.to.contains("普攻") || f.to == "A" {
+            ActionKind::Basic
+        } else {
+            ActionKind::Skill
+        };
+        action_overrides.insert(f.turn_idx, k);
+    }
+    let mut cur_decisions = ult_decisions.to_vec();
+
+    let init_replay_sim = || -> Result<TurnSimulator, String> {
+        let mut sim = base_sim.clone();
+        sim.auto_ult = false;
+        sim.world.auto_ult = false;
+        for (name, pol) in policies {
+            if let Some(e) = sim.world.get_entity_mut(name) {
+                e.policy = pol.clone();
+                e.policy_index = 0;
+            }
+        }
+        if !sim.battle_started {
+            sim.start_battle(false)?;
+        }
+        Ok(sim)
+    };
+
+    for _round in 0..2 {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        let sim = init_replay_sim()?;
+        let replay_budget = if best_metrics.victory {
+            (best_metrics.final_av + 1.0).min(cfg.av_budget)
+        } else {
+            cfg.av_budget
+        };
+
+        let jobs = collect_ult_delay_jobs(
+            sim,
+            &cur_decisions,
+            0,
+            FxHashMap::default(),
+            FxHashMap::default(),
+            &action_overrides,
+            0,
+            0,
+            replay_budget,
+            cfg,
+            None,
+            96,
+            None,
+        )?;
         if jobs.is_empty() {
             break;
         }
 
-        let init_cut = if best_metrics.victory {
-            (best_metrics.final_av + 0.05).min(cfg.av_budget)
-        } else {
-            cfg.av_budget
-        };
-        let cutoff_bits = AtomicU64::new(init_cut.to_bits());
-        let n_jobs = cfg.workers.max(1).min(jobs.len());
-        let work_queue = Mutex::new(jobs);
-        let scored: Mutex<
-            Vec<(
-                UltDecision,
-                Option<usize>,
-                RolloutMetrics,
-                BattleSummary,
-                TurnSimulator,
-            )>,
-        > = Mutex::new(Vec::new());
-        let first_err: Mutex<Option<String>> = Mutex::new(None);
-        let dec_ref = &cur_decisions;
-        let overrides_ref = &action_overrides;
-
-        std::thread::scope(|s| {
-            for _ in 0..n_jobs {
-                let work_queue = &work_queue;
-                let scored = &scored;
-                let first_err = &first_err;
-                let cutoff_bits = &cutoff_bits;
-                std::thread::Builder::new()
-                    .stack_size(16 * 1024 * 1024)
-                    .spawn_scoped(s, move || loop {
-                        if first_err.lock().unwrap().is_some()
-                            || deadline.is_some_and(|d| Instant::now() >= d)
-                        {
-                            break;
-                        }
-                        let Some(job) = ({ work_queue.lock().unwrap().pop() }) else {
-                            break;
-                        };
-                        let t_s = Instant::now();
-                        let mut csim = job.sim;
-                        let mut c_held = job.held_rules;
-                        c_held.insert(job.actor.clone(), job.rule.clone());
-                        let mut c_pending = FxHashMap::default();
-                        if let Some(ref pt) = job.pending_target {
-                            c_pending.insert(job.actor.clone(), pt.clone());
-                        }
-                        let dyn_budget =
-                            f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed))
-                                .min(cfg.av_budget);
-                        match replay_remaining_ult_decisions_and_finish(
-                            &mut csim,
-                            dec_ref,
-                            job.next_dec_cursor,
-                            c_held,
-                            c_pending,
-                            overrides_ref,
-                            job.player_turn_idx,
-                            job.turns_taken,
-                            dyn_budget,
-                            cfg.max_turns,
-                        ) {
-                            Ok(sum) => {
-                                if sum.victory {
-                                    let nc = (sum.final_av + 0.05).min(cfg.av_budget);
-                                    let prev =
-                                        f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed));
-                                    if nc < prev {
-                                        cutoff_bits.store(nc.to_bits(), AtomicOrdering::Relaxed);
-                                    }
-                                }
-                                let ems = t_s.elapsed().as_secs_f64() * 1000.0;
-                                let m = collect_metrics(&csim, &sum, policies.to_vec(), ems);
-                                let dec = UltDecision {
-                                    actor: job.actor,
-                                    choice: UltChoice::Hold,
-                                    hold_rule: Some(job.rule),
-                                    target: job.pending_target,
-                                    av: job.av,
-                                    wave: job.wave,
-                                    turn_seq: job.turn_seq,
-                                };
-                                scored.lock().unwrap().push((
-                                    dec,
-                                    job.replace_dec_idx,
-                                    m,
-                                    sum,
-                                    csim,
-                                ));
-                            }
-                            Err(e) => {
-                                let mut eg = first_err.lock().unwrap();
-                                if eg.is_none() {
-                                    *eg = Some(e);
-                                }
-                                break;
-                            }
-                        }
-                    })
-                    .expect("spawn ult delay refine worker");
-            }
-        });
-
-        if let Some(e) = first_err.into_inner().unwrap() {
-            return Err(e);
-        }
-
-        let mut results = scored.into_inner().unwrap();
+        let results = evaluate_ult_delay_jobs(
+            jobs,
+            &cur_decisions,
+            &action_overrides,
+            policies,
+            cfg,
+            &best_metrics,
+            deadline,
+        )?;
         total_evals += results.len();
-        results.sort_by(|a, b| compare_rollouts_desc(&a.2, &b.2));
 
-        let Some((win_dec, replace_idx, m, sum, csim)) = results.into_iter().next() else {
+        let Some(top) = results.first() else {
             break;
         };
 
-        if compare_rollouts_desc(&m, &best_metrics) == Ordering::Less {
+        if compare_rollouts_desc(&top.metrics, &best_metrics) == Ordering::Less {
+            let win_dec = top.dec.clone();
+            let replace_idx = top.replace_dec_idx;
+            let m = top.metrics.clone();
+            let sum = top.summary.clone();
+            let csim = top.sim.clone();
             if let Some(idx) = replace_idx {
                 if idx < cur_decisions.len() {
                     cur_decisions[idx] = win_dec.clone();
@@ -2430,6 +2512,145 @@ pub fn refine_ult_delays(
             best_summary = sum;
             best_sim = csim;
         } else {
+            // Single-step plateau reached: try paired 2-Ult LNS from top K=4 near-miss holds.
+            if deadline.is_none_or(|d| Instant::now() < d) {
+                let mut seen_keys: FxHashSet<(String, u8)> = FxHashSet::default();
+                let mut near_miss_ids: Vec<usize> = Vec::new();
+                for prefer_non_trivial in [true, false] {
+                    for s in &results {
+                        if near_miss_ids.len() >= 4 {
+                            break;
+                        }
+                        let Some(ref rule) = s.dec.hold_rule else {
+                            continue;
+                        };
+                        let disc = hold_rule_discriminant(rule);
+                        let is_non_trivial = disc != 3;
+                        if is_non_trivial != prefer_non_trivial {
+                            continue;
+                        }
+                        if best_metrics.victory {
+                            if !s.metrics.victory || s.metrics.final_av > best_metrics.final_av + 30.0
+                            {
+                                continue;
+                            }
+                        } else if s.metrics.final_av > best_metrics.final_av + 30.0 {
+                            continue;
+                        }
+                        if seen_keys.insert((s.dec.actor.clone(), disc)) {
+                            near_miss_ids.push(s.job_id);
+                        }
+                    }
+                }
+                if !near_miss_ids.is_empty() {
+                    let wanted: FxHashSet<usize> = near_miss_ids.iter().copied().collect();
+                    let snap_sim = init_replay_sim()?;
+                    let h1_snaps = collect_ult_delay_jobs(
+                        snap_sim,
+                        &cur_decisions,
+                        0,
+                        FxHashMap::default(),
+                        FxHashMap::default(),
+                        &action_overrides,
+                        0,
+                        0,
+                        replay_budget,
+                        cfg,
+                        None,
+                        96,
+                        Some(&wanted),
+                    )?;
+
+                    let mut paired_jobs: Vec<UltDelayJob> = Vec::new();
+                    let mut paired_h1_meta: Vec<(UltDecision, Option<usize>)> = Vec::new();
+                    let lns_budget = (best_metrics.final_av + 30.0).min(cfg.av_budget);
+
+                    for h1 in h1_snaps {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            break;
+                        }
+                        let h1_dec = UltDecision {
+                            actor: h1.actor.clone(),
+                            choice: UltChoice::Hold,
+                            hold_rule: Some(h1.rule.clone()),
+                            target: h1.pending_target.clone(),
+                            av: h1.av,
+                            wave: h1.wave,
+                            turn_seq: h1.turn_seq,
+                        };
+                        let mut h1_held = h1.held_rules;
+                        h1_held.insert(h1.actor.clone(), h1.rule);
+                        let mut h1_pending = h1.pending_targets;
+                        if let Some(pt) = h1.pending_target {
+                            h1_pending.insert(h1.actor.clone(), pt);
+                        }
+                        let mut h2_jobs = collect_ult_delay_jobs(
+                            h1.sim,
+                            &cur_decisions,
+                            h1.next_dec_cursor,
+                            h1_held,
+                            h1_pending,
+                            &action_overrides,
+                            h1.player_turn_idx,
+                            h1.turns_taken,
+                            lns_budget,
+                            cfg,
+                            Some(&h1.actor),
+                            12,
+                            None,
+                        )?;
+                        for mut h2 in h2_jobs.drain(..) {
+                            h2.job_id = paired_jobs.len();
+                            paired_h1_meta.push((h1_dec.clone(), h1.replace_dec_idx));
+                            paired_jobs.push(h2);
+                        }
+                    }
+
+                    if !paired_jobs.is_empty() {
+                        let paired_results = evaluate_ult_delay_jobs(
+                            paired_jobs,
+                            &cur_decisions,
+                            &action_overrides,
+                            policies,
+                            cfg,
+                            &best_metrics,
+                            deadline,
+                        )?;
+                        total_evals += paired_results.len();
+                        if let Some(best_pair) = paired_results.into_iter().next() {
+                            if compare_rollouts_desc(&best_pair.metrics, &best_metrics)
+                                == Ordering::Less
+                            {
+                                let (h1_dec, h1_replace_idx) =
+                                    paired_h1_meta[best_pair.job_id].clone();
+                                if let Some(idx) = h1_replace_idx {
+                                    if idx < cur_decisions.len() {
+                                        cur_decisions[idx] = h1_dec.clone();
+                                    } else {
+                                        cur_decisions.push(h1_dec.clone());
+                                    }
+                                } else {
+                                    cur_decisions.push(h1_dec.clone());
+                                }
+                                if let Some(idx2) = best_pair.replace_dec_idx {
+                                    if idx2 < cur_decisions.len() {
+                                        cur_decisions[idx2] = best_pair.dec.clone();
+                                    } else {
+                                        cur_decisions.push(best_pair.dec.clone());
+                                    }
+                                } else {
+                                    cur_decisions.push(best_pair.dec.clone());
+                                }
+                                added_holds.push(h1_dec);
+                                added_holds.push(best_pair.dec);
+                                best_metrics = best_pair.metrics;
+                                best_summary = best_pair.summary;
+                                best_sim = best_pair.sim;
+                            }
+                        }
+                    }
+                }
+            }
             break;
         }
     }

@@ -2145,18 +2145,8 @@ impl TurnSimulator {
                                     .get_entity(&action.actor_id)
                                     .map(|e| (e.policy.clone(), e.policy_index))
                                 {
-                                    let trimmed = pol.trim().to_ascii_uppercase();
-                                    let want_skill = if trimmed.is_empty()
-                                        || trimmed == "ALWAYS_SKILL"
-                                        || trimmed == "E"
-                                    {
-                                        true
-                                    } else if trimmed == "ALWAYS_BASIC" || trimmed == "A" {
-                                        false
-                                    } else {
-                                        let bytes = trimmed.as_bytes();
-                                        bytes[pidx % bytes.len()] as char == 'E'
-                                    };
+                                    let want_skill =
+                                        self.eval_policy_want_skill(&action.actor_id, &pol, pidx);
                                     let skill_sk_key = self
                                         .world
                                         .control_skill_mapping
@@ -2370,6 +2360,71 @@ impl TurnSimulator {
         Ok(executed)
     }
 
+    /// Evaluate whether `actor_name` should attempt Skill (`true`) or Basic (`false`)
+    /// under `policy` at step `policy_idx`.
+    ///
+    /// Preserves fixed `"E"`/`"ALWAYS_SKILL"`, `"A"`/`"ALWAYS_BASIC"`, and cyclic
+    /// `E`/`A` strings, and supports generic state-aware `"S"`/`"SMART_SUPPORT"`.
+    pub fn eval_policy_want_skill(
+        &self,
+        actor_name: &str,
+        policy: &str,
+        policy_idx: usize,
+    ) -> bool {
+        let trimmed = policy.trim().to_ascii_uppercase();
+        if trimmed.is_empty() || trimmed == "ALWAYS_SKILL" || trimmed == "E" {
+            return true;
+        }
+        if trimmed == "ALWAYS_BASIC" || trimmed == "A" {
+            return false;
+        }
+        if trimmed == "S" || trimmed == "SMART_SUPPORT" {
+            if policy_idx == 0 {
+                return true;
+            }
+            let mut min_life: Option<f64> = None;
+            let mut check_owner = |owner: &str| {
+                if let Some(uids) = self.world.modifier_engine.by_owner.get(owner) {
+                    for uid in uids {
+                        if let Some(m) = self.world.modifier_engine.by_uid.get(uid) {
+                            if m.caster_id == actor_name && m.status_type != "Debuff" {
+                                if let Some(lt) = m.life_time {
+                                    if lt > 0.0 && lt < 99.0 {
+                                        min_life = Some(min_life.map_or(lt, |cur| cur.min(lt)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            for e in &self.world.entities {
+                if !e.is_enemy
+                    && !e.is_countdown
+                    && !e.is_battle_event
+                    && !e.is_stage_controller
+                    && !e.is_departed
+                    && (e.current_hp > 0.0 || e.is_infinite_hp)
+                {
+                    check_owner(&e.name);
+                }
+            }
+            for global_owner in ["__LEVEL__", "__LIGHT_TEAM__"] {
+                check_owner(global_owner);
+            }
+            if min_life.is_none_or(|lt| lt <= 1.0) {
+                return true;
+            }
+            if self.world.sp.current_sp >= (self.world.sp.max_sp - 1).max(1) {
+                return true;
+            }
+            return false;
+        }
+        let bytes = trimmed.as_bytes();
+        let ch = bytes[policy_idx % bytes.len()] as char;
+        ch == 'E'
+    }
+
 }
 
 
@@ -2545,5 +2600,54 @@ mod tests {
             enqueued.is_empty(),
             "auto_ult must not enqueue ultimates when 0 living enemies remain; got {enqueued:?}"
         );
+    }
+
+    #[test]
+    fn test_eval_policy_smart_support() {
+        use crate::vm::modifier_engine::AddModifierParams;
+
+        let mut sim = sample_battle();
+        sim.start_battle(false).unwrap();
+        sim.world.sp.max_sp = 5;
+        sim.world.sp.current_sp = 2;
+
+        // Turn 0 always wants Skill to establish opening buff/field.
+        assert!(sim.eval_policy_want_skill("Sup", "S", 0));
+
+        // After turn 0 with no active timed buff -> Skill.
+        assert!(sim.eval_policy_want_skill("Sup", "S", 1));
+
+        // Active timed buff (> 1.0 turn remaining) and low SP -> Basic.
+        let bundle = sim.world.bundle.clone();
+        let uid = sim
+            .world
+            .modifier_engine
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    mod_name: "M_AtkUp",
+                    caster_id: "Sup",
+                    owner_id: "DPS",
+                    ability_name: "Ab_Skill",
+                    reference_mod_name: "M_AtkUp",
+                    life_time: Some(2.0),
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap()
+            .uid;
+        assert!(!sim.eval_policy_want_skill("Sup", "S", 1));
+
+        // When SP is near cap (>= max_sp - 1), spend SP with Skill even if buff is active.
+        sim.world.sp.current_sp = 4;
+        assert!(sim.eval_policy_want_skill("Sup", "S", 1));
+
+        // When remaining buff duration drops to <= 1.0 turn, Skill to refresh even at low SP.
+        sim.world.sp.current_sp = 2;
+        if let Some(m) = sim.world.modifier_engine.by_uid.get_mut(&uid) {
+            m.life_time = Some(1.0);
+        }
+        assert!(sim.eval_policy_want_skill("Sup", "S", 1));
     }
 }
