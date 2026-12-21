@@ -141,19 +141,38 @@ fn json_field_str(v: &Value) -> Option<&str> {
     }
 }
 
-fn scan_value_for_mechanics(v: &Value, flags: &mut AbilityMechanicFlags, depth: usize) {
+fn scan_value_for_mechanics(
+    v: &Value,
+    flags: &mut AbilityMechanicFlags,
+    pending_abilities: &mut Vec<String>,
+    pending_templates: &mut Vec<String>,
+    depth: usize,
+) {
     if depth > 16 {
         return;
     }
     match v {
         Value::Array(arr) => {
             for item in arr {
-                scan_value_for_mechanics(item, flags, depth + 1);
+                scan_value_for_mechanics(item, flags, pending_abilities, pending_templates, depth + 1);
             }
         }
         Value::Object(map) => {
             if let Some(t) = map.get("$type").and_then(Value::as_str) {
                 match t {
+                    "RPG.GameCore.TriggerAbility" => {
+                        if let Some(aname) = map.get("AbilityName").and_then(json_field_str) {
+                            let low = aname.to_ascii_lowercase();
+                            if !low.contains("camera") && !low.contains("cutin") {
+                                pending_abilities.push(aname.to_string());
+                            }
+                        }
+                    }
+                    "RPG.GameCore.IncludeTaskListTemplate" => {
+                        if let Some(tname) = map.get("Name").and_then(json_field_str) {
+                            pending_templates.push(tname.to_string());
+                        }
+                    }
                     "RPG.GameCore.TriggerSuperBreak" | "RPG.GameCore.SuperBreakDamage" => {
                         flags.has_super_break = true;
                     }
@@ -245,7 +264,7 @@ fn scan_value_for_mechanics(v: &Value, flags: &mut AbilityMechanicFlags, depth: 
                 }
             }
             for val in map.values() {
-                scan_value_for_mechanics(val, flags, depth + 1);
+                scan_value_for_mechanics(val, flags, pending_abilities, pending_templates, depth + 1);
             }
         }
         _ => {}
@@ -258,14 +277,32 @@ fn scan_ability_name(
     flags: &mut AbilityMechanicFlags,
     visited: &mut FxHashSet<String>,
 ) {
-    if ability_name.is_empty() || !visited.insert(ability_name.to_string()) {
+    let mut visited_templates = FxHashSet::default();
+    scan_ability_name_inner(sim, ability_name, flags, visited, &mut visited_templates, 0);
+}
+
+fn scan_ability_name_inner(
+    sim: &TurnSimulator,
+    ability_name: &str,
+    flags: &mut AbilityMechanicFlags,
+    visited: &mut FxHashSet<String>,
+    visited_templates: &mut FxHashSet<String>,
+    hop_depth: usize,
+) {
+    if ability_name.is_empty()
+        || hop_depth > 4
+        || visited.len() >= 32
+        || !visited.insert(ability_name.to_string())
+    {
         return;
     }
     let Some(ab) = sim.world.bundle.abilities.get(ability_name) else {
         return;
     };
+    let mut pending_abilities = Vec::new();
+    let mut pending_templates = Vec::new();
     for t in ab.on_start.iter() {
-        scan_value_for_mechanics(t, flags, 0);
+        scan_value_for_mechanics(t, flags, &mut pending_abilities, &mut pending_templates, 0);
     }
     for mdef in ab.modifiers.values() {
         for bf in &mdef.behavior_flags {
@@ -286,10 +323,46 @@ fn scan_ability_name(
         for cbs in mdef.callbacks_by_event.values() {
             for cb in cbs {
                 for t in cb.tasks.iter() {
-                    scan_value_for_mechanics(t, flags, 0);
+                    scan_value_for_mechanics(
+                        t,
+                        flags,
+                        &mut pending_abilities,
+                        &mut pending_templates,
+                        0,
+                    );
                 }
             }
         }
+    }
+    while let Some(tname) = pending_templates.pop() {
+        if visited_templates.len() >= 24 || !visited_templates.insert(tname.clone()) {
+            continue;
+        }
+        let tpl = ab
+            .task_list_templates
+            .get(&tname)
+            .or_else(|| sim.world.bundle.global_templates.get(&tname));
+        if let Some(tasks) = tpl {
+            for t in tasks.iter() {
+                scan_value_for_mechanics(
+                    t,
+                    flags,
+                    &mut pending_abilities,
+                    &mut pending_templates,
+                    0,
+                );
+            }
+        }
+    }
+    for next_ab in pending_abilities {
+        scan_ability_name_inner(
+            sim,
+            &next_ab,
+            flags,
+            visited,
+            visited_templates,
+            hop_depth + 1,
+        );
     }
 }
 
@@ -885,5 +958,96 @@ mod tests {
         assert!(profile.signals.has_elation_time);
         assert!(profile.signals.elation_actors.contains("JoyUnit"));
         assert_eq!(profile.active_kinds(), vec![ArchetypeKind::Elation]);
+    }
+
+    #[test]
+    fn test_scan_follows_trigger_ability_phase01_to_phase02_and_templates() {
+        let mut sim = TurnSimulator::default();
+        sim.world.entities.push(mk_avatar(1, "Det", "Nihility"));
+        sim.world.entities.push(mk_avatar(2, "Bat", "Abundance"));
+
+        let bundle = Arc::make_mut(&mut sim.world.bundle);
+        bundle.abilities.insert(
+            "Det_Skill_Phase01".to_string(),
+            AbilityDef {
+                name: "Det_Skill_Phase01".to_string(),
+                on_start: Arc::from(vec![
+                    json!({
+                        "$type": "RPG.GameCore.TriggerAbility",
+                        "AbilityName": { "Value": "Det_Skill_Phase02" }
+                    }),
+                    json!({
+                        "$type": "RPG.GameCore.TriggerAbility",
+                        "AbilityName": { "Value": "Det_Skill_Camera" }
+                    }),
+                ]),
+                ..Default::default()
+            },
+        );
+        bundle.abilities.insert(
+            "Det_Skill_Phase02".to_string(),
+            AbilityDef {
+                name: "Det_Skill_Phase02".to_string(),
+                on_start: Arc::from(vec![json!({
+                    "$type": "RPG.GameCore.IncludeTaskListTemplate",
+                    "Name": "DotDetonateTpl"
+                })]),
+                ..Default::default()
+            },
+        );
+        bundle.global_templates.insert(
+            "DotDetonateTpl".to_string(),
+            Arc::from(vec![json!({
+                "$type": "RPG.GameCore.TriggerModifierCustomEvent",
+                "DynamicKey": "DOT_TriggerRatio"
+            })]),
+        );
+        bundle.abilities.insert(
+            "Bat_Ult_Phase01".to_string(),
+            AbilityDef {
+                name: "Bat_Ult_Phase01".to_string(),
+                on_start: Arc::from(vec![json!({
+                    "$type": "RPG.GameCore.TriggerAbility",
+                    "AbilityName": "Bat_Ult_Phase02"
+                })]),
+                ..Default::default()
+            },
+        );
+        bundle.abilities.insert(
+            "Bat_Ult_Phase02".to_string(),
+            AbilityDef {
+                name: "Bat_Ult_Phase02".to_string(),
+                on_start: Arc::from(vec![
+                    json!({
+                        "$type": "RPG.GameCore.ModifySPNew",
+                        "TargetType": {
+                            "$type": "RPG.GameCore.TargetAlias",
+                            "Alias": "AllTeammateOnlyAddSPOnceForServant"
+                        }
+                    }),
+                    json!({
+                        "$type": "RPG.GameCore.ModifyActionDelay",
+                        "TargetType": {
+                            "$type": "RPG.GameCore.TargetAlias",
+                            "Alias": "AllTeamMember"
+                        }
+                    }),
+                ]),
+                ..Default::default()
+            },
+        );
+
+        let mut det_ss = mk_skill_set();
+        det_ss.skill_ability = "Det_Skill_Phase01".to_string();
+        sim.skill_sets.insert("Det".to_string(), det_ss);
+        let mut bat_ss = mk_skill_set();
+        bat_ss.ult_ability = "Bat_Ult_Phase01".to_string();
+        sim.skill_sets.insert("Bat".to_string(), bat_ss);
+
+        let profile = detect_profiles(&sim);
+        assert!(profile.signals.dot_detonators.contains("Det"));
+        assert!(profile.signals.team_energy_activators.contains("Bat"));
+        assert!(profile.signals.team_aa_actors.contains("Bat"));
+        assert_eq!(profile.active_kinds(), vec![ArchetypeKind::Dot]);
     }
 }
