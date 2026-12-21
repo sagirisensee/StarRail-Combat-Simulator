@@ -523,6 +523,22 @@ pub struct BattleWorld {
     pub strict_unknown_tasks: bool,
     pub has_cycle_aha_extra_turn: bool,
     pub unhandled_task_counts: std::collections::BTreeMap<String, usize>,
+    pub continuous_skill_caps: FxHashMap<String, ContinuousSkillCap>,
+    pub continuous_skill_uses: usize,
+    pub continuous_skill_count_baseline: Option<i32>,
+    /// Optional seed for weighted random sampling in `RPG.GameCore.RandomConfig` during
+    /// free-run simulation (`None` keeps deterministic argmax for strict replay parity).
+    pub free_run_rng_seed: Option<u64>,
+    pub free_run_rng_state: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContinuousSkillCap {
+    /// Max chained `Skill` casts (including entry `Skill02` + repeated `Skill21`) in one hold.
+    pub max_skills: Option<usize>,
+    /// Stop chaining once any `*_Skill02_Count` modifier layer increases by this much in one hold
+    /// (e.g. stop after hitting N grand prizes).
+    pub max_count_layers: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -695,7 +711,60 @@ impl BattleWorld {
             strict_unknown_tasks: true,
             has_cycle_aha_extra_turn: false,
             unhandled_task_counts: std::collections::BTreeMap::new(),
+            continuous_skill_caps: FxHashMap::default(),
+            continuous_skill_uses: 0,
+            continuous_skill_count_baseline: None,
+            free_run_rng_seed: None,
+            free_run_rng_state: 0,
         }
+    }
+
+    pub fn set_free_run_rng_seed(&mut self, seed: Option<u64>) {
+        self.free_run_rng_seed = seed;
+        self.free_run_rng_state = seed.unwrap_or(0).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[inline]
+    pub fn next_rng_f64(&mut self) -> f64 {
+        let mut z = self.free_run_rng_state;
+        self.free_run_rng_state = self.free_run_rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z = z ^ (z >> 31);
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    pub fn skill_count_layers(&self, entity_name: &str) -> i32 {
+        let Some(uids) = self.modifier_engine.by_owner.get(entity_name) else {
+            return 0;
+        };
+        let mut total = 0i32;
+        for uid in uids {
+            if let Some(m) = self.modifier_engine.by_uid.get(uid) {
+                if m.name.ends_with("_Skill02_Count") {
+                    total += m.layer;
+                }
+            }
+        }
+        total
+    }
+
+    pub fn should_stop_continuous_skill(&self, actor_name: &str) -> bool {
+        let Some(cap) = self.continuous_skill_caps.get(actor_name) else {
+            return false;
+        };
+        if let Some(max_s) = cap.max_skills {
+            if self.continuous_skill_uses >= max_s {
+                return true;
+            }
+        }
+        if let Some(max_l) = cap.max_count_layers {
+            let base = self.continuous_skill_count_baseline.unwrap_or(0);
+            if self.skill_count_layers(actor_name) - base >= max_l {
+                return true;
+            }
+        }
+        false
     }
 
     /// Exact parity with `simulator/core.py::TurnSimulator::notify_entity_ready`.
@@ -1821,14 +1890,39 @@ impl BattleWorld {
                             best_idx = oracle_idx;
                         } else if let Some(Value::Array(odds)) = map.get("OddsList") {
                             let n = odds.len().min(tlist.len());
-                            let mut best_w = 0.0_f64;
-                            let mut any_pos = false;
-                            for i in 0..n {
-                                let w = self.eval_dynamic_value(Some(&odds[i]), ctx, 0.0);
-                                if w > 0.0 && (!any_pos || w > best_w) {
-                                    any_pos = true;
-                                    best_w = w;
-                                    best_idx = i;
+                            if self.free_run_rng_seed.is_some() {
+                                let mut weights: Vec<f64> = Vec::with_capacity(n);
+                                let mut sum_w = 0.0_f64;
+                                for i in 0..n {
+                                    let w = self.eval_dynamic_value(Some(&odds[i]), ctx, 0.0).max(0.0);
+                                    weights.push(w);
+                                    sum_w += w;
+                                }
+                                if sum_w > 0.0 {
+                                    let mut r = self.next_rng_f64() * sum_w;
+                                    let mut picked = n.saturating_sub(1);
+                                    for (i, w) in weights.iter().enumerate() {
+                                        if *w <= 0.0 {
+                                            continue;
+                                        }
+                                        if r < *w {
+                                            picked = i;
+                                            break;
+                                        }
+                                        r -= *w;
+                                    }
+                                    best_idx = picked;
+                                }
+                            } else {
+                                let mut best_w = 0.0_f64;
+                                let mut any_pos = false;
+                                for i in 0..n {
+                                    let w = self.eval_dynamic_value(Some(&odds[i]), ctx, 0.0);
+                                    if w > 0.0 && (!any_pos || w > best_w) {
+                                        any_pos = true;
+                                        best_w = w;
+                                        best_idx = i;
+                                    }
                                 }
                             }
                         }
@@ -4419,6 +4513,9 @@ impl BattleWorld {
                     if ratio >= 0.0 {
                         for tid in targets {
                             let eligible = self.get_entity(&tid).is_some_and(|e| {
+                                if e.is_infinite_hp && change_reason == "DirtyHPDamage" {
+                                    return false;
+                                }
                                 e.current_hp > 0.0
                                     || e.vm_limbo_pending
                                     || e.in_deathrattle_limbo
@@ -4463,6 +4560,9 @@ impl BattleWorld {
                     if val >= 0.0 {
                         for tid in targets {
                             let eligible = self.get_entity(&tid).is_some_and(|e| {
+                                if e.is_infinite_hp && change_reason == "DirtyHPDamage" {
+                                    return false;
+                                }
                                 e.current_hp > 0.0 || e.in_servant_init
                             });
                             if !eligible {

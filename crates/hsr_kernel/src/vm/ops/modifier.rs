@@ -953,12 +953,16 @@ impl BattleWorld {
     /// all active modifiers' `weak_resistance_deltas`, and owner `*ResistanceDelta` properties.
     #[inline(never)]
     pub fn recompute_dirty_hp_ratio(&mut self, owner_id: &str) -> Result<(), String> {
-        let Some((is_enemy, old_hp)) = self
+        let Some((is_enemy, is_infinite_hp, old_hp)) = self
             .get_entity(owner_id)
-            .map(|e| (e.is_enemy, e.current_hp))
+            .map(|e| (e.is_enemy, e.is_infinite_hp, e.current_hp))
         else {
             return Ok(());
         };
+        if is_enemy && is_infinite_hp {
+            // Training dummies ignore Elation debt / DirtyHPRatio max-HP clamping.
+            return Ok(());
+        }
         if !is_enemy && self.modifier_engine.has_behavior_flag(owner_id, "ImmuneDebuff", None) {
             return Ok(());
         }

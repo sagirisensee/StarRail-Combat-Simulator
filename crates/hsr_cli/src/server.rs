@@ -666,6 +666,697 @@ fn handle_simulate(
     ))
 }
 
+fn handle_catalog(repo_root: &Path, ability_index: &Arc<AbilityIndex>) -> Value {
+    let data_root = repo_root.join("data").join("TurnBasedGameData");
+    let mut loader = GameDataLoader::with_ability_index(&data_root, Arc::clone(ability_index));
+    let light_cones: Vec<Value> = loader
+        .tables
+        .list_catalog_light_cones()
+        .into_iter()
+        .map(|(id, name, path, rarity)| {
+            json!({
+                "id": id,
+                "name": name,
+                "path": path,
+                "path_cn": hsr_data::excel::path_cn(&path),
+                "rarity": rarity,
+            })
+        })
+        .collect();
+    let relic_sets: Vec<Value> = loader
+        .tables
+        .list_catalog_relic_sets()
+        .into_iter()
+        .map(|(id, name, is_planar)| {
+            json!({
+                "id": id,
+                "name": name,
+                "is_planar": is_planar,
+            })
+        })
+        .collect();
+    json!({
+        "light_cones": light_cones,
+        "relic_sets": relic_sets,
+    })
+}
+
+fn handle_sandbox_simulate(
+    repo_root: &Path,
+    ability_index: &Arc<AbilityIndex>,
+    body: &Value,
+) -> Result<Value, (u16, String)> {
+    let enemy_count = body
+        .get("enemy_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 5) as usize;
+    let enemy_level = body
+        .get("enemy_level")
+        .and_then(Value::as_i64)
+        .unwrap_or(95)
+        .clamp(1, 120) as i32;
+    let weakness_match = body
+        .get("weakness_match")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let base_res = if let Some(r) = body.get("enemy_res").and_then(Value::as_f64) {
+        r.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let always_broken = body
+        .get("always_broken")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let ignore_elation_debt = body
+        .get("ignore_elation_debt")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let enemy_toughness = body
+        .get("enemy_toughness")
+        .and_then(Value::as_f64)
+        .unwrap_or(100.0)
+        .max(0.0);
+    let av_budget = body
+        .get("av_budget")
+        .and_then(Value::as_f64)
+        .unwrap_or(300.0)
+        .clamp(50.0, 600.0);
+    let optimize = body
+        .get("optimize")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let crit_mode = match body
+        .get("crit_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("expected")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "always" => CritMode::Always,
+        "never" => CritMode::Never,
+        _ => CritMode::Expected,
+    };
+
+    // Valid carrier stage for loading official DataTables; enemies & waves are completely replaced.
+    let carrier_stage_id = body
+        .get("stage_id")
+        .and_then(Value::as_i64)
+        .filter(|&id| id > 0)
+        .unwrap_or(30127121);
+
+    let plan = body.get("plan");
+    let mut team = parse_pre_battle_team_from_json(body, plan)
+        .map_err(|e| (400, format!("木桩仿真参数无效: {e}")))?;
+
+    let data_root = repo_root.join("data").join("TurnBasedGameData");
+    let mut loader = GameDataLoader::with_ability_index(&data_root, Arc::clone(ability_index));
+
+    // Apply exact base stat delta if the user swapped a character's light cone in the sandbox.
+    if let Some(raw_team) = body.get("pre_battle_team").and_then(Value::as_array) {
+        for (member, raw_obj) in team.iter_mut().zip(raw_team.iter()) {
+            let orig_lc = raw_obj
+                .get("orig_light_cone_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let new_lc = member.light_cone_id.unwrap_or(0);
+            if orig_lc > 0 && new_lc > 0 && orig_lc != new_lc {
+                let orig_lv = raw_obj
+                    .get("orig_light_cone_level")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(80);
+                let orig_pro = raw_obj
+                    .get("orig_light_cone_promotion")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(6);
+                let new_lv = member.light_cone_level;
+                let new_pro = member.light_cone_promotion.unwrap_or(6);
+                if let (Some((ohp, oatk, odef)), Some((nhp, natk, ndef))) = (
+                    loader
+                        .tables
+                        .get_equipment_base_stats(orig_lc, orig_lv, orig_pro),
+                    loader
+                        .tables
+                        .get_equipment_base_stats(new_lc, new_lv, new_pro),
+                ) {
+                    if let Some(ref mut panel) = member.pre_battle_panel {
+                        let dhp = nhp - ohp;
+                        let datk = natk - oatk;
+                        let ddef = ndef - odef;
+                        if let Some(v) = panel.raw.get_mut("MaxHP") {
+                            *v = (*v + dhp).max(1.0);
+                        }
+                        if let Some(v) = panel.raw.get_mut("Attack") {
+                            *v = (*v + datk).max(1.0);
+                        }
+                        if let Some(v) = panel.raw.get_mut("Defence") {
+                            *v = (*v + ddef).max(1.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Standard benchmark uses all 7 elemental weaknesses when `weakness_match` is enabled.
+    let dummy_weaknesses: Vec<String> = if weakness_match {
+        [
+            "Physical",
+            "Fire",
+            "Ice",
+            "Lightning",
+            "Wind",
+            "Quantum",
+            "Imaginary",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else {
+        Vec::new()
+    };
+
+    let team_names: Vec<String> = team.iter().map(|m| m.name.clone()).collect();
+    let technique_users: Vec<String> = body
+        .get("technique_users")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_else(|| team_names.clone());
+    let extra_maze_buff_ids: Vec<i64> = body
+        .get("extra_maze_buff_ids")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+
+    let spec = BattleSetupSpec {
+        stage_id: carrier_stage_id,
+        team: team.clone(),
+        technique_users,
+        extra_maze_buff_ids,
+        initial_sp: body
+            .get("initial_sp")
+            .and_then(Value::as_i64)
+            .unwrap_or(3) as i32,
+        initial_energies: FxHashMap::default(),
+        override_initial_hps: FxHashMap::default(),
+        auto_ult: true,
+        crit_mode: Some(crit_mode),
+        team_leader: body
+            .get("team_leader")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        entry_element: None,
+        entry_toughness: None,
+        defer_opening_drain: false,
+    };
+
+    let continuous_skill_caps: FxHashMap<String, hsr_kernel::vm::executor::ContinuousSkillCap> =
+        body.get("continuous_skill_caps")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, v)| {
+                        let max_skills = v
+                            .get("max_skills")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize);
+                        let max_count_layers = v
+                            .get("max_count_layers")
+                            .and_then(Value::as_i64)
+                            .map(|n| n as i32);
+                        (
+                            k.clone(),
+                            hsr_kernel::vm::executor::ContinuousSkillCap {
+                                max_skills,
+                                max_count_layers,
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    let rng_seed: Option<u64> = body.get("rng_seed").and_then(Value::as_u64);
+    let mc_trials: usize = body
+        .get("mc_trials")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(200) as usize;
+    let base_sim = hsr_kernel::builder::build_battle_with_hook(
+        &mut loader,
+        &spec,
+        Some(|s: &mut TurnSimulator| {
+            s.world.record_break_damage = true;
+            s.world.continuous_skill_caps = continuous_skill_caps.clone();
+            if let Some(seed) = rng_seed {
+                s.world.set_free_run_rng_seed(Some(seed));
+            }
+            s.replace_with_dummy_enemies(
+                enemy_count,
+                enemy_level,
+                base_res,
+                enemy_toughness,
+                &dummy_weaknesses,
+                always_broken,
+            );
+        }),
+    )
+    .map_err(|e| (400, format!("构建木桩战斗失败: {e}")))?;
+
+    let mut chosen_policies: Vec<(String, String)> = team
+        .iter()
+        .map(|m| (m.name.clone(), m.policy.clone()))
+        .collect();
+    let max_steps = 360usize;
+
+    let mut ally_target_notes: Vec<String> = Vec::new();
+    let ult_target_overrides: FxHashMap<String, Vec<String>> = body
+        .get("ult_target_overrides")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| {
+                    let seq: Vec<String> = v
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    if seq.is_empty() {
+                        None
+                    } else {
+                        Some((k.clone(), seq))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let min_special_sp_for_ult: FxHashMap<String, f64> = body
+        .get("min_special_sp_for_ult")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_f64().map(|x| (k.clone(), x)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let skip_first_ult_threshold = body
+        .get("skip_first_ult_threshold")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut mc_stats_json: Value = Value::Null;
+    let (sim, summary) = if mc_trials > 0 && !optimize {
+        let seed_base = rng_seed.unwrap_or(1);
+        let mut results: Vec<(f64, i32, TurnSimulator, hsr_kernel::simulator::BattleSummary)> =
+            Vec::with_capacity(mc_trials);
+        for t in 0..mc_trials {
+            let mut s = base_sim.clone();
+            s.world.set_free_run_rng_seed(Some(seed_base.wrapping_add(t as u64 * 1_000_003)));
+            let sum = if !ult_target_overrides.is_empty() || !min_special_sp_for_ult.is_empty() {
+                s.auto_ult = false;
+                s.world.auto_ult = false;
+                if !s.battle_started {
+                    s.start_battle(false)
+                        .map_err(|e| (500, format!("启动木桩战斗失败: {e}")))?;
+                }
+                let mut ult_counts: FxHashMap<String, usize> = FxHashMap::default();
+                let mut turns = 0usize;
+                while turns < max_steps && s.peek_landing_av() <= av_budget + 1e-6 {
+                    let mut guard = 0usize;
+                    let mut blocked_this_step: FxHashSet<String> = FxHashSet::default();
+                    while guard < 32 {
+                        guard += 1;
+                        let ready = s
+                            .world
+                            .entities
+                            .iter()
+                            .find(|e| {
+                                if e.is_enemy
+                                    || e.is_countdown
+                                    || e.is_battle_event
+                                    || e.current_hp <= 0.0
+                                    || blocked_this_step.contains(&e.name)
+                                    || !s.can_cast_ultimate(&e.name)
+                                {
+                                    return false;
+                                }
+                                if let Some(&min_sp) = min_special_sp_for_ult.get(&e.name) {
+                                    let cast_n = ult_counts.get(&e.name).copied().unwrap_or(0);
+                                    if !(skip_first_ult_threshold && cast_n == 0) {
+                                        let total_sp = e.energy + e.extra_special_sp;
+                                        if total_sp + 1e-6 < min_sp {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                true
+                            })
+                            .map(|e| e.name.clone());
+                        let Some(actor) = ready else { break };
+                        let idx_val = ult_counts.get(&actor).copied().unwrap_or(0);
+                        let tgt_arg = ult_target_overrides
+                            .get(&actor)
+                            .and_then(|seq| seq.get(idx_val).or_else(|| seq.last()).cloned())
+                            .map(|tt| vec![tt]);
+                        if !s
+                            .cast_ultimate(&actor, tgt_arg)
+                            .map_err(|e| (500, format!("施放终结技失败: {e}")))?
+                        {
+                            blocked_this_step.insert(actor);
+                            continue;
+                        }
+                        *ult_counts.entry(actor).or_insert(0) += 1;
+                    }
+                    if s.peek_landing_av() > av_budget + 1e-6 {
+                        break;
+                    }
+                    match s.step(None, None) {
+                        Ok(Some(_)) => turns += 1,
+                        Ok(None) => break,
+                        Err(e) => return Err((500, format!("运行木桩仿真失败: {e}"))),
+                    }
+                }
+                let rem = max_steps.saturating_sub(turns).max(1);
+                s.run_until_av(av_budget, rem)
+                    .map_err(|e| (500, format!("汇总木桩结果失败: {e}")))?
+            } else {
+                s.run_until_av(av_budget, max_steps)
+                    .map_err(|e| (500, format!("运行木桩仿真失败: {e}")))?
+            };
+            let gp: i32 = s
+                .world
+                .entities
+                .iter()
+                .filter(|e| !e.is_enemy && !e.is_countdown && !e.is_battle_event)
+                .map(|e| s.world.skill_count_layers(&e.name))
+                .sum();
+            results.push((sum.total_damage, gp, s, sum));
+        }
+        results.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let dmgs: Vec<f64> = results.iter().map(|x| x.0).collect();
+        let gps: Vec<i32> = results.iter().map(|x| x.1).collect();
+        let mean = dmgs.iter().sum::<f64>() / dmgs.len() as f64;
+        let gp_mean = gps.iter().sum::<i32>() as f64 / gps.len() as f64;
+        let p50 = dmgs[dmgs.len() / 2];
+        let p90 = dmgs[(dmgs.len() * 9 / 10).min(dmgs.len() - 1)];
+        let min_d = *dmgs.first().unwrap_or(&0.0);
+        let max_d = *dmgs.last().unwrap_or(&0.0);
+        mc_stats_json = json!({
+            "trials": mc_trials,
+            "mean": mean,
+            "min": min_d,
+            "p50": p50,
+            "p90": p90,
+            "max": max_d,
+            "grand_prize_mean": gp_mean,
+            "grand_prize_min": gps.iter().min().copied().unwrap_or(0),
+            "grand_prize_max": gps.iter().max().copied().unwrap_or(0),
+        });
+        let mid = results.len() / 2;
+        let (_, _, s_mid, sum_mid) = results.swap_remove(mid);
+        (s_mid, sum_mid)
+    } else if optimize {
+        let candidates = vec!["E".to_string(), "EA".to_string(), "EAA".to_string(), "A".to_string()];
+        let grid = generate_policy_grid(&team_names, &candidates, &BTreeMap::new());
+        let n_jobs = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 12)
+            .min(grid.len().max(1));
+        let next_idx = Mutex::new(0usize);
+        let best_cell: Mutex<Option<RolloutMetrics>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..n_jobs {
+                let next_idx = &next_idx;
+                let best_cell = &best_cell;
+                let grid = &grid;
+                let wb = base_sim.clone();
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(s, move || loop {
+                        let idx = {
+                            let mut g = next_idx.lock().unwrap();
+                            if *g >= grid.len() {
+                                break;
+                            }
+                            let c = *g;
+                            *g += 1;
+                            c
+                        };
+                        if let Ok((m, _)) = crate::freerun::evaluate_cloned_rollout(
+                            &wb,
+                            grid[idx].clone(),
+                            av_budget,
+                            max_steps,
+                        ) {
+                            let mut bg = best_cell.lock().unwrap();
+                            if bg
+                                .as_ref()
+                                .is_none_or(|cur| compare_rollouts_desc(&m, cur) == std::cmp::Ordering::Less)
+                            {
+                                *bg = Some(m);
+                            }
+                        }
+                    })
+                    .expect("spawn sandbox search worker");
+            }
+        });
+        let pre_beam_winner = best_cell.into_inner().unwrap();
+        if let Some(ref best_m) = pre_beam_winner {
+            chosen_policies = best_m.policies.clone();
+        }
+        let bcfg = crate::beam::BeamConfig {
+            beam_width: 8,
+            max_windows: 28,
+            av_budget,
+            max_turns: max_steps,
+            workers: n_jobs,
+            priors: crate::beam::SolverPriors::from_setup(&spec),
+        };
+        let mut targeted_base = base_sim.clone();
+        if let Some(ref pbw) = pre_beam_winner {
+            if let Ok(js) = crate::beam::sweep_joint_ally_targets(
+                &targeted_base,
+                &chosen_policies,
+                pbw,
+                &bcfg,
+            ) {
+                for (sup, ally) in &js.best_targets {
+                    if let Some(e) = targeted_base.world.get_entity_mut(sup) {
+                        e.default_ally_target = Some(ally.clone());
+                    }
+                    ally_target_notes.push(format!("{sup}:全局->{ally}"));
+                }
+            }
+        }
+        let bres = crate::beam::beam_search_ult_timing(&targeted_base, chosen_policies.clone(), &bcfg)
+            .map_err(|e| (500, format!("木桩自动搜轴失败: {e}")))?;
+        let mut final_m = bres.best_metrics;
+        let mut final_sum = bres.best_summary;
+        let mut final_sim = bres.best_sim;
+        let mut seed_decisions = bres.best_decisions;
+
+        let mut global_changes: Vec<(String, String)> = Vec::new();
+        if let Ok(tres) = crate::beam::refine_ally_targets(
+            &targeted_base,
+            &chosen_policies,
+            &seed_decisions,
+            (final_m.clone(), final_sum.clone(), final_sim.clone()),
+            &bcfg,
+        ) {
+            for c in &tres.changes {
+                ally_target_notes.push(format!("{}:{}->{}", c.actor, c.scope, c.target));
+                if c.scope == "全局单体目标" {
+                    global_changes.push((c.actor.clone(), c.target.clone()));
+                }
+            }
+            if compare_rollouts_desc(&tres.best_metrics, &final_m) == std::cmp::Ordering::Less {
+                final_m = tres.best_metrics;
+                final_sum = tres.best_summary;
+                final_sim = tres.best_sim;
+            }
+        }
+        let mut final_base = targeted_base.clone();
+        if !global_changes.is_empty() {
+            let mut retargeted_base = targeted_base.clone();
+            for (sup, ally) in &global_changes {
+                if let Some(e) = retargeted_base.world.get_entity_mut(sup) {
+                    e.default_ally_target = Some(ally.clone());
+                }
+            }
+            let p5_cfg = crate::beam::BeamConfig {
+                beam_width: 4,
+                max_windows: 20,
+                av_budget,
+                max_turns: max_steps,
+                workers: n_jobs,
+                priors: bcfg.priors.clone(),
+            };
+            if let Ok(p5) = crate::beam::beam_search_ult_timing(
+                &retargeted_base,
+                chosen_policies.clone(),
+                &p5_cfg,
+            ) {
+                if compare_rollouts_desc(&p5.best_metrics, &final_m) == std::cmp::Ordering::Less {
+                    final_m = p5.best_metrics;
+                    final_sum = p5.best_summary;
+                    final_sim = p5.best_sim;
+                    seed_decisions = p5.best_decisions;
+                    final_base = retargeted_base;
+                }
+            }
+        }
+        // Final lightweight per-action E/A polish on the winning sandbox axis.
+        if let Ok(ea_res) = crate::beam::refine_per_action_ea_with_flips(
+            &final_base,
+            &chosen_policies,
+            &seed_decisions,
+            &[],
+            (final_m.clone(), final_sum.clone(), final_sim.clone()),
+            &bcfg,
+            2,
+        ) {
+            if compare_rollouts_desc(&ea_res.best_metrics, &final_m) == std::cmp::Ordering::Less {
+                final_sum = ea_res.best_summary;
+                final_sim = ea_res.best_sim;
+            }
+        }
+        (final_sim, final_sum)
+    } else if !ult_target_overrides.is_empty() || !min_special_sp_for_ult.is_empty() {
+        let mut s = base_sim;
+        s.auto_ult = false;
+        s.world.auto_ult = false;
+        if !s.battle_started {
+            s.start_battle(false)
+                .map_err(|e| (500, format!("启动木桩战斗失败: {e}")))?;
+        }
+        let mut ult_counts: FxHashMap<String, usize> = FxHashMap::default();
+        let mut turns = 0usize;
+        while turns < max_steps && s.peek_landing_av() <= av_budget + 1e-6 {
+            let mut guard = 0usize;
+            let mut blocked_this_step: FxHashSet<String> = FxHashSet::default();
+            while guard < 32 {
+                guard += 1;
+                let ready = s
+                    .world
+                    .entities
+                    .iter()
+                    .find(|e| {
+                        if e.is_enemy
+                            || e.is_countdown
+                            || e.is_battle_event
+                            || e.current_hp <= 0.0
+                            || blocked_this_step.contains(&e.name)
+                            || !s.can_cast_ultimate(&e.name)
+                        {
+                            return false;
+                        }
+                        if let Some(&min_sp) = min_special_sp_for_ult.get(&e.name) {
+                            let cast_n = ult_counts.get(&e.name).copied().unwrap_or(0);
+                            if !(skip_first_ult_threshold && cast_n == 0) {
+                                let total_sp = e.energy + e.extra_special_sp;
+                                if total_sp + 1e-6 < min_sp {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .map(|e| e.name.clone());
+                let Some(actor) = ready else {
+                    break;
+                };
+                let idx_val = ult_counts.get(&actor).copied().unwrap_or(0);
+                let tgt_arg = ult_target_overrides
+                    .get(&actor)
+                    .and_then(|seq| seq.get(idx_val).or_else(|| seq.last()).cloned())
+                    .map(|t| vec![t]);
+                if !s
+                    .cast_ultimate(&actor, tgt_arg)
+                    .map_err(|e| (500, format!("施放终结技失败: {e}")))?
+                {
+                    blocked_this_step.insert(actor);
+                    continue;
+                }
+                *ult_counts.entry(actor).or_insert(0) += 1;
+            }
+            if s.peek_landing_av() > av_budget + 1e-6 {
+                break;
+            }
+            match s.step(None, None) {
+                Ok(Some(_)) => turns += 1,
+                Ok(None) => break,
+                Err(e) => return Err((500, format!("运行木桩仿真失败: {e}"))),
+            }
+        }
+        let rem = max_steps.saturating_sub(turns).max(1);
+        let sum = s
+            .run_until_av(av_budget, rem)
+            .map_err(|e| (500, format!("汇总木桩结果失败: {e}")))?;
+        (s, sum)
+    } else {
+        let mut s = base_sim;
+        let sum = s
+            .run_until_av(av_budget, max_steps)
+            .map_err(|e| (500, format!("运行木桩仿真失败: {e}")))?;
+        (s, sum)
+    };
+
+    let mut resp = build_simulate_response(&sim, &summary, carrier_stage_id, "Other", plan);
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert(
+            "sandbox".to_string(),
+            json!({
+                "enemy_count": enemy_count,
+                "enemy_level": enemy_level,
+                "weakness_match": weakness_match,
+                "base_res": base_res,
+                "enemy_toughness": enemy_toughness,
+                "always_broken": always_broken,
+                "ignore_elation_debt": ignore_elation_debt,
+                "av_budget": av_budget,
+                "optimized": optimize,
+                "best_policies": chosen_policies.into_iter().collect::<BTreeMap<String, String>>(),
+                "ally_targets": ally_target_notes,
+                "grand_prize_total": sim
+                    .world
+                    .entities
+                    .iter()
+                    .filter(|e| !e.is_enemy && !e.is_countdown && !e.is_battle_event)
+                    .map(|e| sim.world.skill_count_layers(&e.name))
+                    .sum::<i32>(),
+                "mc_stats": mc_stats_json,
+            }),
+        );
+        if let Some(meta) = obj.get_mut("meta").and_then(Value::as_object_mut) {
+            let mut tags = vec![format!("{enemy_level}级{enemy_count}敌")];
+            if weakness_match {
+                tags.push("全弱点".to_string());
+            }
+            if base_res.abs() < 1e-9 {
+                tags.push("无抗性".to_string());
+            }
+            tags.push("无交互".to_string());
+            if always_broken {
+                tags.push("全程破韧".to_string());
+            }
+            if ignore_elation_debt {
+                tags.push("不计欢愉负债".to_string());
+            }
+            tags.push(format!("{:.0}AV", av_budget));
+            meta.insert("stage_name".to_string(), json!(format!("木桩沙盒 · {}", tags.join(" · "))));
+            meta.insert("challenge_mode_label".to_string(), json!("木桩沙盒"));
+            meta.insert("scoring_mode_label".to_string(), json!("总伤对比"));
+        }
+    }
+    Ok(resp)
+}
+
 fn cycle_for_mode(av: f64, challenge_mode: &str) -> i32 {
     if challenge_mode == "Peak" {
         if av <= 300.0 {
@@ -713,7 +1404,15 @@ fn build_simulate_response(
     }
 
     let mut dmg_by_owner: BTreeMap<String, f64> = BTreeMap::new();
+    let mut hits_by_owner: BTreeMap<String, usize> = BTreeMap::new();
     let mut dmg_by_type: BTreeMap<String, f64> = BTreeMap::new();
+    let mut action_dmg_by_type: Vec<BTreeMap<String, f64>> = vec![BTreeMap::new(); sim.turn_log.len()];
+    let mut action_dmg_by_target: Vec<BTreeMap<String, f64>> = vec![BTreeMap::new(); sim.turn_log.len()];
+    let mut player_dmg_events: Vec<(f64, f64)> = Vec::new();
+    let mut damage_in_150av = 0.0_f64;
+
+    // Map each damage_log entry to the nearest turn_log entry with matching AV & actor (or fallback owner).
+    let mut turn_cursor = 0usize;
     for rec in &sim.world.damage_log {
         if enemy_names.contains(&rec.attacker_id) {
             continue;
@@ -723,23 +1422,93 @@ fn build_simulate_response(
         } else if let Some(master) = summon_to_master.get(&rec.attacker_id) {
             master.clone()
         } else {
-            // Skip dead wave-1 enemies or internal system entities not belonging to the player team.
             continue;
         };
-        *dmg_by_owner.entry(owner).or_insert(0.0) += rec.breakdown.final_damage;
-        *dmg_by_type.entry(rec.skill_type.clone()).or_insert(0.0) += rec.breakdown.final_damage;
+        let dmg = rec.breakdown.final_damage;
+        let sk_key = if rec.skill_type.is_empty() {
+            "Other".to_string()
+        } else {
+            rec.skill_type.clone()
+        };
+        *dmg_by_owner.entry(owner.clone()).or_insert(0.0) += dmg;
+        *hits_by_owner.entry(owner).or_insert(0) += 1;
+        *dmg_by_type.entry(sk_key.clone()).or_insert(0.0) += dmg;
+        if dmg > 0.0 {
+            player_dmg_events.push((rec.av, dmg));
+            if rec.av <= 150.0 + 1e-4 {
+                damage_in_150av += dmg;
+            }
+        }
+        // Best-effort match to timeline turn row for per-card breakdown
+        if !sim.turn_log.is_empty() {
+            while turn_cursor + 1 < sim.turn_log.len()
+                && sim.turn_log[turn_cursor].av < rec.av - 0.05
+            {
+                turn_cursor += 1;
+            }
+            let mut matched_idx = turn_cursor;
+            let end_probe = (turn_cursor + 12).min(sim.turn_log.len());
+            for probe in turn_cursor..end_probe {
+                let ev = &sim.turn_log[probe];
+                if ev.av > rec.av + 0.05 {
+                    break;
+                }
+                if ev.actor_name == rec.attacker_id && ev.damage_dealt > 0.0 {
+                    matched_idx = probe;
+                    break;
+                }
+            }
+            *action_dmg_by_type[matched_idx]
+                .entry(sk_key)
+                .or_insert(0.0) += dmg;
+            *action_dmg_by_target[matched_idx]
+                .entry(rec.target_id.clone())
+                .or_insert(0.0) += dmg;
+        }
+    }
+
+    // Sliding 150-AV peak burst window (feifeifox-style "最高爆发窗口").
+    let mut peak_150_dmg = 0.0_f64;
+    let mut peak_150_start = 0.0_f64;
+    let mut peak_150_end = 0.0_f64;
+    if !player_dmg_events.is_empty() {
+        player_dmg_events.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut left = 0usize;
+        let mut running = 0.0_f64;
+        for right in 0..player_dmg_events.len() {
+            running += player_dmg_events[right].1;
+            while left < right && player_dmg_events[right].0 - player_dmg_events[left].0 > 150.0 + 1e-4 {
+                running -= player_dmg_events[left].1;
+                left += 1;
+            }
+            if running > peak_150_dmg {
+                peak_150_dmg = running;
+                peak_150_start = player_dmg_events[left].0;
+                peak_150_end = (peak_150_start + 150.0).min(summary.final_av.max(player_dmg_events[right].0));
+            }
+        }
     }
 
     let mut action_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut ult_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut extra_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut followup_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut turn_cnt: BTreeMap<String, usize> = BTreeMap::new();
     let mut ult_cnt: BTreeMap<String, usize> = BTreeMap::new();
+    let mut wave_clear_avs: Vec<f64> = Vec::new();
+    let mut last_wave_seen = 1i32;
+    let mut prev_sp: Option<i32> = None;
 
     let mut timeline = Vec::with_capacity(sim.turn_log.len());
     for (idx, ev) in sim.turn_log.iter().enumerate() {
+        if ev.wave > last_wave_seen {
+            wave_clear_avs.push((ev.av * 100.0).round() / 100.0);
+            last_wave_seen = ev.wave;
+        }
         let is_enemy = enemy_names.contains(&ev.actor_name);
         let is_ult = ev.action_kind == "Ultimate";
         let is_aha = ev.action_kind == "Elation" || ev.actor_name.contains("Elation");
+        let is_extra = ev.action_kind.contains("Extra");
         let is_system =
             ev.actor_name.starts_with("__") || ev.actor_name.starts_with("BattleEvent_");
         let side = if is_system {
@@ -766,9 +1535,19 @@ fn build_simulate_response(
                 *c += 1;
                 t_idx = Some(*c);
                 *action_counts.entry(ev.actor_name.clone()).or_insert(0) += 1;
+            } else if is_extra {
+                *extra_counts.entry(ev.actor_name.clone()).or_insert(0) += 1;
+            } else {
+                *followup_counts.entry(ev.actor_name.clone()).or_insert(0) += 1;
             }
         }
         let operable = side == "ally" && (t_idx.is_some() || u_idx.is_some());
+        let sp_delta = prev_sp.map(|p| ev.sp_after - p).unwrap_or(0);
+        prev_sp = Some(ev.sp_after);
+        let ev_dmg = {
+            let d = (ev.damage_dealt * 100.0).round() / 100.0;
+            if d.abs() < 1e-9 { 0.0 } else { d }
+        };
         timeline.push(json!({
             "seq": idx + 1,
             "av": (ev.av * 100.0).round() / 100.0,
@@ -780,26 +1559,26 @@ fn build_simulate_response(
             "is_enemy": is_enemy,
             "is_ult": is_ult,
             "is_aha": is_aha,
-            "is_extra": false,
-            "is_followup": side == "ally" && !operable,
+            "is_extra": is_extra,
+            "is_followup": side == "ally" && !operable && !is_extra,
             "operable": operable,
             "action_type": ev.action_kind,
             "skill_id": 0,
             "skill_name": ev.ability_name,
             "targets": ev.targets,
             "target_scope": if ev.targets.len() > 1 { "aoe" } else if ev.targets.len() == 1 { "single" } else { "" },
-            "damage": (ev.damage_dealt * 100.0).round() / 100.0,
-            "damage_by_type": {},
-            "damage_by_target": {},
+            "damage": ev_dmg,
+            "damage_by_type": action_dmg_by_type[idx],
+            "damage_by_target": action_dmg_by_target[idx],
             "turn_index_for_actor": t_idx,
             "ult_index_for_actor": u_idx,
             "sp_after": ev.sp_after,
-            "sp_delta": 0,
+            "sp_delta": sp_delta,
             "energy_changes": [],
             "heal_total": 0.0,
             "shield_total": 0.0,
             "state_after": null,
-            "note": if is_aha { "阿哈时刻" } else if is_servant { "忆灵技" } else if is_system { "关卡机制" } else { "" },
+            "note": if is_aha { "阿哈时刻" } else if is_extra { "额外回合" } else if is_servant { "忆灵技" } else if is_system { "关卡机制" } else { "" },
         }));
     }
 
@@ -809,6 +1588,66 @@ fn build_simulate_response(
     } else {
         player_total_dmg
     };
+
+    // Remaining living enemies (for feifeifox-style timeout HP callout banner).
+    let mut remaining_enemies: Vec<Value> = Vec::new();
+    for e in &sim.world.entities {
+        if !e.is_enemy || e.is_countdown || e.is_battle_event || e.is_departed {
+            continue;
+        }
+        if e.current_hp > 0.0 || e.is_infinite_hp {
+            let max_hp_safe = if e.base_max_hp.is_finite() { e.base_max_hp } else { 0.0 };
+            let cur_hp_safe = if e.current_hp.is_finite() { e.current_hp } else { 0.0 };
+            remaining_enemies.push(json!({
+                "name": e.name,
+                "is_boss": e.is_boss,
+                "current_hp": (cur_hp_safe * 10.0).round() / 10.0,
+                "max_hp": (max_hp_safe * 10.0).round() / 10.0,
+                "is_infinite_hp": e.is_infinite_hp,
+                "phase": e.monster_phase.max(1),
+                "max_phase": e.max_phase.max(1),
+                "current_toughness": (e.current_toughness * 10.0).round() / 10.0,
+                "max_toughness": (e.max_toughness * 10.0).round() / 10.0,
+                "is_broken": e.is_broken,
+                "level": e.level,
+            }));
+        }
+    }
+
+    // Per-member in-battle speed, turn/ult/extra/followup counts, hits, and damage share.
+    let mut member_summaries: Vec<Value> = Vec::new();
+    for e in &sim.world.entities {
+        if e.is_enemy || e.is_countdown || e.is_battle_event || e.is_memosprite || e.is_stage_controller {
+            continue;
+        }
+        let eff_spd = sim
+            .world
+            .calculate_entity_stat_ref(&e.name, StatType::Speed, false, None);
+        let dmg = dmg_by_owner.get(&e.name).copied().unwrap_or(0.0);
+        let hits = hits_by_owner.get(&e.name).copied().unwrap_or(0);
+        let share = if player_total_dmg > 0.0 {
+            dmg / player_total_dmg
+        } else {
+            0.0
+        };
+        member_summaries.push(json!({
+            "name": e.name,
+            "uid": e.avatar_id,
+            "base_speed": (e.base_speed * 10.0).round() / 10.0,
+            "in_battle_speed": (if eff_spd.is_finite() { eff_spd } else { e.base_speed } * 10.0).round() / 10.0,
+            "turn_count": action_counts.get(&e.name).copied().unwrap_or(0),
+            "ult_count": ult_counts.get(&e.name).copied().unwrap_or(0),
+            "extra_count": extra_counts.get(&e.name).copied().unwrap_or(0),
+            "followup_count": followup_counts.get(&e.name).copied().unwrap_or(0),
+            "damage": (dmg * 100.0).round() / 100.0,
+            "hit_count": hits,
+            "damage_share": share,
+            "current_energy": (e.energy * 10.0).round() / 10.0,
+            "max_energy": (e.max_energy * 10.0).round() / 10.0,
+            "current_hp": if e.current_hp.is_finite() { e.current_hp.round() } else { 0.0 },
+            "max_hp": if e.base_max_hp.is_finite() { e.base_max_hp.round() } else { 0.0 },
+        }));
+    }
 
     let final_cycle = cycle_for_mode(summary.final_av, challenge_mode);
     let mode_label = challenge_mode_label(challenge_mode);
@@ -846,10 +1685,16 @@ fn build_simulate_response(
             "moc_cycles": final_cycle,
             "global_cycle": final_cycle,
             "final_wave_av": (summary.final_av * 100.0).round() / 100.0,
-            "wave_avs": [],
+            "wave_avs": wave_clear_avs,
             "final_wave": summary.final_wave,
             "steps": summary.total_actions,
             "total_damage": (player_total_dmg * 100.0).round() / 100.0,
+            "damage_in_150av": (damage_in_150av * 100.0).round() / 100.0,
+            "peak_150av_damage": {
+                "damage": (peak_150_dmg * 100.0).round() / 100.0,
+                "start_av": (peak_150_start * 100.0).round() / 100.0,
+                "end_av": (peak_150_end * 100.0).round() / 100.0,
+            },
             "dpav": (dpav * 100.0).round() / 100.0,
             "downed_count": 0,
             "remaining_hp_share": if summary.victory { 0.0 } else { 1.0 },
@@ -860,9 +1705,14 @@ fn build_simulate_response(
             "operable_count": turn_cnt.values().sum::<usize>() + ult_cnt.values().sum::<usize>(),
         },
         "damage_by_owner": dmg_by_owner,
+        "hits_by_owner": hits_by_owner,
         "damage_by_type": dmg_by_type,
+        "member_summaries": member_summaries,
+        "remaining_enemies": remaining_enemies,
         "action_counts": action_counts,
         "ult_counts": ult_counts,
+        "extra_counts": extra_counts,
+        "followup_counts": followup_counts,
         "actual_actions": team_set
             .iter()
             .map(|n| (n.clone(), crate::llm::format_actual_action_sequence(sim, n)))
@@ -1011,7 +1861,10 @@ fn handle_logs_analyze(
         let relic_sets_card: Vec<Value> = av
             .relic_sets_raw
             .iter()
-            .map(|&(sid, req)| json!({ "id": sid, "name": format!("遗器 {sid}"), "count": req }))
+            .map(|&(sid, req)| {
+                let sname = loader.tables.get_relic_set_name(sid);
+                json!({ "id": sid, "name": sname, "count": req })
+            })
             .collect();
 
         let resolved_initial_sp = av.initial_sp.or_else(|| {
@@ -1055,9 +1908,9 @@ fn handle_logs_analyze(
             "slot": av.slot,
             "name": av.name,
             "element": element,
-            "element_cn": element,
+            "element_cn": hsr_data::excel::element_cn(&element),
             "path": path,
-            "path_cn": path,
+            "path_cn": hsr_data::excel::path_cn(&path),
             "rarity": 5,
             "level": av.level,
             "promotion": av.promotion,
@@ -1067,9 +1920,10 @@ fn handle_logs_analyze(
             "initial_energy": resolved_initial_sp.unwrap_or(max_energy * 0.5),
             "aggro": aggro,
             "light_cone": if av.light_cone_id > 0 {
+                let lc_name = loader.tables.get_equipment_name(av.light_cone_id);
                 Some(json!({
                     "id": av.light_cone_id,
-                    "name": format!("光锥 {}", av.light_cone_id),
+                    "name": lc_name,
                     "rank": av.light_cone_rank,
                     "level": av.light_cone_level,
                     "path": path,
@@ -3787,6 +4641,17 @@ fn dispatch_request(
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/health") => send_json(stream, 200, &handle_health(ability_index)),
         ("GET", "/api/samples") => send_json(stream, 200, &handle_samples(repo_root)),
+        ("GET", "/api/catalog") => send_json(stream, 200, &handle_catalog(repo_root, ability_index)),
+        ("POST", "/api/sandbox/simulate") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return send_error(stream, 400, &format!("请求体必须为合法 JSON: {e}")),
+            };
+            match handle_sandbox_simulate(repo_root, ability_index, &body) {
+                Ok(v) => send_json(stream, 200, &v),
+                Err((code, msg)) => send_error(stream, code, &msg),
+            }
+        }
         ("POST", "/api/logs/reconcile") => {
             let body: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,

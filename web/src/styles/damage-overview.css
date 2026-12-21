@@ -1,0 +1,311 @@
+/* feifeifox-inspired Damage Overview, Team Strip & Timeout Banner */
+.ax-ff-dmg-card {
+  background: var(--ax-surface);
+  border: 1px solid var(--ax-line);
+  border-radius: var(--ax-radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: var(--ax-shadow-1);
+}
+
+.ax-ff-dmg-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ax-ink-soft);
+}
+
+.ax-ff-timeout-banner {
+  background: color-mix(in srgb, var(--ax-gold) 11%, var(--ax-surface));
+  border: 1px solid color-mix(in srgb, var(--ax-gold) 38%, var(--ax-line));
+  border-radius: 10px;
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--ax-ink);
+}
+
+.ax-ff-timeout-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: color-mix(in srgb, var(--ax-gold) 70%, var(--ax-ink));
+}
+
+.ax-ff-timeout-enemies {
+  color: var(--ax-ink-soft);
+  font-size: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ax-ff-timeout-enemy {
+  font-variant-numeric: tabular-nums;
+}
+
+.ax-ff-dmg-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.ax-ff-dmg-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ax-ff-dmg-label {
+  font-size: 12px;
+  color: var(--ax-ink-muted);
+  font-weight: 600;
+}
+
+.ax-ff-dmg-val {
+  font-size: 22px;
+  font-weight: 800;
+  font-family: var(--ax-mono);
+  letter-spacing: -0.02em;
+  color: var(--ax-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ax-ff-peak-line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ax-ink-soft);
+}
+
+.ax-ff-peak-num {
+  font-weight: 700;
+  font-family: var(--ax-mono);
+  color: var(--ax-ink);
+}
+
+.ax-ff-peak-range {
+  font-family: var(--ax-mono);
+  font-size: 12px;
+  color: var(--ax-ink-muted);
+}
+
+.ax-ff-stack-bar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--ax-surface-muted);
+  gap: 1px;
+}
+
+.ax-ff-stack-seg {
+  height: 100%;
+  transition: width 260ms var(--ax-ease);
+}
+
+.ax-ff-member-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ax-ff-member-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) 72px minmax(90px, auto) 56px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+
+.ax-ff-member-row:hover {
+  background: var(--ax-surface-soft);
+}
+
+.ax-ff-member-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  color: var(--ax-ink);
+}
+
+.ax-ff-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.ax-ff-member-hits {
+  text-align: right;
+  font-size: 12px;
+  color: var(--ax-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ax-ff-member-dmg {
+  text-align: right;
+  font-family: var(--ax-mono);
+  font-weight: 700;
+  color: var(--ax-ink);
+}
+
+.ax-ff-member-pct {
+  text-align: right;
+  font-family: var(--ax-mono);
+  font-size: 12px;
+  color: var(--ax-ink-muted);
+}
+
+.ax-ff-calc-details {
+  border-top: 1px dashed var(--ax-line);
+  padding-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ax-ff-calc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  color: var(--ax-ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+  width: fit-content;
+}
+
+.ax-ff-calc-btn:hover {
+  color: var(--ax-rose);
+}
+
+.ax-ff-type-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px;
+}
+
+.ax-ff-type-item {
+  background: var(--ax-surface-soft);
+  border: 1px solid var(--ax-line);
+  border-radius: 8px;
+  padding: 6px 9px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.ax-ff-type-item strong {
+  font-family: var(--ax-mono);
+  margin-left: auto;
+}
+
+.ax-ff-type-item small {
+  color: var(--ax-ink-muted);
+  font-family: var(--ax-mono);
+}
+
+/* Compact feifeifox-style team strip on TimelinePage */
+.ax-ff-team-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 10px;
+}
+
+.ax-ff-team-mini {
+  background: var(--ax-surface);
+  border: 1px solid var(--ax-line);
+  border-radius: 12px;
+  padding: 9px 11px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-shadow: var(--ax-shadow-1);
+}
+
+.ax-ff-team-mini-slot {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  flex-shrink: 0;
+}
+
+.ax-ff-team-mini-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ax-ff-team-mini-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.ax-ff-team-mini-top strong {
+  font-size: 13.5px;
+}
+
+.ax-ff-eido-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ax-rose-soft);
+  color: var(--ax-rose);
+}
+
+.ax-ff-spd-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--ax-brand-soft);
+  color: var(--ax-brand);
+}
+
+.ax-ff-team-mini-sub {
+  font-size: 11.5px;
+  color: var(--ax-ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ax-ff-team-mini-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--ax-ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.ax-ff-team-mini-stats b {
+  color: var(--ax-ink);
+}

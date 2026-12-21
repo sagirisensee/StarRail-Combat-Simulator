@@ -824,11 +824,19 @@ impl TurnSimulator {
             } else if is_countdown {
                 ("Countdown".to_string(), String::new(), "Skill".to_string())
             } else {
-                let want_skill = match action_override {
+                let in_hold_now = self.world.scheduler.continuous_action_hold();
+                if !in_hold_now {
+                    self.world.continuous_skill_uses = 0;
+                    self.world.continuous_skill_count_baseline = None;
+                }
+                let mut want_skill = match action_override {
                     Some(ActionKind::Skill) => true,
                     Some(ActionKind::Basic) | Some(ActionKind::MemospriteSkill) => false,
                     _ => self.eval_policy_want_skill(&actor_name, &policy, policy_idx),
                 };
+                if in_hold_now && want_skill && self.world.should_stop_continuous_skill(&actor_name) {
+                    want_skill = false;
+                }
                 let ss = self
                     .skill_sets
                     .get(&actor_name)
@@ -884,6 +892,7 @@ impl TurnSimulator {
                 let cost = (-eff_skill_sp).max(0);
                 let skill_usable = self.replay_plan.is_some()
                     || (self.is_skill_usable(&actor_name, &skill_sk_key)
+                        && !self.has_disabled_skill_type(&actor_name, "Skill")
                         && !self.has_disabled_skill_type(&actor_name, "BPSkill")
                         && !self.has_disabled_skill_type(&actor_name, "ControlSkill02"));
                 let use_skill = want_skill
@@ -896,6 +905,13 @@ impl TurnSimulator {
                 }
 
                 if use_skill {
+                    if self.world.continuous_skill_count_baseline.is_none()
+                        && self.world.continuous_skill_caps.contains_key(&actor_name)
+                    {
+                        self.world.continuous_skill_count_baseline =
+                            Some(self.world.skill_count_layers(&actor_name));
+                    }
+                    self.world.continuous_skill_uses += 1;
                     if eff_skill_sp < 0 {
                         if self.world.consume_sp_with_boost(
                             &actor_name,

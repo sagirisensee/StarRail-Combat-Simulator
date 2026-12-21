@@ -705,3 +705,201 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* feifeifox 风格队伍列表与顶栏切换器 */
+.ax-teams-layout {
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .ax-teams-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ax-teams-rail {
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  position: sticky;
+  top: 0;
+}
+
+.ax-teams-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ax-teams-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 62vh;
+  overflow-y: auto;
+}
+
+.ax-team-card-item {
+  border: 1.5px solid var(--ax-line);
+  background: var(--ax-surface-soft);
+  border-radius: 12px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  cursor: pointer;
+  transition: all 140ms var(--ax-ease);
+}
+
+.ax-team-card-item:hover {
+  border-color: var(--ax-brand);
+}
+
+.ax-team-card-item.is-active {
+  background: var(--ax-rose-soft);
+  border-color: var(--ax-rose);
+}
+
+.ax-team-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ax-team-idx {
+  width: 19px;
+  height: 19px;
+  border-radius: 999px;
+  background: var(--ax-surface);
+  border: 1px solid var(--ax-line-strong);
+  font-size: 11px;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.ax-team-card-item.is-active .ax-team-idx {
+  background: var(--ax-rose);
+  border-color: var(--ax-rose);
+  color: #fff;
+}
+
+.ax-team-card-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ax-team-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--ax-ink-muted);
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+}
+
+.ax-team-del-btn:hover {
+  color: var(--ax-danger);
+  background: var(--ax-danger-soft);
+}
+
+.ax-team-avatars-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ax-team-meta-tag {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-family: var(--ax-mono);
+  color: var(--ax-ink-muted);
+}
+
+.ax-teams-main {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ax-dropzone-compact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--ax-radius-md);
+  border: 1.5px dashed var(--ax-line-strong);
+  background: var(--ax-surface);
+  transition: all 160ms var(--ax-ease);
+}
+
+.ax-dropzone-compact.is-dragover {
+  border-color: var(--ax-rose);
+  background: var(--ax-rose-soft);
+}
+
+.ax-dropzone-compact-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--ax-rose-soft);
+  color: var(--ax-rose);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.ax-team-name-input {
+  font-size: 16px;
+  font-weight: 800;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid var(--ax-line-strong);
+  padding: 2px 4px;
+  min-width: 180px;
+  max-width: 380px;
+  color: var(--ax-ink);
+}
+
+.ax-team-name-input:focus {
+  outline: none;
+  border-bottom-color: var(--ax-rose);
+}
+
+.ax-team-pop-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--ax-line);
+  background: var(--ax-surface-soft);
+  cursor: pointer;
+  transition: all 130ms var(--ax-ease);
+}
+
+.ax-team-pop-item:hover {
+  border-color: var(--ax-brand);
+}
+
+.ax-team-pop-item.is-active {
+  border-color: var(--ax-rose);
+  background: var(--ax-rose-soft);
+}

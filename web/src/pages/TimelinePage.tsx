@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
   GripVertical,
   Lock,
   Play,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { ActionInspectorPanel, type InspectorTab } from '../components/ActionInspectorPanel';
 import { AvatarMedallion } from '../components/AvatarMedallion';
+import { DamageOverviewCard, MEMBER_SLOT_COLORS } from '../components/DamageOverviewCard';
 import { OptimizerDrawer } from '../components/OptimizerDrawer';
 import { OptimizeDiffModal } from '../components/OptimizeDiffModal';
 import { QuickActionPopover } from '../components/QuickActionPopover';
@@ -562,7 +564,10 @@ export const TimelinePage: React.FC = () => {
     sensitivityReport,
     activeTimeline,
     activeDamageByOwner,
+    activeHitsByOwner,
     activeDamageByType,
+    activeMemberSummaries,
+    activeRemainingEnemies,
     activeMeta,
     navigate,
     loadLogFile,
@@ -572,6 +577,7 @@ export const TimelinePage: React.FC = () => {
     applyPlanLock,
     adoptOptimizedPlan,
     runSensitivityCheck,
+    exportTimeline,
     jumpToManualFromAction,
     startManualBattle,
   } = useWorkspace();
@@ -1080,6 +1086,10 @@ export const TimelinePage: React.FC = () => {
             <ShieldAlert size={14} />
             受击敏感度
           </button>
+          <button type="button" className="ax-btn is-sm" onClick={() => exportTimeline('md')} title="导出当前行动轴 Markdown">
+            <Download size={13} />
+            导出当前轴
+          </button>
           <button type="button" className="ax-btn is-sm" onClick={() => void resetPlanToBaseline()}>
             <RotateCcw size={13} />
             还原初始轴
@@ -1095,6 +1105,79 @@ export const TimelinePage: React.FC = () => {
           </button>
         </div>
       </section>
+
+      {/* feifeifox 风格 4 人队伍速览条（星魂 / 光锥叠影 / 局内速度 / 动·大·额外） */}
+      <section className="ax-ff-team-strip">
+        {session.characters.map((ch, idx) => {
+          const ms = activeMemberSummaries.find((m) => m.name === ch.name);
+          const slotColor = MEMBER_SLOT_COLORS[idx % MEMBER_SLOT_COLORS.length];
+          const spd = ms?.in_battle_speed ?? ch.stats.spd.total;
+          const turnCnt = ms?.turn_count ?? displayedTimeline.filter((t) => t.actor === ch.name && t.turn_index_for_actor).length;
+          const ultCnt = ms?.ult_count ?? displayedTimeline.filter((t) => t.actor === ch.name && t.ult_index_for_actor).length;
+          const extraCnt = ms?.extra_count ?? 0;
+          return (
+            <div key={`${ch.uid}-${ch.slot}`} className="ax-ff-team-mini">
+              <span className="ax-ff-team-mini-slot" style={{ background: slotColor }}>
+                {idx + 1}
+              </span>
+              <AvatarMedallion
+                name={ch.name}
+                avatarId={ch.uid}
+                element={ch.element}
+                size={40}
+                eidolon={ch.eidolon}
+              />
+              <div className="ax-ff-team-mini-body">
+                <div className="ax-ff-team-mini-top">
+                  <strong>{ch.name}</strong>
+                  <span className="ax-ff-eido-pill">{ch.eidolon} 魂</span>
+                  {ch.enhanced && <span className="ax-badge is-brand" style={{ fontSize: 10 }}>强化版</span>}
+                </div>
+                <div className="ax-ff-team-mini-sub">
+                  {ch.light_cone ? (
+                    <>
+                      光锥 {ch.light_cone.name} <b>叠{ch.light_cone.rank}</b>
+                    </>
+                  ) : (
+                    '未装备光锥'
+                  )}
+                </div>
+                <div className="ax-ff-team-mini-stats">
+                  <span>
+                    <b>{spd.toFixed(1)}</b> 速
+                  </span>
+                  <span className="ax-ff-spd-pill">{ms ? '局内' : '面板'}</span>
+                  <span>
+                    <b>{turnCnt}</b> 动
+                  </span>
+                  <span>
+                    <b>{ultCnt}</b> 大
+                  </span>
+                  {extraCnt > 0 && (
+                    <span>
+                      <b>{extraCnt}</b> 额外
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </section>
+
+      {/* feifeifox 风格伤害总览与堆叠占比卡（总伤 / 每100AV / 150AV内 / 最高爆发窗口 / 未打完剩余血量） */}
+      <DamageOverviewCard
+        totalDamage={(displayedMeta ?? activeMeta).total_damage}
+        finalAv={(displayedMeta ?? activeMeta).final_av}
+        damageIn150Av={(displayedMeta ?? activeMeta).damage_in_150av}
+        peak150Av={(displayedMeta ?? activeMeta).peak_150av_damage}
+        damageByOwner={displayedDamageByOwner}
+        hitsByOwner={currentSide === 'old' ? undefined : activeHitsByOwner}
+        damageByType={displayedDamageByType}
+        teamOrder={teamNames}
+        cleared={(displayedMeta ?? activeMeta).cleared}
+        remainingEnemies={currentSide === 'old' ? undefined : activeRemainingEnemies}
+      />
 
       {/* 主双栏：左侧纵轴 + 右侧 Sticky 审查台 */}
       <div className="ax-tl-workspace">

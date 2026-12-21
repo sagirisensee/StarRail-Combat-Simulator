@@ -4,12 +4,15 @@ import type {
   HitSensitivityReport,
   ManualDecision,
   ManualStepResponse,
+  MemberSummary,
   OptimizeResult,
   PlanLock,
   ReconcileSummary,
+  RemainingEnemyInfo,
   RotationPlan,
   RoutePage,
   SampleLogItem,
+  SavedTeam,
   SimulateResponse,
   TimelineAction,
   WorkspaceSession,
@@ -37,6 +40,31 @@ import { parseV2LogOffline } from '../lib/v2LogParser';
 
 const MANUAL_STORAGE_KEY = 'astral_axis_manual_state_v1';
 const THEME_STORAGE_KEY = 'astral_axis_theme_v1';
+const SAVED_TEAMS_STORAGE_KEY = 'astral_axis_saved_teams_v1';
+
+function loadSavedTeamsFromStorage(): SavedTeam[] {
+  try {
+    const raw = localStorage.getItem(SAVED_TEAMS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedTeam[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function buildTeamSignature(sess: WorkspaceSession): string {
+  const members = sess.characters
+    .map((c) => `${c.uid}e${c.eidolon}l${c.light_cone?.id ?? 0}r${c.light_cone?.rank ?? 0}s${Math.round(c.stats.spd.total)}`)
+    .join(',');
+  return `${sess.meta.stage_id}|${members}`;
+}
+
+function buildDefaultTeamName(sess: WorkspaceSession): string {
+  const names = sess.characters.map((c) => c.name).filter(Boolean);
+  if (!names.length) return `队伍 #${sess.meta.stage_id}`;
+  return names.join(' / ');
+}
 
 interface SavedManualProgress {
   stageId: number;
@@ -48,7 +76,7 @@ interface SavedManualProgress {
 
 function parseHashRoute(): RoutePage {
   const h = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].toLowerCase();
-  if (h === 'timeline' || h === 'battle' || h === 'upload') return h;
+  if (h === 'timeline' || h === 'battle' || h === 'upload' || h === 'sandbox') return h;
   return 'upload';
 }
 
@@ -72,6 +100,11 @@ interface WorkspaceContextValue {
   charDbJson: Record<string, unknown> | null;
   charDbFilename: string | null;
   setCharDbFile: (filename: string, rawJson: Record<string, unknown>) => void;
+  savedTeams: SavedTeam[];
+  activeTeamId: string | null;
+  selectSavedTeam: (id: string) => void;
+  renameSavedTeam: (id: string, name: string) => void;
+  deleteSavedTeam: (id: string) => void;
   session: WorkspaceSession | null;
   rawLogText: string | null;
   activeSampleFile: string | null;
@@ -91,7 +124,10 @@ interface WorkspaceContextValue {
   sensitivityReport: HitSensitivityReport | null;
   activeTimeline: TimelineAction[];
   activeDamageByOwner: Record<string, number>;
+  activeHitsByOwner: Record<string, number>;
   activeDamageByType: Record<string, number>;
+  activeMemberSummaries: MemberSummary[];
+  activeRemainingEnemies: RemainingEnemyInfo[];
   activeMeta: WorkspaceSession['meta'] | null;
   loadLogFile: (text: string, filename: string) => Promise<void>;
   loadSampleLog: (sampleFile: string) => Promise<void>;
@@ -140,6 +176,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const [charDbJson, setCharDbJson] = useState<Record<string, unknown> | null>(null);
   const [charDbFilename, setCharDbFilename] = useState<string | null>(null);
+  const [savedTeams, setSavedTeams] = useState<SavedTeam[]>(() => loadSavedTeamsFromStorage());
+  const [activeTeamId, setActiveTeamId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SAVED_TEAMS_STORAGE_KEY, JSON.stringify(savedTeams));
+    } catch {
+      // ignore storage errors
+    }
+  }, [savedTeams]);
 
   const [session, setSession] = useState<WorkspaceSession | null>(null);
   const [rawLogText, setRawLogText] = useState<string | null>(null);
@@ -220,7 +266,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [refreshBackend]);
 
   const applyNewSession = useCallback(
-    (sess: WorkspaceSession, rawText: string | null, sampleName: string | null) => {
+    (sess: WorkspaceSession, rawText: string | null, sampleName: string | null, autoSaveTeam = true) => {
       setSession(sess);
       setRawLogText(rawText);
       setActiveSampleFile(sampleName);
@@ -237,8 +283,74 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setManualPrefixSeq(0);
       setManualPrefixPlan(null);
       setErrorBanner(null);
+
+      if (autoSaveTeam && sess.characters.length > 0 && sess.pre_battle_team.length > 0) {
+        const sig = buildTeamSignature(sess);
+        setSavedTeams((prev) => {
+          const existing = prev.find((t) => t.signature === sig);
+          if (existing) {
+            setActiveTeamId(existing.id);
+            return prev.map((t) =>
+              t.id === existing.id
+                ? {
+                    ...t,
+                    meta: sess.meta,
+                    characters: sess.characters,
+                    pre_battle_team: sess.pre_battle_team,
+                    inferred_plan: clonePlan(sess.inferred_plan),
+                  }
+                : t,
+            );
+          }
+          const newId = `team-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const newTeam: SavedTeam = {
+            id: newId,
+            name: buildDefaultTeamName(sess),
+            signature: sig,
+            created_at: Date.now(),
+            meta: sess.meta,
+            characters: sess.characters,
+            pre_battle_team: sess.pre_battle_team,
+            inferred_plan: clonePlan(sess.inferred_plan),
+          };
+          setActiveTeamId(newId);
+          return [newTeam, ...prev].slice(0, 30);
+        });
+      }
     },
     [],
+  );
+
+  const selectSavedTeam = useCallback(
+    (id: string) => {
+      const target = savedTeams.find((t) => t.id === id);
+      if (!target) return;
+      setActiveTeamId(target.id);
+      const sess: WorkspaceSession = {
+        meta: target.meta,
+        pre_battle_team: target.pre_battle_team,
+        characters: target.characters,
+        timeline: [],
+        damage_by_owner: {},
+        damage_by_type: {},
+        inferred_plan: clonePlan(target.inferred_plan),
+        source_kind: 'vm',
+      };
+      applyNewSession(sess, null, null, false);
+    },
+    [applyNewSession, savedTeams],
+  );
+
+  const renameSavedTeam = useCallback((id: string, name: string) => {
+    setSavedTeams((prev) => prev.map((t) => (t.id === id ? { ...t, name } : t)));
+  }, []);
+
+  const deleteSavedTeam = useCallback(
+    (id: string) => {
+      setSavedTeams((prev) => prev.filter((t) => t.id !== id));
+      if (activeTeamId === id) setActiveTeamId(null);
+    },
+    [activeTeamId],
   );
 
   const loadLogFile = useCallback(
@@ -295,7 +407,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const loadDemoSession = useCallback(() => {
     if (backendOk) {
-      void loadSampleLog('battle_20261122_023506.jsonl');
+      void loadSampleLog('风堇知更鸟•晴歌缇宝长夜月混沌回忆.jsonl');
       return;
     }
     applyNewSession(DEMO_SESSION, null, null);
@@ -459,6 +571,18 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const activeDamageByOwner = useMemo(
     () => simResult?.damage_by_owner ?? session?.damage_by_owner ?? {},
     [session?.damage_by_owner, simResult?.damage_by_owner],
+  );
+  const activeHitsByOwner = useMemo(
+    () => simResult?.hits_by_owner ?? {},
+    [simResult?.hits_by_owner],
+  );
+  const activeMemberSummaries = useMemo(
+    () => simResult?.member_summaries ?? [],
+    [simResult?.member_summaries],
+  );
+  const activeRemainingEnemies = useMemo(
+    () => simResult?.remaining_enemies ?? [],
+    [simResult?.remaining_enemies],
   );
   const activeDamageByType = useMemo(
     () => simResult?.damage_by_type ?? session?.damage_by_type ?? {},
@@ -641,6 +765,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         charDbJson,
         charDbFilename,
         setCharDbFile,
+        savedTeams,
+        activeTeamId,
+        selectSavedTeam,
+        renameSavedTeam,
+        deleteSavedTeam,
         session,
         rawLogText,
         activeSampleFile,
@@ -660,7 +789,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         sensitivityReport,
         activeTimeline,
         activeDamageByOwner,
+        activeHitsByOwner,
         activeDamageByType,
+        activeMemberSummaries,
+        activeRemainingEnemies,
         activeMeta,
         loadLogFile,
         loadSampleLog,

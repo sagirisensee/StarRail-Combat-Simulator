@@ -3,15 +3,16 @@ import {
   ArrowRight,
   CheckCircle2,
   Database,
-  Download,
   FileJson,
-  Layers,
   Play,
+  Plus,
   ShieldAlert,
   Sparkles,
   Swords,
+  Target,
+  Trash2,
   UploadCloud,
-  Zap,
+  Users,
 } from 'lucide-react';
 import { AvatarMedallion } from '../components/AvatarMedallion';
 import { CharacterCard } from '../components/CharacterCard';
@@ -21,6 +22,12 @@ import { useWorkspace } from '../state/workspace';
 export const UploadPage: React.FC = () => {
   const {
     backendOk,
+    samples,
+    savedTeams,
+    activeTeamId,
+    selectSavedTeam,
+    renameSavedTeam,
+    deleteSavedTeam,
     session,
     rawLogText,
     activeSampleFile,
@@ -30,16 +37,18 @@ export const UploadPage: React.FC = () => {
     reconcileReport,
     navigate,
     loadLogFile,
+    loadSampleLog,
     loadDemoSession,
     setCharDbFile,
     runReconcile,
     startManualBattle,
-    exportTimeline,
   } = useWorkspace();
 
   const logInputRef = useRef<HTMLInputElement>(null);
   const dbInputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
+
+  const activeTeam = savedTeams.find((t) => t.id === activeTeamId) ?? null;
 
   const handleLogFiles = async (files: FileList | null) => {
     const file = files?.[0];
@@ -61,37 +70,135 @@ export const UploadPage: React.FC = () => {
   };
 
   return (
-    <div
-      className={session ? 'ax-upload-loaded' : 'ax-upload-landing'}
-      style={{ display: 'flex', flexDirection: 'column', gap: 18 }}
-    >
-      {!session && (
-        <section className="ax-landing-banner">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <h1 style={{ margin: 0, fontSize: 24, fontWeight: 800, letterSpacing: '-0.02em' }}>
-                星穹行动轴 · 排轴与自动优化
-              </h1>
-              <span className="ax-badge is-brand">高精度模拟</span>
-            </div>
-            <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ax-ink-muted)', maxWidth: 560, lineHeight: 1.6 }}>
-              拖入战斗记录即可还原四角色面板与时间轴，一键搜出更低轮次与更优大招时机，也支持逐动手动微调。
-            </p>
-          </div>
-          <div className="ax-landing-avatars" aria-hidden="true">
-            <AvatarMedallion name="长夜月" avatarId={1413} element="Ice" size={44} />
-            <AvatarMedallion name="风堇" avatarId={1409} element="Wind" size={44} />
-            <AvatarMedallion name="昔涟" avatarId={1415} element="Ice" size={44} />
-            <AvatarMedallion name="流萤" avatarId={1310} element="Fire" size={44} />
-            <AvatarMedallion name="卡芙卡" avatarId={1005} element="Lightning" size={44} />
-          </div>
-        </section>
-      )}
+    <div className="ax-teams-layout">
+      <input
+        ref={logInputRef}
+        type="file"
+        accept=".jsonl,.json,.txt"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          void handleLogFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={dbInputRef}
+        type="file"
+        accept=".json"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          void handleDbFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
 
-      {/* 上传双区 */}
-      <section className="ax-upload-hero">
-        <div
-          className={`ax-dropzone ${dragOver ? 'is-dragover' : ''}`}
+      {/* feifeifox 风格左侧队伍列表栏 */}
+      <aside className="ax-card ax-teams-rail">
+        <div className="ax-teams-rail-head">
+          <strong style={{ fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Users size={15} color="var(--ax-rose)" />
+            队伍列表 ({savedTeams.length})
+          </strong>
+          <button
+            type="button"
+            className="ax-btn is-sm is-primary"
+            disabled={loadingSession}
+            onClick={() => logInputRef.current?.click()}
+            title="导入一次角色配置到队伍列表"
+          >
+            <Plus size={13} />
+            导入角色
+          </button>
+        </div>
+
+        <div className="ax-teams-list">
+          {savedTeams.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--ax-ink-muted)', padding: '12px 6px', textAlign: 'center', lineHeight: 1.55 }}>
+              导入一次角色日志后会自动保存在这里，以后点选队伍即可直接排轴或测木桩。
+            </div>
+          ) : (
+            savedTeams.map((team, idx) => {
+              const isActive = team.id === activeTeamId;
+              return (
+                <div
+                  key={team.id}
+                  className={`ax-team-card-item ${isActive ? 'is-active' : ''}`}
+                  onClick={() => selectSavedTeam(team.id)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') selectSavedTeam(team.id);
+                  }}
+                >
+                  <div className="ax-team-card-top">
+                    <span className="ax-team-idx">{idx + 1}</span>
+                    <span className="ax-team-card-name" title={team.name}>
+                      {team.name}
+                    </span>
+                    <button
+                      type="button"
+                      className="ax-team-del-btn"
+                      title="从队伍列表移除"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        deleteSavedTeam(team.id);
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                  <div className="ax-team-avatars-row">
+                    {team.characters.slice(0, 4).map((ch) => (
+                      <AvatarMedallion
+                        key={ch.uid}
+                        name={ch.name}
+                        avatarId={ch.uid}
+                        element={ch.element}
+                        size={28}
+                        eidolon={ch.eidolon}
+                      />
+                    ))}
+                    <span className="ax-team-meta-tag">#{team.meta.stage_id}</span>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* 仓库样本一键加入队伍 */}
+        {samples.length > 0 && (
+          <div style={{ borderTop: '1px dashed var(--ax-line)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 11.5, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>
+              从本地样本快速添加队伍
+            </span>
+            <select
+              className="ax-input"
+              style={{ fontSize: 12, padding: '6px 8px' }}
+              defaultValue=""
+              onChange={(e) => {
+                if (e.target.value) {
+                  void loadSampleLog(e.target.value);
+                  e.target.value = '';
+                }
+              }}
+            >
+              <option value="">选择样本加入列表…</option>
+              {samples.slice(0, 50).map((s) => (
+                <option key={s.filename} value={s.filename}>
+                  {s.team_names.length ? s.team_names.join('/') : s.filename} (#{s.stage_id})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </aside>
+
+      {/* 右侧主区：当前队伍配装 + 拖拽导入区 */}
+      <div className="ax-teams-main">
+        {/* 紧凑拖拽导入条 */}
+        <section
+          className={`ax-dropzone-compact ${dragOver ? 'is-dragover' : ''}`}
           onDragOver={(e) => {
             e.preventDefault();
             setDragOver(true);
@@ -103,264 +210,170 @@ export const UploadPage: React.FC = () => {
             void handleLogFiles(e.dataTransfer.files);
           }}
         >
-          <input
-            ref={logInputRef}
-            type="file"
-            accept=".jsonl,.json,.txt"
-            style={{ display: 'none' }}
-            onChange={(e) => void handleLogFiles(e.target.files)}
-          />
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span
-              style={{
-                width: 40,
-                height: 40,
-                borderRadius: 12,
-                background: 'var(--ax-rose-soft)',
-                color: 'var(--ax-rose)',
-                display: 'grid',
-                placeItems: 'center',
-              }}
-            >
-              <UploadCloud size={21} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <span className="ax-dropzone-compact-icon">
+              <UploadCloud size={18} />
             </span>
-            <div>
-              <h2 style={{ margin: 0, fontSize: 17 }}>导入战斗日志 (.jsonl)</h2>
-              <span style={{ fontSize: 12.5, color: 'var(--ax-ink-muted)' }}>
-                拖拽或点击选择战斗录像文件，自动还原角色面板与行动轴。
-              </span>
+            <div style={{ minWidth: 0 }}>
+              <strong style={{ fontSize: 13.5 }}>拖入或导入角色战斗日志 (.jsonl)</strong>
+              <div style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
+                导入后会自动存入左侧「队伍列表」，之后只需直接切换队伍，不必每次重复导入文件。
+              </div>
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, alignItems: 'center' }}>
             <button
               type="button"
               className="ax-btn is-primary is-sm"
               disabled={loadingSession}
-              onClick={(e) => {
-                e.stopPropagation();
-                logInputRef.current?.click();
-              }}
+              onClick={() => logInputRef.current?.click()}
             >
-              <FileJson size={14} />
-              {loadingSession ? '解析中...' : '选择 .jsonl 文件'}
+              <FileJson size={13} />
+              {loadingSession ? '解析中…' : '导入新队伍'}
             </button>
             <button
               type="button"
               className="ax-btn is-sm"
-              onClick={(e) => {
-                e.stopPropagation();
-                loadDemoSession();
-              }}
+              onClick={() => dbInputRef.current?.click()}
+              title="可选：导入 HoYoLAB / FreeSR 角色档案 JSON 补充遗器副词条明细"
             >
-              <Sparkles size={14} />
-              加载内置演示轴
+              <Database size={13} />
+              {charDbFilename ? '已载入遗器档案' : '遗器档案 JSON'}
             </button>
-          </div>
-        </div>
-
-        <div className="ax-dropzone-secondary">
-          <input
-            ref={dbInputRef}
-            type="file"
-            accept=".json"
-            style={{ display: 'none' }}
-            onChange={(e) => void handleDbFiles(e.target.files)}
-          />
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span
-              style={{
-                width: 36,
-                height: 36,
-                borderRadius: 10,
-                background: 'var(--ax-brand-soft)',
-                color: 'var(--ax-brand)',
-                display: 'grid',
-                placeItems: 'center',
-              }}
-            >
-              <Database size={18} />
-            </span>
-            <div>
-              <strong style={{ fontSize: 14 }}>可选：导入角色遗器档案 (.json)</strong>
-              <div style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
-                支持 HoYoLAB、FreeSR (freesr-data.json) 及导出档案，用于补充展示遗器词条明细。
-              </div>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span className="ax-badge">
-              {charDbFilename ? `已载入: ${charDbFilename}` : '未载入（使用日志自带面板）'}
-            </span>
-            <button type="button" className="ax-btn is-sm" onClick={() => dbInputRef.current?.click()}>
-              导入档案 JSON
-            </button>
-          </div>
-        </div>
-      </section>
-
-      {/* 未载入日志时的功能引导卡片（消除底部大片留白） */}
-      {!session && (
-        <section className="ax-feature-grid">
-          <div className="ax-feature-card">
-            <span className="ax-feature-icon is-rose">
-              <Zap size={18} />
-            </span>
-            <strong>自动压轴优化</strong>
-            <p>
-              多核并行搜索全队 E/A 轮转、单拐/忆灵指向与大招时机，支持 AI 辅助提出分波集火与轮换单拐策略。
-            </p>
-          </div>
-          <div className="ax-feature-card">
-            <span className="ax-feature-icon is-brand">
-              <Layers size={18} />
-            </span>
-            <strong>面板与遗器还原</strong>
-            <p>
-              自动解析四角色战前面板、光锥叠影与套装效果，并兼容 HoYoLAB、FreeSR 与导出档案查看副词条。
-            </p>
-          </div>
-          <div className="ax-feature-card">
-            <span className="ax-feature-icon is-teal">
-              <Swords size={18} />
-            </span>
-            <strong>逐动手动排轴</strong>
-            <p>
-              像实战一样逐回合选择普攻、战技与终结技插队，实时观察战技点、能量与行动值，支持导出分享。
-            </p>
+            {!session && (
+              <button type="button" className="ax-btn is-sm" onClick={loadDemoSession}>
+                <Sparkles size={13} />
+                加载演示队
+              </button>
+            )}
           </div>
         </section>
-      )}
 
-      {/* 已载入会话总览与四角色卡 */}
-      {session && (
-        <>
-          <section className="ax-card ax-summary-strip">
-            <div className="ax-kpi-group">
-              <div className="ax-kpi">
-                <span className="ax-kpi-label">当前关卡</span>
-                <span className="ax-kpi-value" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span>{session.meta.stage_name}</span>
-                  <small style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>#{session.meta.stage_id}</small>
-                  <span className="ax-badge is-brand" style={{ fontSize: 11 }}>
+        {!session ? (
+          <section className="ax-card" style={{ padding: '44px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <AvatarMedallion name="长夜月" avatarId={1413} element="Ice" size={44} />
+              <AvatarMedallion name="风堇" avatarId={1409} element="Wind" size={44} />
+              <AvatarMedallion name="昔涟" avatarId={1415} element="Ice" size={44} />
+              <AvatarMedallion name="流萤" avatarId={1310} element="Fire" size={44} />
+            </div>
+            <strong style={{ fontSize: 16 }}>选择一支队伍开始，或导入你的第一支队伍</strong>
+            <span style={{ fontSize: 13, color: 'var(--ax-ink-muted)', maxWidth: 460 }}>
+              从左侧列表点选已保存队伍，或直接从仓库样本下拉选择 / 拖入 `.jsonl` 战斗日志；队伍会永久保存在本地浏览器里。
+            </span>
+          </section>
+        ) : (
+          <>
+            <section className="ax-card ax-summary-strip">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1, minWidth: 240 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {activeTeam ? (
+                    <input
+                      type="text"
+                      className="ax-team-name-input"
+                      value={activeTeam.name}
+                      onChange={(e) => renameSavedTeam(activeTeam.id, e.target.value)}
+                      title="点击修改队伍名称"
+                    />
+                  ) : (
+                    <strong style={{ fontSize: 16 }}>
+                      {session.characters.map((c) => c.name).join(' / ')}
+                    </strong>
+                  )}
+                  <span className="ax-badge is-brand">
                     {session.meta.challenge_mode_label || challengeModeLabel(session.meta.challenge_mode)} ·{' '}
                     {session.meta.scoring_mode_label || scoringModeLabel(session.meta.scoring_mode)}
                   </span>
-                </span>
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--ax-ink-muted)' }}>
+                  默认关卡：{session.meta.stage_name} (#{session.meta.stage_id}) ·{' '}
+                  {session.characters.length} 人队伍
+                  {session.meta.final_av > 0 ? ` · 参考 ${session.meta.final_cycle}T / ${session.meta.final_av.toFixed(1)} AV` : ''}
+                </div>
               </div>
-              <div className="ax-kpi">
-                <span className="ax-kpi-label">轮次 / AV</span>
-                <span className="ax-kpi-value">
-                  {session.meta.final_cycle}T · {session.meta.final_av.toFixed(2)} AV
-                </span>
-              </div>
-              <div className="ax-kpi">
-                <span className="ax-kpi-label">实录总伤害 / DPAV</span>
-                <span className="ax-kpi-value">
-                  {Math.round(session.meta.total_damage).toLocaleString()} · {session.meta.dpav.toFixed(0)}/AV
-                </span>
-              </div>
-              <div className="ax-kpi">
-                <span className="ax-kpi-label">我方回合 / 终结技</span>
-                <span className="ax-kpi-value">
-                  {session.meta.turn_count} 动 · {session.meta.ult_count} 大
-                </span>
-              </div>
-            </div>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              {(rawLogText || activeSampleFile) && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {(rawLogText || activeSampleFile) && (
+                  <button
+                    type="button"
+                    className="ax-btn is-sm"
+                    disabled={!backendOk || reconciling}
+                    onClick={() => void runReconcile()}
+                  >
+                    {reconciling ? '校验中...' : '校验精度'}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="ax-btn is-sm"
-                  disabled={!backendOk || reconciling}
-                  onClick={() => void runReconcile()}
+                  disabled={!session.pre_battle_team.length}
+                  onClick={() => navigate('sandbox')}
                 >
-                  {reconciling ? '校验中...' : '校验模拟精度'}
+                  <Target size={14} />
+                  去木桩测试
                 </button>
-              )}
-              <button type="button" className="ax-btn is-sm" onClick={() => exportTimeline('md')}>
-                <Download size={14} />
-                导出原日志轴 (MD)
-              </button>
-              <button
-                type="button"
-                className="ax-btn is-sm is-brand"
-                disabled={!backendOk || !session.pre_battle_team.length}
-                onClick={() => {
-                  navigate('battle');
-                  void startManualBattle();
-                }}
-              >
-                <Swords size={14} />
-                直接手动排轴
-              </button>
-              <button type="button" className="ax-btn is-sm is-primary" onClick={() => navigate('timeline')}>
-                <Play size={14} />
-                进入行动轴工坊
-                <ArrowRight size={14} />
-              </button>
-            </div>
-          </section>
-
-          {session.meta.maze_buff_names && session.meta.maze_buff_names.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-              <span style={{ fontSize: 12, color: 'var(--ax-ink-muted)', fontWeight: 600 }}>环境 / 秘技 Buff：</span>
-              {session.meta.maze_buff_names.slice(0, 10).map((b, idx) => (
-                <span key={idx} className="ax-badge">
-                  {b}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {reconcileReport && (
-            <section
-              className="ax-card"
-              style={{
-                padding: '12px 16px',
-                borderColor: reconcileReport.passed ? 'var(--ax-teal)' : 'var(--ax-danger)',
-                background: reconcileReport.passed ? 'var(--ax-teal-soft)' : 'var(--ax-danger-soft)',
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {reconcileReport.passed ? (
-                  <CheckCircle2 size={18} color="var(--ax-teal)" />
-                ) : (
-                  <ShieldAlert size={18} color="var(--ax-danger)" />
-                )}
-                <strong>
-                  {reconcileReport.passed
-                    ? '实机伤害校验通过（误差 < 0.0001%）'
-                    : '实机伤害校验存在偏差'}
-                </strong>
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, fontSize: 12.5, fontFamily: 'var(--ax-mono)' }}>
-                <span>总伤误差={((reconcileReport.total_err ?? 0) * 100).toFixed(6)}%</span>
-                <span>单动最大={((reconcileReport.max_turn_err ?? 0) * 100).toFixed(6)}%</span>
-                <span>
-                  回合={reconcileReport.turn_matched ?? 0}/{reconcileReport.turn_total ?? 0}
-                </span>
-                <span>
-                  大招={reconcileReport.ult_matched ?? 0}/{reconcileReport.ult_total ?? 0}
-                </span>
+                <button
+                  type="button"
+                  className="ax-btn is-sm is-brand"
+                  disabled={!backendOk || !session.pre_battle_team.length}
+                  onClick={() => {
+                    navigate('battle');
+                    void startManualBattle();
+                  }}
+                >
+                  <Swords size={14} />
+                  手动排轴
+                </button>
+                <button type="button" className="ax-btn is-sm is-primary" onClick={() => navigate('timeline')}>
+                  <Play size={14} />
+                  去行动轴
+                  <ArrowRight size={14} />
+                </button>
               </div>
             </section>
-          )}
 
-          <section className="ax-char-grid">
-            {session.characters.map((ch) => (
-              <CharacterCard key={`${ch.uid}-${ch.slot}`} card={ch} />
-            ))}
-          </section>
-        </>
-      )}
+            {reconcileReport && (
+              <section
+                className="ax-card"
+                style={{
+                  padding: '10px 14px',
+                  borderColor: reconcileReport.passed ? 'var(--ax-teal)' : 'var(--ax-danger)',
+                  background: reconcileReport.passed ? 'var(--ax-teal-soft)' : 'var(--ax-danger-soft)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {reconcileReport.passed ? (
+                    <CheckCircle2 size={16} color="var(--ax-teal)" />
+                  ) : (
+                    <ShieldAlert size={16} color="var(--ax-danger)" />
+                  )}
+                  <strong style={{ fontSize: 13 }}>
+                    {reconcileReport.passed ? '实机伤害校验通过（误差 < 0.0001%）' : '实机伤害校验存在偏差'}
+                  </strong>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 12, fontFamily: 'var(--ax-mono)' }}>
+                  <span>总伤误差={((reconcileReport.total_err ?? 0) * 100).toFixed(6)}%</span>
+                  <span>单动最大={((reconcileReport.max_turn_err ?? 0) * 100).toFixed(6)}%</span>
+                  <span>回合={reconcileReport.turn_matched ?? 0}/{reconcileReport.turn_total ?? 0}</span>
+                  <span>大招={reconcileReport.ult_matched ?? 0}/{reconcileReport.ult_total ?? 0}</span>
+                </div>
+              </section>
+            )}
+
+            <section className="ax-char-grid">
+              {session.characters.map((ch) => (
+                <CharacterCard key={`${ch.uid}-${ch.slot}`} card={ch} />
+              ))}
+            </section>
+          </>
+        )}
+      </div>
     </div>
   );
 };

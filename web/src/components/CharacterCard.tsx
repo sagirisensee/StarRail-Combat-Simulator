@@ -29,8 +29,9 @@ export const CharacterCard: React.FC<{ card: CharacterCardType }> = ({ card }) =
           eidolon={card.eidolon}
         />
         <div className="ax-char-title">
-          <div className="ax-char-name">
+            <div className="ax-char-name">
             <span>{card.name}</span>
+            <span className="ax-ff-eido-pill">{card.eidolon} 魂</span>
             {card.enhanced && <span className="ax-badge is-brand">强化版</span>}
             <span className="ax-badge">Lv.{card.level}</span>
           </div>
@@ -130,7 +131,11 @@ export const CharacterCard: React.FC<{ card: CharacterCardType }> = ({ card }) =
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
               <ShieldCheck size={14} color="var(--ax-teal)" />
-              角色库遗器明细 ({card.db_match.profile_name})
+              角色库遗器明细 ({card.db_match.profile_name}
+              {card.db_match.substat_summary
+                ? ` · ${card.db_match.substat_summary.total_rolls} 词条`
+                : ''}
+              )
             </span>
             {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
           </button>
@@ -155,14 +160,28 @@ export const CharacterCard: React.FC<{ card: CharacterCardType }> = ({ card }) =
                   </div>
                   <div style={{ color: 'var(--ax-ink-muted)', marginTop: 3, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                     {rel.sub_affixes.map((sub, si) => (
-                      <span key={si}>
+                      <span key={si} style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                         {sub.name}
+                        {sub.count ? (
+                          <em
+                            style={{
+                              fontStyle: 'normal',
+                              fontSize: 10,
+                              fontWeight: 700,
+                              padding: '0 4px',
+                              borderRadius: 4,
+                              background: 'var(--ax-rose-soft)',
+                              color: 'var(--ax-rose)',
+                            }}
+                          >
+                            »{sub.count}
+                          </em>
+                        ) : null}
                         {sub.value !== undefined
                           ? sub.is_pct
-                            ? ` +${(sub.value * 100).toFixed(1)}%`
-                            : ` +${sub.value.toFixed(1)}`
+                            ? `+${(sub.value * 100).toFixed(1)}%`
+                            : `+${sub.value.toFixed(1)}`
                           : ''}
-                        {sub.count ? `(${sub.count})` : ''}
                       </span>
                     ))}
                   </div>

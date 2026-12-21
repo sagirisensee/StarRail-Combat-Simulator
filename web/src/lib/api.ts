@@ -1,4 +1,5 @@
 import type {
+  CatalogResponse,
   HitSensitivityReport,
   ManualDecision,
   ManualStepResponse,
@@ -7,6 +8,7 @@ import type {
   ReconcileSummary,
   RotationPlan,
   SampleLogItem,
+  SandboxSimulateResponse,
   ScoringMode,
   SimulateResponse,
   WorkspaceSession,
@@ -131,6 +133,36 @@ export async function fetchSamples(baseUrl: string): Promise<SampleLogItem[]> {
   if (!res.ok) throw new Error(`获取样本失败 (${res.status})`);
   const data = (await res.json()) as { samples: SampleLogItem[] };
   return data.samples ?? [];
+}
+
+export async function fetchCatalog(baseUrl: string): Promise<CatalogResponse> {
+  const res = await fetch(resolveUrl(baseUrl, '/api/catalog'));
+  if (!res.ok) throw new Error(`获取光锥与遗器目录失败 (${res.status})`);
+  return (await res.json()) as CatalogResponse;
+}
+
+export async function simulateSandboxOnServer(
+  baseUrl: string,
+  payload: {
+    stage_id?: number;
+    enemy_count: 1 | 3 | 5;
+    enemy_level?: number;
+    weakness_match?: boolean;
+    enemy_res?: number;
+    enemy_toughness?: number;
+    always_broken?: boolean;
+    ignore_elation_debt?: boolean;
+    av_budget?: number;
+    crit_mode?: 'expected' | 'always' | 'never';
+    optimize?: boolean;
+    pre_battle_team: Record<string, unknown>[];
+    extra_maze_buff_ids?: number[];
+    technique_users?: string[];
+    team_leader?: string | null;
+    plan?: RotationPlan;
+  },
+): Promise<SandboxSimulateResponse> {
+  return postJson<SandboxSimulateResponse>(baseUrl, '/api/sandbox/simulate', payload);
 }
 
 export async function analyzeLogOnServer(

@@ -1,30 +1,34 @@
 import React, { useState } from 'react';
 import {
   Activity,
+  ChevronDown,
   Cpu,
-  Download,
-  FileUp,
   Moon,
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
   Sun,
   Swords,
+  Target,
+  Users,
   X,
 } from 'lucide-react';
+import { AvatarMedallion } from './AvatarMedallion';
 import { useWorkspace } from '../state/workspace';
 import type { RoutePage } from '../types';
 
 const NAV_ITEMS: Array<{ id: RoutePage; label: string; icon: React.ReactNode }> = [
-  { id: 'upload', label: '日志导入', icon: <FileUp size={18} /> },
+  { id: 'upload', label: '队伍', icon: <Users size={18} /> },
   { id: 'timeline', label: '行动轴', icon: <Activity size={18} /> },
   { id: 'battle', label: '手动排轴', icon: <Swords size={18} /> },
+  { id: 'sandbox', label: '木桩测试', icon: <Target size={18} /> },
 ];
 
 const ROUTE_TITLES: Record<RoutePage, string> = {
-  upload: '导入战斗日志 · 查看配装',
+  upload: '编队 · 队伍列表与角色导入',
   timeline: '行动轴排轴工坊',
   battle: '手动战斗排轴',
+  sandbox: '木桩沙盒 · 伤害对比',
 };
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -36,18 +40,21 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     backendOk,
     backendChecking,
     apiBaseUrl,
-    abilitiesIndexed,
     refreshBackend,
+    savedTeams,
+    activeTeamId,
+    selectSavedTeam,
     session,
     activeMeta,
     errorBanner,
     clearError,
-    exportTimeline,
   } = useWorkspace();
 
   const [connOpen, setConnOpen] = useState(false);
   const [draftUrl, setDraftUrl] = useState(apiBaseUrl);
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [teamMenuOpen, setTeamMenuOpen] = useState(false);
+
+  const activeTeam = savedTeams.find((t) => t.id === activeTeamId) ?? null;
 
   const handleSaveBackendUrl = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,56 +105,95 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         </div>
 
         <div className="ax-topbar-actions">
-          {session && (
-            <div className="ax-popover-wrap">
-              <button
-                type="button"
-                className="ax-btn is-sm"
-                onClick={() => {
-                  setExportMenuOpen((v) => !v);
-                  setConnOpen(false);
-                }}
-              >
-                <Download size={14} />
-                导出轴文件
-              </button>
-              {exportMenuOpen && (
-                <div className="ax-popover-panel" style={{ width: 220 }}>
-                  <strong style={{ fontSize: 13 }}>选择导出格式</strong>
+          <div className="ax-popover-wrap">
+            <button
+              type="button"
+              className="ax-btn is-sm"
+              onClick={() => {
+                setTeamMenuOpen((v) => !v);
+                setConnOpen(false);
+              }}
+              title="直接切换已导入的队伍"
+            >
+              <Users size={14} />
+              {session && session.characters.length > 0 ? (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center' }}>
+                    {session.characters.slice(0, 4).map((ch) => (
+                      <span key={ch.uid} style={{ marginLeft: -4 }}>
+                        <AvatarMedallion name={ch.name} avatarId={ch.uid} element={ch.element} size={18} />
+                      </span>
+                    ))}
+                  </span>
+                  <span style={{ maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {activeTeam?.name || session.characters.map((c) => c.name).join(' / ')}
+                  </span>
+                </span>
+              ) : (
+                <span>选择队伍 ({savedTeams.length})</span>
+              )}
+              <ChevronDown size={12} />
+            </button>
+            {teamMenuOpen && (
+              <div className="ax-popover-panel" style={{ width: 290, gap: 6 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: 13 }}>已保存队伍 ({savedTeams.length})</strong>
                   <button
                     type="button"
-                    className="ax-btn is-sm"
+                    className="ax-btn is-sm is-ghost"
                     onClick={() => {
-                      exportTimeline('md');
-                      setExportMenuOpen(false);
+                      setTeamMenuOpen(false);
+                      navigate('upload');
                     }}
                   >
-                    Markdown 战报 (.md)
-                  </button>
-                  <button
-                    type="button"
-                    className="ax-btn is-sm"
-                    onClick={() => {
-                      exportTimeline('json');
-                      setExportMenuOpen(false);
-                    }}
-                  >
-                    结构化数据 (.json)
-                  </button>
-                  <button
-                    type="button"
-                    className="ax-btn is-sm"
-                    onClick={() => {
-                      exportTimeline('csv');
-                      setExportMenuOpen(false);
-                    }}
-                  >
-                    Excel 表格 (.csv)
+                    管理 / 导入
                   </button>
                 </div>
-              )}
-            </div>
-          )}
+                {savedTeams.length === 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--ax-ink-muted)', padding: '6px 0' }}>
+                    暂无已保存队伍。前往「队伍」页导入一次角色即可随时一键切换。
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 280, overflowY: 'auto' }}>
+                    {savedTeams.map((t) => {
+                      const isActive = t.id === activeTeamId;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          className={`ax-team-pop-item ${isActive ? 'is-active' : ''}`}
+                          onClick={() => {
+                            selectSavedTeam(t.id);
+                            setTeamMenuOpen(false);
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                            {t.characters.slice(0, 4).map((ch) => (
+                              <AvatarMedallion
+                                key={ch.uid}
+                                name={ch.name}
+                                avatarId={ch.uid}
+                                element={ch.element}
+                                size={22}
+                              />
+                            ))}
+                          </div>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', minWidth: 0, flex: 1 }}>
+                            <strong style={{ fontSize: 12.5, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {t.name}
+                            </strong>
+                            <span style={{ fontSize: 11, color: 'var(--ax-ink-muted)' }}>
+                              {t.characters.map((c) => `E${c.eidolon}`).join(' ')} · #{t.meta.stage_id}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="ax-popover-wrap">
             <button
@@ -156,7 +202,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               onClick={() => {
                 setDraftUrl(apiBaseUrl);
                 setConnOpen((v) => !v);
-                setExportMenuOpen(false);
+                setTeamMenuOpen(false);
               }}
             >
               <Cpu size={14} />

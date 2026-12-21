@@ -1,4 +1,4 @@
-export type RoutePage = 'upload' | 'timeline' | 'battle';
+export type RoutePage = 'upload' | 'timeline' | 'battle' | 'sandbox';
 
 export type ActionSide = 'ally' | 'enemy' | 'system';
 
@@ -260,6 +260,12 @@ export interface LogMeta {
   cleared?: boolean;
   team_wiped?: boolean;
   total_damage: number;
+  damage_in_150av?: number;
+  peak_150av_damage?: {
+    damage: number;
+    start_av: number;
+    end_av: number;
+  };
   dpav: number;
   turn_count: number;
   ult_count: number;
@@ -293,15 +299,135 @@ export interface AxisSnapshot {
   source: 'log' | 'sim';
 }
 
+export interface MemberSummary {
+  name: string;
+  uid: number;
+  base_speed: number;
+  in_battle_speed: number;
+  turn_count: number;
+  ult_count: number;
+  extra_count: number;
+  followup_count: number;
+  damage: number;
+  hit_count: number;
+  damage_share: number;
+  current_energy: number;
+  max_energy: number;
+  current_hp: number;
+  max_hp: number;
+}
+
+export interface RemainingEnemyInfo {
+  name: string;
+  is_boss: boolean;
+  current_hp: number;
+  max_hp: number;
+  is_infinite_hp: boolean;
+  phase: number;
+  max_phase: number;
+  current_toughness: number;
+  max_toughness: number;
+  is_broken: boolean;
+  level: number;
+}
+
 export interface SimulateResponse {
   meta: LogMeta;
   damage_by_owner: Record<string, number>;
+  hits_by_owner?: Record<string, number>;
   damage_by_type: Record<string, number>;
+  member_summaries?: MemberSummary[];
+  remaining_enemies?: RemainingEnemyInfo[];
   action_counts: Record<string, number>;
   ult_counts: Record<string, number>;
+  extra_counts?: Record<string, number>;
+  followup_counts?: Record<string, number>;
   timeline: TimelineAction[];
   plan: RotationPlan;
   diagnostics: string[];
+}
+
+export interface CatalogLightCone {
+  id: number;
+  name: string;
+  path: string;
+  path_cn: string;
+  rarity: number;
+}
+
+export interface CatalogRelicSet {
+  id: number;
+  name: string;
+  is_planar: boolean;
+}
+
+export interface CatalogResponse {
+  light_cones: CatalogLightCone[];
+  relic_sets: CatalogRelicSet[];
+}
+
+export interface SandboxSimulateResponse extends SimulateResponse {
+  sandbox: {
+    enemy_count: number;
+    enemy_level: number;
+    weakness_match: boolean;
+    base_res: number;
+    enemy_toughness: number;
+    always_broken?: boolean;
+    ignore_elation_debt?: boolean;
+    av_budget: number;
+    optimized: boolean;
+    best_policies: Record<string, string>;
+    ally_targets?: string[];
+  };
+}
+
+export interface SavedSandboxTimelineStep {
+  seq: number;
+  av: number;
+  cycle: number;
+  wave: number;
+  actor: string;
+  action_type: string;
+  skill_name: string;
+  targets: string[];
+  damage: number;
+  sp_after: number | null;
+}
+
+export interface SavedSandboxRun {
+  id: string;
+  label: string;
+  created_at: number;
+  enemy_count: 1 | 3 | 5;
+  enemy_level: number;
+  av_budget: number;
+  weakness_match: boolean;
+  always_broken?: boolean;
+  crit_mode: string;
+  optimized: boolean;
+  total_damage: number;
+  dpav100: number;
+  damage_in_150av: number;
+  peak_150av_damage: number;
+  peak_150av_range: string;
+  damage_by_owner: Record<string, number>;
+  hits_by_owner: Record<string, number>;
+  damage_by_type: Record<string, number>;
+  best_policies: Record<string, string>;
+  timeline?: SavedSandboxTimelineStep[];
+  config_snapshot?: string;
+}
+
+export interface SavedTeam {
+  id: string;
+  name: string;
+  signature: string;
+  created_at: number;
+  meta: LogMeta;
+  characters: CharacterCard[];
+  pre_battle_team: Record<string, unknown>[];
+  inferred_plan: RotationPlan;
 }
 
 export interface ReconcileSummary {

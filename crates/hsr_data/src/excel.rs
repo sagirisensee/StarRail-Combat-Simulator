@@ -135,6 +135,36 @@ pub fn normalize_path(raw: &str) -> &'static str {
     }
 }
 
+#[inline]
+pub fn element_cn(raw: &str) -> &'static str {
+    match raw {
+        "Physical" => "物理",
+        "Fire" => "火",
+        "Ice" => "冰",
+        "Thunder" | "Lightning" => "雷",
+        "Wind" => "风",
+        "Quantum" => "量子",
+        "Imaginary" => "虚数",
+        _ => "无",
+    }
+}
+
+#[inline]
+pub fn path_cn(raw: &str) -> &'static str {
+    match raw {
+        "Warrior" | "Destruction" => "毁灭",
+        "Rogue" | "Hunt" => "巡猎",
+        "Mage" | "Erudition" => "智识",
+        "Shaman" | "Harmony" => "同谐",
+        "Warlock" | "Nihility" => "虚无",
+        "Knight" | "Preservation" => "存护",
+        "Priest" | "Abundance" => "丰饶",
+        "Memory" | "Remembrance" => "记忆",
+        "Elation" => "欢愉",
+        _ => "未知",
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CommonSkillDef {
     pub skill_id: i64,
@@ -1420,5 +1450,208 @@ impl ExcelTables {
         map.get(&monster_id)
             .cloned()
             .unwrap_or_else(|| format!("Monster_{monster_id}"))
+    }
+
+    fn resolve_text_map_by_hashes(
+        root: &Path,
+        hash_to_ids: &FxHashMap<String, Vec<i64>>,
+    ) -> FxHashMap<i64, String> {
+        let mut out: FxHashMap<i64, String> = FxHashMap::default();
+        if hash_to_ids.is_empty() {
+            return out;
+        }
+        let tm_path = root.join("TextMap").join("TextMapCHS.json");
+        let Ok(file) = std::fs::File::open(&tm_path) else {
+            return out;
+        };
+        let mut remaining = hash_to_ids.len();
+        let reader = std::io::BufReader::new(file);
+        for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('"') {
+                continue;
+            }
+            let Some(colon_idx) = trimmed.find("\":") else {
+                continue;
+            };
+            let key = &trimmed[1..colon_idx];
+            if let Some(ids) = hash_to_ids.get(key) {
+                let val_part = trimmed[colon_idx + 2..].trim().trim_end_matches(',');
+                if let Ok(text) = serde_json::from_str::<String>(val_part) {
+                    for &id in ids {
+                        out.insert(id, text.clone());
+                    }
+                    remaining = remaining.saturating_sub(1);
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve a light cone's localized Chinese name from `EquipmentConfig.json` + `TextMapCHS.json`.
+    pub fn get_equipment_name(&self, equip_id: i64) -> String {
+        if equip_id <= 0 {
+            return String::new();
+        }
+        let root = self.root();
+        static EQUIP_NAMES: std::sync::OnceLock<FxHashMap<i64, String>> =
+            std::sync::OnceLock::new();
+        let map = EQUIP_NAMES.get_or_init(|| {
+            let mut hash_to_ids: FxHashMap<String, Vec<i64>> = FxHashMap::default();
+            let path = root.join("ExcelOutput").join("EquipmentConfig.json");
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let rows: Vec<&Value> = match &val {
+                        Value::Array(arr) => arr.iter().collect(),
+                        Value::Object(obj) => obj.values().collect(),
+                        _ => Vec::new(),
+                    };
+                    for row in rows {
+                        let eid = unwrap_excel_i64(row.get("EquipmentID"), 0);
+                        if eid <= 0 {
+                            continue;
+                        }
+                        if let Some(hv) = row.get("EquipmentName").and_then(|v| v.get("Hash")) {
+                            let hstr = hv
+                                .as_u64()
+                                .map(|u| u.to_string())
+                                .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                                .or_else(|| hv.as_str().map(str::to_string));
+                            if let Some(hs) = hstr {
+                                hash_to_ids.entry(hs).or_default().push(eid);
+                            }
+                        }
+                    }
+                }
+            }
+            Self::resolve_text_map_by_hashes(root, &hash_to_ids)
+        });
+        map.get(&equip_id)
+            .cloned()
+            .unwrap_or_else(|| format!("光锥 {equip_id}"))
+    }
+
+    /// Resolve a relic set's localized Chinese name from `RelicSetConfig.json` + `TextMapCHS.json`.
+    pub fn get_relic_set_name(&self, set_id: i64) -> String {
+        if set_id <= 0 {
+            return String::new();
+        }
+        let root = self.root();
+        static RELIC_SET_NAMES: std::sync::OnceLock<FxHashMap<i64, String>> =
+            std::sync::OnceLock::new();
+        let map = RELIC_SET_NAMES.get_or_init(|| {
+            let mut hash_to_ids: FxHashMap<String, Vec<i64>> = FxHashMap::default();
+            let path = root.join("ExcelOutput").join("RelicSetConfig.json");
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let rows: Vec<&Value> = match &val {
+                        Value::Array(arr) => arr.iter().collect(),
+                        Value::Object(obj) => obj.values().collect(),
+                        _ => Vec::new(),
+                    };
+                    for row in rows {
+                        let sid = unwrap_excel_i64(row.get("SetID"), 0);
+                        if sid <= 0 {
+                            continue;
+                        }
+                        if let Some(hv) = row.get("SetName").and_then(|v| v.get("Hash")) {
+                            let hstr = hv
+                                .as_u64()
+                                .map(|u| u.to_string())
+                                .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                                .or_else(|| hv.as_str().map(str::to_string));
+                            if let Some(hs) = hstr {
+                                hash_to_ids.entry(hs).or_default().push(sid);
+                            }
+                        }
+                    }
+                }
+            }
+            Self::resolve_text_map_by_hashes(root, &hash_to_ids)
+        });
+        map.get(&set_id)
+            .cloned()
+            .unwrap_or_else(|| format!("遗器 {set_id}"))
+    }
+
+    /// Compute exact light cone base stats `(hp, atk, def)` for `(equip_id, level, promotion)`.
+    pub fn get_equipment_base_stats(
+        &mut self,
+        equip_id: i64,
+        level: i64,
+        promotion: i64,
+    ) -> Option<(f64, f64, f64)> {
+        if equip_id <= 0 {
+            return None;
+        }
+        let _ = self.ensure_equipments();
+        let ep = self.equipment_promotions.as_ref()?;
+        let row = ep.get(&(equip_id, promotion))?;
+        let lv = (level - 1).max(0) as f64;
+        let hp = unwrap_excel_f64(row.get("BaseHP"), 0.0)
+            + unwrap_excel_f64(row.get("BaseHPAdd"), 0.0) * lv;
+        let atk = unwrap_excel_f64(row.get("BaseAttack"), 0.0)
+            + unwrap_excel_f64(row.get("BaseAttackAdd"), 0.0) * lv;
+        let def = unwrap_excel_f64(row.get("BaseDefence"), 0.0)
+            + unwrap_excel_f64(row.get("BaseDefenceAdd"), 0.0) * lv;
+        Some((hp, atk, def))
+    }
+
+    /// List released light cones `(id, name_cn, path, rarity)` sorted by rarity desc then id desc.
+    pub fn list_catalog_light_cones(&mut self) -> Vec<(i64, String, String, i64)> {
+        let _ = self.ensure_equipments();
+        let mut out = Vec::new();
+        if let Some(ref eq) = self.equipments {
+            for (&eid, row) in eq {
+                let released = row
+                    .get("Release")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !released || eid < 20000 {
+                    continue;
+                }
+                let path = row
+                    .get("AvatarBaseType")
+                    .and_then(Value::as_str)
+                    .map(normalize_path)
+                    .unwrap_or("Destruction")
+                    .to_string();
+                let rarity = match row.get("Rarity").and_then(Value::as_str).unwrap_or("") {
+                    "CombatPowerLightconeRarity5" => 5,
+                    "CombatPowerLightconeRarity4" => 4,
+                    _ => 3,
+                };
+                out.push((eid, self.get_equipment_name(eid), path, rarity));
+            }
+        }
+        out.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.0.cmp(&a.0)));
+        out
+    }
+
+    /// List released relic sets `(id, name_cn, is_planar)` sorted by cavern-first then id desc.
+    pub fn list_catalog_relic_sets(&mut self) -> Vec<(i64, String, bool)> {
+        let mut out = Vec::new();
+        if let Ok(rows) = self.read_excel_rows("RelicSetConfig.json") {
+            let owned = rows.to_vec();
+            for row in owned {
+                let sid = unwrap_excel_i64(row.get("SetID"), 0);
+                if sid <= 0 {
+                    continue;
+                }
+                let released = row
+                    .get("Release")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !released {
+                    continue;
+                }
+                out.push((sid, self.get_relic_set_name(sid), sid >= 300));
+            }
+        }
+        out.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.0.cmp(&a.0)));
+        out
     }
 }

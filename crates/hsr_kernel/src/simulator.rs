@@ -2176,6 +2176,7 @@ impl TurnSimulator {
                                     let can_use_skill = want_skill
                                         && has_skill
                                         && self.is_skill_usable(&action.actor_id, &skill_sk_key)
+                                        && !self.has_disabled_skill_type(&action.actor_id, "Skill")
                                         && !self.has_disabled_skill_type(&action.actor_id, "BPSkill")
                                         && !self.has_disabled_skill_type(
                                             &action.actor_id,
@@ -2201,6 +2202,16 @@ impl TurnSimulator {
                                 }
                             }
                             let exec_res: Result<(), String> = (|| {
+                                self.world.continuous_skill_uses = 0;
+                                self.world.continuous_skill_count_baseline =
+                                    if self.world.continuous_skill_caps.contains_key(&action.actor_id) {
+                                        Some(self.world.skill_count_layers(&action.actor_id))
+                                    } else {
+                                        None
+                                    };
+                                if matches!(eff_kind, ActionKind::Skill) {
+                                    self.world.continuous_skill_uses += 1;
+                                }
                                 if self.execute_insert_single_action(
                                     &action.actor_id,
                                     eff_kind,
@@ -2215,7 +2226,7 @@ impl TurnSimulator {
                                 let mut hold_guard = 0usize;
                                 while self.world.scheduler.continuous_action_hold() {
                                     hold_guard += 1;
-                                    if hold_guard >= 32 {
+                                    if hold_guard >= 48 {
                                         while self.world.scheduler.continuous_action_hold() {
                                             self.world.scheduler.release_continuous_action_hold();
                                         }
@@ -2257,21 +2268,30 @@ impl TurnSimulator {
                                         );
                                         let cost = (-eff_skill_sp).max(0);
                                         let skill_disabled = self
-                                            .world
-                                            .modifier_engine
-                                            .has_behavior_flag(
+                                            .has_disabled_skill_type(&action.actor_id, "Skill")
+                                            || self
+                                                .has_disabled_skill_type(&action.actor_id, "BPSkill")
+                                            || self.has_disabled_skill_type(
+                                                &action.actor_id,
+                                                "ControlSkill02",
+                                            )
+                                            || self.world.modifier_engine.has_behavior_flag(
                                                 &action.actor_id,
                                                 "DisableBPSkill",
                                                 None,
                                             );
-                                        let can_continue_skill = hold_guard <= 16
+                                        let can_continue_skill = hold_guard <= 30
                                             && !skill_disabled
+                                            && !self.world.should_stop_continuous_skill(&action.actor_id)
                                             && self.is_skill_usable(&action.actor_id, &skill_sk_key)
                                             && (cost == 0
                                                 || self.world.can_consume_sp_with_boost(
                                                     &action.actor_id,
                                                     cost,
                                                 ));
+                                        if can_continue_skill {
+                                            self.world.continuous_skill_uses += 1;
+                                        }
                                         Some((
                                             if can_continue_skill {
                                                 ActionKind::Skill
@@ -2423,6 +2443,147 @@ impl TurnSimulator {
         let bytes = trimmed.as_bytes();
         let ch = bytes[policy_idx % bytes.len()] as char;
         ch == 'E'
+    }
+
+    /// Replace all stage enemies, pending waves, and enemy AI/countdowns with `count` (1..=5)
+    /// infinite-HP non-attacking training dummies for pure damage-comparison sandboxes.
+    ///
+    /// When `always_broken` is `true`, dummies spawn already toughness-broken (`current_toughness = 0`,
+    /// `is_broken = true`, `toughness_dmg_reduction = 0`), keeping BrokenMult = 1.0 and enabling
+    /// SuperBreak from the first hit.
+    pub fn replace_with_dummy_enemies(
+        &mut self,
+        count: usize,
+        level: i32,
+        base_res: f64,
+        max_toughness: f64,
+        weaknesses: &[String],
+        always_broken: bool,
+    ) {
+        let count = count.clamp(1, 5);
+        let removed_names: FxHashSet<String> = self
+            .world
+            .entities
+            .iter()
+            .filter(|e| e.is_enemy || e.is_countdown || e.is_battle_event)
+            .map(|e| e.name.clone())
+            .collect();
+
+        self.pending_waves.clear();
+        self.world.pending_wave_count = 0;
+        self.active_wave_ability = None;
+        self.world.has_cycle_aha_extra_turn = false;
+        self.enemy_ai_states.clear();
+        self.enemy_turn_cursor.clear();
+        self.enemy_target_plan.clear();
+        self.enemy_target_plan_used.clear();
+        self.enemy_attack_skip_plan.clear();
+        self.enemy_windwalk_names.clear();
+        self.enemy_windwalk_events.clear();
+        self.has_windwalk_events = false;
+
+        self.world
+            .entities
+            .retain(|e| !removed_names.contains(&e.name));
+        for name in &removed_names {
+            self.skill_sets.remove(name);
+            if let Some(uids) = self.world.modifier_engine.by_owner.remove(name) {
+                for uid in uids {
+                    self.world.modifier_engine.by_uid.remove(&uid);
+                }
+            }
+            self.world.status_mgr.remove_all_for_target(name);
+        }
+
+        let labels: &[&str] = match count {
+            1 => &["木桩·主"],
+            2 => &["木桩·主", "木桩·右"],
+            3 => &["木桩·左", "木桩·主", "木桩·右"],
+            4 => &["木桩·1", "木桩·主", "木桩·3", "木桩·4"],
+            _ => &["木桩·1", "木桩·2", "木桩·主", "木桩·4", "木桩·5"],
+        };
+        let center_slot = match count {
+            1 | 2 => 0,
+            3 | 4 => 1,
+            _ => 2,
+        };
+        let next_base_id = self
+            .world
+            .entities
+            .iter()
+            .map(|e| e.id.0)
+            .max()
+            .unwrap_or(0)
+            + 10;
+
+        let all_elements = [
+            "Physical",
+            "Fire",
+            "Ice",
+            "Lightning",
+            "Wind",
+            "Quantum",
+            "Imaginary",
+        ];
+        let mut res_map: FxHashMap<String, f64> = FxHashMap::default();
+        for el in all_elements {
+            res_map.insert(el.to_string(), base_res);
+        }
+        let eff_tough = max_toughness.max(0.0);
+
+        let mut spawned_names = Vec::with_capacity(count);
+        for slot in 0..count {
+            let name = labels[slot].to_string();
+            let mut dummy = Entity::new(
+                crate::entity::EntityId(next_base_id + slot as u32),
+                name.clone(),
+                0.0,
+                1_000_000_000.0,
+                true,
+            );
+            dummy.level = level.max(1);
+            dummy.base_def = (dummy.level as f64) * 10.0 + 200.0;
+            // Keep `is_dummy = false` (in hsr_kernel `is_dummy` marks DummyCharacter BattleEvents,
+            // NOT enemy training dummies) and keep `base_max_hp` finite so HP-ratio reads stay 1.0
+            // instead of `inf / inf = NaN`, while `is_infinite_hp = true` prevents HP loss & death.
+            dummy.is_dummy = false;
+            dummy.is_infinite_hp = true;
+            dummy.is_boss = slot == center_slot;
+            dummy.formation_index = Some(slot as i32);
+            dummy.distance_remaining = f64::INFINITY;
+            dummy.have_action_delay = false;
+            dummy.action_delay_locked = true;
+            dummy.skip_current_turn = true;
+            dummy.max_toughness = eff_tough;
+            if always_broken {
+                dummy.current_toughness = 0.0;
+                dummy.is_broken = true;
+                dummy.toughness_dmg_reduction = 0.0;
+            } else {
+                dummy.current_toughness = eff_tough;
+                dummy.toughness_dmg_reduction = if eff_tough > 0.0 { 0.10 } else { 0.0 };
+            }
+            dummy.weaknesses = weaknesses.to_vec();
+            dummy.base_weaknesses = Some(weaknesses.to_vec());
+            dummy.damage_res = res_map.clone();
+            dummy.base_damage_res = Some(res_map.clone());
+            dummy.monster_phase = 1;
+            dummy.max_phase = 1;
+            self.add_entity(dummy, ActorSkillSet::enemy(Vec::new()));
+            spawned_names.push(name);
+        }
+
+        self.world.sync_views();
+        for name in &spawned_names {
+            let mut create_ctx =
+                crate::vm::target_alias::ExecutionContext::new("__LEVEL__", "");
+            create_ctx.param_entity_id = Some(name.clone());
+            let _ = self
+                .world
+                .dispatch_event("OnListenCharacterCreate", None, &mut create_ctx);
+            let _ = self.world.attach_halos_to_new_entity(name);
+        }
+        self.world.sync_views();
     }
 
 }
@@ -2649,5 +2810,97 @@ mod tests {
             m.life_time = Some(1.0);
         }
         assert!(sim.eval_policy_want_skill("Sup", "S", 1));
+    }
+
+    #[test]
+    fn test_replace_with_dummy_enemies_infinite_hp_never_acts() {
+        for count in [1usize, 3, 5] {
+            let mut sim = sample_battle();
+            sim.replace_with_dummy_enemies(
+                count,
+                95,
+                0.0,
+                100.0,
+                &["Fire".to_string(), "Ice".to_string()],
+                true,
+            );
+            let enemies: Vec<&Entity> = sim.world.entities.iter().filter(|e| e.is_enemy).collect();
+            assert_eq!(enemies.len(), count);
+            for e in &enemies {
+                assert!(e.is_infinite_hp);
+                assert!(!e.is_dummy);
+                assert!(e.base_max_hp.is_finite());
+                assert_eq!(e.base_speed, 0.0);
+                assert!(e.distance_remaining.is_infinite());
+                assert_eq!(e.level, 95);
+                assert!(e.is_broken);
+                assert_eq!(e.current_toughness, 0.0);
+                assert_eq!(e.toughness_dmg_reduction, 0.0);
+                assert_eq!(e.hp_lock_ratio, 0.0);
+            }
+            // Verify DirtyHPDamage SetHP & recompute_dirty_hp_ratio leave dummy HP untouched.
+            let dummy_name = enemies[0].name.clone();
+            let set_hp_task: serde_json::Value = serde_json::json!({
+                "$type": "RPG.GameCore.SetHP",
+                "TargetType": {"Alias": "ParamEntity"},
+                "ModifyRatio": {"FixedValue": {"Value": 0.5}},
+                "ChangeReason": "DirtyHPDamage"
+            });
+            let mut ctx = crate::vm::target_alias::ExecutionContext::new("__LEVEL__", "");
+            ctx.param_entity_id = Some(dummy_name.clone());
+            sim.world
+                .execute_task(&set_hp_task, &mut ctx)
+                .unwrap();
+            sim.world.recompute_dirty_hp_ratio(&dummy_name).unwrap();
+            let d = sim.world.get_entity(&dummy_name).unwrap();
+            assert_eq!(d.hp_lock_ratio, 0.0, "dummy must ignore DirtyHPRatio");
+            assert_eq!(d.current_hp, 1_000_000_000.0, "dummy HP must remain intact");
+            sim.start_battle(false).unwrap();
+            let sum = sim.run_until_av(300.0, 200).unwrap();
+            assert!(!sum.victory, "infinite HP dummies must not die");
+            assert!(!sum.defeat, "non-attacking dummies must not kill team");
+            let enemy_turns = sim
+                .turn_log
+                .iter()
+                .filter(|t| t.actor_name.starts_with("木桩"))
+                .count();
+            assert_eq!(enemy_turns, 0, "dummies must never take turns");
+        }
+    }
+
+    #[test]
+    fn test_skill_type_disable_blocks_skill_in_continuous_hold() {
+        let mut sim = sample_battle();
+        let actor = sim
+            .world
+            .entities
+            .iter()
+            .find(|e| !e.is_enemy && !e.is_countdown && !e.is_battle_event)
+            .unwrap()
+            .name
+            .clone();
+        assert!(!sim.has_disabled_skill_type(&actor, "Skill"));
+        let task: serde_json::Value = serde_json::json!({
+            "$type": "RPG.GameCore.AttachSkillTypeDisable",
+            "TargetType": {"Alias": "ParamEntity"},
+            "Types": ["Skill"]
+        });
+        let mut ctx = crate::vm::target_alias::ExecutionContext::new("__LEVEL__", "");
+        ctx.param_entity_id = Some(actor.clone());
+        sim.world.execute_task(&task, &mut ctx).unwrap();
+        assert!(sim.has_disabled_skill_type(&actor, "Skill"));
+        // Verify free-run Skill guard rejects when "Skill" is disabled even without "DisableBPSkill" flag.
+        assert!(!sim
+            .world
+            .modifier_engine
+            .has_behavior_flag(&actor, "DisableBPSkill", None));
+        let skill_disabled = sim.has_disabled_skill_type(&actor, "Skill")
+            || sim.has_disabled_skill_type(&actor, "BPSkill")
+            || sim.has_disabled_skill_type(&actor, "ControlSkill02")
+            || sim
+                .world
+                .modifier_engine
+                .has_behavior_flag(&actor, "DisableBPSkill", None);
+        assert!(skill_disabled);
     }
 }
