@@ -1488,7 +1488,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
     if !seeded_targets.is_empty() {
         let pairs: Vec<String> = seeded_targets
             .iter()
-            .map(|(k, v)| format!("{k}->{v}"))
+            .filter_map(|(k, cands, _)| cands.first().map(|v| format!("{k}->{v}")))
             .collect();
         println!("  Seeded Default Targets: [{}]", pairs.join(", "));
     }
@@ -1595,8 +1595,183 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
     }
 
     let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
-    let mut ranked = results.into_inner().unwrap();
-    ranked.sort_by(|a, b| compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies)));
+    let mut ranked_entries: Vec<(RolloutMetrics, Vec<(String, String)>)> = results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|m| (m, Vec::new()))
+        .collect();
+    ranked_entries.sort_by(|a, b| {
+        compare_rollouts_desc(&a.0, &b.0).then_with(|| a.0.policies.cmp(&b.0.policies))
+    });
+
+    // Coupled FriendSelect target × rotation probe:
+    // When the primary controllable FriendSelect support has >= 2 non-self candidates,
+    // don't lock Phase 1 solely to `first()`. Probe the remaining non-self targets (up to top 3
+    // total, bounded when `has_infinite_enemy`, no incumbent clear, or grid > 256) and carry
+    // winning `(ally_targets, policies)` pairs into Smart-Support Sweep and Joint Beam Polish.
+    let coupled_primary = seeded_targets
+        .iter()
+        .find(|(_, cands, is_ult)| !*is_ult && cands.len() >= 2)
+        .or_else(|| seeded_targets.iter().find(|(_, cands, _)| cands.len() >= 2));
+    if let Some((sup, cands, _)) = coupled_primary {
+        let t1 = &cands[0];
+        let alt_targets: Vec<&String> = cands.iter().skip(1).take(2).collect();
+        let prev_best_m = ranked_entries[0].0.clone();
+        let mut alt_grid: Vec<Vec<(String, String)>>;
+        if !has_infinite_enemy && prev_best_m.victory && grid.len() <= 256 {
+            alt_grid = grid.clone();
+        } else {
+            alt_grid = grid.iter().take(64).cloned().collect();
+            for (m, _) in ranked_entries.iter().take(16) {
+                if !alt_grid.contains(&m.policies) {
+                    alt_grid.push(m.policies.clone());
+                }
+            }
+        }
+        if !alt_grid.is_empty() {
+            let t_probe = Instant::now();
+            let mut total_alt_evals = 0usize;
+            for t_alt in alt_targets {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+                let mut alt_base = base_sim.clone();
+                if let Some(e) = alt_base.world.get_entity_mut(sup) {
+                    e.default_ally_target = Some(t_alt.clone());
+                }
+                let alt_next = Mutex::new(0usize);
+                let alt_results: Mutex<Vec<RolloutMetrics>> =
+                    Mutex::new(Vec::with_capacity(alt_grid.len()));
+                let alt_err: Mutex<Option<String>> = Mutex::new(None);
+                let alt_jobs = n_jobs.min(alt_grid.len()).max(1);
+                std::thread::scope(|s| {
+                    for _ in 0..alt_jobs {
+                        let alt_next = &alt_next;
+                        let alt_results = &alt_results;
+                        let alt_err = &alt_err;
+                        let alt_grid = &alt_grid;
+                        let best_clear_av_bits = &best_clear_av_bits;
+                        let wb = alt_base.clone();
+                        std::thread::Builder::new()
+                            .stack_size(16 * 1024 * 1024)
+                            .spawn_scoped(s, move || loop {
+                                if alt_err.lock().unwrap().is_some() {
+                                    break;
+                                }
+                                let idx = {
+                                    let mut g = alt_next.lock().unwrap();
+                                    if *g >= alt_grid.len() {
+                                        break;
+                                    }
+                                    if let Some(bs) = budget_secs_opt {
+                                        if *g >= 24 && t_search.elapsed().as_secs_f64() >= bs * 0.45
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    let cur = *g;
+                                    *g += 1;
+                                    cur
+                                };
+                                let dyn_max_av = if has_infinite_enemy {
+                                    max_av
+                                } else {
+                                    f64::from_bits(
+                                        best_clear_av_bits
+                                            .load(std::sync::atomic::Ordering::Relaxed),
+                                    )
+                                    .min(max_av)
+                                };
+                                match evaluate_cloned_rollout(
+                                    &wb,
+                                    alt_grid[idx].clone(),
+                                    dyn_max_av,
+                                    args.max_turns,
+                                ) {
+                                    Ok((m, _)) => {
+                                        if m.victory && !has_infinite_enemy {
+                                            let nc = (m.final_av + 0.05).min(max_av);
+                                            let mut cur = best_clear_av_bits
+                                                .load(std::sync::atomic::Ordering::Relaxed);
+                                            while nc < f64::from_bits(cur) {
+                                                match best_clear_av_bits.compare_exchange_weak(
+                                                    cur,
+                                                    nc.to_bits(),
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                ) {
+                                                    Ok(_) => break,
+                                                    Err(prev) => cur = prev,
+                                                }
+                                            }
+                                        }
+                                        alt_results.lock().unwrap().push(m);
+                                    }
+                                    Err(e) => {
+                                        let mut eg = alt_err.lock().unwrap();
+                                        if eg.is_none() {
+                                            *eg = Some(e);
+                                        }
+                                        break;
+                                    }
+                                }
+                            })
+                            .expect("spawn coupled target-rotation probe worker");
+                    }
+                });
+                if let Some(e) = alt_err.into_inner().unwrap() {
+                    eprintln!("  Coupled Target-Rotation Probe [{sup}->{t_alt}] failed: {e}");
+                } else {
+                    let alt_out = alt_results.into_inner().unwrap();
+                    total_alt_evals += alt_out.len();
+                    let alt_assign = vec![(sup.clone(), t_alt.clone())];
+                    ranked_entries.extend(alt_out.into_iter().map(|m| (m, alt_assign.clone())));
+                }
+            }
+            if total_alt_evals > 0 {
+                ranked_entries.sort_by(|a, b| {
+                    compare_rollouts_desc(&a.0, &b.0)
+                        .then_with(|| a.0.policies.cmp(&b.0.policies))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                let best_m = &ranked_entries[0].0;
+                let best_tgt = ranked_entries[0]
+                    .1
+                    .first()
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or(t1.as_str());
+                let probed_list: Vec<&str> = cands.iter().take(3).map(String::as_str).collect();
+                if compare_rollouts_desc(best_m, &prev_best_m) == Ordering::Less {
+                    let pol_str: Vec<String> = best_m
+                        .policies
+                        .iter()
+                        .map(|(n, p)| format!("{n}={p}"))
+                        .collect();
+                    println!(
+                        "  Coupled Target-Rotation Probe [{sup}: {}] (evals={total_alt_evals}, {:.1}ms): winner={sup}->{best_tgt} dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) | {}",
+                        probed_list.join(" vs "),
+                        t_probe.elapsed().as_secs_f64() * 1000.0,
+                        best_m.player_damage,
+                        best_m.player_damage - prev_best_m.player_damage,
+                        best_m.final_av,
+                        best_m.final_av - prev_best_m.final_av,
+                        pol_str.join(" ")
+                    );
+                } else {
+                    println!(
+                        "  Coupled Target-Rotation Probe [{sup}: {}] (evals={total_alt_evals}, {:.1}ms): kept {sup}->{t1} (av={:.2})",
+                        probed_list.join(" vs "),
+                        t_probe.elapsed().as_secs_f64() * 1000.0,
+                        best_m.final_av
+                    );
+                }
+            }
+        }
+    }
+
+    let (mut ranked, mut ranked_targets): (Vec<RolloutMetrics>, Vec<Vec<(String, String)>>) =
+        ranked_entries.into_iter().unzip();
 
     let sims_per_sec = if search_ms > 0.0 {
         ranked.len() as f64 / (search_ms / 1000.0)
@@ -1678,18 +1853,25 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         if !smart_cands.is_empty() {
             let t_smart = Instant::now();
             let prev_best = ranked[0].clone();
+            let top0_targets = ranked_targets.first().cloned().unwrap_or_default();
             let smart_cutoff =
                 crate::beam::upper_bound_av_cutoff(&prev_best, max_av, has_infinite_enemy);
             let s_next = Mutex::new(0usize);
             let s_res: Mutex<Vec<RolloutMetrics>> =
                 Mutex::new(Vec::with_capacity(smart_cands.len()));
             let s_jobs = n_jobs.min(smart_cands.len()).max(1);
+            let mut smart_base = base_sim.clone();
+            for (sup, ally) in &top0_targets {
+                if let Some(e) = smart_base.world.get_entity_mut(sup) {
+                    e.default_ally_target = Some(ally.clone());
+                }
+            }
             std::thread::scope(|s| {
                 for _ in 0..s_jobs {
                     let s_next = &s_next;
                     let s_res = &s_res;
                     let smart_cands = &smart_cands;
-                    let wb = base_sim.clone();
+                    let wb = smart_base.clone();
                     std::thread::Builder::new()
                         .stack_size(16 * 1024 * 1024)
                         .spawn_scoped(s, move || loop {
@@ -1728,10 +1910,21 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 .collect();
             let smart_evals = smart_cands.len();
             if !distinct_smart.is_empty() {
-                ranked.extend(distinct_smart);
-                ranked.sort_by(|a, b| {
-                    compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies))
+                let mut merged: Vec<(RolloutMetrics, Vec<(String, String)>)> = ranked
+                    .into_iter()
+                    .zip(ranked_targets.into_iter())
+                    .collect();
+                for m in distinct_smart {
+                    merged.push((m, top0_targets.clone()));
+                }
+                merged.sort_by(|a, b| {
+                    compare_rollouts_desc(&a.0, &b.0)
+                        .then_with(|| a.0.policies.cmp(&b.0.policies))
+                        .then_with(|| a.1.cmp(&b.1))
                 });
+                let (new_ranked, new_targets): (Vec<_>, Vec<_>) = merged.into_iter().unzip();
+                ranked = new_ranked;
+                ranked_targets = new_targets;
             }
             if compare_rollouts_desc(&ranked[0], &prev_best) == Ordering::Less {
                 let pol_str: Vec<String> = ranked[0]
@@ -1818,6 +2011,24 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 );
             }
             let mut targeted_base = base_sim.clone();
+            let seed_target_assign = ranked
+                .iter()
+                .position(|r| std::ptr::eq(r, *winner))
+                .and_then(|i| ranked_targets.get(i))
+                .cloned()
+                .unwrap_or_default();
+            for (sup, ally) in &seed_target_assign {
+                if let Some(e) = targeted_base.world.get_entity_mut(sup) {
+                    e.default_ally_target = Some(ally.clone());
+                }
+            }
+            if !seed_target_assign.is_empty() {
+                let pairs: Vec<String> = seed_target_assign
+                    .iter()
+                    .map(|(k, v)| format!("{k}->{v}"))
+                    .collect();
+                println!("  Seed Target Override: [{}]", pairs.join(", "));
+            }
             let mut pre_beam_winner = (*winner).clone();
             match crate::beam::sweep_joint_ally_targets(
                 &targeted_base,

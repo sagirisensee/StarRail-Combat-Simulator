@@ -863,24 +863,20 @@ fn evaluate_frontier_parallel(
     av_budget: f64,
     max_turns: usize,
     workers: usize,
-    has_infinite_enemy: bool,
     profile: &CompositeProfile,
 ) -> Result<Vec<(usize, RolloutMetrics, BattleSummary, TurnSimulator)>, String> {
     let n_jobs = workers.max(1).min(candidates.len().max(1));
     if n_jobs <= 1 || candidates.len() <= 1 {
         let mut out = Vec::with_capacity(candidates.len());
-        let mut dyn_budget = av_budget;
         for (idx, node) in candidates.iter().enumerate() {
-            let (m, s, sim) = complete_rollout(node, policies, dyn_budget, max_turns, profile)?;
-            if m.victory && !has_infinite_enemy {
-                dyn_budget = dyn_budget.min((m.final_av + 0.05).min(av_budget));
-            }
+            let (m, s, sim) = complete_rollout(node, policies, av_budget, max_turns, profile)?;
             out.push((idx, m, s, sim));
         }
         return Ok(out);
     }
 
-    let cutoff_bits = AtomicU64::new(av_budget.to_bits());
+    // Use a fixed per-frontier `av_budget` (no mid-frontier tightening) so multi-step Beam
+    // pruning is 100% deterministic and never prematurely drops stepping-stone prefixes.
     // Clone owned BeamNodes into a Mutex work queue (TurnSimulator is Send, not Sync).
     let work_queue: Mutex<Vec<(usize, BeamNode)>> = Mutex::new(
         candidates
@@ -899,7 +895,6 @@ fn evaluate_frontier_parallel(
             let work_queue = &work_queue;
             let results = &results;
             let first_err = &first_err;
-            let cutoff_bits = &cutoff_bits;
             std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
                 .spawn_scoped(s, move || loop {
@@ -910,28 +905,8 @@ fn evaluate_frontier_parallel(
                     let Some((idx, node)) = item else {
                         break;
                     };
-                    let dyn_budget = if has_infinite_enemy {
-                        av_budget
-                    } else {
-                        f64::from_bits(cutoff_bits.load(AtomicOrdering::Relaxed)).min(av_budget)
-                    };
-                    match complete_rollout(&node, policies, dyn_budget, max_turns, profile) {
+                    match complete_rollout(&node, policies, av_budget, max_turns, profile) {
                         Ok((m, sum, sim)) => {
-                            if m.victory && !has_infinite_enemy {
-                                let nc = (m.final_av + 0.05).min(av_budget);
-                                let mut cur = cutoff_bits.load(AtomicOrdering::Relaxed);
-                                while nc < f64::from_bits(cur) {
-                                    match cutoff_bits.compare_exchange_weak(
-                                        cur,
-                                        nc.to_bits(),
-                                        AtomicOrdering::Relaxed,
-                                        AtomicOrdering::Relaxed,
-                                    ) {
-                                        Ok(_) => break,
-                                        Err(prev) => cur = prev,
-                                    }
-                                }
-                            }
                             results.lock().unwrap().push((idx, m, sum, sim));
                         }
                         Err(e) => {
@@ -1024,9 +999,14 @@ pub fn beam_search_ult_timing_with_progress(
         + (cfg.max_windows / 2).max(10);
 
     for _ in 0..joint_step_limit {
-        // Dynamic upper-bound AV truncation: once a clear is known (and not infinite-enemy/PF),
-        // truncate subsequent rollouts at `best_clear_av + 0.05`.
-        let eff_av_budget = upper_bound_av_cutoff(&best_metrics, cfg.av_budget, has_infinite_enemy);
+        // Allow lookahead slack (+25 AV) during Beam frontier expansion so intermediate
+        // partial-prefix holds that need 1–2 more decisions before overtaking are not
+        // prematurely killed as timeouts and dropped from the frontier.
+        let eff_av_budget = if best_metrics.victory && !has_infinite_enemy {
+            (best_metrics.final_av + 25.0).min(cfg.av_budget)
+        } else {
+            cfg.av_budget
+        };
         let mut next_candidates: Vec<BeamNode> = Vec::new();
         let mut any_branched = false;
 
@@ -1479,7 +1459,6 @@ pub fn beam_search_ult_timing_with_progress(
             eff_av_budget,
             cfg.max_turns,
             cfg.workers,
-            has_infinite_enemy,
             profile,
         )?;
         evaluations += scored.len();
@@ -3352,7 +3331,7 @@ fn friend_select_ult_allies(sim: &TurnSimulator, actor: &str) -> Vec<String> {
 pub(crate) fn seed_default_ally_targets(
     sim: &mut TurnSimulator,
     profile: &CompositeProfile,
-) -> Vec<(String, String)> {
+) -> Vec<(String, Vec<String>, bool)> {
     if profile.profiles.is_empty() {
         return Vec::new();
     }
@@ -3417,10 +3396,11 @@ pub(crate) fn seed_default_ally_targets(
             continue;
         }
         let ranked = profile.ally_target_candidates(&prep_sim, &actor, is_ult, raw_allies);
-        if let Some(best) = ranked.first() {
+        let non_self: Vec<String> = ranked.into_iter().filter(|a| a != &actor).collect();
+        if let Some(best) = non_self.first() {
             if let Some(e) = sim.world.get_entity_mut(&actor) {
                 e.default_ally_target = Some(best.clone());
-                seeded.push((actor, best.clone()));
+                seeded.push((actor, non_self, is_ult));
             }
         }
     }
