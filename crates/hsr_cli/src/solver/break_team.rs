@@ -21,7 +21,7 @@ pub struct BreakProfile;
 const IMMINENT_TURN_DIST: f64 = 1500.0;
 
 /// Maximum number of priority hold rules emitted per Ult-ready window to keep Beam branching tight.
-const MAX_PRIORITY_HOLD_RULES: usize = 2;
+const MAX_PRIORITY_HOLD_RULES: usize = 1;
 
 #[derive(Default, Debug, Clone, Copy)]
 struct AbilityRoleFlags {
@@ -527,18 +527,16 @@ fn actor_is_aoe_or_summon(sim: &TurnSimulator, actor: &str, signals: &TeamSignal
     flags.is_aoe_or_multi || flags.has_summon_or_fua
 }
 
+/// Maximum toughness ratio for an unbroken major enemy to justify an `UntilAfterEnemyBreak`
+/// hold anchor. Kept tight so Break Beam does not branch on distant breaks.
+const BREAK_CANDIDATE_TOUGHNESS_RATIO: f64 = 0.35;
+
 /// Find the highest-priority living unbroken enemy close enough to breaking to justify
 /// an `UntilAfterEnemyBreak` hold anchor.
-fn find_break_candidate_enemy(sim: &TurnSimulator, signals: &TeamSignals) -> Option<String> {
-    // Keep the toughness threshold tight so `UntilAfterEnemyBreak` only branches when a major
-    // enemy is genuinely close to breaking (avoids inflating Beam frontier on long fights).
-    let threshold = if signals.has_exo_toughness {
-        0.55
-    } else if signals.has_super_break {
-        0.45
-    } else {
-        0.55
-    };
+fn find_break_candidate_enemy(sim: &TurnSimulator, _signals: &TeamSignals) -> Option<String> {
+    // Tight threshold strictly below 0.35 so `UntilAfterEnemyBreak` only branches when a major
+    // enemy is genuinely about to break (avoids inflating Beam frontier on long fights).
+    let threshold = BREAK_CANDIDATE_TOUGHNESS_RATIO;
 
     let has_major_enemy = sim.world.entities.iter().any(|e| {
         is_living_enemy(e)
@@ -550,9 +548,15 @@ fn find_break_candidate_enemy(sim: &TurnSimulator, signals: &TeamSignals) -> Opt
                 || e.monster_rank.eq_ignore_ascii_case("Elite"))
     });
 
-    let mut best: Option<(bool, bool, f64, f64, f64, String)> = None;
+    let mut best: Option<(bool, f64, f64, f64, String)> = None;
     for e in &sim.world.entities {
         if !is_living_enemy(e) || e.toughness_locked || e.max_toughness <= 0.0 {
+            continue;
+        }
+        // `beam.rs` treats `is_broken == true` as immediately satisfying `UntilAfterEnemyBreak`,
+        // so anchoring onto an already-broken enemy (even with active Exo-Toughness) creates a
+        // pure no-op hold branch that wastes Beam evals and frontier slots.
+        if e.is_broken || e.current_toughness <= 0.0 {
             continue;
         }
         let is_major = e.is_boss
@@ -563,24 +567,11 @@ fn find_break_candidate_enemy(sim: &TurnSimulator, signals: &TeamSignals) -> Opt
         if has_major_enemy && !is_major {
             continue;
         }
-        let red_ready = e.red_stance_active && e.current_red_stance > 0.0;
-        if e.is_broken && !red_ready {
-            continue;
-        }
-        let ratio = if e.is_broken {
-            if e.max_red_stance > 0.0 {
-                (e.current_red_stance / e.max_red_stance).clamp(0.0, 1.0)
-            } else {
-                1.0
-            }
-        } else {
-            (e.current_toughness / e.max_toughness).clamp(0.0, 1.0)
-        };
-        if !red_ready && (e.current_toughness <= 0.0 || ratio > threshold) {
+        let ratio = (e.current_toughness / e.max_toughness).clamp(0.0, 1.0);
+        if ratio >= threshold {
             continue;
         }
         let cand = (
-            red_ready,
             is_major,
             -ratio,
             e.base_max_hp,
@@ -590,18 +581,18 @@ fn find_break_candidate_enemy(sim: &TurnSimulator, signals: &TeamSignals) -> Opt
         let is_better = match &best {
             None => true,
             Some(prev) => {
-                (cand.0, cand.1) > (prev.0, prev.1)
-                    || ((cand.0, cand.1) == (prev.0, prev.1)
-                        && (cand.2
-                            .partial_cmp(&prev.2)
+                cand.0 > prev.0
+                    || (cand.0 == prev.0
+                        && (cand.1
+                            .partial_cmp(&prev.1)
                             .unwrap_or(Ordering::Equal)
+                            .then_with(|| {
+                                cand.2.partial_cmp(&prev.2).unwrap_or(Ordering::Equal)
+                            })
                             .then_with(|| {
                                 cand.3.partial_cmp(&prev.3).unwrap_or(Ordering::Equal)
                             })
-                            .then_with(|| {
-                                cand.4.partial_cmp(&prev.4).unwrap_or(Ordering::Equal)
-                            })
-                            .then_with(|| prev.5.cmp(&cand.5))
+                            .then_with(|| prev.4.cmp(&cand.4))
                             == Ordering::Greater))
             }
         };
@@ -609,7 +600,7 @@ fn find_break_candidate_enemy(sim: &TurnSimulator, signals: &TeamSignals) -> Opt
             best = Some(cand);
         }
     }
-    best.map(|b| b.5)
+    best.map(|b| b.4)
 }
 
 fn push_unique_rule(
@@ -805,31 +796,18 @@ impl ArchetypeProfile for BreakProfile {
                     None,
                 );
             }
-        } else if is_support_role(actor, signals) {
-            // Non-AA Break support: allow holding until carry's transformation ends so buff/implant
-            // can re-align with the next enhanced window.
-            if let Some((st_actor, st_uid)) = active_transform_states(sim, actor).into_iter().next()
-            {
-                if dps_set.contains(&st_actor) {
-                    push_unique_rule(
-                        &mut out,
-                        HoldRule::UntilStateEnd {
-                            target_actor: st_actor.clone(),
-                            modifier_uid: st_uid,
-                            remaining_player_turns: 12,
-                        },
-                        bind_ally(&st_actor),
-                    );
-                }
-            }
         }
 
-        // 3. Break-timing anchor: hold burst/setup Ult until a near-break or Exo-Toughness major
-        // enemy breaks. Skip for self-AA/transform Break DPS ults so carries never stall their
-        // own transformation waiting for someone else to break.
+        // 3. Break-timing anchor: hold burst/setup Ult until a near-break unbroken major enemy
+        // breaks. Only emit on non-SuperBreak / non-ExoBreak teams (active SuperBreak/Exo teams
+        // deal break-scaled damage every turn and gain little from delaying support Ults across
+        // the Beam frontier), and skip for team-AA and self-AA/transform Break DPS ults.
         let ult_flags = ult_role_flags(sim, actor);
-        let skip_break_hold =
-            dps_set.contains(actor) && (is_self_aa || ult_flags.has_self_aa || ult_flags.has_enabler);
+        let skip_break_hold = is_team_aa
+            || signals.has_super_break
+            || signals.has_exo_toughness
+            || (dps_set.contains(actor)
+                && (is_self_aa || ult_flags.has_self_aa || ult_flags.has_enabler));
         if out.len() < MAX_PRIORITY_HOLD_RULES && !skip_break_hold {
             if let Some(enemy_name) = find_break_candidate_enemy(sim, signals) {
                 push_unique_rule(
@@ -1200,7 +1178,7 @@ mod tests {
         let healer = make_ally(4, "Healer", "Priest", 1.6, 145.0, 6000.0, 60.0);
         let mut healer = healer;
         healer.summon_ids.push(999);
-        let boss = make_enemy(10, "Boss", 40.0, 100.0, true);
+        let boss = make_enemy(10, "Boss", 30.0, 100.0, true);
 
         sim.world.add_entity(carry);
         sim.world.add_entity(sup_aa);
@@ -1317,14 +1295,84 @@ mod tests {
             )),
             "expected dual-AA stagger rule past Carry's 2nd turn, got {rules:?}"
         );
-        // Non-AA enabler support should get the UntilAfterEnemyBreak anchor for Boss near break.
-        let sup_rules = profile.priority_hold_rules(&sim, "SupEn", &upcoming, &sig);
+        // Active SuperBreak / Exo-Toughness teams skip UntilAfterEnemyBreak.
+        let sup_rules_sb = profile.priority_hold_rules(&sim, "SupEn", &upcoming, &sig);
         assert!(
-            sup_rules.iter().any(|(r, _)| matches!(
+            !sup_rules_sb
+                .iter()
+                .any(|(r, _)| matches!(r, HoldRule::UntilAfterEnemyBreak { .. })),
+            "SuperBreak/Exo team should skip UntilAfterEnemyBreak, got {sup_rules_sb:?}"
+        );
+        // Classic non-SuperBreak / non-Exo Break teams get UntilAfterEnemyBreak below 0.35.
+        let mut classic_sig = sig.clone();
+        classic_sig.has_super_break = false;
+        classic_sig.has_exo_toughness = false;
+        let sup_rules_classic = profile.priority_hold_rules(&sim, "SupEn", &upcoming, &classic_sig);
+        assert!(
+            sup_rules_classic.iter().any(|(r, _)| matches!(
                 r,
                 HoldRule::UntilAfterEnemyBreak { target_enemy: Some(e), .. } if e == "Boss"
             )),
-            "expected UntilAfterEnemyBreak anchor for Boss near break on SupEn, got {sup_rules:?}"
+            "expected UntilAfterEnemyBreak anchor for Boss near break on classic Break SupEn, got {sup_rules_classic:?}"
+        );
+        // Team-AA support should not get UntilAfterEnemyBreak even on classic Break teams.
+        let aa_rules_classic = profile.priority_hold_rules(&sim, "SupAA", &upcoming, &classic_sig);
+        assert!(
+            !aa_rules_classic
+                .iter()
+                .any(|(r, _)| matches!(r, HoldRule::UntilAfterEnemyBreak { .. })),
+            "team-AA support should skip UntilAfterEnemyBreak, got {aa_rules_classic:?}"
+        );
+    }
+
+    #[test]
+    fn find_break_candidate_enemy_enforces_tight_threshold_and_skips_broken_exo() {
+        let (mut sim, sig) = build_break_sim();
+        // Exactly at 0.35 must NOT trigger (strictly < 0.35).
+        if let Some(b) = sim.world.get_entity_mut("Boss") {
+            b.current_toughness = 35.0;
+            b.max_toughness = 100.0;
+            b.is_broken = false;
+            b.red_stance_active = false;
+        }
+        assert!(
+            find_break_candidate_enemy(&sim, &sig).is_none(),
+            "ratio == 0.35 should not trigger UntilAfterEnemyBreak"
+        );
+        // Healthy unbroken enemy with active red_stance must NOT bypass the threshold.
+        if let Some(b) = sim.world.get_entity_mut("Boss") {
+            b.current_toughness = 90.0;
+            b.is_broken = false;
+            b.red_stance_active = true;
+            b.current_red_stance = 50.0;
+            b.max_red_stance = 50.0;
+        }
+        assert!(
+            find_break_candidate_enemy(&sim, &sig).is_none(),
+            "active red_stance must not bypass toughness ratio threshold"
+        );
+        // Broken enemy with active Exo-Toughness must NOT trigger (no-op in beam.rs).
+        if let Some(b) = sim.world.get_entity_mut("Boss") {
+            b.current_toughness = 0.0;
+            b.is_broken = true;
+            b.red_stance_active = true;
+            b.current_red_stance = 20.0;
+            b.max_red_stance = 50.0;
+        }
+        assert!(
+            find_break_candidate_enemy(&sim, &sig).is_none(),
+            "already-broken enemy with Exo-Toughness should not trigger UntilAfterEnemyBreak"
+        );
+        // Unbroken enemy strictly below 0.35 should trigger.
+        if let Some(b) = sim.world.get_entity_mut("Boss") {
+            b.current_toughness = 34.0;
+            b.is_broken = false;
+            b.red_stance_active = false;
+        }
+        assert_eq!(
+            find_break_candidate_enemy(&sim, &sig).as_deref(),
+            Some("Boss"),
+            "unbroken boss strictly below 0.35 should trigger UntilAfterEnemyBreak"
         );
     }
 
@@ -1370,9 +1418,10 @@ mod tests {
         let mod_uid = outcome.uid;
 
         let profile = BreakProfile;
-        // SupEn acts before Carry, and Carry is 2nd in upcoming.
+        // SupEn acts before Carry, and Carry is 2nd in upcoming; capped at MAX_PRIORITY_HOLD_RULES (1).
         let upcoming = vec!["SupEn".to_string(), "Carry".to_string(), "Healer".to_string()];
         let rules = profile.priority_hold_rules(&sim, "SupAA", &upcoming, &sig);
+        assert_eq!(rules.len(), MAX_PRIORITY_HOLD_RULES);
         assert!(
             rules.iter().any(|(r, _)| matches!(
                 r,
@@ -1381,13 +1430,25 @@ mod tests {
             )),
             "expected UntilAfterActorTurn(Carry, 1) when Carry is not upcoming[0], got {rules:?}"
         );
+        // When Carry IS upcoming[0] (no stagger rule needed), team-AA emits UntilStateEnd.
+        let upcoming_carry_first =
+            vec!["Carry".to_string(), "SupEn".to_string(), "Healer".to_string()];
+        let state_rules = profile.priority_hold_rules(&sim, "SupAA", &upcoming_carry_first, &sig);
         assert!(
-            rules.iter().any(|(r, _)| matches!(
+            state_rules.iter().any(|(r, _)| matches!(
                 r,
                 HoldRule::UntilStateEnd { target_actor, modifier_uid, .. }
                 if target_actor == "Carry" && *modifier_uid == mod_uid
             )),
-            "expected UntilStateEnd(Carry, {mod_uid}), got {rules:?}"
+            "expected UntilStateEnd(Carry, {mod_uid}) when Carry is upcoming[0], got {state_rules:?}"
+        );
+        // Non-AA Break support should not emit UntilStateEnd (avoids bloating Beam frontier).
+        let sup_en_rules = profile.priority_hold_rules(&sim, "SupEn", &upcoming_carry_first, &sig);
+        assert!(
+            !sup_en_rules
+                .iter()
+                .any(|(r, _)| matches!(r, HoldRule::UntilStateEnd { .. })),
+            "non-AA Break support should not emit UntilStateEnd, got {sup_en_rules:?}"
         );
     }
 
