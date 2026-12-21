@@ -276,6 +276,15 @@ fn sim_has_infinite_enemy(sim: &TurnSimulator) -> bool {
         .any(|e| e.is_enemy && e.is_infinite_hp)
 }
 
+#[derive(Clone)]
+pub struct BeamCandidate {
+    pub metrics: RolloutMetrics,
+    pub summary: BattleSummary,
+    pub sim: TurnSimulator,
+    pub decisions: Vec<UltDecision>,
+    pub turn_flips: Vec<ActionFlip>,
+}
+
 pub struct BeamSearchResult {
     #[allow(dead_code)]
     pub baseline_metrics: RolloutMetrics,
@@ -285,10 +294,91 @@ pub struct BeamSearchResult {
     pub best_decisions: Vec<UltDecision>,
     /// Per-turn `Skill <-> Basic` flips discovered jointly inside Beam Search.
     pub best_turn_flips: Vec<ActionFlip>,
+    /// Runner-up distinct Beam trajectory (different outcome and not a pure prefix extension of
+    /// `best_*`) retained for bounded post-Beam refinement.
+    pub runner_up: Option<BeamCandidate>,
     pub evaluations: usize,
     #[allow(dead_code)]
     pub windows_explored: usize,
     pub elapsed_ms: f64,
+}
+
+#[derive(PartialEq, Eq)]
+struct DecisionKey<'a> {
+    actor: &'a str,
+    is_hold: bool,
+    rule_disc: Option<u8>,
+    target: Option<&'a str>,
+    av_cents: i64,
+}
+
+#[derive(PartialEq, Eq)]
+struct FlipKey<'a> {
+    turn_idx: usize,
+    actor: &'a str,
+    to: &'a str,
+}
+
+fn decision_key(d: &UltDecision) -> DecisionKey<'_> {
+    DecisionKey {
+        actor: d.actor.as_str(),
+        is_hold: d.choice == UltChoice::Hold,
+        rule_disc: d.hold_rule.as_ref().map(HoldRule::discriminant),
+        target: d.target.as_deref(),
+        av_cents: (d.av * 100.0).round() as i64,
+    }
+}
+
+fn flip_key(f: &ActionFlip) -> FlipKey<'_> {
+    FlipKey {
+        turn_idx: f.turn_idx,
+        actor: f.actor.as_str(),
+        to: f.to.as_str(),
+    }
+}
+
+fn same_rollout_outcome(a: &RolloutMetrics, b: &RolloutMetrics) -> bool {
+    a.victory == b.victory
+        && a.defeat == b.defeat
+        && (a.final_av * 100.0).round() as i64 == (b.final_av * 100.0).round() as i64
+        && (a.player_damage / 100.0).round() as i64 == (b.player_damage / 100.0).round() as i64
+}
+
+fn is_beam_prefix(
+    pref_dec: &[UltDecision],
+    pref_flips: &[ActionFlip],
+    full_dec: &[UltDecision],
+    full_flips: &[ActionFlip],
+) -> bool {
+    if pref_dec.len() > full_dec.len() || pref_flips.len() > full_flips.len() {
+        return false;
+    }
+    pref_dec
+        .iter()
+        .zip(full_dec.iter())
+        .all(|(a, b)| decision_key(a) == decision_key(b))
+        && pref_flips
+            .iter()
+            .zip(full_flips.iter())
+            .all(|(a, b)| flip_key(a) == flip_key(b))
+}
+
+/// Returns `true` when candidate `a` represents a distinct search basin from `b`:
+/// different `(victory, defeat, av_cents, dmg_100)` outcome AND neither trajectory is merely
+/// a prefix extension of the other.
+fn is_distinct_beam_path(
+    a_dec: &[UltDecision],
+    a_flips: &[ActionFlip],
+    a_m: &RolloutMetrics,
+    b_dec: &[UltDecision],
+    b_flips: &[ActionFlip],
+    b_m: &RolloutMetrics,
+) -> bool {
+    if same_rollout_outcome(a_m, b_m) {
+        return false;
+    }
+    !is_beam_prefix(a_dec, a_flips, b_dec, b_flips)
+        && !is_beam_prefix(b_dec, b_flips, a_dec, a_flips)
 }
 
 #[derive(Clone)]
@@ -988,6 +1078,7 @@ pub fn beam_search_ult_timing_with_progress(
     let mut best_metrics = baseline_metrics.clone();
     let mut best_decisions: Vec<UltDecision> = Vec::new();
     let mut best_turn_flips: Vec<ActionFlip> = Vec::new();
+    let mut runner_up: Option<BeamCandidate> = None;
     let mut evaluations = 1usize;
 
     let mut frontier: Vec<BeamNode> = vec![root_node];
@@ -1473,14 +1564,89 @@ pub fn beam_search_ult_timing_with_progress(
                 .then_with(|| a.0.cmp(&b.0))
         });
 
-        // Track global best finished trajectory across all depths (guaranteed >= baseline).
-        if let Some((best_idx, m, sum, sim)) = scored.first() {
+        // Track global best and runner-up distinct trajectories across all depths (guaranteed >= baseline).
+        // For `runner_up`, prefer a genuinely distinct Hold-only (unflipped) shallow trajectory
+        // (<= 3 decisions) or distinct-basin candidate over a same-basin damage twin so post-Beam
+        // 2-move + Ult-delay refiners explore an unconstrained neighborhood.
+        let ru_rank_tier = |dec: &[UltDecision], flips: &[ActionFlip], best_flips: &[ActionFlip]| -> u8 {
+            if flips.is_empty() && dec.len() <= 2 {
+                0
+            } else if !best_flips.is_empty() && flips.is_empty() {
+                1
+            } else {
+                2
+            }
+        };
+        for (cand_idx, m, sum, sim) in &scored {
+            let cand_dec = &next_candidates[*cand_idx].decisions;
+            let cand_flips = &next_candidates[*cand_idx].turn_flips;
             if compare_rollouts_desc(m, &best_metrics) == Ordering::Less {
+                let prev_best_distinct = is_distinct_beam_path(
+                    &best_decisions,
+                    &best_turn_flips,
+                    &best_metrics,
+                    cand_dec,
+                    cand_flips,
+                    m,
+                );
+                if prev_best_distinct {
+                    let keep_prev = runner_up.as_ref().is_none_or(|ru| {
+                        let t_prev = ru_rank_tier(&best_decisions, &best_turn_flips, cand_flips);
+                        let t_ru = ru_rank_tier(&ru.decisions, &ru.turn_flips, cand_flips);
+                        t_prev.cmp(&t_ru)
+                            .then_with(|| compare_rollouts_desc(&best_metrics, &ru.metrics))
+                            == Ordering::Less
+                    });
+                    if keep_prev {
+                        runner_up = Some(BeamCandidate {
+                            metrics: best_metrics.clone(),
+                            summary: best_summary.clone(),
+                            sim: best_sim.clone(),
+                            decisions: best_decisions.clone(),
+                            turn_flips: best_turn_flips.clone(),
+                        });
+                    }
+                } else if runner_up.as_ref().is_some_and(|ru| {
+                    !is_distinct_beam_path(
+                        &ru.decisions,
+                        &ru.turn_flips,
+                        &ru.metrics,
+                        cand_dec,
+                        cand_flips,
+                        m,
+                    )
+                }) {
+                    runner_up = None;
+                }
                 best_metrics = m.clone();
                 best_summary = sum.clone();
                 best_sim = sim.clone();
-                best_decisions = next_candidates[*best_idx].decisions.clone();
-                best_turn_flips = next_candidates[*best_idx].turn_flips.clone();
+                best_decisions = cand_dec.clone();
+                best_turn_flips = cand_flips.clone();
+            } else if is_distinct_beam_path(
+                cand_dec,
+                cand_flips,
+                m,
+                &best_decisions,
+                &best_turn_flips,
+                &best_metrics,
+            ) {
+                let beats_ru = runner_up.as_ref().is_none_or(|ru| {
+                    let t_cand = ru_rank_tier(cand_dec, cand_flips, &best_turn_flips);
+                    let t_ru = ru_rank_tier(&ru.decisions, &ru.turn_flips, &best_turn_flips);
+                    t_cand.cmp(&t_ru)
+                        .then_with(|| compare_rollouts_desc(m, &ru.metrics))
+                        == Ordering::Less
+                });
+                if beats_ru {
+                    runner_up = Some(BeamCandidate {
+                        metrics: m.clone(),
+                        summary: sum.clone(),
+                        sim: sim.clone(),
+                        decisions: cand_dec.clone(),
+                        turn_flips: cand_flips.clone(),
+                    });
+                }
             }
         }
 
@@ -1623,6 +1789,7 @@ pub fn beam_search_ult_timing_with_progress(
         best_sim,
         best_decisions,
         best_turn_flips,
+        runner_up,
         evaluations,
         windows_explored,
         elapsed_ms,
@@ -4619,5 +4786,70 @@ mod tests {
         assert!((upper_bound_av_cutoff(&win, 300.0, true) - 300.0).abs() < 1e-9);
         win.victory = false;
         assert!((upper_bound_av_cutoff(&win, 300.0, false) - 300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_is_distinct_beam_path_filters_twins_and_prefixes() {
+        let mk_m = |av: f64, dmg: f64| RolloutMetrics {
+            policies: vec![],
+            victory: true,
+            defeat: false,
+            final_av: av,
+            final_cycle: 1,
+            final_wave: 1,
+            wave_clear_avs: vec![],
+            remaining_enemy_hp_ratio: 0.0,
+            total_turns: 10,
+            total_actions: 12,
+            ult_count: 3,
+            player_damage: dmg,
+            player_hits: 20,
+            total_damage: dmg,
+            dpav100: dmg,
+            by_actor_damage: Default::default(),
+            elapsed_ms: 1.0,
+        };
+        let mk_h = |actor: &str, av: f64| UltDecision {
+            actor: actor.to_string(),
+            choice: UltChoice::Hold,
+            hold_rule: Some(HoldRule::NextTurn),
+            target: None,
+            av,
+            wave: 1,
+            turn_seq: 1,
+        };
+        let mk_f = |turn_idx: usize, actor: &str, to: &str| ActionFlip {
+            turn_idx,
+            actor: actor.to_string(),
+            av: 90.0,
+            wave: 1,
+            from: "A".to_string(),
+            to: to.to_string(),
+        };
+
+        let m_best = mk_m(183.51, 62_429_283.0);
+        let m_twin = mk_m(183.51, 62_429_299.0);
+        let m_alt = mk_m(184.98, 61_000_000.0);
+
+        let dec_a = vec![mk_h("Sup", 47.9)];
+        let flips_a = vec![mk_f(4, "Healer", "战技(E)"), mk_f(5, "Sub", "普攻(A)")];
+
+        // Same outcome bucket is rejected even with different decisions.
+        let dec_b = vec![mk_h("Carry", 52.6)];
+        assert!(!is_distinct_beam_path(&dec_b, &[], &m_twin, &dec_a, &flips_a, &m_best));
+
+        // Pure prefix extension (both decisions and flips) is rejected.
+        let mut dec_ext = dec_a.clone();
+        dec_ext.push(mk_h("Carry", 80.0));
+        assert!(!is_distinct_beam_path(&dec_ext, &flips_a, &m_alt, &dec_a, &flips_a, &m_best));
+        assert!(!is_distinct_beam_path(&dec_a, &flips_a, &m_alt, &dec_ext, &flips_a, &m_best));
+
+        // Empty baseline is a prefix of everything and is rejected.
+        assert!(!is_distinct_beam_path(&[], &[], &m_alt, &dec_a, &flips_a, &m_best));
+
+        // Divergent flip set or divergent decision with distinct outcome IS accepted.
+        let flips_alt = vec![mk_f(5, "Sub", "普攻(A)")];
+        assert!(is_distinct_beam_path(&dec_a, &flips_alt, &m_alt, &dec_a, &flips_a, &m_best));
+        assert!(is_distinct_beam_path(&dec_b, &flips_a, &m_alt, &dec_a, &flips_a, &m_best));
     }
 }

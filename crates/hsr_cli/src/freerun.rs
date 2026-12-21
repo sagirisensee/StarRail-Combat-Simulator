@@ -873,6 +873,8 @@ fn optimize_opening_and_buffs(
             hsr_data::stage::resolve_selectable_stage_buffs(&mut loader.tables, base_spec.stage_id);
         if selectable.len() >= 2 {
             let sel_set: FxHashSet<i64> = selectable.iter().copied().collect();
+            let base_buff_set: FxHashSet<i64> =
+                base_spec.extra_maze_buff_ids.iter().copied().collect();
             let base_other_buffs: Vec<i64> = base_spec
                 .extra_maze_buff_ids
                 .iter()
@@ -882,7 +884,9 @@ fn optimize_opening_and_buffs(
             for bid in selectable {
                 let mut cand_buffs = base_other_buffs.clone();
                 cand_buffs.push(bid);
-                if cand_buffs == best_spec.extra_maze_buff_ids {
+                if cand_buffs.len() == base_buff_set.len()
+                    && cand_buffs.iter().all(|id| base_buff_set.contains(id))
+                {
                     continue;
                 }
                 let mut cand_spec = best_spec.clone();
@@ -912,6 +916,11 @@ fn optimize_opening_and_buffs(
             .collect();
         let masks = 1usize << n_team;
         let current_best_spec = best_spec.clone();
+        let current_tech_set: FxHashSet<&str> = current_best_spec
+            .technique_users
+            .iter()
+            .map(String::as_str)
+            .collect();
         for mask in 0..masks {
             let mut tech = Vec::with_capacity(n_team + non_team_tech.len());
             for (idx, name) in team_names.iter().take(n_team).enumerate() {
@@ -920,7 +929,9 @@ fn optimize_opening_and_buffs(
                 }
             }
             tech.extend(non_team_tech.iter().cloned());
-            if tech == current_best_spec.technique_users {
+            if tech.len() == current_tech_set.len()
+                && tech.iter().all(|t| current_tech_set.contains(t.as_str()))
+            {
                 continue;
             }
             let mut cand_spec = current_best_spec.clone();
@@ -1020,6 +1031,220 @@ fn format_hold_decision_short(d: &crate::beam::UltDecision) -> String {
     match d.hold_rule.as_ref().and_then(crate::beam::HoldRule::format_short) {
         Some(tag) => format!("{}@av={:.1}(w{},{tag})", d.actor, d.av, d.wave),
         None => format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave),
+    }
+}
+
+struct PostBeamRefined {
+    metrics: RolloutMetrics,
+    summary: hsr_kernel::simulator::BattleSummary,
+    sim: TurnSimulator,
+    decisions: Vec<crate::beam::UltDecision>,
+    flips: Vec<crate::beam::ActionFlip>,
+}
+
+/// Runs the post-Beam local refinement chain (`Per-Action E<->A`, `2-Move Lookahead`,
+/// `Ult Delay`, and optional ILS `E<->A` follow-up) on a single Beam candidate path.
+#[allow(clippy::too_many_arguments)]
+fn run_post_beam_refine_chain(
+    targeted_base: &TurnSimulator,
+    policies: &[(String, String)],
+    cand: crate::beam::BeamCandidate,
+    seed_cfg: &crate::beam::BeamConfig,
+    deadline: Option<Instant>,
+    ea_rounds: usize,
+    label_prefix: &str,
+) -> PostBeamRefined {
+    let mut final_m = cand.metrics;
+    let mut final_sum = cand.summary;
+    let mut final_sim = cand.sim;
+    let mut seed_decisions = cand.decisions;
+    let mut combined_flips = cand.turn_flips;
+    let beam_decisions_snapshot = seed_decisions.clone();
+
+    match crate::beam::refine_per_action_ea_with_flips(
+        targeted_base,
+        policies,
+        &beam_decisions_snapshot,
+        &combined_flips,
+        (final_m.clone(), final_sum.clone(), final_sim.clone()),
+        seed_cfg,
+        ea_rounds,
+    ) {
+        Ok(rres) => {
+            let rb = &rres.best_metrics;
+            let flips: Vec<String> = rres
+                .flips
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}#{}({}->{},av={:.1})",
+                        f.actor,
+                        f.turn_idx + 1,
+                        f.from,
+                        f.to,
+                        f.av
+                    )
+                })
+                .collect();
+            println!(
+                "  {label_prefix}Per-Action E<->A Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
+                rres.evaluations,
+                rres.elapsed_ms,
+                rb.player_damage,
+                rb.player_damage - final_m.player_damage,
+                rb.final_av,
+                rb.final_av - final_m.final_av,
+                rb.victory,
+                flips.join(", ")
+            );
+            if !rres.flips.is_empty() {
+                combined_flips.extend(rres.flips);
+            }
+            final_m = rres.best_metrics;
+            final_sum = rres.best_summary;
+            final_sim = rres.best_sim;
+        }
+        Err(e) => eprintln!("  {label_prefix}Per-Action E<->A Refine failed: {e}"),
+    }
+
+    match crate::beam::refine_two_move_lookahead(
+        targeted_base,
+        policies,
+        &beam_decisions_snapshot,
+        &combined_flips,
+        (final_m.clone(), final_sum.clone(), final_sim.clone()),
+        seed_cfg,
+        deadline,
+    ) {
+        Ok(lres) => {
+            if !lres.flips.is_empty() {
+                let lb = &lres.best_metrics;
+                let flips: Vec<String> = lres
+                    .flips
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "{}#{}({}->{},av={:.1})",
+                            f.actor,
+                            f.turn_idx + 1,
+                            f.from,
+                            f.to,
+                            f.av
+                        )
+                    })
+                    .collect();
+                println!(
+                    "  {label_prefix}2-Move Lookahead Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
+                    lres.evaluations,
+                    lres.elapsed_ms,
+                    lb.player_damage,
+                    lb.player_damage - final_m.player_damage,
+                    lb.final_av,
+                    lb.final_av - final_m.final_av,
+                    lb.victory,
+                    flips.join(", ")
+                );
+                combined_flips.extend(lres.flips);
+                final_m = lres.best_metrics;
+                final_sum = lres.best_summary;
+                final_sim = lres.best_sim;
+            }
+        }
+        Err(e) => eprintln!("  {label_prefix}2-Move Lookahead Refine failed: {e}"),
+    }
+
+    let mut ures_added = false;
+    match crate::beam::refine_ult_delays(
+        targeted_base,
+        policies,
+        &seed_decisions,
+        &combined_flips,
+        (final_m.clone(), final_sum.clone(), final_sim.clone()),
+        seed_cfg,
+        deadline,
+    ) {
+        Ok(ures) => {
+            if !ures.added_holds.is_empty() {
+                ures_added = true;
+                let ub = &ures.best_metrics;
+                let uholds: Vec<String> = ures
+                    .added_holds
+                    .iter()
+                    .map(format_hold_decision_short)
+                    .collect();
+                println!(
+                    "  {label_prefix}Post-Beam Ult Delay Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
+                    ures.evaluations,
+                    ures.elapsed_ms,
+                    ub.player_damage,
+                    ub.player_damage - final_m.player_damage,
+                    ub.final_av,
+                    ub.final_av - final_m.final_av,
+                    ub.victory,
+                    uholds.join(", ")
+                );
+                seed_decisions.extend(ures.added_holds);
+                final_m = ures.best_metrics;
+                final_sum = ures.best_summary;
+                final_sim = ures.best_sim;
+            }
+        }
+        Err(e) => eprintln!("  {label_prefix}Post-Beam Ult Delay Refine failed: {e}"),
+    }
+
+    // ILS follow-up: newly discovered Ult holds can shift SP/energy timing enough
+    // to unlock better per-turn E<->A flips.
+    if ures_added && deadline.is_none_or(|d| Instant::now() < d) {
+        if let Ok(r2) = crate::beam::refine_per_action_ea_with_flips(
+            targeted_base,
+            policies,
+            &seed_decisions,
+            &combined_flips,
+            (final_m.clone(), final_sum.clone(), final_sim.clone()),
+            seed_cfg,
+            1,
+        ) {
+            if !r2.flips.is_empty() {
+                let rb = &r2.best_metrics;
+                let flips: Vec<String> = r2
+                    .flips
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "{}#{}({}->{},av={:.1})",
+                            f.actor,
+                            f.turn_idx + 1,
+                            f.from,
+                            f.to,
+                            f.av
+                        )
+                    })
+                    .collect();
+                println!(
+                    "  {label_prefix}ILS E<->A Re-Polish (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
+                    r2.evaluations,
+                    r2.elapsed_ms,
+                    rb.player_damage,
+                    rb.player_damage - final_m.player_damage,
+                    rb.final_av,
+                    rb.final_av - final_m.final_av,
+                    rb.victory,
+                    flips.join(", ")
+                );
+                combined_flips.extend(r2.flips);
+                final_m = r2.best_metrics;
+                final_sum = r2.best_summary;
+                final_sim = r2.best_sim;
+            }
+        }
+    }
+
+    PostBeamRefined {
+        metrics: final_m,
+        summary: final_sum,
+        sim: final_sim,
+        decisions: seed_decisions,
+        flips: combined_flips,
     }
 }
 
@@ -1465,6 +1690,39 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
     }
 
     // Unified comprehensive auto-solver mode (--auto)
+    let solver_priors = crate::beam::SolverPriors::from_setup(&spec);
+    // Run `start_battle(false)` on a lightweight clone so archetype signal extraction sees
+    // battle-start passive state (e.g. `elation_echo_point_max`, initial modifiers/summons).
+    let mut signal_sim = base_sim.clone();
+    signal_sim.auto_ult = false;
+    signal_sim.world.auto_ult = false;
+    let signal_ref = if !signal_sim.battle_started && signal_sim.start_battle(false).is_ok() {
+        &signal_sim
+    } else {
+        &base_sim
+    };
+    let mut solver_profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
+        signal_ref,
+        Some(&solver_priors),
+    ));
+    let mut seeded_targets = crate::beam::seed_default_ally_targets(&mut base_sim, &solver_profile);
+    if !seeded_targets.is_empty() {
+        for (actor, cands, _) in &seeded_targets {
+            if let Some(best) = cands.first() {
+                if let Some(m) = spec.team.iter_mut().find(|m| m.name == *actor) {
+                    if m.default_ally_target.is_none() {
+                        m.default_ally_target = Some(best.clone());
+                    }
+                }
+            }
+        }
+        let pairs: Vec<String> = seeded_targets
+            .iter()
+            .filter_map(|(k, cands, _)| cands.first().map(|v| format!("{k}->{v}")))
+            .collect();
+        println!("  Seeded Default Targets: [{}]", pairs.join(", "));
+    }
+
     let orig_base_sim = base_sim.clone();
     let mut opening_diffs: Vec<String> = Vec::new();
     if args.optimize_opening || args.optimize_buffs {
@@ -1492,6 +1750,25 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 spec = new_spec;
                 base_sim = new_sim;
                 opening_diffs = diffs;
+                if !opening_diffs.is_empty() {
+                    let mut new_sig_sim = base_sim.clone();
+                    new_sig_sim.auto_ult = false;
+                    new_sig_sim.world.auto_ult = false;
+                    let new_sig_ref =
+                        if !new_sig_sim.battle_started && new_sig_sim.start_battle(false).is_ok() {
+                            &new_sig_sim
+                        } else {
+                            &base_sim
+                        };
+                    solver_profile = std::sync::Arc::new(
+                        crate::solver::detect_profiles_with_priors(new_sig_ref, Some(&solver_priors)),
+                    );
+                    let extra_seeded =
+                        crate::beam::seed_default_ally_targets(&mut base_sim, &solver_profile);
+                    if !extra_seeded.is_empty() {
+                        seeded_targets.extend(extra_seeded);
+                    }
+                }
                 let diff_str = if opening_diffs.is_empty() {
                     "unchanged".to_string()
                 } else {
@@ -1509,30 +1786,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         .budget_secs
         .map(|s| t_total + std::time::Duration::from_secs_f64(s.max(1.0)));
 
-    let solver_priors = crate::beam::SolverPriors::from_setup(&spec);
-    // Run `start_battle(false)` on a lightweight clone so archetype signal extraction sees
-    // battle-start passive state (e.g. `elation_echo_point_max`, initial modifiers/summons).
-    let mut signal_sim = base_sim.clone();
-    signal_sim.auto_ult = false;
-    signal_sim.world.auto_ult = false;
-    let signal_ref = if !signal_sim.battle_started && signal_sim.start_battle(false).is_ok() {
-        &signal_sim
-    } else {
-        &base_sim
-    };
-    let solver_profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
-        signal_ref,
-        Some(&solver_priors),
-    ));
     let has_infinite_enemy = solver_profile.signals.has_infinite_enemy;
-    let seeded_targets = crate::beam::seed_default_ally_targets(&mut base_sim, &solver_profile);
-    if !seeded_targets.is_empty() {
-        let pairs: Vec<String> = seeded_targets
-            .iter()
-            .filter_map(|(k, cands, _)| cands.first().map(|v| format!("{k}->{v}")))
-            .collect();
-        println!("  Seeded Default Targets: [{}]", pairs.join(", "));
-    }
 
     let mut grid = generate_policy_grid(&team_names, &args.candidate_policies, &pinned);
     if (deadline.is_some() && grid.len() > 32) || !solver_profile.profiles.is_empty() {
@@ -2193,25 +2447,39 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         ult_tgts.join(", ")
                     );
 
-                    let mut final_m = bres.best_metrics;
-                    let mut final_sum = bres.best_summary;
-                    let mut final_sim = bres.best_sim;
-                    let mut seed_decisions = bres.best_decisions.clone();
-                    let mut combined_flips = bres.best_turn_flips.clone();
-
-                    match crate::beam::refine_per_action_ea_with_flips(
+                    let primary_refined = run_post_beam_refine_chain(
                         &targeted_base,
                         &pre_beam_winner.policies,
-                        &bres.best_decisions,
-                        &combined_flips,
-                        (final_m.clone(), final_sum.clone(), final_sim.clone()),
+                        crate::beam::BeamCandidate {
+                            metrics: bres.best_metrics,
+                            summary: bres.best_summary,
+                            sim: bres.best_sim,
+                            decisions: bres.best_decisions,
+                            turn_flips: bres.best_turn_flips,
+                        },
                         &seed_cfg,
+                        deadline,
                         2,
-                    ) {
-                        Ok(rres) => {
-                            let rb = &rres.best_metrics;
-                            let flips: Vec<String> = rres
-                                .flips
+                        "",
+                    );
+                    let mut final_m = primary_refined.metrics;
+                    let mut final_sum = primary_refined.summary;
+                    let mut final_sim = primary_refined.sim;
+                    let mut seed_decisions = primary_refined.decisions;
+                    let mut combined_flips = primary_refined.flips;
+
+                    if let Some(ru) = bres.runner_up {
+                        if deadline.is_none_or(|d| Instant::now() < d) {
+                            let ru_av = ru.metrics.final_av;
+                            let ru_dmg = ru.metrics.player_damage;
+                            let ru_holds: Vec<String> = ru
+                                .decisions
+                                .iter()
+                                .filter(|d| d.choice == crate::beam::UltChoice::Hold)
+                                .map(format_hold_decision_short)
+                                .collect();
+                            let ru_flips: Vec<String> = ru
+                                .turn_flips
                                 .iter()
                                 .map(|f| {
                                     format!(
@@ -2225,154 +2493,35 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                 })
                                 .collect();
                             println!(
-                                "  Per-Action E<->A Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
-                                rres.evaluations,
-                                rres.elapsed_ms,
-                                rb.player_damage,
-                                rb.player_damage - final_m.player_damage,
-                                rb.final_av,
-                                rb.final_av - final_m.final_av,
-                                rb.victory,
-                                flips.join(", ")
+                                "  [Top-2 Beam Runner-Up] dmg={ru_dmg:.0} av={ru_av:.2} win={} | holds=[{}] | ea_flips=[{}]",
+                                ru.metrics.victory,
+                                ru_holds.join(", "),
+                                ru_flips.join(", ")
                             );
-                            if !rres.flips.is_empty() {
-                                combined_flips.extend(rres.flips);
-                            }
-                            final_m = rres.best_metrics;
-                            final_sum = rres.best_summary;
-                            final_sim = rres.best_sim;
-                        }
-                        Err(e) => eprintln!("  Per-Action E<->A Refine failed: {e}"),
-                    }
-
-                    match crate::beam::refine_two_move_lookahead(
-                        &targeted_base,
-                        &pre_beam_winner.policies,
-                        &bres.best_decisions,
-                        &combined_flips,
-                        (final_m.clone(), final_sum.clone(), final_sim.clone()),
-                        &seed_cfg,
-                        deadline,
-                    ) {
-                        Ok(lres) => {
-                            if !lres.flips.is_empty() {
-                                let lb = &lres.best_metrics;
-                                let flips: Vec<String> = lres
-                                    .flips
-                                    .iter()
-                                    .map(|f| {
-                                        format!(
-                                            "{}#{}({}->{},av={:.1})",
-                                            f.actor,
-                                            f.turn_idx + 1,
-                                            f.from,
-                                            f.to,
-                                            f.av
-                                        )
-                                    })
-                                    .collect();
+                            let ru_refined = run_post_beam_refine_chain(
+                                &targeted_base,
+                                &pre_beam_winner.policies,
+                                ru,
+                                &seed_cfg,
+                                deadline,
+                                1,
+                                "[Runner-Up] ",
+                            );
+                            if compare_rollouts_desc(&ru_refined.metrics, &final_m)
+                                == Ordering::Less
+                            {
                                 println!(
-                                    "  2-Move Lookahead Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
-                                    lres.evaluations,
-                                    lres.elapsed_ms,
-                                    lb.player_damage,
-                                    lb.player_damage - final_m.player_damage,
-                                    lb.final_av,
-                                    lb.final_av - final_m.final_av,
-                                    lb.victory,
-                                    flips.join(", ")
+                                    "  [Top-2 Beam Winner] runner-up improved {:.2} -> {:.2} AV (dmg {:.0} -> {:.0})",
+                                    final_m.final_av,
+                                    ru_refined.metrics.final_av,
+                                    final_m.player_damage,
+                                    ru_refined.metrics.player_damage
                                 );
-                                combined_flips.extend(lres.flips);
-                                final_m = lres.best_metrics;
-                                final_sum = lres.best_summary;
-                                final_sim = lres.best_sim;
-                            }
-                        }
-                        Err(e) => eprintln!("  2-Move Lookahead Refine failed: {e}"),
-                    }
-
-                    let mut ures_added = false;
-                    match crate::beam::refine_ult_delays(
-                        &targeted_base,
-                        &pre_beam_winner.policies,
-                        &seed_decisions,
-                        &combined_flips,
-                        (final_m.clone(), final_sum.clone(), final_sim.clone()),
-                        &seed_cfg,
-                        deadline,
-                    ) {
-                        Ok(ures) => {
-                            if !ures.added_holds.is_empty() {
-                                ures_added = true;
-                                let ub = &ures.best_metrics;
-                                let uholds: Vec<String> = ures
-                                    .added_holds
-                                    .iter()
-                                    .map(format_hold_decision_short)
-                                    .collect();
-                                println!(
-                                    "  Post-Beam Ult Delay Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
-                                    ures.evaluations,
-                                    ures.elapsed_ms,
-                                    ub.player_damage,
-                                    ub.player_damage - final_m.player_damage,
-                                    ub.final_av,
-                                    ub.final_av - final_m.final_av,
-                                    ub.victory,
-                                    uholds.join(", ")
-                                );
-                                seed_decisions.extend(ures.added_holds);
-                                final_m = ures.best_metrics;
-                                final_sum = ures.best_summary;
-                                final_sim = ures.best_sim;
-                            }
-                        }
-                        Err(e) => eprintln!("  Post-Beam Ult Delay Refine failed: {e}"),
-                    }
-
-                    // ILS follow-up: newly discovered Ult holds can shift SP/energy timing enough
-                    // to unlock better per-turn E<->A flips.
-                    if ures_added && deadline.is_none_or(|d| Instant::now() < d) {
-                        if let Ok(r2) = crate::beam::refine_per_action_ea_with_flips(
-                            &targeted_base,
-                            &pre_beam_winner.policies,
-                            &seed_decisions,
-                            &combined_flips,
-                            (final_m.clone(), final_sum.clone(), final_sim.clone()),
-                            &seed_cfg,
-                            1,
-                        ) {
-                            if !r2.flips.is_empty() {
-                                let rb = &r2.best_metrics;
-                                let flips: Vec<String> = r2
-                                    .flips
-                                    .iter()
-                                    .map(|f| {
-                                        format!(
-                                            "{}#{}({}->{},av={:.1})",
-                                            f.actor,
-                                            f.turn_idx + 1,
-                                            f.from,
-                                            f.to,
-                                            f.av
-                                        )
-                                    })
-                                    .collect();
-                                println!(
-                                    "  ILS E<->A Re-Polish (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
-                                    r2.evaluations,
-                                    r2.elapsed_ms,
-                                    rb.player_damage,
-                                    rb.player_damage - final_m.player_damage,
-                                    rb.final_av,
-                                    rb.final_av - final_m.final_av,
-                                    rb.victory,
-                                    flips.join(", ")
-                                );
-                                combined_flips.extend(r2.flips);
-                                final_m = r2.best_metrics;
-                                final_sum = r2.best_summary;
-                                final_sim = r2.best_sim;
+                                final_m = ru_refined.metrics;
+                                final_sum = ru_refined.summary;
+                                final_sim = ru_refined.sim;
+                                seed_decisions = ru_refined.decisions;
+                                combined_flips = ru_refined.flips;
                             }
                         }
                     }
