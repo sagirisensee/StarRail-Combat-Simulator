@@ -130,6 +130,17 @@ struct AbilityMechanicFlags {
     has_self_aa: bool,
 }
 
+fn json_field_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s.as_str()),
+        Value::Object(m) => m
+            .get("Value")
+            .and_then(Value::as_str)
+            .or_else(|| m.get("Alias").and_then(Value::as_str)),
+        _ => None,
+    }
+}
+
 fn scan_value_for_mechanics(v: &Value, flags: &mut AbilityMechanicFlags, depth: usize) {
     if depth > 16 {
         return;
@@ -162,8 +173,23 @@ fn scan_value_for_mechanics(v: &Value, flags: &mut AbilityMechanicFlags, depth: 
                     | "RPG.GameCore.DamageByDot" => {
                         flags.has_dot_detonate = true;
                     }
+                    "RPG.GameCore.TriggerModifierCustomEvent" => {
+                        if let Some(dk) = map.get("DynamicKey").and_then(json_field_str) {
+                            let dkl = dk.to_ascii_lowercase();
+                            if dkl.contains("dot_trigger") || dkl.contains("triggerdot") {
+                                flags.has_dot_detonate = true;
+                            }
+                        }
+                    }
+                    "RPG.GameCore.ByContainBehaviorFlag" => {
+                        if let Some(flag) = map.get("Flag").and_then(json_field_str) {
+                            if flag.to_ascii_lowercase().starts_with("stat_dot") {
+                                flags.has_dot_apply = true;
+                            }
+                        }
+                    }
                     "RPG.GameCore.DamageByAttackProperty" => {
-                        if let Some(ft) = map.get("FormulaType").and_then(Value::as_str) {
+                        if let Some(ft) = map.get("FormulaType").and_then(json_field_str) {
                             if ft.contains("SuperBreak") {
                                 flags.has_super_break = true;
                             } else if ft.contains("Elation") {
@@ -174,7 +200,7 @@ fn scan_value_for_mechanics(v: &Value, flags: &mut AbilityMechanicFlags, depth: 
                         }
                     }
                     "RPG.GameCore.AddModifier" => {
-                        if let Some(mname) = map.get("ModifierName").and_then(Value::as_str) {
+                        if let Some(mname) = map.get("ModifierName").and_then(json_field_str) {
                             let ml = mname.to_ascii_lowercase();
                             if ml.contains("dot")
                                 || ml.contains("shock")
@@ -196,19 +222,21 @@ fn scan_value_for_mechanics(v: &Value, flags: &mut AbilityMechanicFlags, depth: 
                     "RPG.GameCore.ModifySPNew" | "RPG.GameCore.ModifySP" => {
                         let target_is_team = map
                             .get("TargetType")
-                            .and_then(Value::as_str)
+                            .and_then(json_field_str)
                             .is_some_and(|tt| {
-                                tt.contains("AllTeamMember") || tt.contains("OtherTeamMember")
+                                let ttl = tt.to_ascii_lowercase();
+                                ttl.contains("allteam") || ttl.contains("otherteam")
                             });
                         if target_is_team {
                             flags.has_team_energy_refill = true;
                         }
                     }
                     "RPG.GameCore.ModifyActionDelay" => {
-                        if let Some(tt) = map.get("TargetType").and_then(Value::as_str) {
-                            if tt.contains("AllTeamMember") || tt.contains("OtherTeamMember") {
+                        if let Some(tt) = map.get("TargetType").and_then(json_field_str) {
+                            let ttl = tt.to_ascii_lowercase();
+                            if ttl.contains("allteam") || ttl.contains("otherteam") {
                                 flags.has_team_aa = true;
-                            } else if tt == "Caster" {
+                            } else if ttl == "caster" {
                                 flags.has_self_aa = true;
                             }
                         }
@@ -242,7 +270,8 @@ fn scan_ability_name(
     for mdef in ab.modifiers.values() {
         for bf in &mdef.behavior_flags {
             let bl = bf.to_ascii_lowercase();
-            if bl == "dot"
+            if bl.starts_with("stat_dot")
+                || bl == "dot"
                 || bl.contains("shock")
                 || bl.contains("bleed")
                 || bl.contains("burn")
@@ -293,15 +322,8 @@ impl TeamSignals {
         if !sim.world.servant_blueprints.is_empty() {
             sig.has_memosprites = true;
         }
-        if !sim.world.entity_elation_skills.is_empty()
-            || sim
-                .world
-                .battle_event_blueprints
-                .values()
-                .any(|bp| !bp.elation_skills.is_empty())
-        {
-            sig.has_elation_time = true;
-        }
+        // Only mark Elation active when a controllable team avatar actually uses Elation
+        // mechanics (avoids false positives from stage/enemy battle-event blueprints).
 
         for e in &sim.world.entities {
             if e.is_enemy
@@ -707,4 +729,161 @@ pub fn detect_profiles_with_priors(
     }
 
     CompositeProfile { signals, profiles }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hsr_kernel::entity::Entity;
+    use hsr_kernel::simulator::ActorSkillSet;
+    use hsr_kernel::vm::executor::{BattleEventBlueprint, ElationSkillSpec};
+    use hsr_kernel::vm::ir::AbilityDef;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn mk_avatar(id: u32, name: &str, path: &str) -> Entity {
+        let mut e = Entity::new(hsr_kernel::entity::EntityId(id), name, 100.0, 1000.0, false);
+        e.avatar_base_type = path.to_string();
+        e
+    }
+
+    fn mk_skill_set() -> ActorSkillSet {
+        ActorSkillSet {
+            basic_ability: String::new(),
+            basic_sp_delta: 1,
+            skill_ability: String::new(),
+            skill_sp_delta: -1,
+            ult_ability: String::new(),
+            talent_ability: String::new(),
+            technique_ability: String::new(),
+            enemy_skills: Vec::new(),
+            skill_abilities_by_key: FxHashMap::default(),
+            skill_sp_bases: FxHashMap::default(),
+            skill_sp_needs: FxHashMap::default(),
+            skill_target_infos: FxHashMap::default(),
+            skill_usable_conditions: FxHashMap::default(),
+        }
+    }
+
+    #[test]
+    fn test_scan_object_encoded_dot_energy_and_aa_fields() {
+        let mut sim = TurnSimulator::default();
+        sim.world.entities.push(mk_avatar(1, "Det", "Nihility"));
+        sim.world.entities.push(mk_avatar(2, "App", "Nihility"));
+        sim.world.entities.push(mk_avatar(3, "Bat", "Abundance"));
+
+        let bundle = Arc::make_mut(&mut sim.world.bundle);
+        bundle.abilities.insert(
+            "Det_S".to_string(),
+            AbilityDef {
+                name: "Det_S".to_string(),
+                on_start: Arc::from(vec![
+                    json!({
+                        "$type": "RPG.GameCore.ByContainBehaviorFlag",
+                        "Flag": "STAT_DOT"
+                    }),
+                    json!({
+                        "$type": "RPG.GameCore.TriggerModifierCustomEvent",
+                        "DynamicKey": "DOT_TriggerRatio"
+                    }),
+                ]),
+                ..Default::default()
+            },
+        );
+        bundle.abilities.insert(
+            "App_U".to_string(),
+            AbilityDef {
+                name: "App_U".to_string(),
+                on_start: Arc::from(vec![json!({
+                    "$type": "RPG.GameCore.AddModifier",
+                    "ModifierName": { "Value": "MCommon_DOT_Electric" }
+                })]),
+                ..Default::default()
+            },
+        );
+        bundle.abilities.insert(
+            "Bat_U".to_string(),
+            AbilityDef {
+                name: "Bat_U".to_string(),
+                on_start: Arc::from(vec![
+                    json!({
+                        "$type": "RPG.GameCore.ModifySPNew",
+                        "TargetType": {
+                            "$type": "RPG.GameCore.TargetAlias",
+                            "Alias": "AllTeammateOnlyAddSPOnceForServant"
+                        }
+                    }),
+                    json!({
+                        "$type": "RPG.GameCore.ModifyActionDelay",
+                        "TargetType": {
+                            "$type": "RPG.GameCore.TargetAlias",
+                            "Alias": "AllTeamMember"
+                        }
+                    }),
+                ]),
+                ..Default::default()
+            },
+        );
+
+        let mut det_ss = mk_skill_set();
+        det_ss.skill_ability = "Det_S".to_string();
+        sim.skill_sets.insert("Det".to_string(), det_ss);
+        let mut app_ss = mk_skill_set();
+        app_ss.ult_ability = "App_U".to_string();
+        sim.skill_sets.insert("App".to_string(), app_ss);
+        let mut bat_ss = mk_skill_set();
+        bat_ss.ult_ability = "Bat_U".to_string();
+        sim.skill_sets.insert("Bat".to_string(), bat_ss);
+
+        // Non-team battle_event_blueprint with elation_skills must NOT false-positive Elation.
+        let bp = BattleEventBlueprint {
+            event_id: 999,
+            event_sub_type: String::new(),
+            team: "TeamDark".to_string(),
+            level: 80,
+            base_speed: 100.0,
+            base_atk: 1000.0,
+            max_hp: 1000.0,
+            max_sp: 0.0,
+            element: String::new(),
+            have_action_delay: false,
+            ability_list: Vec::new(),
+            passive_start_abilities: Vec::new(),
+            initial_dynamics: FxHashMap::default(),
+            skills: FxHashMap::default(),
+            skill_list: Vec::new(),
+            skill_tags: FxHashMap::default(),
+            elation_skills: vec![ElationSkillSpec {
+                sk_name: "EnemyJoy".to_string(),
+                entry_ability: String::new(),
+                skill_id: 1,
+                sp_base: 0.0,
+                attack_type: String::new(),
+                priority: 0,
+                target_type: String::new(),
+                has_static_8_1: false,
+            }],
+            default_skill_key: String::new(),
+        };
+        sim.world.battle_event_blueprints.insert(999, bp);
+
+        let profile = detect_profiles(&sim);
+        assert!(profile.signals.dot_detonators.contains("Det"));
+        assert!(profile.signals.dot_appliers.contains("Det"));
+        assert!(profile.signals.dot_appliers.contains("App"));
+        assert!(profile.signals.team_energy_activators.contains("Bat"));
+        assert!(profile.signals.team_aa_actors.contains("Bat"));
+        assert!(!profile.signals.has_elation_time);
+        assert_eq!(profile.active_kinds(), vec![ArchetypeKind::Dot]);
+    }
+
+    #[test]
+    fn test_real_elation_avatar_still_detected() {
+        let mut sim = TurnSimulator::default();
+        sim.world.entities.push(mk_avatar(1, "JoyUnit", "Elation"));
+        let profile = detect_profiles(&sim);
+        assert!(profile.signals.has_elation_time);
+        assert!(profile.signals.elation_actors.contains("JoyUnit"));
+        assert_eq!(profile.active_kinds(), vec![ArchetypeKind::Elation]);
+    }
 }
