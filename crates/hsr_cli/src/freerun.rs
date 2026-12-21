@@ -151,7 +151,11 @@ pub const AV_TIE_EPS: f64 = 1e-3;
 /// always keeps `ranked[0]`; Pass 1 picks distinct `(victory, av_cents)` outcomes;
 /// Pass 2 falls back to candidates differing in >= 2 member policies;
 /// Pass 3 falls back to distinct `(victory, av_cents, dmg_100)` signatures.
-fn select_diverse_seeds<'a>(ranked: &'a [RolloutMetrics], limit: usize) -> Vec<&'a RolloutMetrics> {
+fn select_diverse_seeds<'a>(
+    ranked: &'a [RolloutMetrics],
+    limit: usize,
+    profile: &crate::solver::CompositeProfile,
+) -> Vec<&'a RolloutMetrics> {
     if ranked.is_empty() || limit == 0 {
         return Vec::new();
     }
@@ -168,6 +172,36 @@ fn select_diverse_seeds<'a>(ranked: &'a [RolloutMetrics], limit: usize) -> Vec<&
     };
     let mut seen_sigs: FxHashSet<(bool, i64, i64)> = FxHashSet::default();
     seen_sigs.insert(sig_of(&ranked[0]));
+
+    // Pass 0 (profile-guided): if an active ArchetypeProfile assigns positive `seed_bias` to a
+    // strong near-contender with a distinct policy, prioritize it as a diverse seed.
+    let mut biased: Vec<(i32, usize, &'a RolloutMetrics)> = ranked
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(idx, cand)| {
+            let bias = profile.seed_bias(&cand.policies);
+            if bias <= 0 {
+                return None;
+            }
+            let near_contender = if ranked[0].victory {
+                cand.final_av <= ranked[0].final_av + 25.0
+            } else {
+                cand.final_wave >= ranked[0].final_wave
+            };
+            near_contender.then_some((bias, idx, cand))
+        })
+        .collect();
+    biased.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, cand) in biased {
+        if seeds.len() >= limit {
+            break;
+        }
+        let sig = sig_of(cand);
+        if seen_sigs.insert(sig) {
+            seeds.push(cand);
+        }
+    }
 
     // Pass 1: strictly distinct (victory, av_cents) outcomes.
     for cand in ranked.iter().skip(1) {
@@ -913,18 +947,30 @@ fn optimize_opening_and_buffs(
     Ok((best_spec, best_sim, diffs, evals, elapsed_ms))
 }
 
-fn reorder_grid_heuristic_first(grid: &mut Vec<Vec<(String, String)>>) {
+fn reorder_grid_heuristic_first(
+    grid: &mut Vec<Vec<(String, String)>>,
+    profile: &crate::solver::CompositeProfile,
+) {
     grid.sort_by_key(|combo| {
+        let bias = profile.seed_bias(combo);
         let non_e = combo.iter().filter(|(_, p)| p != "E").count();
         let all_same = combo.iter().all(|(_, p)| p == &combo[0].1);
-        if all_same {
+        let base_bucket = if all_same {
             0usize
         } else if non_e <= 1 {
             1usize
         } else {
             2usize + non_e
-        }
+        };
+        (-bias, base_bucket)
     });
+}
+
+fn format_hold_decision_short(d: &crate::beam::UltDecision) -> String {
+    match d.hold_rule.as_ref().and_then(crate::beam::HoldRule::format_short) {
+        Some(tag) => format!("{}@av={:.1}(w{},{tag})", d.actor, d.av, d.wave),
+        None => format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave),
+    }
 }
 
 fn summarize_human_strategy(
@@ -1024,53 +1070,39 @@ fn summarize_human_strategy(
     while i < decisions.len() {
         let d = &decisions[i];
         if d.choice == crate::beam::UltChoice::Hold {
-            match &d.hold_rule {
-                Some(crate::beam::HoldRule::UntilBeforeActorTurn { target_actor, .. }) => {
-                    lines.push(format!(
-                        "{} @ {:.1} AV (W{})：留大至 {} 行动前释放",
-                        d.actor, d.av, d.wave, target_actor
-                    ));
+            if let Some(desc) = d
+                .hold_rule
+                .as_ref()
+                .and_then(crate::beam::HoldRule::format_human)
+            {
+                lines.push(format!("{} @ {:.1} AV (W{})：{desc}", d.actor, d.av, d.wave));
+            } else {
+                let start_av = d.av;
+                let mut end_av = d.av;
+                let mut cnt = 1usize;
+                while i + 1 < decisions.len()
+                    && decisions[i + 1].choice == crate::beam::UltChoice::Hold
+                    && decisions[i + 1].actor == d.actor
+                    && decisions[i + 1].wave == d.wave
+                    && matches!(
+                        decisions[i + 1].hold_rule,
+                        None | Some(crate::beam::HoldRule::NextTurn)
+                    )
+                {
+                    i += 1;
+                    end_av = decisions[i].av;
+                    cnt += 1;
                 }
-                Some(crate::beam::HoldRule::UntilAfterActorTurn { target_actor, .. }) => {
+                if cnt == 1 {
                     lines.push(format!(
-                        "{} @ {:.1} AV (W{})：留大至 {} 行动后释放",
-                        d.actor, d.av, d.wave, target_actor
+                        "{} @ {:.1} AV (W{})：暂缓开大 1 动",
+                        d.actor, start_av, d.wave
                     ));
-                }
-                Some(crate::beam::HoldRule::UntilNextWave { .. }) => {
+                } else {
                     lines.push(format!(
-                        "{} @ {:.1} AV (W{})：留大至下一波次释放",
-                        d.actor, d.av, d.wave
+                        "{} @ {:.1}–{:.1} AV (W{})：连续留大 {} 动",
+                        d.actor, start_av, end_av, d.wave, cnt
                     ));
-                }
-                _ => {
-                    let start_av = d.av;
-                    let mut end_av = d.av;
-                    let mut cnt = 1usize;
-                    while i + 1 < decisions.len()
-                        && decisions[i + 1].choice == crate::beam::UltChoice::Hold
-                        && decisions[i + 1].actor == d.actor
-                        && decisions[i + 1].wave == d.wave
-                        && matches!(
-                            decisions[i + 1].hold_rule,
-                            None | Some(crate::beam::HoldRule::NextTurn)
-                        )
-                    {
-                        i += 1;
-                        end_av = decisions[i].av;
-                        cnt += 1;
-                    }
-                    if cnt == 1 {
-                        lines.push(format!(
-                            "{} @ {:.1} AV (W{})：暂缓开大 1 动",
-                            d.actor, start_av, d.wave
-                        ));
-                    } else {
-                        lines.push(format!(
-                            "{} @ {:.1}–{:.1} AV (W{})：连续留大 {} 动",
-                            d.actor, start_av, end_av, d.wave, cnt
-                        ));
-                    }
                 }
             }
         } else if let Some(ref tgt) = d.target {
@@ -1427,9 +1459,16 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         .budget_secs
         .map(|s| t_total + std::time::Duration::from_secs_f64(s.max(1.0)));
 
+    let solver_priors = crate::beam::SolverPriors::from_setup(&spec);
+    let solver_profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
+        &base_sim,
+        Some(&solver_priors),
+    ));
+    let has_infinite_enemy = solver_profile.signals.has_infinite_enemy;
+
     let mut grid = generate_policy_grid(&team_names, &args.candidate_policies, &pinned);
-    if deadline.is_some() && grid.len() > 32 {
-        reorder_grid_heuristic_first(&mut grid);
+    if (deadline.is_some() && grid.len() > 32) || !solver_profile.profiles.is_empty() {
+        reorder_grid_heuristic_first(&mut grid, &solver_profile);
     }
     let total_combos = grid.len();
     let n_jobs = args
@@ -1447,6 +1486,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
     let results: Mutex<Vec<RolloutMetrics>> = Mutex::new(Vec::with_capacity(total_combos));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let budget_secs_opt = args.budget_secs;
+    let best_clear_av_bits = std::sync::atomic::AtomicU64::new(max_av.to_bits());
 
     std::thread::scope(|s| {
         for _ in 0..n_jobs {
@@ -1454,6 +1494,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             let results = &results;
             let first_err = &first_err;
             let grid = &grid;
+            let best_clear_av_bits = &best_clear_av_bits;
             let worker_base = base_sim.clone();
             std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
@@ -1475,8 +1516,39 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         *g += 1;
                         cur
                     };
-                    match evaluate_cloned_rollout(&worker_base, grid[idx].clone(), max_av, args.max_turns) {
-                        Ok((m, _)) => results.lock().unwrap().push(m),
+                    let dyn_max_av = if has_infinite_enemy {
+                        max_av
+                    } else {
+                        f64::from_bits(
+                            best_clear_av_bits.load(std::sync::atomic::Ordering::Relaxed),
+                        )
+                        .min(max_av)
+                    };
+                    match evaluate_cloned_rollout(
+                        &worker_base,
+                        grid[idx].clone(),
+                        dyn_max_av,
+                        args.max_turns,
+                    ) {
+                        Ok((m, _)) => {
+                            if m.victory && !has_infinite_enemy {
+                                let nc = (m.final_av + 0.05).min(max_av);
+                                let mut cur =
+                                    best_clear_av_bits.load(std::sync::atomic::Ordering::Relaxed);
+                                while nc < f64::from_bits(cur) {
+                                    match best_clear_av_bits.compare_exchange_weak(
+                                        cur,
+                                        nc.to_bits(),
+                                        std::sync::atomic::Ordering::Relaxed,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    ) {
+                                        Ok(_) => break,
+                                        Err(prev) => cur = prev,
+                                    }
+                                }
+                            }
+                            results.lock().unwrap().push(m);
+                        }
                         Err(e) => {
                             let mut err_g = first_err.lock().unwrap();
                             if err_g.is_none() {
@@ -1579,6 +1651,8 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         if !smart_cands.is_empty() {
             let t_smart = Instant::now();
             let prev_best = ranked[0].clone();
+            let smart_cutoff =
+                crate::beam::upper_bound_av_cutoff(&prev_best, max_av, has_infinite_enemy);
             let s_next = Mutex::new(0usize);
             let s_res: Mutex<Vec<RolloutMetrics>> =
                 Mutex::new(Vec::with_capacity(smart_cands.len()));
@@ -1604,7 +1678,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             if let Ok((m, _)) = evaluate_cloned_rollout(
                                 &wb,
                                 smart_cands[idx].clone(),
-                                max_av,
+                                smart_cutoff,
                                 args.max_turns,
                             ) {
                                 s_res.lock().unwrap().push(m);
@@ -1654,9 +1728,8 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
 
     if !ranked.is_empty() {
         // Select up to `beam_seeds` diverse seeds from Phase 1.
-        let seeds = select_diverse_seeds(&ranked, args.beam_seeds.max(1));
-
-        let solver_priors = crate::beam::SolverPriors::from_setup(&spec);
+        let seeds = select_diverse_seeds(&ranked, args.beam_seeds.max(1), &solver_profile);
+        println!("  Archetype Profiles: {}", solver_profile.describe());
         if !solver_priors.is_empty() {
             let mut tags: Vec<String> = Vec::new();
             if !solver_priors.self_aa_on_ult_actors.is_empty() {
@@ -1686,6 +1759,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             max_turns: args.max_turns,
             workers: n_jobs,
             priors: solver_priors.clone(),
+            profile: solver_profile.clone(),
         };
 
         for (seed_idx, winner) in seeds.iter().enumerate() {
@@ -1794,20 +1868,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         .best_decisions
                         .iter()
                         .filter(|d| d.choice == crate::beam::UltChoice::Hold)
-                        .map(|d| match &d.hold_rule {
-                            Some(crate::beam::HoldRule::UntilBeforeActorTurn {
-                                target_actor,
-                                ..
-                            }) => format!("{}@av={:.1}(w{},before:{})", d.actor, d.av, d.wave, target_actor),
-                            Some(crate::beam::HoldRule::UntilAfterActorTurn {
-                                target_actor,
-                                ..
-                            }) => format!("{}@av={:.1}(w{},after:{})", d.actor, d.av, d.wave, target_actor),
-                            Some(crate::beam::HoldRule::UntilNextWave { .. }) => {
-                                format!("{}@av={:.1}(w{},next_wave)", d.actor, d.av, d.wave)
-                            }
-                            _ => format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave),
-                        })
+                        .map(format_hold_decision_short)
                         .collect();
                     let ult_tgts: Vec<String> = bres
                         .best_decisions
@@ -1966,29 +2027,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                 let uholds: Vec<String> = ures
                                     .added_holds
                                     .iter()
-                                    .map(|d| match &d.hold_rule {
-                                        Some(crate::beam::HoldRule::UntilBeforeActorTurn {
-                                            target_actor,
-                                            ..
-                                        }) => format!(
-                                            "{}@av={:.1}(w{},before:{})",
-                                            d.actor, d.av, d.wave, target_actor
-                                        ),
-                                        Some(crate::beam::HoldRule::UntilAfterActorTurn {
-                                            target_actor,
-                                            ..
-                                        }) => format!(
-                                            "{}@av={:.1}(w{},after:{})",
-                                            d.actor, d.av, d.wave, target_actor
-                                        ),
-                                        Some(crate::beam::HoldRule::UntilNextWave { .. }) => {
-                                            format!(
-                                                "{}@av={:.1}(w{},next_wave)",
-                                                d.actor, d.av, d.wave
-                                            )
-                                        }
-                                        _ => format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave),
-                                    })
+                                    .map(format_hold_decision_short)
                                     .collect();
                                 println!(
                                     "  Post-Beam Ult Delay Refine (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
@@ -2105,7 +2144,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         let p5_cfg = crate::beam::BeamConfig {
                             beam_width: seed_cfg.beam_width.min(4),
                             max_windows: seed_cfg.max_windows.min(20),
-                            av_budget: if final_m.victory {
+                            av_budget: if final_m.victory && !has_infinite_enemy {
                                 (final_m.final_av + 15.0).min(seed_cfg.av_budget)
                             } else {
                                 seed_cfg.av_budget
@@ -2113,6 +2152,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             max_turns: seed_cfg.max_turns,
                             workers: seed_cfg.workers,
                             priors: seed_cfg.priors.clone(),
+                            profile: seed_cfg.profile.clone(),
                         };
                         match crate::beam::beam_search_ult_timing(
                             &retargeted_base,
@@ -2127,7 +2167,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                         .best_decisions
                                         .iter()
                                         .filter(|d| d.choice == crate::beam::UltChoice::Hold)
-                                        .map(|d| format!("{}@av={:.1}(w{})", d.actor, d.av, d.wave))
+                                        .map(format_hold_decision_short)
                                         .collect();
                                     println!(
                                         "  Post-Target Beam Polish (width={}, evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | holds=[{}]",
@@ -2221,7 +2261,8 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies))
             });
             if !orig_ranked.is_empty() {
-                let orig_seeds = select_diverse_seeds(&orig_ranked, args.beam_seeds.max(1));
+                let orig_seeds =
+                    select_diverse_seeds(&orig_ranked, args.beam_seeds.max(1), &solver_profile);
 
                 let mut orig_best: Option<(
                     RolloutMetrics,
@@ -2363,7 +2404,8 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                             av_budget: max_av,
                             max_turns: args.max_turns,
                             workers: n_jobs,
-                            priors: crate::beam::SolverPriors::from_setup(&spec),
+                            priors: solver_priors.clone(),
+                            profile: solver_profile.clone(),
                         };
                         for round in 1..=args.ai_rounds {
                             let cur_audit = hsr_kernel::audit::audit_turn_log(&best_sim);

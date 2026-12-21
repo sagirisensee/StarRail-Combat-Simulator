@@ -532,13 +532,19 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
         }
     }
 
+    let goal_priors = crate::beam::SolverPriors::from_setup(&spec);
+    let goal_profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
+        &base_sim,
+        Some(&goal_priors),
+    ));
     let beam_cfg = BeamConfig {
         beam_width: args.beam_width,
         max_windows: 20,
         av_budget: max_av,
         max_turns: args.max_turns,
         workers: args.jobs,
-        priors: crate::beam::SolverPriors::from_setup(&spec),
+        priors: goal_priors,
+        profile: goal_profile.clone(),
     };
 
     let mut best_ally_targets: FxHashMap<String, String> = FxHashMap::default();
@@ -804,6 +810,7 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
         max_turns: args.max_turns,
         workers: args.jobs,
         priors: crate::beam::SolverPriors::default(),
+        profile: goal_profile,
     };
 
     let mut evaluated: Vec<EvaluatedProposal> = Vec::new();

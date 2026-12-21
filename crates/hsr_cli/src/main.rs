@@ -7,6 +7,7 @@ mod llm;
 mod pack_web_data;
 mod query;
 mod server;
+mod solver;
 
 use hsr_data::{AbilityIndex, GameDataLoader};
 use hsr_reconcile::{

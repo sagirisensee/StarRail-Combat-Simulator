@@ -1130,13 +1130,19 @@ fn handle_sandbox_simulate(
         if let Some(ref best_m) = pre_beam_winner {
             chosen_policies = best_m.policies.clone();
         }
+        let sb_priors = crate::beam::SolverPriors::from_setup(&spec);
+        let sb_profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
+            &base_sim,
+            Some(&sb_priors),
+        ));
         let bcfg = crate::beam::BeamConfig {
             beam_width: 8,
             max_windows: 28,
             av_budget,
             max_turns: max_steps,
             workers: n_jobs,
-            priors: crate::beam::SolverPriors::from_setup(&spec),
+            priors: sb_priors,
+            profile: sb_profile,
         };
         let mut targeted_base = base_sim.clone();
         if let Some(ref pbw) = pre_beam_winner {
@@ -1196,6 +1202,7 @@ fn handle_sandbox_simulate(
                 max_turns: max_steps,
                 workers: n_jobs,
                 priors: bcfg.priors.clone(),
+                profile: bcfg.profile.clone(),
             };
             if let Ok(p5) = crate::beam::beam_search_ult_timing(
                 &retargeted_base,
@@ -2695,13 +2702,19 @@ fn handle_optimize_sse(
     let mut total_evals = ranked.len();
 
     let seed_count = beam_seeds.min(ranked.len().max(1));
+    let srv_priors = crate::beam::SolverPriors::from_setup(&spec);
+    let srv_profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
+        &base_sim,
+        Some(&srv_priors),
+    ));
     let beam_cfg = crate::beam::BeamConfig {
         beam_width,
         max_windows,
         av_budget,
         max_turns: max_steps,
         workers: n_jobs,
-        priors: crate::beam::SolverPriors::from_setup(&spec),
+        priors: srv_priors,
+        profile: srv_profile,
     };
 
     let mut beam_hold_diffs: Vec<Value> = Vec::new();
@@ -2968,7 +2981,7 @@ fn handle_optimize_sse(
                 let p5_cfg = crate::beam::BeamConfig {
                     beam_width: beam_cfg.beam_width.min(4),
                     max_windows: beam_cfg.max_windows.min(20),
-                    av_budget: if best.victory {
+                    av_budget: if best.victory && !beam_cfg.profile.signals.has_infinite_enemy {
                         (best.final_av + 15.0).min(beam_cfg.av_budget)
                     } else {
                         beam_cfg.av_budget
@@ -2976,6 +2989,7 @@ fn handle_optimize_sse(
                     max_turns: beam_cfg.max_turns,
                     workers: beam_cfg.workers,
                     priors: beam_cfg.priors.clone(),
+                    profile: beam_cfg.profile.clone(),
                 };
                 if let Ok(p5) = crate::beam::beam_search_ult_timing(
                     &retargeted_base,
