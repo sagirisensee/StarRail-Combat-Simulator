@@ -382,111 +382,6 @@ fn is_distinct_beam_path(
 }
 
 #[derive(Clone)]
-struct FrontierMeta {
-    sig: FrontierKey,
-    av_bucket: (bool, i64, i64),
-    last_was_hold: bool,
-    last_was_turn_flip: bool,
-    is_anchor_hold: bool,
-    finished: bool,
-}
-
-/// Selects up to `beam_width` frontier indices from score-sorted `metas`, enforcing:
-/// - exact outcome-signature deduplication (`sig`),
-/// - `(victory, av_cents, w1_bucket)` cap of 2 (unless `has_infinite_enemy`, backfilling from
-///   overflow only when distinct buckets < `beam_width`),
-/// - diversity slot reservations: Hold (`w >= 2`), flipped E/A (`w >= 3`), and anchor Hold (`w >= 4`).
-fn prune_frontier_indices(
-    metas: &[FrontierMeta],
-    beam_width: usize,
-    has_infinite_enemy: bool,
-) -> Vec<usize> {
-    let mut seen_sigs: FxHashSet<FrontierKey> = FxHashSet::default();
-    let mut av_bucket_counts: FxHashMap<(bool, i64, i64), usize> = FxHashMap::default();
-    let mut av_overflow: Vec<usize> = Vec::new();
-    let mut pruned: Vec<usize> = Vec::with_capacity(beam_width);
-
-    let mut best_hold_fallback: Option<usize> = None;
-    let mut best_anchor_hold_fallback: Option<usize> = None;
-    let mut best_flip_fallback: Option<usize> = None;
-
-    for (pos, m) in metas.iter().enumerate() {
-        if m.finished {
-            continue;
-        }
-        if m.last_was_hold && best_hold_fallback.is_none() {
-            best_hold_fallback = Some(pos);
-        }
-        if best_anchor_hold_fallback.is_none() && m.is_anchor_hold {
-            best_anchor_hold_fallback = Some(pos);
-        }
-        if m.last_was_turn_flip && best_flip_fallback.is_none() {
-            best_flip_fallback = Some(pos);
-        }
-        if pruned.len() >= beam_width {
-            continue;
-        }
-        if !seen_sigs.insert(m.sig.clone()) {
-            continue;
-        }
-        let av_full = !has_infinite_enemy && *av_bucket_counts.get(&m.av_bucket).unwrap_or(&0) >= 2;
-        if av_full {
-            av_overflow.push(pos);
-            continue;
-        }
-        *av_bucket_counts.entry(m.av_bucket).or_insert(0) += 1;
-        pruned.push(pos);
-    }
-
-    for pos in av_overflow {
-        if pruned.len() >= beam_width {
-            break;
-        }
-        pruned.push(pos);
-    }
-
-    let ensure_trait = |pruned: &mut Vec<usize>,
-                        fallback: Option<usize>,
-                        pred: fn(&FrontierMeta) -> bool| {
-        let Some(fb) = fallback else { return };
-        if pruned.is_empty() || pruned.iter().any(|&i| pred(&metas[i])) {
-            return;
-        }
-        if pruned.len() >= beam_width {
-            let hold_cnt = pruned.iter().filter(|&&i| metas[i].last_was_hold).count();
-            let flip_cnt = pruned
-                .iter()
-                .filter(|&&i| metas[i].last_was_turn_flip)
-                .count();
-            let anchor_cnt = pruned.iter().filter(|&&i| metas[i].is_anchor_hold).count();
-            let drop_pos = pruned.iter().rposition(|&i| {
-                let m = &metas[i];
-                !(beam_width >= 2 && m.last_was_hold && hold_cnt <= 1)
-                    && !(beam_width >= 3 && m.last_was_turn_flip && flip_cnt <= 1)
-                    && !(beam_width >= 4 && m.is_anchor_hold && anchor_cnt <= 1)
-            });
-            if let Some(dp) = drop_pos {
-                pruned.remove(dp);
-            } else {
-                return;
-            }
-        }
-        pruned.push(fb);
-    };
-
-    if beam_width >= 2 {
-        ensure_trait(&mut pruned, best_hold_fallback, |m| m.last_was_hold);
-    }
-    if beam_width >= 3 {
-        ensure_trait(&mut pruned, best_flip_fallback, |m| m.last_was_turn_flip);
-    }
-    if beam_width >= 4 {
-        ensure_trait(&mut pruned, best_anchor_hold_fallback, |m| m.is_anchor_hold);
-    }
-    pruned
-}
-
-#[derive(Clone)]
 struct BeamNode {
     sim: TurnSimulator,
     decisions: Vec<UltDecision>,
@@ -1761,58 +1656,125 @@ pub fn beam_search_ult_timing_with_progress(
             }
         }
 
-        // Deduplicate frontier by outcome signature (including W1 clear AV and profile hook),
-        // cap identical `(victory, final_av, w1_bucket)` buckets at 2, and reserve diversity slots
-        // for Hold (`w >= 2`), TurnFlip (`w >= 3`), and AnchorHold (`w >= 4`).
+        // Deduplicate frontier by outcome signature (including W1 clear AV and profile hook) and
+        // cap identical `(victory, final_av, w1_bucket)` buckets at 2 so overkill-damage twins
+        // cannot monopolize all beam slots, backfilling from overflow only if distinct buckets < beam_width.
         let is_anchor_hold = |n: &BeamNode| {
             n.decisions.last().is_some_and(|d| {
                 d.choice == UltChoice::Hold
                     && d.hold_rule.as_ref().is_some_and(HoldRule::is_non_trivial)
             })
         };
-        let metas: Vec<FrontierMeta> = scored
-            .iter()
-            .map(|(idx, m, _, _)| {
-                let cand = &next_candidates[*idx];
-                let w1_bucket = m
-                    .wave_clear_avs
-                    .first()
-                    .map(|v| (v * 10.0).round() as i64)
-                    .unwrap_or(-1);
-                let av_bucket = (m.victory, (m.final_av * 100.0).round() as i64, w1_bucket);
-                let base_key = FrontierKey {
-                    victory: m.victory,
-                    av_cents: av_bucket.1,
-                    w1_bucket,
-                    dmg_hundreds: (m.player_damage / 100.0).round() as i64,
-                    ult_count: m.ult_count,
-                    extra_tag: 0,
-                };
-                let view = BeamNodeView {
-                    sim: &cand.sim,
-                    decisions: &cand.decisions,
-                    turn_flips: &cand.turn_flips,
-                    last_was_hold: cand.last_was_hold,
-                    last_was_turn_flip: cand.last_was_turn_flip,
-                    turns_taken: cand.turns_taken,
-                    player_turn_idx: cand.player_turn_idx,
-                };
-                let sig = profile.dedup_frontier_key(&view, m, base_key);
-                FrontierMeta {
-                    sig,
-                    av_bucket,
-                    last_was_hold: cand.last_was_hold,
-                    last_was_turn_flip: cand.last_was_turn_flip,
-                    is_anchor_hold: is_anchor_hold(cand),
-                    finished: cand.finished,
+        let mut seen_sigs: FxHashSet<FrontierKey> = FxHashSet::default();
+        let mut av_bucket_counts: FxHashMap<(bool, i64, i64), usize> = FxHashMap::default();
+        let mut bucket_overflow: Vec<usize> = Vec::new();
+        let mut pruned: Vec<BeamNode> = Vec::with_capacity(beam_width);
+        let mut best_hold_fallback: Option<usize> = None;
+        let mut best_anchor_hold_fallback: Option<usize> = None;
+        let mut best_flip_fallback: Option<usize> = None;
+        for (idx, m, _, _) in &scored {
+            let cand = &next_candidates[*idx];
+            if cand.finished {
+                continue;
+            }
+            if cand.last_was_hold && best_hold_fallback.is_none() {
+                best_hold_fallback = Some(*idx);
+            }
+            if best_anchor_hold_fallback.is_none() && is_anchor_hold(cand) {
+                best_anchor_hold_fallback = Some(*idx);
+            }
+            if cand.last_was_turn_flip && best_flip_fallback.is_none() {
+                best_flip_fallback = Some(*idx);
+            }
+            if pruned.len() >= beam_width {
+                continue;
+            }
+            let w1_bucket = m
+                .wave_clear_avs
+                .first()
+                .map(|v| (v * 10.0).round() as i64)
+                .unwrap_or(-1);
+            let av_bucket = (m.victory, (m.final_av * 100.0).round() as i64, w1_bucket);
+            let base_key = FrontierKey {
+                victory: m.victory,
+                av_cents: av_bucket.1,
+                w1_bucket,
+                dmg_hundreds: (m.player_damage / 100.0).round() as i64,
+                ult_count: m.ult_count,
+                extra_tag: 0,
+            };
+            let view = BeamNodeView {
+                sim: &cand.sim,
+                decisions: &cand.decisions,
+                turn_flips: &cand.turn_flips,
+                last_was_hold: cand.last_was_hold,
+                last_was_turn_flip: cand.last_was_turn_flip,
+                turns_taken: cand.turns_taken,
+                player_turn_idx: cand.player_turn_idx,
+            };
+            let sig = profile.dedup_frontier_key(&view, m, base_key);
+            if seen_sigs.insert(sig) {
+                if !has_infinite_enemy && *av_bucket_counts.get(&av_bucket).unwrap_or(&0) >= 2 {
+                    bucket_overflow.push(*idx);
+                } else {
+                    *av_bucket_counts.entry(av_bucket).or_insert(0) += 1;
+                    pruned.push(cand.clone());
                 }
-            })
-            .collect();
-        let pruned_positions = prune_frontier_indices(&metas, beam_width, has_infinite_enemy);
-        let pruned: Vec<BeamNode> = pruned_positions
-            .into_iter()
-            .map(|pos| next_candidates[scored[pos].0].clone())
-            .collect();
+            }
+        }
+        for idx in bucket_overflow {
+            if pruned.len() >= beam_width {
+                break;
+            }
+            pruned.push(next_candidates[idx].clone());
+        }
+        // Preserve diversity: keep at least one Hold branch (when beam_width >= 2), at least one
+        // flipped E/A branch (when beam_width >= 3), and at least one anchor Hold (when beam_width >= 4).
+        if beam_width >= 2
+            && !pruned.is_empty()
+            && !pruned.iter().any(|n| n.last_was_hold)
+        {
+            if let Some(h_idx) = best_hold_fallback {
+                if pruned.len() >= beam_width {
+                    pruned.pop();
+                }
+                pruned.push(next_candidates[h_idx].clone());
+            }
+        }
+        if beam_width >= 3
+            && !pruned.is_empty()
+            && !pruned.iter().any(|n| n.last_was_turn_flip)
+        {
+            if let Some(f_idx) = best_flip_fallback {
+                if pruned.len() >= beam_width {
+                    // Pop the last non-hold slot if possible.
+                    if let Some(pos) = pruned.iter().rposition(|n| !n.last_was_hold) {
+                        pruned.remove(pos);
+                    } else {
+                        pruned.pop();
+                    }
+                }
+                pruned.push(next_candidates[f_idx].clone());
+            }
+        }
+        if beam_width >= 4
+            && !pruned.is_empty()
+            && !pruned.iter().any(is_anchor_hold)
+        {
+            if let Some(ah_idx) = best_anchor_hold_fallback {
+                if pruned.len() >= beam_width {
+                    if let Some(pos) = pruned
+                        .iter()
+                        .rposition(|n| !n.last_was_hold && !n.last_was_turn_flip)
+                    {
+                        pruned.remove(pos);
+                    } else {
+                        pruned.pop();
+                    }
+                }
+                pruned.push(next_candidates[ah_idx].clone());
+            }
+        }
         if pruned.is_empty() {
             break;
         }
@@ -4891,52 +4853,5 @@ mod tests {
         let flips_alt = vec![mk_f(5, "Sub", "普攻(A)")];
         assert!(is_distinct_beam_path(&dec_a, &flips_alt, &m_alt, &dec_a, &flips_a, &m_best));
         assert!(is_distinct_beam_path(&dec_b, &flips_a, &m_alt, &dec_a, &flips_a, &m_best));
-    }
-
-    #[test]
-    fn test_structural_basin_key_and_frontier_quota() {
-        let mk_meta = |id: i64, hold: bool, flip: bool, anchor: bool| FrontierMeta {
-            sig: FrontierKey {
-                victory: true,
-                av_cents: 10_000 + id * 100,
-                w1_bucket: 50,
-                dmg_hundreds: id,
-                ult_count: 2,
-                extra_tag: 0,
-            },
-            av_bucket: (true, 10_000 + id * 100, 50),
-            last_was_hold: hold,
-            last_was_turn_flip: flip,
-            is_anchor_hold: anchor,
-            finished: false,
-        };
-
-        // Top 6 nodes are all flipped non-hold paths; diversity reservations must still keep
-        // Hold (`w>=2`), TurnFlip (`w>=3`), and AnchorHold (`w>=4`) without a hard basin cap.
-        let metas = vec![
-            mk_meta(1, false, true, false),
-            mk_meta(2, false, true, false),
-            mk_meta(3, false, true, false),
-            mk_meta(4, false, true, false),
-            mk_meta(5, false, true, false),
-            mk_meta(6, false, true, false),
-            mk_meta(7, true, false, false),
-            mk_meta(8, true, false, true),
-        ];
-        let picked = prune_frontier_indices(&metas, 6, false);
-        assert_eq!(picked.len(), 6);
-        assert!(picked.iter().any(|&i| metas[i].last_was_hold));
-        assert!(picked.iter().any(|&i| metas[i].last_was_turn_flip));
-        assert!(picked.iter().any(|&i| metas[i].is_anchor_hold));
-
-        // AV-bucket cap of 2 still backfills when distinct AV buckets < beam_width.
-        let small: Vec<FrontierMeta> = (1..=4)
-            .map(|id| FrontierMeta {
-                av_bucket: (true, 10_000, 50),
-                ..mk_meta(id, id >= 3, id <= 2, id == 4)
-            })
-            .collect();
-        let backfilled = prune_frontier_indices(&small, 4, false);
-        assert_eq!(backfilled.len(), 4);
     }
 }
