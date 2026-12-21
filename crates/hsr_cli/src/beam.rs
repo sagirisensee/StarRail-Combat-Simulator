@@ -381,25 +381,10 @@ fn is_distinct_beam_path(
         && !is_beam_prefix(b_dec, b_flips, a_dec, a_flips)
 }
 
-type BasinKey = (Option<usize>, Option<String>);
-
-/// Structural basin signature for Beam frontier diversity capping:
-/// `(first flipped turn index, first held actor)`.
-fn structural_basin_key(decisions: &[UltDecision], turn_flips: &[ActionFlip]) -> BasinKey {
-    let first_flip = turn_flips.iter().map(|f| f.turn_idx).min();
-    let first_hold = decisions
-        .iter()
-        .find(|d| d.choice == UltChoice::Hold)
-        .map(|d| d.actor.clone());
-    (first_flip, first_hold)
-}
-
 #[derive(Clone)]
 struct FrontierMeta {
     sig: FrontierKey,
     av_bucket: (bool, i64, i64),
-    basin_key: BasinKey,
-    has_flips: bool,
     last_was_hold: bool,
     last_was_turn_flip: bool,
     is_anchor_hold: bool,
@@ -408,28 +393,22 @@ struct FrontierMeta {
 
 /// Selects up to `beam_width` frontier indices from score-sorted `metas`, enforcing:
 /// - exact outcome-signature deduplication (`sig`),
-/// - `(victory, av_cents, w1_bucket)` cap of 2 (unless `has_infinite_enemy`),
-/// - structural basin cap of `(beam_width / 2).max(2)` (backfilling from overflow only when
-///   distinct basins < `beam_width`, prioritizing distinct-AV basin overflow over same-AV twins),
-/// - diversity slot reservations: Hold (`w >= 2`), flipped E/A (`w >= 3`), anchor Hold (`w >= 4`),
-///   and unflipped pure-hold trajectory (`w >= 4`).
+/// - `(victory, av_cents, w1_bucket)` cap of 2 (unless `has_infinite_enemy`, backfilling from
+///   overflow only when distinct buckets < `beam_width`),
+/// - diversity slot reservations: Hold (`w >= 2`), flipped E/A (`w >= 3`), and anchor Hold (`w >= 4`).
 fn prune_frontier_indices(
     metas: &[FrontierMeta],
     beam_width: usize,
     has_infinite_enemy: bool,
 ) -> Vec<usize> {
-    let basin_cap = (beam_width / 2).max(2);
     let mut seen_sigs: FxHashSet<FrontierKey> = FxHashSet::default();
     let mut av_bucket_counts: FxHashMap<(bool, i64, i64), usize> = FxHashMap::default();
-    let mut basin_counts: FxHashMap<BasinKey, usize> = FxHashMap::default();
-    let mut basin_overflow: Vec<usize> = Vec::new();
     let mut av_overflow: Vec<usize> = Vec::new();
     let mut pruned: Vec<usize> = Vec::with_capacity(beam_width);
 
     let mut best_hold_fallback: Option<usize> = None;
     let mut best_anchor_hold_fallback: Option<usize> = None;
     let mut best_flip_fallback: Option<usize> = None;
-    let mut best_unflipped_fallback: Option<usize> = None;
 
     for (pos, m) in metas.iter().enumerate() {
         if m.finished {
@@ -444,9 +423,6 @@ fn prune_frontier_indices(
         if m.last_was_turn_flip && best_flip_fallback.is_none() {
             best_flip_fallback = Some(pos);
         }
-        if !m.has_flips && best_unflipped_fallback.is_none() {
-            best_unflipped_fallback = Some(pos);
-        }
         if pruned.len() >= beam_width {
             continue;
         }
@@ -458,22 +434,10 @@ fn prune_frontier_indices(
             av_overflow.push(pos);
             continue;
         }
-        let basin_full = *basin_counts.get(&m.basin_key).unwrap_or(&0) >= basin_cap;
-        if basin_full {
-            basin_overflow.push(pos);
-            continue;
-        }
         *av_bucket_counts.entry(m.av_bucket).or_insert(0) += 1;
-        *basin_counts.entry(m.basin_key.clone()).or_insert(0) += 1;
         pruned.push(pos);
     }
 
-    for pos in basin_overflow {
-        if pruned.len() >= beam_width {
-            break;
-        }
-        pruned.push(pos);
-    }
     for pos in av_overflow {
         if pruned.len() >= beam_width {
             break;
@@ -495,13 +459,11 @@ fn prune_frontier_indices(
                 .filter(|&&i| metas[i].last_was_turn_flip)
                 .count();
             let anchor_cnt = pruned.iter().filter(|&&i| metas[i].is_anchor_hold).count();
-            let unflip_cnt = pruned.iter().filter(|&&i| !metas[i].has_flips).count();
             let drop_pos = pruned.iter().rposition(|&i| {
                 let m = &metas[i];
                 !(beam_width >= 2 && m.last_was_hold && hold_cnt <= 1)
                     && !(beam_width >= 3 && m.last_was_turn_flip && flip_cnt <= 1)
                     && !(beam_width >= 4 && m.is_anchor_hold && anchor_cnt <= 1)
-                    && !(beam_width >= 4 && !m.has_flips && unflip_cnt <= 1)
             });
             if let Some(dp) = drop_pos {
                 pruned.remove(dp);
@@ -520,7 +482,6 @@ fn prune_frontier_indices(
     }
     if beam_width >= 4 {
         ensure_trait(&mut pruned, best_anchor_hold_fallback, |m| m.is_anchor_hold);
-        ensure_trait(&mut pruned, best_unflipped_fallback, |m| !m.has_flips);
     }
     pruned
 }
@@ -1801,9 +1762,8 @@ pub fn beam_search_ult_timing_with_progress(
         }
 
         // Deduplicate frontier by outcome signature (including W1 clear AV and profile hook),
-        // cap identical `(victory, final_av, w1_bucket)` buckets at 2, and cap nodes sharing the
-        // same structural basin key `(first_flip_turn, first_hold_actor)` at `(beam_width/2).max(2)`.
-        // Reserve diversity slots for Hold, TurnFlip, AnchorHold, and unflipped pure-hold paths.
+        // cap identical `(victory, final_av, w1_bucket)` buckets at 2, and reserve diversity slots
+        // for Hold (`w >= 2`), TurnFlip (`w >= 3`), and AnchorHold (`w >= 4`).
         let is_anchor_hold = |n: &BeamNode| {
             n.decisions.last().is_some_and(|d| {
                 d.choice == UltChoice::Hold
@@ -1841,8 +1801,6 @@ pub fn beam_search_ult_timing_with_progress(
                 FrontierMeta {
                     sig,
                     av_bucket,
-                    basin_key: structural_basin_key(&cand.decisions, &cand.turn_flips),
-                    has_flips: !cand.turn_flips.is_empty(),
                     last_was_hold: cand.last_was_hold,
                     last_was_turn_flip: cand.last_was_turn_flip,
                     is_anchor_hold: is_anchor_hold(cand),
@@ -4937,48 +4895,7 @@ mod tests {
 
     #[test]
     fn test_structural_basin_key_and_frontier_quota() {
-        let mk_h = |actor: &str, av: f64| UltDecision {
-            actor: actor.to_string(),
-            choice: UltChoice::Hold,
-            hold_rule: Some(HoldRule::NextTurn),
-            target: None,
-            av,
-            wave: 1,
-            turn_seq: 1,
-        };
-        let mk_c = |actor: &str| UltDecision {
-            actor: actor.to_string(),
-            choice: UltChoice::Cast,
-            hold_rule: None,
-            target: None,
-            av: 0.0,
-            wave: 1,
-            turn_seq: 1,
-        };
-        let mk_f = |turn_idx: usize, actor: &str| ActionFlip {
-            turn_idx,
-            actor: actor.to_string(),
-            av: 50.0,
-            wave: 1,
-            from: "A".to_string(),
-            to: "E".to_string(),
-        };
-
-        assert_eq!(
-            structural_basin_key(&[mk_c("Sup"), mk_h("Carry", 10.0)], &[mk_f(5, "A"), mk_f(2, "B")]),
-            (Some(2), Some("Carry".to_string()))
-        );
-        assert_eq!(
-            structural_basin_key(&[], &[]),
-            (None, None)
-        );
-
-        let mk_meta = |id: i64,
-                       basin_flip: Option<usize>,
-                       basin_hold: Option<&str>,
-                       hold: bool,
-                       flip: bool,
-                       anchor: bool| FrontierMeta {
+        let mk_meta = |id: i64, hold: bool, flip: bool, anchor: bool| FrontierMeta {
             sig: FrontierKey {
                 victory: true,
                 av_cents: 10_000 + id * 100,
@@ -4988,52 +4905,37 @@ mod tests {
                 extra_tag: 0,
             },
             av_bucket: (true, 10_000 + id * 100, 50),
-            basin_key: (basin_flip, basin_hold.map(str::to_string)),
-            has_flips: basin_flip.is_some(),
             last_was_hold: hold,
             last_was_turn_flip: flip,
             is_anchor_hold: anchor,
             finished: false,
         };
 
-        // 6 top nodes share basin (Some(1), Some("Sup")), plus 3 nodes from distinct basins,
-        // plus 1 unflipped pure-hold node at the bottom. With beam_width = 6:
-        // basin cap = (6/2).max(2) = 3, so at most 3 of the 6 monopolizers enter the primary pass,
-        // leaving 3 slots for the distinct basins (and reserving an unflipped pure-hold slot).
+        // Top 6 nodes are all flipped non-hold paths; diversity reservations must still keep
+        // Hold (`w>=2`), TurnFlip (`w>=3`), and AnchorHold (`w>=4`) without a hard basin cap.
         let metas = vec![
-            mk_meta(1, Some(1), Some("Sup"), false, true, false),
-            mk_meta(2, Some(1), Some("Sup"), false, true, false),
-            mk_meta(3, Some(1), Some("Sup"), false, true, false),
-            mk_meta(4, Some(1), Some("Sup"), false, true, false),
-            mk_meta(5, Some(1), Some("Sup"), false, true, false),
-            mk_meta(6, Some(1), Some("Sup"), false, true, false),
-            mk_meta(7, Some(3), Some("Carry"), false, true, false),
-            mk_meta(8, Some(4), Some("Healer"), true, false, false),
-            mk_meta(9, Some(6), Some("Sub"), true, false, true),
-            mk_meta(10, None, Some("Sup"), true, false, true),
+            mk_meta(1, false, true, false),
+            mk_meta(2, false, true, false),
+            mk_meta(3, false, true, false),
+            mk_meta(4, false, true, false),
+            mk_meta(5, false, true, false),
+            mk_meta(6, false, true, false),
+            mk_meta(7, true, false, false),
+            mk_meta(8, true, false, true),
         ];
         let picked = prune_frontier_indices(&metas, 6, false);
         assert_eq!(picked.len(), 6);
-        let mono_cnt = picked
-            .iter()
-            .filter(|&&i| metas[i].basin_key == (Some(1), Some("Sup".to_string())))
-            .count();
-        assert_eq!(mono_cnt, 3, "dominant basin must be capped at beam_width/2");
-        assert!(
-            picked.iter().any(|&i| !metas[i].has_flips),
-            "beam_width >= 4 must preserve at least one unflipped trajectory"
-        );
         assert!(picked.iter().any(|&i| metas[i].last_was_hold));
         assert!(picked.iter().any(|&i| metas[i].last_was_turn_flip));
         assert!(picked.iter().any(|&i| metas[i].is_anchor_hold));
 
-        // When distinct basins < beam_width, overflow backfills up to beam_width.
-        let small = vec![
-            mk_meta(1, Some(1), Some("Sup"), false, true, false),
-            mk_meta(2, Some(1), Some("Sup"), false, true, false),
-            mk_meta(3, Some(1), Some("Sup"), true, false, false),
-            mk_meta(4, Some(1), Some("Sup"), true, false, true),
-        ];
+        // AV-bucket cap of 2 still backfills when distinct AV buckets < beam_width.
+        let small: Vec<FrontierMeta> = (1..=4)
+            .map(|id| FrontierMeta {
+                av_bucket: (true, 10_000, 50),
+                ..mk_meta(id, id >= 3, id <= 2, id == 4)
+            })
+            .collect();
         let backfilled = prune_frontier_indices(&small, 4, false);
         assert_eq!(backfilled.len(), 4);
     }
