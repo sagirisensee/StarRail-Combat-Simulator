@@ -840,12 +840,312 @@ fn score_spec_variant(
     Ok((best, sim))
 }
 
+const OPENING_NEAR_TIE_AV: f64 = 1.5;
+const OPENING_NEAR_TIE_DMG_RATIO: f64 = 0.02;
+
+fn canonical_opening_key(spec: &BattleSetupSpec) -> (Vec<String>, Option<String>, Vec<i64>) {
+    let mut tech = spec.technique_users.clone();
+    tech.sort();
+    tech.dedup();
+    let mut buffs = spec.extra_maze_buff_ids.clone();
+    buffs.sort();
+    buffs.dedup();
+    (tech, spec.team_leader.clone(), buffs)
+}
+
+fn compute_opening_diffs(base_spec: &BattleSetupSpec, cand_spec: &BattleSetupSpec) -> Vec<String> {
+    let mut diffs = Vec::new();
+    let base_tech: FxHashSet<&str> = base_spec
+        .technique_users
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let cand_tech: FxHashSet<&str> = cand_spec
+        .technique_users
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for t in &base_spec.technique_users {
+        if !cand_tech.contains(t.as_str()) {
+            diffs.push(format!("tech:-{t}"));
+        }
+    }
+    for t in &cand_spec.technique_users {
+        if !base_tech.contains(t.as_str()) {
+            diffs.push(format!("tech:+{t}"));
+        }
+    }
+    if cand_spec.team_leader != base_spec.team_leader {
+        diffs.push(format!(
+            "leader:{}->{}",
+            base_spec.team_leader.as_deref().unwrap_or("none"),
+            cand_spec.team_leader.as_deref().unwrap_or("none")
+        ));
+    }
+    let base_buffs: FxHashSet<i64> = base_spec.extra_maze_buff_ids.iter().copied().collect();
+    let cand_buffs: FxHashSet<i64> = cand_spec.extra_maze_buff_ids.iter().copied().collect();
+    if base_buffs != cand_buffs {
+        let old_b: Vec<String> = base_spec
+            .extra_maze_buff_ids
+            .iter()
+            .filter(|id| !cand_buffs.contains(id))
+            .map(|id| id.to_string())
+            .collect();
+        let new_b: Vec<String> = cand_spec
+            .extra_maze_buff_ids
+            .iter()
+            .filter(|id| !base_buffs.contains(id))
+            .map(|id| id.to_string())
+            .collect();
+        diffs.push(format!("buff:{}->{}", old_b.join(","), new_b.join(",")));
+    }
+    diffs
+}
+
+fn is_near_tied_opening(cand: &RolloutMetrics, best: &RolloutMetrics) -> bool {
+    if cand.victory != best.victory || cand.defeat != best.defeat {
+        return false;
+    }
+    if cand.victory {
+        if (cand.final_av - best.final_av).abs() <= OPENING_NEAR_TIE_AV {
+            return true;
+        }
+        let denom = best.player_damage.abs().max(1.0);
+        let dmg_gap = (best.player_damage - cand.player_damage) / denom;
+        dmg_gap <= OPENING_NEAR_TIE_DMG_RATIO
+    } else if !cand.defeat {
+        cand.final_wave == best.final_wave
+            && (cand.remaining_enemy_hp_ratio - best.remaining_enemy_hp_ratio).abs() <= 0.02
+    } else {
+        let denom = best.player_damage.abs().max(1.0);
+        ((best.player_damage - cand.player_damage) / denom).abs() <= OPENING_NEAR_TIE_DMG_RATIO
+    }
+}
+
+/// Retains up to `max_keep` distinct opening/buff candidate indices (with index `0` as baseline):
+/// always keeps baseline (`0`), the best alternate, and any near-tied opening within `1.5 AV`
+/// or `2%` damage of the overall best static rollout.
+fn select_opening_shortlist(candidates: &[RolloutMetrics], max_keep: usize) -> Vec<usize> {
+    if candidates.is_empty() || max_keep == 0 {
+        return Vec::new();
+    }
+    let mut selected: Vec<usize> = vec![0];
+    if candidates.len() == 1 || max_keep == 1 {
+        return selected;
+    }
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| compare_rollouts_desc(&candidates[a], &candidates[b]).then_with(|| a.cmp(&b)));
+    let best_idx = order[0];
+    // Always retain the best alternate candidate (distinct from baseline).
+    if let Some(&best_alt) = order.iter().find(|&&i| i != 0) {
+        selected.push(best_alt);
+    }
+    // Fill remaining slots with near-tied candidates (within 1.5 AV or 2% dmg of overall best).
+    let best_m = &candidates[best_idx];
+    for &idx in &order {
+        if selected.len() >= max_keep {
+            break;
+        }
+        if selected.contains(&idx) {
+            continue;
+        }
+        if is_near_tied_opening(&candidates[idx], best_m) {
+            selected.push(idx);
+        }
+    }
+    selected
+}
+
+struct OpeningCandidate {
+    spec: BattleSetupSpec,
+    sim: TurnSimulator,
+    metrics: RolloutMetrics,
+    diffs: Vec<String>,
+}
+
+/// Fast lightweight verification of a shortlisted opening/buff candidate:
+/// compact heuristic top-32 policy grid + 1-pass `refine_ult_delays` + `refine_two_move_lookahead`
+/// (skipping full Beam).
+#[allow(clippy::too_many_arguments)]
+fn fast_verify_opening_candidate(
+    base_sim: &TurnSimulator,
+    team_names: &[String],
+    candidate_policies: &[String],
+    pinned: &BTreeMap<String, String>,
+    solver_priors: &crate::beam::SolverPriors,
+    max_av: f64,
+    max_turns: usize,
+    n_jobs: usize,
+) -> Result<RolloutMetrics, String> {
+    let mut sim = base_sim.clone();
+    let mut sig_sim = sim.clone();
+    sig_sim.auto_ult = false;
+    sig_sim.world.auto_ult = false;
+    let sig_ref = if !sig_sim.battle_started && sig_sim.start_battle(false).is_ok() {
+        &sig_sim
+    } else {
+        &sim
+    };
+    let profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
+        sig_ref,
+        Some(solver_priors),
+    ));
+    let _ = crate::beam::seed_default_ally_targets(&mut sim, &profile);
+    let has_infinite_enemy = profile.signals.has_infinite_enemy;
+
+    let mut grid = generate_policy_grid(team_names, candidate_policies, pinned);
+    reorder_grid_heuristic_first(&mut grid, &profile);
+    grid.truncate(32);
+    if grid.is_empty() {
+        return Err("empty policy grid for opening verification".to_string());
+    }
+
+    let jobs = n_jobs.min(grid.len()).max(1);
+    let next_idx = Mutex::new(0usize);
+    let results: Mutex<Vec<RolloutMetrics>> = Mutex::new(Vec::with_capacity(grid.len()));
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let best_clear_av_bits = std::sync::atomic::AtomicU64::new(max_av.to_bits());
+
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            let next_idx = &next_idx;
+            let results = &results;
+            let first_err = &first_err;
+            let grid = &grid;
+            let best_clear_av_bits = &best_clear_av_bits;
+            let wb = sim.clone();
+            std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(s, move || loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = {
+                        let mut g = next_idx.lock().unwrap();
+                        if *g >= grid.len() {
+                            break;
+                        }
+                        let cur = *g;
+                        *g += 1;
+                        cur
+                    };
+                    let dyn_max_av = if has_infinite_enemy {
+                        max_av
+                    } else {
+                        f64::from_bits(
+                            best_clear_av_bits.load(std::sync::atomic::Ordering::Relaxed),
+                        )
+                        .min(max_av)
+                    };
+                    match evaluate_cloned_rollout(&wb, grid[idx].clone(), dyn_max_av, max_turns) {
+                        Ok((m, _)) => {
+                            if m.victory && !has_infinite_enemy {
+                                let nc = (m.final_av + 0.05).min(max_av);
+                                let mut cur = best_clear_av_bits
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                while nc < f64::from_bits(cur) {
+                                    match best_clear_av_bits.compare_exchange_weak(
+                                        cur,
+                                        nc.to_bits(),
+                                        std::sync::atomic::Ordering::Relaxed,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    ) {
+                                        Ok(_) => break,
+                                        Err(prev) => cur = prev,
+                                    }
+                                }
+                            }
+                            results.lock().unwrap().push(m);
+                        }
+                        Err(e) => {
+                            let mut eg = first_err.lock().unwrap();
+                            if eg.is_none() {
+                                *eg = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn opening verify worker");
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut ranked = results.into_inner().unwrap();
+    ranked.sort_by(|a, b| compare_rollouts_desc(a, b).then_with(|| a.policies.cmp(&b.policies)));
+    let top_pols = ranked[0].policies.clone();
+
+    let t_s = Instant::now();
+    let mut best_sim = sim.clone();
+    for (name, pol) in &top_pols {
+        if let Some(e) = best_sim.world.get_entity_mut(name) {
+            e.policy = pol.clone();
+            e.policy_index = 0;
+        }
+    }
+    best_sim.auto_ult = true;
+    best_sim.world.auto_ult = true;
+    let mut best_sum = best_sim.run_until_av(max_av, max_turns)?;
+    let mut best_m = collect_metrics(
+        &best_sim,
+        &best_sum,
+        top_pols.clone(),
+        t_s.elapsed().as_secs_f64() * 1000.0,
+    );
+
+    let cfg = crate::beam::BeamConfig {
+        beam_width: 4,
+        max_windows: 16,
+        av_budget: max_av,
+        max_turns,
+        workers: n_jobs,
+        priors: solver_priors.clone(),
+        profile,
+    };
+
+    let mut decisions: Vec<crate::beam::UltDecision> = Vec::new();
+    if let Ok(ures) = crate::beam::refine_ult_delays(
+        &sim,
+        &top_pols,
+        &decisions,
+        &[],
+        (best_m.clone(), best_sum.clone(), best_sim.clone()),
+        &cfg,
+        None,
+    ) {
+        if !ures.added_holds.is_empty() {
+            decisions.extend(ures.added_holds);
+            best_m = ures.best_metrics;
+            best_sum = ures.best_summary;
+            best_sim = ures.best_sim;
+        }
+    }
+    if let Ok(lres) = crate::beam::refine_two_move_lookahead(
+        &sim,
+        &top_pols,
+        &decisions,
+        &[],
+        (best_m.clone(), best_sum, best_sim),
+        &cfg,
+        None,
+    ) {
+        if !lres.flips.is_empty() {
+            best_m = lres.best_metrics;
+        }
+    }
+    Ok(best_m)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn optimize_opening_and_buffs(
     loader: &mut GameDataLoader,
     base_spec: &BattleSetupSpec,
     base_sim: &TurnSimulator,
     team_names: &[String],
+    candidate_policies: &[String],
     pinned: &BTreeMap<String, String>,
+    solver_priors: &crate::beam::SolverPriors,
     max_av: f64,
     max_turns: usize,
     n_jobs: usize,
@@ -854,9 +1154,7 @@ fn optimize_opening_and_buffs(
 ) -> Result<(BattleSetupSpec, TurnSimulator, Vec<String>, usize, f64), String> {
     let t0 = Instant::now();
     let probes = build_probe_policies(team_names, base_spec, pinned);
-    let mut best_spec = base_spec.clone();
-    let mut best_sim = base_sim.clone();
-    let mut best_metrics = {
+    let base_metrics = {
         let mut ranked = Vec::with_capacity(probes.len());
         for p in &probes {
             let (m, _) = evaluate_cloned_rollout(base_sim, p.clone(), max_av, max_turns)?;
@@ -865,6 +1163,15 @@ fn optimize_opening_and_buffs(
         ranked.sort_by(compare_rollouts_desc);
         ranked.into_iter().next().unwrap()
     };
+    let mut best_static_idx = 0usize;
+    let mut seen_keys: FxHashSet<(Vec<String>, Option<String>, Vec<i64>)> = FxHashSet::default();
+    seen_keys.insert(canonical_opening_key(base_spec));
+    let mut candidates: Vec<OpeningCandidate> = vec![OpeningCandidate {
+        spec: base_spec.clone(),
+        sim: base_sim.clone(),
+        metrics: base_metrics,
+        diffs: Vec::new(),
+    }];
     let mut evals = 1usize;
 
     // 1) Selectable stage buffs (PF / AS / Peak 3-choice buffs).
@@ -873,8 +1180,6 @@ fn optimize_opening_and_buffs(
             hsr_data::stage::resolve_selectable_stage_buffs(&mut loader.tables, base_spec.stage_id);
         if selectable.len() >= 2 {
             let sel_set: FxHashSet<i64> = selectable.iter().copied().collect();
-            let base_buff_set: FxHashSet<i64> =
-                base_spec.extra_maze_buff_ids.iter().copied().collect();
             let base_other_buffs: Vec<i64> = base_spec
                 .extra_maze_buff_ids
                 .iter()
@@ -884,22 +1189,28 @@ fn optimize_opening_and_buffs(
             for bid in selectable {
                 let mut cand_buffs = base_other_buffs.clone();
                 cand_buffs.push(bid);
-                if cand_buffs.len() == base_buff_set.len()
-                    && cand_buffs.iter().all(|id| base_buff_set.contains(id))
-                {
+                let mut cand_spec = base_spec.clone();
+                cand_spec.extra_maze_buff_ids = cand_buffs;
+                let key = canonical_opening_key(&cand_spec);
+                if !seen_keys.insert(key) {
                     continue;
                 }
-                let mut cand_spec = best_spec.clone();
-                cand_spec.extra_maze_buff_ids = cand_buffs;
                 evals += 1;
                 if let Ok((m, sim)) =
                     score_spec_variant(loader, &cand_spec, &probes, max_av, max_turns, n_jobs)
                 {
-                    if compare_rollouts_desc(&m, &best_metrics) == Ordering::Less {
-                        best_metrics = m;
-                        best_spec = cand_spec;
-                        best_sim = sim;
+                    if compare_rollouts_desc(&m, &candidates[best_static_idx].metrics)
+                        == Ordering::Less
+                    {
+                        best_static_idx = candidates.len();
                     }
+                    let diffs = compute_opening_diffs(base_spec, &cand_spec);
+                    candidates.push(OpeningCandidate {
+                        spec: cand_spec,
+                        sim,
+                        metrics: m,
+                        diffs,
+                    });
                 }
             }
         }
@@ -915,12 +1226,7 @@ fn optimize_opening_and_buffs(
             .cloned()
             .collect();
         let masks = 1usize << n_team;
-        let current_best_spec = best_spec.clone();
-        let current_tech_set: FxHashSet<&str> = current_best_spec
-            .technique_users
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let anchor_spec = candidates[best_static_idx].spec.clone();
         for mask in 0..masks {
             let mut tech = Vec::with_capacity(n_team + non_team_tech.len());
             for (idx, name) in team_names.iter().take(n_team).enumerate() {
@@ -929,83 +1235,126 @@ fn optimize_opening_and_buffs(
                 }
             }
             tech.extend(non_team_tech.iter().cloned());
-            if tech.len() == current_tech_set.len()
-                && tech.iter().all(|t| current_tech_set.contains(t.as_str()))
-            {
+            let mut cand_spec = anchor_spec.clone();
+            cand_spec.technique_users = tech;
+            let key = canonical_opening_key(&cand_spec);
+            if !seen_keys.insert(key) {
                 continue;
             }
-            let mut cand_spec = current_best_spec.clone();
-            cand_spec.technique_users = tech;
             evals += 1;
             if let Ok((m, sim)) =
                 score_spec_variant(loader, &cand_spec, &probes, max_av, max_turns, n_jobs)
             {
-                if compare_rollouts_desc(&m, &best_metrics) == Ordering::Less {
-                    best_metrics = m;
-                    best_spec = cand_spec;
-                    best_sim = sim;
+                if compare_rollouts_desc(&m, &candidates[best_static_idx].metrics)
+                    == Ordering::Less
+                {
+                    best_static_idx = candidates.len();
                 }
+                let diffs = compute_opening_diffs(base_spec, &cand_spec);
+                candidates.push(OpeningCandidate {
+                    spec: cand_spec,
+                    sim,
+                    metrics: m,
+                    diffs,
+                });
             }
         }
 
-        let tech_best_spec = best_spec.clone();
+        let tech_anchor_spec = candidates[best_static_idx].spec.clone();
         for leader in team_names {
-            if tech_best_spec.team_leader.as_deref() == Some(leader.as_str()) {
+            if tech_anchor_spec.team_leader.as_deref() == Some(leader.as_str()) {
                 continue;
             }
-            let mut cand_spec = tech_best_spec.clone();
+            let mut cand_spec = tech_anchor_spec.clone();
             cand_spec.team_leader = Some(leader.clone());
             cand_spec.entry_element = None;
             cand_spec.entry_toughness = None;
+            let key = canonical_opening_key(&cand_spec);
+            if !seen_keys.insert(key) {
+                continue;
+            }
             evals += 1;
             if let Ok((m, sim)) =
                 score_spec_variant(loader, &cand_spec, &probes, max_av, max_turns, n_jobs)
             {
-                if compare_rollouts_desc(&m, &best_metrics) == Ordering::Less {
-                    best_metrics = m;
-                    best_spec = cand_spec;
-                    best_sim = sim;
+                if compare_rollouts_desc(&m, &candidates[best_static_idx].metrics)
+                    == Ordering::Less
+                {
+                    best_static_idx = candidates.len();
                 }
+                let diffs = compute_opening_diffs(base_spec, &cand_spec);
+                candidates.push(OpeningCandidate {
+                    spec: cand_spec,
+                    sim,
+                    metrics: m,
+                    diffs,
+                });
             }
         }
     }
 
-    let mut diffs = Vec::new();
-    for t in &base_spec.technique_users {
-        if !best_spec.technique_users.contains(t) {
-            diffs.push(format!("tech:-{t}"));
+    // Retain up to top-3 distinct candidates (baseline + best alternate + near-tie within 1.5 AV / 2% dmg)
+    // and verify each with a fast lightweight search (top-32 heuristic grid + 1-pass UltDelay + 2-Move).
+    let static_metrics: Vec<RolloutMetrics> = candidates.iter().map(|c| c.metrics.clone()).collect();
+    let shortlist = select_opening_shortlist(&static_metrics, 3);
+    let mut chosen_idx = shortlist[0];
+    if shortlist.len() >= 2 {
+        let mut best_verified: Option<(usize, RolloutMetrics)> = None;
+        let mut verify_notes: Vec<String> = Vec::with_capacity(shortlist.len());
+        for &idx in &shortlist {
+            let cand = &candidates[idx];
+            let label = if cand.diffs.is_empty() {
+                "baseline".to_string()
+            } else {
+                cand.diffs.join("+")
+            };
+            let verified_m = match fast_verify_opening_candidate(
+                &cand.sim,
+                team_names,
+                candidate_policies,
+                pinned,
+                solver_priors,
+                max_av,
+                max_turns,
+                n_jobs,
+            ) {
+                Ok(m) => m,
+                Err(_) => cand.metrics.clone(),
+            };
+            verify_notes.push(format!(
+                "{label}:{:.2}->{:.2}({:.1}M,{})",
+                cand.metrics.final_av,
+                verified_m.final_av,
+                verified_m.player_damage / 1e6,
+                if verified_m.victory {
+                    "W"
+                } else if verified_m.defeat {
+                    "L"
+                } else {
+                    "T"
+                }
+            ));
+            let beats = best_verified.as_ref().is_none_or(|(_, cur)| {
+                compare_rollouts_desc(&verified_m, cur) == Ordering::Less
+            });
+            if beats {
+                best_verified = Some((idx, verified_m));
+            }
         }
-    }
-    for t in &best_spec.technique_users {
-        if !base_spec.technique_users.contains(t) {
-            diffs.push(format!("tech:+{t}"));
+        if let Some((win_idx, _)) = best_verified {
+            chosen_idx = win_idx;
         }
-    }
-    if best_spec.team_leader != base_spec.team_leader {
-        diffs.push(format!(
-            "leader:{}->{}",
-            base_spec.team_leader.as_deref().unwrap_or("none"),
-            best_spec.team_leader.as_deref().unwrap_or("none")
-        ));
-    }
-    if best_spec.extra_maze_buff_ids != base_spec.extra_maze_buff_ids {
-        let old_b: Vec<String> = base_spec
-            .extra_maze_buff_ids
-            .iter()
-            .filter(|id| !best_spec.extra_maze_buff_ids.contains(id))
-            .map(|id| id.to_string())
-            .collect();
-        let new_b: Vec<String> = best_spec
-            .extra_maze_buff_ids
-            .iter()
-            .filter(|id| !base_spec.extra_maze_buff_ids.contains(id))
-            .map(|id| id.to_string())
-            .collect();
-        diffs.push(format!("buff:{}->{}", old_b.join(","), new_b.join(",")));
+        println!(
+            "  Opening/Buff Shortlist Verify (top={}/{}): [{}]",
+            shortlist.len(),
+            candidates.len(),
+            verify_notes.join(" | ")
+        );
     }
 
+    let winner = candidates.swap_remove(chosen_idx);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    Ok((best_spec, best_sim, diffs, evals, elapsed_ms))
+    Ok((winner.spec, winner.sim, winner.diffs, evals, elapsed_ms))
 }
 
 fn reorder_grid_heuristic_first(
@@ -1235,6 +1584,50 @@ fn run_post_beam_refine_chain(
                 final_m = r2.best_metrics;
                 final_sum = r2.best_summary;
                 final_sim = r2.best_sim;
+            }
+        }
+        if deadline.is_none_or(|d| Instant::now() < d) {
+            if let Ok(l2) = crate::beam::refine_two_move_lookahead(
+                targeted_base,
+                policies,
+                &seed_decisions,
+                &combined_flips,
+                (final_m.clone(), final_sum.clone(), final_sim.clone()),
+                seed_cfg,
+                deadline,
+            ) {
+                if !l2.flips.is_empty() {
+                    let lb = &l2.best_metrics;
+                    let flips: Vec<String> = l2
+                        .flips
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{}#{}({}->{},av={:.1})",
+                                f.actor,
+                                f.turn_idx + 1,
+                                f.from,
+                                f.to,
+                                f.av
+                            )
+                        })
+                        .collect();
+                    println!(
+                        "  {label_prefix}ILS 2-Move Re-Polish (evals={}, {:.1}ms): dmg={:.0} ({:+.0}) av={:.2} ({:+.2}) win={} | flips=[{}]",
+                        l2.evaluations,
+                        l2.elapsed_ms,
+                        lb.player_damage,
+                        lb.player_damage - final_m.player_damage,
+                        lb.final_av,
+                        lb.final_av - final_m.final_av,
+                        lb.victory,
+                        flips.join(", ")
+                    );
+                    combined_flips.extend(l2.flips);
+                    final_m = l2.best_metrics;
+                    final_sum = l2.best_summary;
+                    final_sim = l2.best_sim;
+                }
             }
         }
     }
@@ -1739,7 +2132,9 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
             &spec,
             &base_sim,
             &team_names,
+            &args.candidate_policies,
             &pinned,
+            &solver_priors,
             max_av,
             args.max_turns,
             probe_jobs,
@@ -2522,6 +2917,61 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                 final_sim = ru_refined.sim;
                                 seed_decisions = ru_refined.decisions;
                                 combined_flips = ru_refined.flips;
+                            }
+                        }
+                    }
+
+                    // Direct-Seed Refine Track: run a fast un-Beamed refine chain directly from the
+                    // raw top-2 diverse seeds (`decisions=[]`, `turn_flips=[]`) to discover coupled
+                    // 2-move SP swaps + event-anchored ult holds without Beam myopic lock-in.
+                    if seed_idx < 2 && deadline.is_none_or(|d| Instant::now() < d) {
+                        let t_ds = Instant::now();
+                        let mut ds_sim = targeted_base.clone();
+                        for (name, pol) in &pre_beam_winner.policies {
+                            if let Some(e) = ds_sim.world.get_entity_mut(name) {
+                                e.policy = pol.clone();
+                                e.policy_index = 0;
+                            }
+                        }
+                        ds_sim.auto_ult = true;
+                        ds_sim.world.auto_ult = true;
+                        if let Ok(ds_sum) = ds_sim.run_until_av(max_av, args.max_turns) {
+                            let ds_m = collect_metrics(
+                                &ds_sim,
+                                &ds_sum,
+                                pre_beam_winner.policies.clone(),
+                                t_ds.elapsed().as_secs_f64() * 1000.0,
+                            );
+                            let ds_refined = run_post_beam_refine_chain(
+                                &targeted_base,
+                                &pre_beam_winner.policies,
+                                crate::beam::BeamCandidate {
+                                    metrics: ds_m,
+                                    summary: ds_sum,
+                                    sim: ds_sim,
+                                    decisions: Vec::new(),
+                                    turn_flips: Vec::new(),
+                                },
+                                &seed_cfg,
+                                deadline,
+                                1,
+                                "[Direct-Seed] ",
+                            );
+                            if compare_rollouts_desc(&ds_refined.metrics, &final_m)
+                                == Ordering::Less
+                            {
+                                println!(
+                                    "  [Direct-Seed Winner] un-Beamed refine improved {:.2} -> {:.2} AV (dmg {:.0} -> {:.0})",
+                                    final_m.final_av,
+                                    ds_refined.metrics.final_av,
+                                    final_m.player_damage,
+                                    ds_refined.metrics.player_damage
+                                );
+                                final_m = ds_refined.metrics;
+                                final_sum = ds_refined.summary;
+                                final_sim = ds_refined.sim;
+                                seed_decisions = ds_refined.decisions;
+                                combined_flips = ds_refined.flips;
                             }
                         }
                     }
@@ -3570,5 +4020,64 @@ mod tests {
         assert!(s.auto);
         let d = parse_freerun_args(&[]).expect("parse default");
         assert!(!d.auto);
+    }
+
+    #[test]
+    fn test_select_opening_shortlist_keeps_baseline_best_and_near_tie() {
+        let mk = |victory: bool, defeat: bool, av: f64, dmg: f64| RolloutMetrics {
+            policies: vec![],
+            victory,
+            defeat,
+            final_av: av,
+            final_cycle: 2,
+            final_wave: 2,
+            wave_clear_avs: vec![],
+            remaining_enemy_hp_ratio: if victory { 0.0 } else { 0.2 },
+            total_turns: 20,
+            total_actions: 20,
+            ult_count: 6,
+            player_damage: dmg,
+            player_hits: 50,
+            total_damage: dmg,
+            dpav100: dmg,
+            by_actor_damage: BTreeMap::new(),
+            elapsed_ms: 1.0,
+        };
+
+        // idx 0: baseline (278.77 AV, 32.99M)
+        // idx 1: best alternate (278.00 AV, 33.10M)
+        // idx 2: near-tied tech-OFF variant (278.77 AV, 32.93M, within 1.5 AV & 2% dmg)
+        // idx 3: slower distant variant (295.00 AV, 25.00M)
+        let cands = vec![
+            mk(true, false, 278.77, 32_991_615.0),
+            mk(true, false, 278.00, 33_100_000.0),
+            mk(true, false, 278.77, 32_930_612.0),
+            mk(true, false, 295.00, 25_000_000.0),
+        ];
+        assert_eq!(select_opening_shortlist(&cands, 3), vec![0, 1, 2]);
+
+        // Even when baseline is much worse than best alternate, it is always retained.
+        let cands2 = vec![
+            mk(false, false, 427.46, 59_000_000.0),
+            mk(true, false, 337.53, 78_000_000.0),
+            mk(true, false, 350.00, 70_000_000.0),
+        ];
+        assert_eq!(select_opening_shortlist(&cands2, 3), vec![0, 1]);
+
+        // Order-insensitive diff check.
+        let base = BattleSetupSpec {
+            technique_users: vec!["A".to_string(), "B".to_string()],
+            extra_maze_buff_ids: vec![10, 20, 30],
+            team_leader: Some("A".to_string()),
+            ..Default::default()
+        };
+        let reordered = BattleSetupSpec {
+            technique_users: vec!["B".to_string(), "A".to_string()],
+            extra_maze_buff_ids: vec![30, 10, 20],
+            team_leader: Some("A".to_string()),
+            ..Default::default()
+        };
+        assert!(compute_opening_diffs(&base, &reordered).is_empty());
+        assert_eq!(canonical_opening_key(&base), canonical_opening_key(&reordered));
     }
 }
