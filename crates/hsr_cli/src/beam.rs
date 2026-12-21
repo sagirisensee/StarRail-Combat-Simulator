@@ -609,10 +609,12 @@ fn active_transform_states(sim: &TurnSimulator, exclude_actor: &str) -> Vec<(Str
         if let Some(uids) = sim.world.modifier_engine.by_owner.get(&e.name) {
             for &uid in uids {
                 if let Some(m) = sim.world.modifier_engine.get_modifier(uid) {
-                    if m.behavior_flags.contains("Endurance")
-                        && m.name.ends_with("_Ultra")
-                        && !m.is_halo
-                    {
+                    let is_endurance_ultra =
+                        m.behavior_flags.contains("Endurance") && m.name.ends_with("_Ultra");
+                    let disables_ultra = m.sub_modifier_links.iter().any(|(_, sub_name, _)| {
+                        sub_name.to_ascii_lowercase().contains("disableultra")
+                    });
+                    if !m.is_halo && (is_endurance_ultra || disables_ultra) {
                         out.push((e.name.clone(), uid));
                         break;
                     }
@@ -1091,8 +1093,20 @@ pub fn beam_search_ult_timing_with_progress(
                     }
 
                     // Branch B: Selective Hold (1-turn + target-anchored multi-turn holds).
-                    let hold_single_limit = ready_actors.len().min(2);
-                    for actor in ready_actors.iter().take(hold_single_limit) {
+                    // When 3+ allies are ready at the same AV, include the first 2 and the
+                    // last-ordered actor (deduped, max 3) so carries/detonators placed after
+                    // supports by `profile.order_ready_ults` still get single-hold branches.
+                    let mut hold_single_actors: Vec<&String> =
+                        ready_actors.iter().take(2).collect();
+                    if ready_actors.len() >= 3 {
+                        if let Some(last) = ready_actors.last() {
+                            if !hold_single_actors.contains(&last) {
+                                hold_single_actors.push(last);
+                            }
+                        }
+                    }
+                    for actor in hold_single_actors {
+                        let mut emitted_rules: Vec<(HoldRule, Option<String>)> = Vec::new();
                         // Guard against identical-AV `NextTurn` hold clone loops (>2 consecutive
                         // NextTurn holds by the same actor at the exact same AV).
                         let same_av_next_turn_holds = node
@@ -1107,6 +1121,7 @@ pub fn beam_search_ult_timing_with_progress(
                             .filter(|d| d.actor == *actor)
                             .count();
                         if same_av_next_turn_holds < 2 {
+                            emitted_rules.push((HoldRule::NextTurn, None));
                             let mut hold_node = node.clone();
                             hold_node
                                 .held_rules
@@ -1135,6 +1150,7 @@ pub fn beam_search_ult_timing_with_progress(
                                         target_actor: tgt.clone(),
                                         remaining_player_turns: 4,
                                     };
+                                    emitted_rules.push((rule.clone(), None));
                                     let mut h_before = node.clone();
                                     h_before.held_rules.insert(actor.clone(), rule.clone());
                                     h_before.last_was_hold = true;
@@ -1165,6 +1181,7 @@ pub fn beam_search_ult_timing_with_progress(
                                 } else {
                                     None
                                 };
+                                emitted_rules.push((rule_after.clone(), bound_tgt.clone()));
                                 h_after.last_was_hold = true;
                                 h_after.last_was_turn_flip = false;
                                 h_after.decisions.push(UltDecision {
@@ -1191,6 +1208,7 @@ pub fn beam_search_ult_timing_with_progress(
                                         remaining_target_turns: 1,
                                         remaining_player_turns: 4,
                                     };
+                                    emitted_rules.push((rule_self.clone(), None));
                                     let mut h_self = node.clone();
                                     h_self.held_rules.insert(actor.clone(), rule_self.clone());
                                     h_self.last_was_hold = true;
@@ -1229,6 +1247,7 @@ pub fn beam_search_ult_timing_with_progress(
                                     } else {
                                         None
                                     };
+                                    emitted_rules.push((rule_after2.clone(), bound_tgt2.clone()));
                                     h_after2.last_was_hold = true;
                                     h_after2.last_was_turn_flip = false;
                                     h_after2.decisions.push(UltDecision {
@@ -1252,6 +1271,7 @@ pub fn beam_search_ult_timing_with_progress(
                                         remaining_target_turns: 2,
                                         remaining_player_turns: 6,
                                     };
+                                    emitted_rules.push((rule_after_2t.clone(), None));
                                     let mut h_after_2t = node.clone();
                                     h_after_2t
                                         .held_rules
@@ -1289,6 +1309,7 @@ pub fn beam_search_ult_timing_with_progress(
                                     } else {
                                         None
                                     };
+                                    emitted_rules.push((rule_state.clone(), bound_st.clone()));
                                     h_state.last_was_hold = true;
                                     h_state.last_was_turn_flip = false;
                                     h_state.decisions.push(UltDecision {
@@ -1307,6 +1328,7 @@ pub fn beam_search_ult_timing_with_progress(
                                 let rule_wave = HoldRule::UntilNextWave {
                                     start_wave: cur_wave,
                                 };
+                                emitted_rules.push((rule_wave.clone(), None));
                                 let mut h_wave = node.clone();
                                 h_wave.held_rules.insert(actor.clone(), rule_wave.clone());
                                 h_wave.last_was_hold = true;
@@ -1325,6 +1347,11 @@ pub fn beam_search_ult_timing_with_progress(
                             for (p_rule, p_tgt) in
                                 profile.priority_hold_rules(&node.sim, actor, &upcoming)
                             {
+                                let key = (p_rule.clone(), p_tgt.clone());
+                                if emitted_rules.contains(&key) {
+                                    continue;
+                                }
+                                emitted_rules.push(key);
                                 let mut h_prof = node.clone();
                                 h_prof.held_rules.insert(actor.clone(), p_rule.clone());
                                 if let Some(ref pt) = p_tgt {
@@ -3316,6 +3343,88 @@ fn friend_select_ult_allies(sim: &TurnSimulator, actor: &str) -> Vec<String> {
         .map(String::as_str)
         .unwrap_or("Skill03");
     friend_select_allies_for_skill(sim, actor, ult_sk_key)
+}
+
+/// Seed unset `default_ally_target` on controllable `FriendSelect` avatars using
+/// `profile.ally_target_candidates(...).first()` so Phase 1 Policy Grid evaluates
+/// teams with archetype-preferred support targets instead of slot order.
+/// Existing explicit `default_ally_target` values are never overwritten.
+pub(crate) fn seed_default_ally_targets(
+    sim: &mut TurnSimulator,
+    profile: &CompositeProfile,
+) -> Vec<(String, String)> {
+    if profile.profiles.is_empty() {
+        return Vec::new();
+    }
+    let mut prep_sim = sim.clone();
+    prep_sim.auto_ult = false;
+    prep_sim.world.auto_ult = false;
+    if !prep_sim.battle_started && prep_sim.start_battle(false).is_err() {
+        return Vec::new();
+    }
+    let actor_names: Vec<String> = prep_sim
+        .world
+        .entities
+        .iter()
+        .filter(|e| is_controllable_player_avatar(&prep_sim, &e.name))
+        .map(|e| e.name.clone())
+        .collect();
+
+    let mut seeded = Vec::new();
+    for actor in actor_names {
+        let already_set = sim
+            .world
+            .get_entity(&actor)
+            .is_some_and(|e| e.default_ally_target.is_some());
+        if already_set {
+            continue;
+        }
+        let ult_sk_key = prep_sim
+            .world
+            .control_skill_mapping
+            .get(&(actor.clone(), "ControlSkill03".to_string()))
+            .map(String::as_str)
+            .unwrap_or("Skill03");
+        let has_non_ult_fs = prep_sim.skill_sets.get(&actor).is_some_and(|ss| {
+            ss.skill_target_infos.iter().any(|(k, ti)| {
+                k != ult_sk_key
+                    && ti.get("TargetType").and_then(serde_json::Value::as_str)
+                        == Some("FriendSelect")
+            })
+        });
+        let has_ult_fs = has_friend_select_ult(&prep_sim, &actor);
+        let (is_ult, raw_allies) = if has_non_ult_fs {
+            let v = friend_select_allies(&prep_sim, &actor);
+            if v.len() > 1 {
+                (false, v)
+            } else if has_ult_fs {
+                (true, friend_select_ult_allies(&prep_sim, &actor))
+            } else {
+                continue;
+            }
+        } else if has_ult_fs {
+            (true, friend_select_ult_allies(&prep_sim, &actor))
+        } else if has_friend_select_skill(&prep_sim, &actor) {
+            (false, friend_select_allies(&prep_sim, &actor))
+        } else {
+            let sv_tgts = prep_sim.valid_servant_friend_select_targets(&actor);
+            if sv_tgts.is_empty() {
+                continue;
+            }
+            (false, sv_tgts)
+        };
+        if raw_allies.len() <= 1 {
+            continue;
+        }
+        let ranked = profile.ally_target_candidates(&prep_sim, &actor, is_ult, raw_allies);
+        if let Some(best) = ranked.first() {
+            if let Some(e) = sim.world.get_entity_mut(&actor) {
+                e.default_ally_target = Some(best.clone());
+                seeded.push((actor, best.clone()));
+            }
+        }
+    }
+    seeded
 }
 
 pub struct JointTargetSweepResult {

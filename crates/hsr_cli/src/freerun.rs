@@ -203,18 +203,27 @@ fn select_diverse_seeds<'a>(
         }
     }
 
-    // Pass 1: strictly distinct (victory, av_cents) outcomes.
-    for cand in ranked.iter().skip(1) {
-        if seeds.len() >= limit {
-            break;
-        }
-        let cand_av = (cand.victory, (cand.final_av * 100.0).round() as i64);
-        let distinct_av = seeds
-            .iter()
-            .all(|s| (s.victory, (s.final_av * 100.0).round() as i64) != cand_av);
-        if distinct_av {
-            seen_sigs.insert(sig_of(cand));
-            seeds.push(cand);
+    // Pass 1: strictly distinct (victory, av_cents) outcomes, preferring candidates with
+    // >= 2-slot policy distance from existing seeds (falling back to >= 1 if none exist).
+    let policy_distance = |a: &[(String, String)], b: &[(String, String)]| {
+        a.iter().zip(b.iter()).filter(|(x, y)| x != y).count()
+    };
+    for min_pol_dist in [2usize, 1usize] {
+        for cand in ranked.iter().skip(1) {
+            if seeds.len() >= limit {
+                break;
+            }
+            let cand_av = (cand.victory, (cand.final_av * 100.0).round() as i64);
+            let distinct_av = seeds
+                .iter()
+                .all(|s| (s.victory, (s.final_av * 100.0).round() as i64) != cand_av);
+            let diverse_pol = seeds
+                .iter()
+                .all(|s| policy_distance(&cand.policies, &s.policies) >= min_pol_dist);
+            if distinct_av && diverse_pol {
+                seen_sigs.insert(sig_of(cand));
+                seeds.push(cand);
+            }
         }
     }
 
@@ -1460,11 +1469,29 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         .map(|s| t_total + std::time::Duration::from_secs_f64(s.max(1.0)));
 
     let solver_priors = crate::beam::SolverPriors::from_setup(&spec);
+    // Run `start_battle(false)` on a lightweight clone so archetype signal extraction sees
+    // battle-start passive state (e.g. `elation_echo_point_max`, initial modifiers/summons).
+    let mut signal_sim = base_sim.clone();
+    signal_sim.auto_ult = false;
+    signal_sim.world.auto_ult = false;
+    let signal_ref = if !signal_sim.battle_started && signal_sim.start_battle(false).is_ok() {
+        &signal_sim
+    } else {
+        &base_sim
+    };
     let solver_profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
-        &base_sim,
+        signal_ref,
         Some(&solver_priors),
     ));
     let has_infinite_enemy = solver_profile.signals.has_infinite_enemy;
+    let seeded_targets = crate::beam::seed_default_ally_targets(&mut base_sim, &solver_profile);
+    if !seeded_targets.is_empty() {
+        let pairs: Vec<String> = seeded_targets
+            .iter()
+            .map(|(k, v)| format!("{k}->{v}"))
+            .collect();
+        println!("  Seeded Default Targets: [{}]", pairs.join(", "));
+    }
 
     let mut grid = generate_policy_grid(&team_names, &args.candidate_policies, &pinned);
     if (deadline.is_some() && grid.len() > 32) || !solver_profile.profiles.is_empty() {
