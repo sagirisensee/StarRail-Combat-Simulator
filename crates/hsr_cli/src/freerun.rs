@@ -143,6 +143,47 @@ pub struct RolloutMetrics {
     pub elapsed_ms: f64,
 }
 
+/// Returns `true` iff a secondary-target rollout strictly improves clear status,
+/// clear AV (beyond `0.05` slack), or timeout wave/HP progress over `incumbent`.
+/// Equal-AV damage or intermediate-wave ties never evict the primary target.
+fn is_strict_target_improvement(cand: &RolloutMetrics, incumbent: &RolloutMetrics) -> bool {
+    if cand.victory != incumbent.victory {
+        return cand.victory;
+    }
+    if cand.defeat != incumbent.defeat {
+        return !cand.defeat;
+    }
+    if cand.victory && incumbent.victory {
+        return cand.final_av + 0.05 < incumbent.final_av;
+    }
+    if !cand.victory && !incumbent.victory && !cand.defeat && !incumbent.defeat {
+        if cand.final_wave != incumbent.final_wave {
+            return cand.final_wave > incumbent.final_wave;
+        }
+        return cand.remaining_enemy_hp_ratio + 1e-4 < incumbent.remaining_enemy_hp_ratio;
+    }
+    false
+}
+
+/// Builds a compact deduped policy subset for secondary-target coupled probes:
+/// first up to `heuristic_cap` heuristic-ordered policies, unioned with up to
+/// `ranked_cap` top Phase-1 policies.
+fn build_compact_coupled_probe_grid(
+    heuristic_grid: &[Vec<(String, String)>],
+    ranked_entries: &[(RolloutMetrics, Vec<(String, String)>)],
+    heuristic_cap: usize,
+    ranked_cap: usize,
+) -> Vec<Vec<(String, String)>> {
+    let mut alt_grid: Vec<Vec<(String, String)>> =
+        heuristic_grid.iter().take(heuristic_cap).cloned().collect();
+    for (m, _) in ranked_entries.iter().take(ranked_cap) {
+        if !alt_grid.contains(&m.policies) {
+            alt_grid.push(m.policies.clone());
+        }
+    }
+    alt_grid
+}
+
 /// Floating-point AV tolerance (0.001 AV) so sub-millisecond AV noise never overrides
 /// earlier wave clears or higher damage.
 pub const AV_TIE_EPS: f64 = 1e-3;
@@ -1607,9 +1648,10 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
 
     // Coupled FriendSelect target × rotation probe:
     // When the primary controllable FriendSelect support has >= 2 non-self candidates,
-    // don't lock Phase 1 solely to `first()`. Probe the remaining non-self targets (up to top 3
-    // total, bounded when `has_infinite_enemy`, no incumbent clear, or grid > 256) and carry
-    // winning `(ally_targets, policies)` pairs into Smart-Support Sweep and Joint Beam Polish.
+    // don't lock Phase 1 solely to `first()`. Probe a compact deduped subset (top-64
+    // heuristic + top-16 Phase-1 ranked, <= 80 evals per secondary target) for up to 2
+    // alternate non-self targets (top-3 total), and promote a secondary target only when
+    // it strictly improves clear status, clear AV (> 0.05), or timeout progress.
     let coupled_primary = seeded_targets
         .iter()
         .find(|(_, cands, is_ult)| !*is_ult && cands.len() >= 2)
@@ -1618,20 +1660,11 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
         let t1 = &cands[0];
         let alt_targets: Vec<&String> = cands.iter().skip(1).take(2).collect();
         let prev_best_m = ranked_entries[0].0.clone();
-        let mut alt_grid: Vec<Vec<(String, String)>>;
-        if !has_infinite_enemy && prev_best_m.victory && grid.len() <= 256 {
-            alt_grid = grid.clone();
-        } else {
-            alt_grid = grid.iter().take(64).cloned().collect();
-            for (m, _) in ranked_entries.iter().take(16) {
-                if !alt_grid.contains(&m.policies) {
-                    alt_grid.push(m.policies.clone());
-                }
-            }
-        }
+        let alt_grid = build_compact_coupled_probe_grid(&grid, &ranked_entries, 64, 16);
         if !alt_grid.is_empty() {
             let t_probe = Instant::now();
             let mut total_alt_evals = 0usize;
+            let mut promoted_alt_entries: Vec<(RolloutMetrics, Vec<(String, String)>)> = Vec::new();
             for t_alt in alt_targets {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     break;
@@ -1725,24 +1758,34 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 } else {
                     let alt_out = alt_results.into_inner().unwrap();
                     total_alt_evals += alt_out.len();
-                    let alt_assign = vec![(sup.clone(), t_alt.clone())];
-                    ranked_entries.extend(alt_out.into_iter().map(|m| (m, alt_assign.clone())));
+                    let promotes = alt_out
+                        .iter()
+                        .min_by(|a, b| compare_rollouts_desc(a, b))
+                        .is_some_and(|alt_best| {
+                            is_strict_target_improvement(alt_best, &prev_best_m)
+                        });
+                    if promotes {
+                        let alt_assign = vec![(sup.clone(), t_alt.clone())];
+                        promoted_alt_entries
+                            .extend(alt_out.into_iter().map(|m| (m, alt_assign.clone())));
+                    }
                 }
             }
             if total_alt_evals > 0 {
-                ranked_entries.sort_by(|a, b| {
-                    compare_rollouts_desc(&a.0, &b.0)
-                        .then_with(|| a.0.policies.cmp(&b.0.policies))
-                        .then_with(|| a.1.cmp(&b.1))
-                });
-                let best_m = &ranked_entries[0].0;
-                let best_tgt = ranked_entries[0]
-                    .1
-                    .first()
-                    .map(|(_, v)| v.as_str())
-                    .unwrap_or(t1.as_str());
                 let probed_list: Vec<&str> = cands.iter().take(3).map(String::as_str).collect();
-                if compare_rollouts_desc(best_m, &prev_best_m) == Ordering::Less {
+                if !promoted_alt_entries.is_empty() {
+                    ranked_entries.extend(promoted_alt_entries);
+                    ranked_entries.sort_by(|a, b| {
+                        compare_rollouts_desc(&a.0, &b.0)
+                            .then_with(|| a.0.policies.cmp(&b.0.policies))
+                            .then_with(|| a.1.cmp(&b.1))
+                    });
+                    let best_m = &ranked_entries[0].0;
+                    let best_tgt = ranked_entries[0]
+                        .1
+                        .first()
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or(t1.as_str());
                     let pol_str: Vec<String> = best_m
                         .policies
                         .iter()
@@ -1763,7 +1806,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         "  Coupled Target-Rotation Probe [{sup}: {}] (evals={total_alt_evals}, {:.1}ms): kept {sup}->{t1} (av={:.2})",
                         probed_list.join(" vs "),
                         t_probe.elapsed().as_secs_f64() * 1000.0,
-                        best_m.final_av
+                        prev_best_m.final_av
                     );
                 }
             }
@@ -3286,6 +3329,86 @@ mod tests {
             compare_rollouts_desc(&faster_w1, &clean_high_dmg),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn test_strict_target_improvement_preserves_primary_on_ties() {
+        let make = |victory: bool, final_av: f64, wave: i32, hp_ratio: f64, dmg: f64| RolloutMetrics {
+            policies: vec![],
+            victory,
+            defeat: false,
+            final_av,
+            final_cycle: 1,
+            final_wave: wave,
+            wave_clear_avs: vec![100.0],
+            remaining_enemy_hp_ratio: hp_ratio,
+            total_turns: 10,
+            total_actions: 12,
+            ult_count: 2,
+            player_damage: dmg,
+            player_hits: 20,
+            total_damage: dmg,
+            dpav100: dmg,
+            by_actor_damage: BTreeMap::new(),
+            elapsed_ms: 1.0,
+        };
+        let primary = make(true, 222.45, 1, 0.0, 50_000_000.0);
+        // Same-AV higher-damage tie must NOT evict primary.
+        let equal_av_hi_dmg = make(true, 222.45, 1, 0.0, 51_440_000.0);
+        assert!(!is_strict_target_improvement(&equal_av_hi_dmg, &primary));
+        // Tiny sub-0.05 AV difference must NOT evict primary.
+        let tiny_av_diff = make(true, 222.41, 1, 0.0, 60_000_000.0);
+        assert!(!is_strict_target_improvement(&tiny_av_diff, &primary));
+        // Clear AV win (> 0.05 AV faster) MUST promote secondary target.
+        let clear_win = make(true, 197.91, 2, 0.0, 48_000_000.0);
+        let primary_201 = make(true, 201.07, 2, 0.0, 49_000_000.0);
+        assert!(is_strict_target_improvement(&clear_win, &primary_201));
+        // Victory always beats timeout.
+        let timeout_p = make(false, 280.0, 2, 0.2, 40_000_000.0);
+        assert!(is_strict_target_improvement(&primary, &timeout_p));
+        // Timeout progress: higher wave or lower HP ratio promotes; damage-only tie does not.
+        let timeout_same = make(false, 280.0, 2, 0.2, 45_000_000.0);
+        let timeout_better_hp = make(false, 280.0, 2, 0.15, 35_000_000.0);
+        let timeout_better_wave = make(false, 280.0, 3, 0.9, 30_000_000.0);
+        assert!(!is_strict_target_improvement(&timeout_same, &timeout_p));
+        assert!(is_strict_target_improvement(&timeout_better_hp, &timeout_p));
+        assert!(is_strict_target_improvement(&timeout_better_wave, &timeout_p));
+    }
+
+    #[test]
+    fn test_build_compact_coupled_probe_grid_dedupes_and_bounds() {
+        let pol = |id: usize| vec![("A".to_string(), format!("P{id}"))];
+        let mk = |id: usize| RolloutMetrics {
+            policies: pol(id),
+            victory: true,
+            defeat: false,
+            final_av: 100.0 + id as f64,
+            final_cycle: 0,
+            final_wave: 1,
+            wave_clear_avs: vec![],
+            remaining_enemy_hp_ratio: 0.0,
+            total_turns: 1,
+            total_actions: 1,
+            ult_count: 1,
+            player_damage: 1.0,
+            player_hits: 1,
+            total_damage: 1.0,
+            dpav100: 1.0,
+            by_actor_damage: BTreeMap::new(),
+            elapsed_ms: 1.0,
+        };
+        let heuristic_grid: Vec<Vec<(String, String)>> = (0..64).map(pol).collect();
+        // First 8 overlap with top-32 heuristic grid, next 8 are outside.
+        let ranked_entries: Vec<(RolloutMetrics, Vec<(String, String)>)> = (24..50)
+            .map(|i| (mk(i), Vec::new()))
+            .collect();
+        let compact = build_compact_coupled_probe_grid(&heuristic_grid, &ranked_entries, 32, 16);
+        assert_eq!(compact.len(), 40);
+        assert!(compact.len() <= 48);
+        assert_eq!(compact[0], pol(0));
+        assert_eq!(compact[31], pol(31));
+        assert_eq!(compact[32], pol(32));
+        assert_eq!(compact[39], pol(39));
     }
 
     #[test]
