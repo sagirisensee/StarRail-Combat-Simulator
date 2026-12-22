@@ -984,6 +984,86 @@ fn eval_compiled_pred(
             let res = cmp.eval(lhs, *rhs);
             Some(if *inverse { !res } else { res })
         }
+        CP::AttackType { types, inverse } => {
+            let cur = ctx.current_attack_type.as_str();
+            let res = if cur.is_empty() || types.is_empty() {
+                false
+            } else if types.iter().any(|s| s.as_ref() == cur) {
+                true
+            } else {
+                let atk_id = ctx
+                    .attack_attacker_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ctx.caster_id.as_str());
+                if atk_id.is_empty() {
+                    false
+                } else {
+                    let extra = world.regard_as_attack_types(atk_id, cur);
+                    !extra.is_empty()
+                        && types
+                            .iter()
+                            .any(|s| extra.iter().any(|c| c == s.as_ref()))
+                }
+            };
+            Some(if *inverse { !res } else { res })
+        }
+        CP::CurrentSkillType { want_norm, inverse } => {
+            let res = norm_skill_type(&ctx.current_skill_type) == want_norm.as_ref();
+            Some(if *inverse { !res } else { res })
+        }
+        CP::RankActivated {
+            target,
+            trigger_hash,
+            inverse,
+        } => {
+            let res = match resolve_compiled_alias(world, *target, ctx, param_override) {
+                SimpleTarget::None => false,
+                SimpleTarget::One(tid) => world.is_rank_activated(tid, *trigger_hash),
+                SimpleTarget::Fallback => return None,
+            };
+            Some(if *inverse { !res } else { res })
+        }
+        CP::CompareBP { rhs, cmp, inverse } => {
+            let res = cmp.eval(world.current_sp() as f64, *rhs);
+            Some(if *inverse { !res } else { res })
+        }
+        CP::CheckModifierCallBackName { mod_name, inverse } => {
+            let res = ctx.callback_modifier_name == mod_name.as_ref();
+            Some(if *inverse { !res } else { res })
+        }
+        CP::IsDamageCritical { inverse } => {
+            let res = ctx
+                .damage_data
+                .as_ref()
+                .and_then(|d| d.get("IsCrit"))
+                .is_some_and(|&v| v > 0.5);
+            Some(if *inverse { !res } else { res })
+        }
+        CP::IsConvertDamage { inverse } => {
+            let res = ctx
+                .damage_data
+                .as_ref()
+                .and_then(|d| d.get("IsConvertDamage"))
+                .is_some_and(|&v| v > 0.5);
+            Some(if *inverse { !res } else { res })
+        }
+        CP::IsSplitDamage { inverse } => {
+            let res = ctx
+                .damage_data
+                .as_ref()
+                .and_then(|d| d.get("IsSplitDamage"))
+                .is_some_and(|&v| v > 0.5);
+            Some(if *inverse { !res } else { res })
+        }
+        CP::IsInElationTime { inverse } => {
+            let res = world.in_elation_time();
+            Some(if *inverse { !res } else { res })
+        }
+        CP::IsInsertAction { inverse } => {
+            let res = matches!(ctx.current_attack_type.as_str(), "Insert" | "Pursued");
+            Some(if *inverse { !res } else { res })
+        }
     }
 }
 

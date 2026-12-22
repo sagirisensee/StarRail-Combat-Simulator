@@ -430,6 +430,7 @@ pub struct BattleWorld {
     pub entities: Vec<Entity>,
     pub(crate) entity_views: Vec<TargetEntityView>,
     pub(crate) view_base_snaps: Vec<(f64, f64, bool)>,
+    pub(crate) view_owner_stat_epochs: Vec<(u64, u64)>,
     pub(crate) view_dist_snaps: Vec<f64>,
     pub(crate) views_entity_epoch: u64,
     pub(crate) views_dirty_mask: u64,
@@ -662,6 +663,7 @@ impl BattleWorld {
             entities: Vec::new(),
             entity_views: Vec::new(),
             view_base_snaps: Vec::new(),
+            view_owner_stat_epochs: Vec::new(),
             view_dist_snaps: Vec::new(),
             views_entity_epoch: 1,
             views_dirty_mask: u64::MAX,
@@ -1403,6 +1405,7 @@ impl BattleWorld {
         let count = self.entities.len();
         self.entity_views.truncate(count);
         self.view_base_snaps.truncate(count);
+        self.view_owner_stat_epochs.truncate(count);
         self.view_dist_snaps.truncate(count);
         let cur_epoch = (self.modifier_engine.stat_epoch, self.status_mgr.stat_epoch);
         let cur_mod_sig = (cur_epoch.0, 0usize, 0u64);
@@ -1419,8 +1422,15 @@ impl BattleWorld {
                 && ((e.spawn_seq > 0 && self.entity_views[idx].name.len() == e.name.len())
                     || self.entity_views[idx].name == e.name);
 
+            let ent_stat_epoch = (
+                self.modifier_engine.owner_stat_epoch(&e.name),
+                self.status_mgr.stat_epoch,
+            );
+            let ent_epoch_unchanged = epoch_unchanged
+                || (idx < self.view_owner_stat_epochs.len()
+                    && self.view_owner_stat_epochs[idx] == ent_stat_epoch);
             let reuse_stats = same_slot
-                && epoch_unchanged
+                && ent_epoch_unchanged
                 && idx < self.view_base_snaps.len()
                 && self.view_base_snaps[idx]
                     == (e.base_speed, e.base_max_hp, e.have_action_delay);
@@ -1498,6 +1508,11 @@ impl BattleWorld {
                 self.view_base_snaps[idx] = base_snap;
             } else {
                 self.view_base_snaps.push(base_snap);
+            }
+            if idx < self.view_owner_stat_epochs.len() {
+                self.view_owner_stat_epochs[idx] = ent_stat_epoch;
+            } else {
+                self.view_owner_stat_epochs.push(ent_stat_epoch);
             }
             if idx < self.view_dist_snaps.len() {
                 self.view_dist_snaps[idx] = e.distance_remaining;
@@ -2441,6 +2456,43 @@ impl BattleWorld {
                             nxt = nxt.min(mv);
                         }
                         self.write_dynamic_to_target(map, ctx, &tid, kh, nxt)?;
+                    }
+                }
+                Ok(())
+            }
+            CT::ModifyDamageData(entries) => {
+                self.task_count += 1;
+                if ctx.damage_data.is_none() || entries.is_empty() {
+                    return Ok(());
+                }
+                let n = entries.len();
+                if n <= 8 {
+                    let mut vals = [0.0f64; 8];
+                    for (i, entry) in entries.iter().enumerate() {
+                        vals[i] = entry.value.eval(|h| self.resolve_hash_value(h, ctx), 0.0);
+                    }
+                    if let Some(dd) = ctx.damage_data.as_mut() {
+                        for (entry, &val) in entries.iter().zip(&vals[..n]) {
+                            if let Some(slot) = dd.get_mut(entry.key.as_ref()) {
+                                *slot = if entry.is_set { val } else { *slot + val };
+                            } else {
+                                dd.insert(entry.key.to_string(), val);
+                            }
+                        }
+                    }
+                } else {
+                    let vals: Vec<f64> = entries
+                        .iter()
+                        .map(|entry| entry.value.eval(|h| self.resolve_hash_value(h, ctx), 0.0))
+                        .collect();
+                    if let Some(dd) = ctx.damage_data.as_mut() {
+                        for (entry, val) in entries.iter().zip(vals) {
+                            if let Some(slot) = dd.get_mut(entry.key.as_ref()) {
+                                *slot = if entry.is_set { val } else { *slot + val };
+                            } else {
+                                dd.insert(entry.key.to_string(), val);
+                            }
+                        }
                     }
                 }
                 Ok(())

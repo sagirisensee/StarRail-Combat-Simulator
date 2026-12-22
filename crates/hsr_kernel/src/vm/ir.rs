@@ -1062,6 +1062,43 @@ pub enum CompiledPred {
         cmp: CompareOp,
         inverse: bool,
     },
+    AttackType {
+        types: Box<[Box<str>]>,
+        inverse: bool,
+    },
+    CurrentSkillType {
+        want_norm: Box<str>,
+        inverse: bool,
+    },
+    RankActivated {
+        target: CompiledTargetAlias,
+        trigger_hash: i32,
+        inverse: bool,
+    },
+    CompareBP {
+        rhs: f64,
+        cmp: CompareOp,
+        inverse: bool,
+    },
+    CheckModifierCallBackName {
+        mod_name: Box<str>,
+        inverse: bool,
+    },
+    IsDamageCritical {
+        inverse: bool,
+    },
+    IsConvertDamage {
+        inverse: bool,
+    },
+    IsSplitDamage {
+        inverse: bool,
+    },
+    IsInElationTime {
+        inverse: bool,
+    },
+    IsInsertAction {
+        inverse: bool,
+    },
 }
 
 fn compile_elem_bit(raw: &str) -> u8 {
@@ -1310,6 +1347,84 @@ fn try_compile_predicate(map: &serde_json::Map<String, Value>) -> Option<Compile
                 inverse,
             })
         }
+        (12, Some(b'B')) if sb == b"ByAttackType" => {
+            let mut types: Vec<Box<str>> = Vec::new();
+            if let Some(arr) = map.get("AttackTypes").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        types.push(s.into());
+                    }
+                }
+            } else if let Some(s) = map.get("AttackType").and_then(Value::as_str) {
+                if !s.is_empty() {
+                    types.push(s.into());
+                }
+            }
+            Some(CompiledPred::AttackType {
+                types: types.into_boxed_slice(),
+                inverse,
+            })
+        }
+        (18, Some(b'B')) if sb == b"ByCurrentSkillType" => {
+            let want = map
+                .get("SkillType")
+                .and_then(Value::as_str)
+                .unwrap_or("Normal");
+            let want_norm = match want {
+                "BPSkill" | "Skill" => "Skill",
+                other => other,
+            };
+            Some(CompiledPred::CurrentSkillType {
+                want_norm: want_norm.into(),
+                inverse,
+            })
+        }
+        (15, Some(b'B')) if sb == b"ByRankActivated" => {
+            let t_spec = map.get("TargetType").filter(|v| !v.is_null());
+            let target = CompiledTargetAlias::from_spec(t_spec)?;
+            let trigger_hash = map
+                .get("TriggerKey")
+                .and_then(|v| v.as_object())
+                .and_then(|om| om.get("Hash"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32;
+            Some(CompiledPred::RankActivated {
+                target,
+                trigger_hash,
+                inverse,
+            })
+        }
+        (11, Some(b'B')) if sb == b"ByCompareBP" => {
+            let rhs = compile_fixed_float_opt(map.get("CompareValue"), 0.0)?;
+            let cmp = CompareOp::from_str_name(
+                map.get("CompareType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Equal"),
+            )?;
+            Some(CompiledPred::CompareBP { rhs, cmp, inverse })
+        }
+        (27, Some(b'B')) if sb == b"ByCheckModifierCallBackName" => {
+            let mod_name = compile_simple_mod_name(map.get("ModifierName"), None)?;
+            Some(CompiledPred::CheckModifierCallBackName {
+                mod_name: mod_name.into_boxed_str(),
+                inverse,
+            })
+        }
+        (18, Some(b'B')) if sb == b"ByIsDamageCritical" => {
+            Some(CompiledPred::IsDamageCritical { inverse })
+        }
+        (17, Some(b'B')) if sb == b"ByIsConvertDamage" => {
+            Some(CompiledPred::IsConvertDamage { inverse })
+        }
+        (15, Some(b'B')) if sb == b"ByIsSplitDamage" => {
+            Some(CompiledPred::IsSplitDamage { inverse })
+        }
+        (17, Some(b'B')) if sb == b"ByIsInElationTime" => {
+            Some(CompiledPred::IsInElationTime { inverse })
+        }
+        (16, Some(b'B')) if sb == b"ByIsInsertAction" => {
+            Some(CompiledPred::IsInsertAction { inverse })
+        }
         _ => None,
     }
 }
@@ -1424,6 +1539,13 @@ pub struct CompiledSetDynamicValueByAddValue {
     pub raw: Value,
 }
 
+#[derive(Debug, Clone)]
+pub struct CompiledModifyDamageDataEntry {
+    pub key: Box<str>,
+    pub value: DynamicFloatSpec,
+    pub is_set: bool,
+}
+
 /// Direct pre-compiled task IR node for the hottest `ConfigAbility` control-flow and leaf tasks.
 #[derive(Debug, Clone)]
 pub enum CompiledTask {
@@ -1437,6 +1559,7 @@ pub enum CompiledTask {
     IncludeTemplate(Box<CompiledIncludeTemplate>),
     SetDynamicValue(Box<CompiledSetDynamicValue>),
     SetDynamicValueByAddValue(Box<CompiledSetDynamicValueByAddValue>),
+    ModifyDamageData(Box<[CompiledModifyDamageDataEntry]>),
     Raw(Value),
 }
 
@@ -1626,6 +1749,35 @@ pub fn compile_task_list(tasks: &[Value]) -> Arc<[CompiledTask]> {
                         },
                     ))
                 }
+                "ModifyDamageData" => {
+                    if map.contains_key("Property") || map.contains_key("DamageProperty") {
+                        CompiledTask::Raw(task.clone())
+                    } else {
+                        let mut entries = Vec::new();
+                        for (k, v) in map {
+                            if matches!(k.as_str(), "$type" | "TargetType") {
+                                continue;
+                            }
+                            if !matches!(v, Value::Number(_) | Value::Bool(_) | Value::Object(_)) {
+                                continue;
+                            }
+                            let is_set = matches!(
+                                k.as_str(),
+                                "AttackData_ConstFinalDamage"
+                                    | "AttackData_ElationPointNum"
+                                    | "AttackData_EnableElationPointMultiplier"
+                                    | "Attacker_FixedCriticalChance"
+                                    | "AttackData_ForceCritical"
+                            );
+                            entries.push(CompiledModifyDamageDataEntry {
+                                key: k.as_str().into(),
+                                value: DynamicFloatSpec::from_json(v, 0.0),
+                                is_set,
+                            });
+                        }
+                        CompiledTask::ModifyDamageData(entries.into_boxed_slice())
+                    }
+                }
                 _ => CompiledTask::Raw(task.clone()),
             }
         })
@@ -1732,7 +1884,7 @@ fn index_compiled_slice_postfix(
                 index_compiled_slice_postfix(success, postfix_cache);
                 index_compiled_slice_postfix(failed, postfix_cache);
             }
-            CompiledTask::IncludeTemplate(_) => {}
+            CompiledTask::IncludeTemplate(_) | CompiledTask::ModifyDamageData(_) => {}
             CompiledTask::SetDynamicValue(s) => index_value_postfix(&s.raw, postfix_cache),
             CompiledTask::SetDynamicValueByAddValue(s) => {
                 index_value_postfix(&s.raw, postfix_cache)

@@ -678,6 +678,8 @@ pub struct ModifierEngine {
     by_event_owner: FxHashMap<String, FxHashMap<String, FxHashSet<u64>>>,
     stat_cache_by_owner: FxHashMap<String, OwnerStatCache>,
     pub stat_epoch: u64,
+    owner_stat_epochs: FxHashMap<String, u64>,
+    global_stat_epoch: u64,
     reinit_zero_props_by_owner: FxHashMap<String, FxHashSet<String>>,
     deferred_prev_props_by_uid: FxHashMap<u64, FxHashMap<String, f64>>,
     skip_turn_end_uids: FxHashSet<u64>,
@@ -773,11 +775,33 @@ impl ModifierEngine {
         }
     }
 
+    #[inline]
+    fn bump_stat_epoch_for_owner(&mut self, owner_id: &str) {
+        self.stat_epoch = self.stat_epoch.wrapping_add(1);
+        if owner_id.is_empty() || owner_id.starts_with("__") {
+            self.global_stat_epoch = self.stat_epoch;
+        } else if let Some(slot) = self.owner_stat_epochs.get_mut(owner_id) {
+            *slot = self.stat_epoch;
+        } else {
+            self.owner_stat_epochs
+                .insert(owner_id.to_string(), self.stat_epoch);
+        }
+    }
+
+    #[inline]
+    pub fn owner_stat_epoch(&self, owner_id: &str) -> u64 {
+        self.owner_stat_epochs
+            .get(owner_id)
+            .copied()
+            .unwrap_or(0)
+            .max(self.global_stat_epoch)
+    }
+
     pub fn invalidate_stat_cache(&mut self, owner_id: &str) {
         if let Some(cache) = self.stat_cache_by_owner.get_mut(owner_id) {
             cache.valid_mask = 0;
         }
-        self.stat_epoch = self.stat_epoch.wrapping_add(1);
+        self.bump_stat_epoch_for_owner(owner_id);
         self.flush_owner_flags_if_dirty(owner_id);
     }
 
@@ -1659,7 +1683,7 @@ impl ModifierEngine {
                 self.record_team_block_uid(new_uid);
             }
             self.add_owner_flags(params.owner_id, &def.behavior_flags);
-            self.stat_epoch = self.stat_epoch.wrapping_add(1);
+            self.bump_stat_epoch_for_owner(params.owner_id);
             new_uid
         };
 
@@ -1726,7 +1750,7 @@ impl ModifierEngine {
                 if wrote_stat_prop || cleared_stat_prop {
                     self.invalidate_stat_cache(params.owner_id);
                 } else {
-                    self.stat_epoch = self.stat_epoch.wrapping_add(1);
+                    self.bump_stat_epoch_for_owner(params.owner_id);
                 }
             }
         }
@@ -1871,8 +1895,24 @@ impl ModifierEngine {
                     cache.valid_mask = 0;
                 }
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
+                if m.owner_id.is_empty() || m.owner_id.starts_with("__") {
+                    self.global_stat_epoch = self.stat_epoch;
+                } else if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
+                    *slot = self.stat_epoch;
+                } else {
+                    self.owner_stat_epochs
+                        .insert(m.owner_id.clone(), self.stat_epoch);
+                }
             } else if had_props || wrote_static {
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
+                if m.owner_id.is_empty() || m.owner_id.starts_with("__") {
+                    self.global_stat_epoch = self.stat_epoch;
+                } else if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
+                    *slot = self.stat_epoch;
+                } else {
+                    self.owner_stat_epochs
+                        .insert(m.owner_id.clone(), self.stat_epoch);
+                }
             }
             if wrote_static {
                 Some((m.owner_id.clone(), true))
@@ -1956,6 +1996,14 @@ impl ModifierEngine {
                     }
                 }
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
+                if m.owner_id.is_empty() || m.owner_id.starts_with("__") {
+                    self.global_stat_epoch = self.stat_epoch;
+                } else if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
+                    *slot = self.stat_epoch;
+                } else {
+                    self.owner_stat_epochs
+                        .insert(m.owner_id.clone(), self.stat_epoch);
+                }
             }
             let bn = was_empty && !m.properties.is_empty();
             let oid = if bn { Some(m.owner_id.clone()) } else { None };
@@ -2236,7 +2284,7 @@ impl ModifierEngine {
         if had_stat_props || had_def {
             self.invalidate_stat_cache(&owner_id);
         } else if had_props || removed_flags.is_some() {
-            self.stat_epoch = self.stat_epoch.wrapping_add(1);
+            self.bump_stat_epoch_for_owner(&owner_id);
         }
 
         // Cascade DependencyOnRemove if no other instance of mod_name remains on owner
@@ -3967,5 +4015,51 @@ mod tests {
         eng.destroy_modifier(&bundle, s1.uid);
         assert!(eng.owner_prop_uids_slice("Hero").is_empty());
         assert!((eng.get_base_damage_multi_ratio("Hero") - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_per_owner_stat_epoch_isolation_and_global_bump() {
+        let mut eng = ModifierEngine::default();
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_Ep",
+                r#"{"Modifiers":{"M_Spd":{"Properties":{"SpeedDelta":10}}}}"#,
+            )
+            .unwrap();
+        let b0 = eng.owner_stat_epoch("AllyB");
+        let a_inst = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "AllyA",
+                    caster_id: "AllyA",
+                    mod_name: "M_Spd",
+                    ability_name: "Ab_Ep",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let a1 = eng.owner_stat_epoch("AllyA");
+        assert!(a1 > b0);
+        assert_eq!(eng.owner_stat_epoch("AllyB"), b0);
+
+        eng.stack_property(a_inst.uid, "SpeedDelta", 5.0, false, false);
+        assert!(eng.owner_stat_epoch("AllyA") > a1);
+        assert_eq!(eng.owner_stat_epoch("AllyB"), b0);
+
+        eng.add_modifier(
+            &bundle,
+            AddModifierParams {
+                owner_id: "__LEVEL__",
+                caster_id: "__LEVEL__",
+                mod_name: "M_Spd",
+                ability_name: "Ab_Ep",
+                ..Default::default()
+            },
+            |_| 0.0,
+        );
+        assert!(eng.owner_stat_epoch("AllyB") > b0);
     }
 }
