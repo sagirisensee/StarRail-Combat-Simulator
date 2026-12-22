@@ -142,6 +142,12 @@ impl TargetWorld for BattleWorld {
         total
     }
 
+    fn entity_dynamic_value(&self, entity_id: &str, key_hash: i32) -> f64 {
+        self.entity_dynamics
+            .get_str(entity_id, key_hash)
+            .unwrap_or(0.0)
+    }
+
     fn elation_time_units(&self) -> &[String] {
         &self.elation_time_units
     }
@@ -657,6 +663,52 @@ impl PredicateWorld for BattleWorld {
             })
             .min_by_key(|(cat, sp, seq, _, _, _)| (*cat, *sp, *seq))
             .map(|(_, _, _, name, kind, tags)| (name, kind, tags))
+    }
+
+    fn check_insert_action(
+        &self,
+        caster_filter: Option<&[String]>,
+        action_type: Option<&str>,
+        custom_tag: Option<&str>,
+        selection: &str,
+        ctx: &ExecutionContext,
+    ) -> bool {
+        let matches_filters = |actor: &str, tags: &[String], is_insert: bool| -> bool {
+            if let Some(cf) = caster_filter {
+                if !cf.iter().any(|c| c == actor) {
+                    return false;
+                }
+            }
+            if let Some(ct) = custom_tag {
+                if !tags.iter().any(|t| t == ct) {
+                    return false;
+                }
+            }
+            if let Some(at) = action_type {
+                let ok_at = match at {
+                    "Insert" => is_insert,
+                    _ => true,
+                };
+                if !ok_at {
+                    return false;
+                }
+            }
+            true
+        };
+        if selection == "Pending" {
+            return self.scheduler.all_pending_intents().any(|it| {
+                if let Some(crate::vm::executor::ScheduledPayload::InsertAction { action }) =
+                    self.scheduled_payloads.get(&it.payload_id)
+                {
+                    matches_filters(&action.name, &action.custom_tags, true)
+                } else {
+                    false
+                }
+            });
+        }
+        let is_insert = self.in_insert_action
+            || matches!(ctx.current_attack_type.as_str(), "Insert" | "Pursued");
+        is_insert && matches_filters(&ctx.caster_id, &ctx.param_strings, is_insert)
     }
 
     fn has_infinite_monster_wave_left(&self) -> bool {

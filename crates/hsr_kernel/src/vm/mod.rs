@@ -20,4 +20,5 @@ pub mod predicates;
 pub mod prunable;
 pub mod replay_oracle;
 pub mod target_alias;
+pub mod world;
 pub mod world_traits;

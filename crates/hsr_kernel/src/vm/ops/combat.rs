@@ -3091,4 +3091,933 @@ impl BattleWorld {
         ok
     }
 
+
+    pub(crate) fn exec_arm_set_bp_feature(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let mod_name = {
+            let s = str_val(
+                map.get("SpecialBpFeature")
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("ModifierName")),
+            );
+            if s.is_empty() {
+                str_val(map.get("ModifierName"))
+            } else {
+                s
+            }
+        };
+        if !mod_name.is_empty() {
+            let targets: Vec<String> = if let Some(tt_spec) = map.get("TargetType") {
+                resolve_target_type(self, Some(tt_spec), ctx)
+            } else {
+                let owner = ctx
+                    .modifier_owner_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ctx.caster_id.as_str());
+                if owner.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![owner.to_string()]
+                }
+            };
+            for tid in targets {
+                let mut add_ctx = ctx.clone();
+                add_ctx.ability_target_ids = vec![tid.clone()];
+                let _ = self.add_modifier_with_lifecycle(
+                    &tid,
+                    &mod_name,
+                    &mod_name,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    false,
+                    FxHashMap::default(),
+                    FxHashMap::default(),
+                    &add_ctx,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_modify_damage_data(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        // Legacy Property/DamageProperty + Value schema (synthetic tests)
+        if let Some(field) = map
+            .get("Property")
+            .or_else(|| map.get("DamageProperty"))
+            .and_then(Value::as_str)
+        {
+            let val = self.eval_dynamic_value(map.get("Value"), ctx, 0.0);
+            let op = map.get("ModifyType").and_then(Value::as_str).unwrap_or("Add");
+            if let Some(dd) = ctx.damage_data.as_mut() {
+                let cur = dd.get(field).copied().unwrap_or(0.0);
+                let nxt = match op {
+                    "Set" | "Replace" => val,
+                    "Multiply" => cur * val,
+                    _ => cur + val,
+                };
+                dd.insert(field.to_string(), nxt);
+            }
+        } else if ctx.damage_data.is_some() {
+            // Official ConfigAbility top-level key schema (1-to-1 with modifier_ops.py)
+            let mut updates: Vec<(String, f64, bool)> = Vec::new();
+            for (k, v) in map {
+                if matches!(k.as_str(), "$type" | "TargetType") {
+                    continue;
+                }
+                if !matches!(v, Value::Number(_) | Value::Bool(_) | Value::Object(_)) {
+                    continue;
+                }
+                let val = self.eval_dynamic_value(Some(v), ctx, 0.0);
+                let is_set = matches!(
+                    k.as_str(),
+                    "AttackData_ConstFinalDamage"
+                        | "AttackData_ElationPointNum"
+                        | "AttackData_EnableElationPointMultiplier"
+                        | "Attacker_FixedCriticalChance"
+                        | "AttackData_ForceCritical"
+                );
+                updates.push((k.clone(), val, is_set));
+            }
+            if let Some(dd) = ctx.damage_data.as_mut() {
+                for (k, val, is_set) in updates {
+                    if is_set {
+                        dd.insert(k, val);
+                    } else {
+                        *dd.entry(k).or_insert(0.0) += val;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_modify_sp(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = if let Some(tt_spec) = map.get("TargetType") {
+            resolve_target_type(self, Some(tt_spec), ctx)
+        } else {
+            vec![ctx
+                .modifier_owner_id
+                .clone()
+                .unwrap_or_else(|| ctx.caster_id.clone())]
+        };
+        let mfunc = map
+            .get("ModifyFunction")
+            .and_then(Value::as_str)
+            .unwrap_or("Add");
+        let val = self.eval_dynamic_value(
+            if map.contains_key("ModifyValue") {
+                map.get("ModifyValue")
+            } else {
+                map.get("Value")
+            },
+            ctx,
+            0.0,
+        );
+        let ignore_block = map
+            .get("IgnoreBlock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        for tid in targets {
+            if tid.is_empty() || tid == "__LEVEL__" {
+                continue;
+            }
+            let ep_tid = match self.get_entity(&tid) {
+                Some(e) if e.is_memosprite && e.max_energy <= 0.0 => {
+                    match e.master_name.clone() {
+                        Some(mn) => mn,
+                        None => continue,
+                    }
+                }
+                Some(_) => tid.clone(),
+                None => continue,
+            };
+            let (uses_special, is_blocked) = self
+                .get_entity(&ep_tid)
+                .map(|e| (e.uses_special_sp, e.blocked_command_types.contains("ModifySP")))
+                .unwrap_or((false, false));
+            if !ignore_block
+                && (is_blocked
+                    || (uses_special && !(mfunc == "Set" && ep_tid == ctx.caster_id)))
+            {
+                continue;
+            }
+            if let Some(e) = self.get_entity_mut(&ep_tid) {
+                let max_ep = e.max_energy;
+                match mfunc {
+                    "Set" => {
+                        e.energy = if max_ep > 0.0 {
+                            val.clamp(0.0, max_ep)
+                        } else {
+                            val.max(0.0)
+                        };
+                    }
+                    "Sub" | "Minus" => {
+                        e.energy = (e.energy - val).max(0.0);
+                    }
+                    _ => {
+                        e.energy = if max_ep > 0.0 {
+                            (e.energy + val).clamp(0.0, max_ep)
+                        } else {
+                            (e.energy + val).max(0.0)
+                        };
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_modify_sp_new(
+        &mut self,
+        t: &str,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let sp_base = self.active_skill_sp_base.unwrap_or(0.0);
+        let is_special = t == "RPG.GameCore.ModifySpecialSP";
+        let ignore_block = map
+            .get("IgnoreBlock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || is_special;
+        for tid in targets {
+            if tid.is_empty() || tid == "__LEVEL__" {
+                continue;
+            }
+            let ep_tid = match self.get_entity(&tid) {
+                Some(e) if e.is_memosprite && e.max_energy <= 0.0 => {
+                    match e.master_name.clone() {
+                        Some(mn) => mn,
+                        None => continue,
+                    }
+                }
+                Some(_) => tid.clone(),
+                None => continue,
+            };
+            let (uses_special, is_blocked) = self
+                .get_entity(&ep_tid)
+                .map(|e| (e.uses_special_sp, e.blocked_command_types.contains("ModifySP")))
+                .unwrap_or((false, false));
+            if !ignore_block && (is_blocked || uses_special) {
+                continue;
+            }
+            let err = self.calculate_entity_stat(&ep_tid, StatType::Err, false, None);
+            let max_ep = self
+                .get_entity(&ep_tid)
+                .map(|e| e.max_energy)
+                .unwrap_or(0.0);
+            if let Some(sv) = map.get("SetValue") {
+                let cur_e = self.get_entity(&ep_tid).map(|e| e.energy).unwrap_or(0.0);
+                let v = self.eval_dynamic_value(Some(sv), ctx, cur_e);
+                if let Some(e) = self.get_entity_mut(&ep_tid) {
+                    e.energy = if max_ep > 0.0 {
+                        v.clamp(0.0, max_ep)
+                    } else {
+                        v.max(0.0)
+                    };
+                }
+                self.check_property_changes(Some(&ep_tid))?;
+                continue;
+            }
+            if let Some(sr) = map.get("SetMaxSPRatio") {
+                let r = self.eval_dynamic_value(Some(sr), ctx, 0.0);
+                if max_ep > 0.0 {
+                    if let Some(e) = self.get_entity_mut(&ep_tid) {
+                        e.energy = (max_ep * r).clamp(0.0, max_ep);
+                    }
+                    self.check_property_changes(Some(&ep_tid))?;
+                }
+                continue;
+            }
+            let mut total_gain = 0.0;
+            if let Some(v) = map.get("AddValue") {
+                total_gain += self.eval_dynamic_value(Some(v), ctx, 0.0) * err;
+            }
+            if let Some(v) = map.get("AddMaxSPRatio") {
+                total_gain += max_ep * self.eval_dynamic_value(Some(v), ctx, 0.0) * err;
+            }
+            if let Some(v) = map.get("AddRatio") {
+                self.skill_sp_ratio_granted = true;
+                self.skill_sp_explicit_modify_granted = true;
+                total_gain += sp_base * self.eval_dynamic_value(Some(v), ctx, 0.0) * err;
+            }
+            if let Some(v) = map.get("FixedAddValue") {
+                total_gain += self.eval_dynamic_value(Some(v), ctx, 0.0);
+            }
+            if let Some(v) = map.get("FixedAddMaxSPRatio") {
+                total_gain += max_ep * self.eval_dynamic_value(Some(v), ctx, 0.0);
+            }
+            if let Some(v) = map.get("FixedAddRatio") {
+                self.skill_sp_ratio_granted = true;
+                self.skill_sp_explicit_modify_granted = true;
+                total_gain += sp_base * self.eval_dynamic_value(Some(v), ctx, 0.0);
+            }
+            if total_gain != 0.0 {
+                if let Some(e) = self.get_entity_mut(&ep_tid) {
+                    e.energy = if max_ep > 0.0 {
+                        (e.energy + total_gain).clamp(0.0, max_ep)
+                    } else {
+                        (e.energy + total_gain).max(0.0)
+                    };
+                }
+                self.check_property_changes(Some(&ep_tid))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_hp(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let change_reason = str_val(map.get("ChangeReason"));
+        if map.contains_key("ModifyRatio") {
+            let ratio = self.eval_dynamic_value(map.get("ModifyRatio"), ctx, -1.0);
+            if ratio >= 0.0 {
+                for tid in targets {
+                    let eligible = self.get_entity(&tid).is_some_and(|e| {
+                        if e.is_infinite_hp && change_reason == "DirtyHPDamage" {
+                            return false;
+                        }
+                        e.current_hp > 0.0
+                            || e.vm_limbo_pending
+                            || e.in_deathrattle_limbo
+                            || e.in_servant_init
+                    });
+                    if !eligible {
+                        continue;
+                    }
+                    let max_hp = self.calculate_entity_stat(&tid, StatType::MaxHpPercent, false, None);
+                    let mut delta = 0.0;
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        let eff_max = if max_hp > 0.0 { max_hp } else { e.base_max_hp };
+                        let old_hp = e.current_hp;
+                        e.current_hp = (eff_max * ratio).clamp(0.0, eff_max);
+                        e.hp_explicitly_set = true;
+                        if e.current_hp > 0.0 {
+                            e.vm_limbo_pending = false;
+                            e.vm_phase_change_pending = false;
+                        }
+                        delta = e.current_hp - old_hp;
+                    }
+                    if delta.abs() > 1e-6 {
+                        self.sync_hp_shared_subtargets(&tid);
+                        let mut hp_ctx = ExecutionContext::new(tid.clone(), "");
+                        hp_ctx.param_entity_id = Some(ctx.caster_id.clone());
+                        hp_ctx.change_value = delta;
+                        hp_ctx.change_reason = change_reason.clone();
+                        self.dispatch_event("OnHPChange", Some(&tid), &mut hp_ctx)?;
+                        let mut l_ctx = ExecutionContext::new(tid.clone(), "");
+                        l_ctx.param_entity_id = Some(tid.clone());
+                        l_ctx.change_value = delta;
+                        self.dispatch_event("OnListenHPChange", None, &mut l_ctx)?;
+                    }
+                }
+            }
+        } else {
+            let val = self.eval_dynamic_value(
+                map.get("ModifyValue").or_else(|| map.get("Value")),
+                ctx,
+                -1.0,
+            );
+            if val >= 0.0 {
+                for tid in targets {
+                    let eligible = self.get_entity(&tid).is_some_and(|e| {
+                        if e.is_infinite_hp && change_reason == "DirtyHPDamage" {
+                            return false;
+                        }
+                        e.current_hp > 0.0 || e.in_servant_init
+                    });
+                    if !eligible {
+                        continue;
+                    }
+                    let max_hp = self.calculate_entity_stat(&tid, StatType::MaxHpPercent, false, None);
+                    let mut delta = 0.0;
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        let eff_max = if max_hp > 0.0 { max_hp } else { e.base_max_hp.max(val) };
+                        let old_hp = e.current_hp;
+                        e.current_hp = val.clamp(0.0, eff_max);
+                        e.hp_explicitly_set = true;
+                        delta = e.current_hp - old_hp;
+                    }
+                    if delta.abs() > 1e-6 {
+                        self.sync_hp_shared_subtargets(&tid);
+                        let mut hp_ctx = ExecutionContext::new(tid.clone(), "");
+                        hp_ctx.param_entity_id = Some(ctx.caster_id.clone());
+                        hp_ctx.change_value = delta;
+                        hp_ctx.change_reason = change_reason.clone();
+                        self.dispatch_event("OnHPChange", Some(&tid), &mut hp_ctx)?;
+                        let mut l_ctx = ExecutionContext::new(tid.clone(), "");
+                        l_ctx.param_entity_id = Some(tid.clone());
+                        l_ctx.change_value = delta;
+                        self.dispatch_event("OnListenHPChange", None, &mut l_ctx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_lose_hp(
+        &mut self,
+        t: &str,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let can_kill = map.get("CanKill").and_then(Value::as_bool).unwrap_or(false);
+        let consume_shield = map
+            .get("ConsumeShield")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ratio_type = map
+            .get("RatioType")
+            .and_then(Value::as_str)
+            .unwrap_or("CurrentHP");
+        let has_dmg_val = map.contains_key("DamageValue") && !map.contains_key("Ratio");
+        let has_ratio = map.contains_key("Ratio") || t == "RPG.GameCore.LoseHPByRatio";
+        let ratio_or_val = self.eval_dynamic_value(
+            if has_dmg_val {
+                map.get("DamageValue")
+            } else {
+                map.get("Ratio")
+                    .or_else(|| map.get("LoseHPValue"))
+                    .or_else(|| map.get("Value"))
+            },
+            ctx,
+            0.0,
+        );
+        let explicit_floor = map
+            .get("Floor")
+            .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0));
+        let dyn_set = str_val(map.get("DynamicFloatSet"));
+        for tid in targets {
+            let max_hp =
+                self.calculate_entity_stat(&tid, StatType::MaxHpPercent, false, None);
+            let Some((cur_hp, is_enemy, is_inf, neg_enabled)) = self
+                .get_entity(&tid)
+                .map(|e| {
+                    (
+                        e.current_hp,
+                        e.is_enemy,
+                        e.is_infinite_hp,
+                        e.negative_hp_enabled,
+                    )
+                })
+            else {
+                continue;
+            };
+            if is_inf || cur_hp <= 0.0 {
+                continue;
+            }
+            let raw_loss = if has_dmg_val || !has_ratio {
+                ratio_or_val
+            } else {
+                let base = if ratio_type == "CurrentHP" {
+                    cur_hp
+                } else {
+                    max_hp
+                };
+                base * ratio_or_val
+            };
+            if raw_loss <= 0.0 {
+                continue;
+            }
+            let _ = can_kill;
+            let eff_floor = if let Some(fl) = explicit_floor {
+                fl
+            } else if is_enemy {
+                0.0
+            } else if neg_enabled {
+                1.0
+            } else if has_ratio
+                && !has_dmg_val
+                && ratio_type == "CurrentHP"
+                && ratio_or_val >= 1.0 - 1e-6
+            {
+                0.0
+            } else {
+                1.0
+            };
+            let mut rem = raw_loss;
+            let mut actual_loss = 0.0;
+            let mut lock_hp_reached = false;
+            let mut should_fire_mortal = false;
+            let mut phase_floor = eff_floor;
+            let mut limbo_triggered = false;
+            if consume_shield && rem > 0.0 {
+                if is_enemy {
+                    rem = self.intercept_single_block_damage(&tid, rem, false)?.0;
+                }
+                if rem > 0.0 {
+                    rem = self.intercept_team_block_damage(&tid, rem)?;
+                }
+                if rem > 0.0 {
+                    rem = self.absorb_entity_shield(&tid, rem, false)?.1;
+                }
+            }
+            if let Some(e) = self.get_entity_mut(&tid) {
+                if e.is_enemy && !e.is_infinite_hp && rem > 0.0 && e.current_hp > 0.0 && e.current_hp - rem <= 0.0 {
+                    if e.monster_phase.max(1) < e.max_phase.max(1) {
+                        phase_floor = phase_floor.max(1.0);
+                        e.vm_limbo_pending = true;
+                        limbo_triggered = true;
+                    } else if phase_floor <= 0.0 {
+                        should_fire_mortal = true;
+                    }
+                }
+            }
+            if should_fire_mortal {
+                let mut mortal_ctx = ExecutionContext::new(&tid, "");
+                mortal_ctx.param_entity_id = Some(ctx.caster_id.clone());
+                mortal_ctx.change_value = rem;
+                self.dispatch_event("OnBeforeMortallyWonded", Some(&tid), &mut mortal_ctx)?;
+            }
+            if let Some(e) = self.get_entity_mut(&tid) {
+                let locked_floor = e.min_locked_hp_floor();
+                let before_hp = e.current_hp;
+                if locked_floor > 0.0
+                    && before_hp >= locked_floor - 1e-6
+                    && before_hp - rem < locked_floor
+                {
+                    lock_hp_reached = true;
+                }
+                let hp_floor = phase_floor.max(locked_floor);
+                actual_loss = (e.current_hp - hp_floor).min(rem).max(0.0);
+                if actual_loss > 0.0 {
+                    e.current_hp -= actual_loss;
+                }
+            }
+            if lock_hp_reached {
+                let mut lock_ctx = ExecutionContext::new(&tid, "");
+                lock_ctx.param_entity_id = Some(tid.clone());
+                self.dispatch_event("OnLockHPThresholdReached", Some(&tid), &mut lock_ctx)?;
+            }
+            if actual_loss > 0.0 {
+                if self.diag.trace_enabled && is_enemy && actual_loss > 1000.0 {
+                    self.diag.delay_diag.push((
+                        self.current_av,
+                        tid.clone(),
+                        raw_loss,
+                        actual_loss,
+                        format!("lose_hp(ab={},src={},amt={actual_loss:.1})", ctx.ability_name, ctx.caster_id),
+                        self.current_turn_entity.clone().unwrap_or_default(),
+                        Vec::new(),
+                    ));
+                }
+                if !dyn_set.is_empty() && max_hp > 0.0 {
+                    self.entity_dynamics.insert(
+                        (ctx.caster_id.clone(), dotnet_hash(&dyn_set)),
+                        actual_loss / max_hp,
+                    );
+                }
+                self.sync_hp_shared_subtargets(&tid);
+                self.emit_hp_change(&tid, -actual_loss, None, "", false)?;
+                let became_dead = is_enemy
+                    && !is_inf
+                    && self
+                        .get_entity(&tid)
+                        .is_some_and(|e| e.current_hp <= 0.0);
+                if became_dead {
+                    if self.modifier_engine.has_behavior_flag(&tid, "Deathrattle", None) {
+                        if let Some(te) = self.get_entity_mut(&tid) {
+                            te.in_deathrattle_limbo = true;
+                        }
+                    }
+                    let eff_killer = if ctx.caster_id == "__LEVEL__" || ctx.caster_id == tid {
+                        ctx.param_entity_id
+                            .clone()
+                            .unwrap_or_else(|| ctx.caster_id.clone())
+                    } else {
+                        ctx.caster_id.clone()
+                    };
+                    if !self.pending_dying_entities.iter().any(|(d, _)| d == &tid) {
+                        self.pending_dying_entities.push((tid.clone(), eff_killer));
+                    }
+                }
+            }
+            if limbo_triggered {
+                let eff_killer = if ctx.caster_id == "__LEVEL__" || ctx.caster_id == tid {
+                    ctx.param_entity_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone())
+                } else {
+                    ctx.caster_id.clone()
+                };
+                self.trigger_or_defer_limbo(&tid, &eff_killer)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_reinit_property(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let mut targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        if targets.is_empty() {
+            targets.push(
+                ctx.modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone()),
+            );
+        }
+        let prop = map.get("Property").and_then(Value::as_str).unwrap_or("");
+        let val = self.eval_dynamic_value(map.get("InitValue"), ctx, 0.0);
+        let has_min = map.contains_key("MinValue");
+        let has_max = map.contains_key("MaxValue");
+        let min_v = if has_min {
+            Some(self.eval_dynamic_value(map.get("MinValue"), ctx, 0.0))
+        } else {
+            None
+        };
+        let max_v = if has_max {
+            Some(self.eval_dynamic_value(map.get("MaxValue"), ctx, 0.0))
+        } else {
+            None
+        };
+        for tid in targets {
+            if !prop.is_empty() && (has_min || has_max) {
+                let is_zero = min_v.is_some_and(|v| v.abs() < 1e-12)
+                    && max_v.is_some_and(|v| v.abs() < 1e-12);
+                self.modifier_engine
+                    .set_reinit_zero_prop(&tid, prop, is_zero);
+            }
+            if prop == "BaseHP" && val > 0.0 {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.base_max_hp = val;
+                    e.base_white_hp = val;
+                    if e.current_hp > val {
+                        e.current_hp = val;
+                    }
+                }
+                self.sync_views_fast();
+            } else if prop == "ElationEchoPoint" && has_max {
+                let mv = max_v.unwrap_or(0.0).max(0.0);
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.elation_echo_point_max = Some(mv);
+                }
+            }
+        }
+        if !prop.is_empty() && (has_min || has_max) {
+            self.sync_views_fast();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_force_kill(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let mute_death = map
+            .get("MuteAllTriggerDeath")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mute_hp_change = map
+            .get("MuteHpChange")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        for tid in targets {
+            let Some((
+                is_enemy,
+                is_memosprite,
+                is_battle_event,
+                is_countdown,
+                master_name,
+                prev_hp,
+                in_limbo_now,
+                pending_dr_now,
+            )) = self.get_entity(&tid).map(|e| {
+                (
+                    e.is_enemy,
+                    e.is_memosprite,
+                    e.is_battle_event,
+                    e.is_countdown,
+                    e.master_name.clone(),
+                    e.current_hp,
+                    e.in_deathrattle_limbo,
+                    e.pending_deathrattle_actions,
+                )
+            })
+            else {
+                continue;
+            };
+            if is_enemy
+                && in_limbo_now
+                && pending_dr_now > 0
+                && self.modifier_engine.has_behavior_flag(&tid, "Deathrattle", None)
+            {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.die_immediately_after_deathrattle = true;
+                }
+                continue;
+            }
+            if is_memosprite {
+                let mut dr_ctx = ExecutionContext::new(&tid, "");
+                dr_ctx.param_entity_id = Some(tid.clone());
+                self.dispatch_event("OnDeathrattle", Some(&tid), &mut dr_ctx)?;
+                if let Some(mname) = master_name.as_deref() {
+                    let mut tdr_ctx = ExecutionContext::new(mname, "");
+                    tdr_ctx.param_entity_id = Some(tid.clone());
+                    self.dispatch_event("OnTriggerDeathrattle", Some(mname), &mut tdr_ctx)?;
+                }
+                if !mute_death {
+                    let mut has_enemy_td =
+                        self.has_enemy_cast_trigger_death_modifier(&tid);
+                    if !has_enemy_td {
+                        if let Some(mname) = master_name.as_deref() {
+                            has_enemy_td =
+                                self.has_enemy_cast_trigger_death_modifier(mname);
+                        }
+                    }
+                    if has_enemy_td {
+                        let mut td_ctx = ExecutionContext::new(&tid, "");
+                        td_ctx.param_entity_id = Some(tid.clone());
+                        self.dispatch_event("OnTriggerDeath", Some(&tid), &mut td_ctx)?;
+                    }
+                }
+            }
+            if !mute_death && (prev_hp > 0.0 || is_memosprite) {
+                let mut obd_ctx = ExecutionContext::new(&tid, "");
+                obd_ctx.param_entity_id = Some(ctx.caster_id.clone());
+                self.dispatch_event("OnBeforeDying", Some(&tid), &mut obd_ctx)?;
+            }
+            let (was_limbo, was_deferred_die, deferred_killer) = if let Some(e) = self.get_entity_mut(&tid) {
+                let wl = e.in_deathrattle_limbo;
+                let wd = e.deferred_listen_die;
+                let dk = std::mem::take(&mut e.deferred_listen_die_killer);
+                e.current_hp = 0.0;
+                e.in_deathrattle_limbo = false;
+                e.deferred_listen_die = false;
+                e.die_immediately_after_deathrattle = false;
+                e.pending_deathrattle_actions = 0;
+                e.locked_hp_thresholds.clear();
+                (wl, wd, dk)
+            } else {
+                (false, false, String::new())
+            };
+            if !mute_hp_change && !is_enemy && prev_hp > 0.0 {
+                self.emit_hp_change(&tid, -prev_hp, None, "ForceKill", false)?;
+            }
+            self.ready_queue.retain(|n| n != &tid);
+            self.natural_due_names.remove(&tid);
+            if is_battle_event || is_countdown {
+                if let Some(be_list) = self.named_targets_map.get_mut("BattleEventEntityList") {
+                    be_list.retain(|n| n != &tid);
+                }
+            }
+            if is_enemy && !mute_death && (prev_hp > 0.0 || was_deferred_die || was_limbo) {
+                let eff_killer = if !deferred_killer.is_empty() {
+                    deferred_killer
+                } else {
+                    ctx.caster_id.clone()
+                };
+                self.dispatch_listen_die_once(&tid, &eff_killer)?;
+            }
+            if is_enemy {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.removed_from_battle = true;
+                }
+            }
+            self.destroy_all_modifiers_with_lifecycle(&tid)?;
+            if is_battle_event || is_countdown || is_memosprite {
+                if self.current_turn_entity.as_deref() == Some(tid.as_str()) {
+                    self.current_turn_entity = None;
+                }
+            }
+            if !is_enemy && !mute_death && (prev_hp > 0.0 || is_memosprite) {
+                let mut die_ctx = ExecutionContext::new(&tid, "");
+                die_ctx.param_entity_id = Some(tid.clone());
+                self.dispatch_event("OnListenCharacterDie", None, &mut die_ctx)?;
+            }
+            if is_battle_event || is_countdown {
+                self.entities.retain(|e| e.name != tid);
+                self.mark_entities_dirty();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_trigger_break(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let atk_id = ctx.caster_id.clone();
+        let atk_elem = self
+            .get_entity(&atk_id)
+            .map(|e| e.element.clone())
+            .filter(|s| !s.is_empty());
+        for tid in targets {
+            let Some((alive, is_broken, max_t, cur_t, first_weak)) = self
+                .get_entity(&tid)
+                .map(|e| {
+                    (
+                        e.current_hp > 0.0 || e.is_infinite_hp,
+                        e.is_broken,
+                        e.max_toughness,
+                        e.current_toughness,
+                        e.weaknesses.first().cloned(),
+                    )
+                })
+            else {
+                continue;
+            };
+            if !alive || is_broken || max_t <= 0.0 || cur_t <= 0.0 {
+                continue;
+            }
+            let el = first_weak
+                .or_else(|| atk_elem.clone())
+                .unwrap_or_else(|| "Fire".to_string());
+            self.apply_toughness_reduction(
+                &atk_id,
+                &tid,
+                &el,
+                cur_t,
+                &ctx.ability_name,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_stance_count(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let mut targets = if map.get("TargetType").is_some() {
+            resolve_target_type(self, map.get("TargetType"), ctx)
+        } else {
+            Vec::new()
+        };
+        if targets.is_empty() {
+            let fb = ctx
+                .modifier_owner_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.caster_id)
+                .to_string();
+            if !fb.is_empty() {
+                targets.push(fb);
+            }
+        }
+        let cnt_spec = map
+            .get("StanceCount")
+            .or_else(|| map.get("Count"))
+            .or_else(|| map.get("Value"));
+        let explicit_cnt = cnt_spec
+            .map(|v| (self.eval_dynamic_num(v, ctx, 1.0).round() as i32).max(0));
+        for tid in targets {
+            if tid.is_empty() || tid == "__LEVEL__" {
+                continue;
+            }
+            if let Some(e) = self.get_entity_mut(&tid) {
+                if let Some(cnt) = explicit_cnt {
+                    e.current_stance_count = cnt;
+                    if cnt > 0 {
+                        e.max_stance_count = e.max_stance_count.max(1).max(cnt);
+                    }
+                } else {
+                    e.current_stance_count = e.max_stance_count.max(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_trigger_stance_count_down(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        // 1-to-1 with Python stage_ops.py::_op_trigger_stance_count_down + enemy_port.py::break_entity_toughness_and_deduct_hp
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        for tid in targets {
+            let Some((cur_hp, max_t, tgt_lvl, q_res)) = self.get_entity(&tid).map(|e| {
+                (
+                    e.current_hp,
+                    e.max_toughness,
+                    e.level.max(1),
+                    e.damage_res.get("Quantum").copied().unwrap_or(0.0),
+                )
+            }) else {
+                continue;
+            };
+            if cur_hp <= 0.0 {
+                continue;
+            }
+            let (break_dmg, b_base, b_def_shred, b_vuln) = if max_t > 0.0 {
+                let base_break = crate::damage::avatar_break_base_damage(tgt_lvl);
+                let atk_lvl = tgt_lvl as f64;
+                let def_shred = self.calculate_entity_stat(&tid, StatType::DefShred, false, None);
+                let def_mult = (atk_lvl + 20.0)
+                    / ((atk_lvl + 20.0) * (1.0 - def_shred).max(0.0) + (atk_lvl + 20.0));
+                let res_mult = (1.0 - q_res).max(0.0);
+                let vuln_mult =
+                    1.0 + self.calculate_entity_stat(&tid, StatType::Vulnerability, false, None);
+                (
+                    base_break * 0.5 * (0.5 + max_t / 120.0) * def_mult * res_mult * vuln_mult * 0.9,
+                    base_break,
+                    def_shred,
+                    vuln_mult,
+                )
+            } else {
+                (0.0, 0.0, 0.0, 1.0)
+            };
+            if let Some(e) = self.get_entity_mut(&tid) {
+                e.current_toughness = 0.0;
+                e.is_broken = true;
+                e.current_hp = (e.current_hp - break_dmg).max(0.0);
+                if e.distance_remaining < 1e9 {
+                    e.distance_remaining += 2500.0;
+                }
+            }
+            if self.diag.trace_enabled {
+                self.diag.delay_diag.push((
+                    self.current_av,
+                    tid.clone(),
+                    cur_hp,
+                    (cur_hp - break_dmg).max(0.0),
+                    format!("stance_cd(lvl={tgt_lvl},base={b_base:.1},ds={b_def_shred:.3},qr={q_res:.3},vm={b_vuln:.3},brk_dmg={break_dmg:.1})"),
+                    self.current_turn_entity.clone().unwrap_or_default(),
+                    Vec::new(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
 }

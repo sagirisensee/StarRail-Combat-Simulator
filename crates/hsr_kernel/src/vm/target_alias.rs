@@ -290,6 +290,9 @@ pub trait TargetWorld {
     ) -> f64 {
         0.0
     }
+    fn entity_dynamic_value(&self, _entity_id: &str, _key_hash: i32) -> f64 {
+        0.0
+    }
 }
 
 /// Thin wrapper over a `&dyn TargetWorld` that temporarily enables `include_limbo() == true`
@@ -371,6 +374,9 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
         value_type: &str,
     ) -> f64 {
         self.0.modifier_value_for_entity(entity_id, mod_name, value_type)
+    }
+    fn entity_dynamic_value(&self, entity_id: &str, key_hash: i32) -> f64 {
+        self.0.entity_dynamic_value(entity_id, key_hash)
     }
 }
 
@@ -1533,6 +1539,49 @@ pub fn resolve_target_type(
                 }
                 return dedup_preserve(acc);
             }
+            if t == "RPG.GameCore.TargetCompute" {
+                let ctype = map
+                    .get("ComputeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Union");
+                let Some(Value::Array(arr)) = map.get("Targets") else {
+                    return Vec::new();
+                };
+                if arr.is_empty() {
+                    return Vec::new();
+                }
+                let mut acc = dedup_preserve(resolve_target_type(world, Some(&arr[0]), ctx));
+                for sub in &arr[1..] {
+                    let rhs = resolve_target_type(world, Some(sub), ctx);
+                    match ctype {
+                        "Minus" => {
+                            let rm: FxHashSet<&str> = rhs.iter().map(String::as_str).collect();
+                            acc.retain(|id| !rm.contains(id.as_str()));
+                        }
+                        "Intersect" | "Intersection" => {
+                            let keep: FxHashSet<&str> = rhs.iter().map(String::as_str).collect();
+                            acc.retain(|id| keep.contains(id.as_str()));
+                        }
+                        _ => {
+                            acc.extend(rhs);
+                            acc = dedup_preserve(acc);
+                        }
+                    }
+                }
+                return acc;
+            }
+            if t == "RPG.GameCore.TargetFetchParamEntityList" {
+                if !ctx.param_skill_targets.is_empty() {
+                    return dedup_preserve(ctx.param_skill_targets.clone());
+                }
+                if !ctx.ability_target_ids.is_empty() {
+                    return dedup_preserve(ctx.ability_target_ids.clone());
+                }
+                if let Some(pid) = &ctx.param_entity_id {
+                    return vec![pid.clone()];
+                }
+                return Vec::new();
+            }
             if t == "RPG.GameCore.TargetFetchElationTimeAllTargets" {
                 return world.elation_time_units().to_vec();
             }
@@ -2092,6 +2141,266 @@ pub fn resolve_target_type(
                                     }
                                 }
                                 cur = dedup_preserve(nxt);
+                            }
+                            "RPG.GameCore.TargetFilterTargetType" => {
+                                if let Some(excl) = sm.get("ExcludeTargetType") {
+                                    let rm: FxHashSet<String> =
+                                        resolve_target_type(world, Some(excl), ctx)
+                                            .into_iter()
+                                            .collect();
+                                    cur.retain(|id| !rm.contains(id));
+                                }
+                                if let Some(incl) = sm.get("IncludeTargetType") {
+                                    let keep: FxHashSet<String> =
+                                        resolve_target_type(world, Some(incl), ctx)
+                                            .into_iter()
+                                            .collect();
+                                    cur.retain(|id| keep.contains(id));
+                                }
+                            }
+                            "RPG.GameCore.TargetSortByActionOrder" => {
+                                cur.sort_by(|a, b| {
+                                    let ea = world.get_entity(a);
+                                    let eb = world.get_entity(b);
+                                    let ava = ea
+                                        .filter(|e| e.speed > 0.0)
+                                        .map(|e| e.remaining_av)
+                                        .unwrap_or(f64::INFINITY);
+                                    let avb = eb
+                                        .filter(|e| e.speed > 0.0)
+                                        .map(|e| e.remaining_av)
+                                        .unwrap_or(f64::INFINITY);
+                                    ava.partial_cmp(&avb)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                        .then_with(|| {
+                                            ea.map_or(usize::MAX, |e| e.spawn_seq)
+                                                .cmp(&eb.map_or(usize::MAX, |e| e.spawn_seq))
+                                        })
+                                });
+                            }
+                            "RPG.GameCore.TargetSortByAITag" => {
+                                let key = sm
+                                    .get("AITagKey")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let key_hash = crate::expr::dotnet_hash(key);
+                                let highest_first = sm
+                                    .get("HighestFirst")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                let max_clamp = sm
+                                    .get("MaxClamp")
+                                    .map(|v| world.eval_dynamic_num(v, ctx, f64::INFINITY));
+                                cur.sort_by(|a, b| {
+                                    let mut va = world.entity_dynamic_value(a, key_hash);
+                                    let mut vb = world.entity_dynamic_value(b, key_hash);
+                                    if let Some(mc) = max_clamp {
+                                        va = va.min(mc);
+                                        vb = vb.min(mc);
+                                    }
+                                    let ord = va
+                                        .partial_cmp(&vb)
+                                        .unwrap_or(std::cmp::Ordering::Equal);
+                                    if highest_first { ord.reverse() } else { ord }
+                                });
+                            }
+                            "RPG.GameCore.TargetSortByWeaknessMatch" => {
+                                let match_first = sm
+                                    .get("MatchFirst")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                let defenders = resolve_target_type(world, sm.get("Defenders"), ctx);
+                                let mut weak_set: FxHashSet<&str> = FxHashSet::default();
+                                for did in &defenders {
+                                    if let Some(de) = world.get_entity(did) {
+                                        for w in &de.weaknesses {
+                                            weak_set.insert(w.as_str());
+                                        }
+                                    }
+                                }
+                                cur.sort_by(|a, b| {
+                                    let ma = world
+                                        .get_entity(a)
+                                        .map(|e| weak_set.contains(e.element.as_str()))
+                                        .unwrap_or(false);
+                                    let mb = world
+                                        .get_entity(b)
+                                        .map(|e| weak_set.contains(e.element.as_str()))
+                                        .unwrap_or(false);
+                                    let ord = ma.cmp(&mb);
+                                    if match_first { ord.reverse() } else { ord }
+                                });
+                            }
+                            "RPG.GameCore.TargetSortSequence" => {
+                                if let Some(Value::Array(sort_steps)) = sm.get("SortSequence") {
+                                    let pre_def_weaks: Vec<FxHashSet<String>> = sort_steps
+                                        .iter()
+                                        .map(|ss| {
+                                            if ss.get("$type").and_then(Value::as_str)
+                                                == Some("RPG.GameCore.TargetSortByWeaknessMatch")
+                                            {
+                                                let mut ws = FxHashSet::default();
+                                                for did in
+                                                    resolve_target_type(world, ss.get("Defenders"), ctx)
+                                                {
+                                                    if let Some(de) = world.get_entity(&did) {
+                                                        for w in &de.weaknesses {
+                                                            ws.insert(w.clone());
+                                                        }
+                                                    }
+                                                }
+                                                ws
+                                            } else {
+                                                FxHashSet::default()
+                                            }
+                                        })
+                                        .collect();
+                                    cur.sort_by(|a, b| {
+                                        for (idx, ss) in sort_steps.iter().enumerate() {
+                                            let Some(ssm) = ss.as_object() else { continue };
+                                            let sst = ssm
+                                                .get("$type")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            let ord = match sst {
+                                                "RPG.GameCore.TargetSortByAITag" => {
+                                                    let key = ssm
+                                                        .get("AITagKey")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("");
+                                                    let kh = crate::expr::dotnet_hash(key);
+                                                    let hi = ssm
+                                                        .get("HighestFirst")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(true);
+                                                    let mc = ssm.get("MaxClamp").map(|v| {
+                                                        world.eval_dynamic_num(v, ctx, f64::INFINITY)
+                                                    });
+                                                    let mut va = world.entity_dynamic_value(a, kh);
+                                                    let mut vb = world.entity_dynamic_value(b, kh);
+                                                    if let Some(m) = mc {
+                                                        va = va.min(m);
+                                                        vb = vb.min(m);
+                                                    }
+                                                    let o = va
+                                                        .partial_cmp(&vb)
+                                                        .unwrap_or(std::cmp::Ordering::Equal);
+                                                    if hi { o.reverse() } else { o }
+                                                }
+                                                "RPG.GameCore.TargetSortByWeaknessMatch" => {
+                                                    let mf = ssm
+                                                        .get("MatchFirst")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(true);
+                                                    let ws = &pre_def_weaks[idx];
+                                                    let ma = world
+                                                        .get_entity(a)
+                                                        .map(|e| ws.contains(&e.element))
+                                                        .unwrap_or(false);
+                                                    let mb = world
+                                                        .get_entity(b)
+                                                        .map(|e| ws.contains(&e.element))
+                                                        .unwrap_or(false);
+                                                    let o = ma.cmp(&mb);
+                                                    if mf { o.reverse() } else { o }
+                                                }
+                                                "RPG.GameCore.TargetSortByActionOrder" => {
+                                                    let ava = world
+                                                        .get_entity(a)
+                                                        .filter(|e| e.speed > 0.0)
+                                                        .map(|e| e.remaining_av)
+                                                        .unwrap_or(f64::INFINITY);
+                                                    let avb = world
+                                                        .get_entity(b)
+                                                        .filter(|e| e.speed > 0.0)
+                                                        .map(|e| e.remaining_av)
+                                                        .unwrap_or(f64::INFINITY);
+                                                    ava.partial_cmp(&avb)
+                                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                                }
+                                                "RPG.GameCore.TargetSortByModifierValue" => {
+                                                    let mn = match ssm.get("ModifierName") {
+                                                        Some(Value::String(s)) => s.as_str(),
+                                                        Some(Value::Object(o)) => o
+                                                            .get("Value")
+                                                            .and_then(Value::as_str)
+                                                            .unwrap_or(""),
+                                                        _ => "",
+                                                    };
+                                                    let vt = ssm
+                                                        .get("ValueType")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("Layer");
+                                                    let hi = ssm
+                                                        .get("HighestFirst")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(true);
+                                                    let va = world.modifier_value_for_entity(a, mn, vt);
+                                                    let vb = world.modifier_value_for_entity(b, mn, vt);
+                                                    let o = va
+                                                        .partial_cmp(&vb)
+                                                        .unwrap_or(std::cmp::Ordering::Equal);
+                                                    if hi { o.reverse() } else { o }
+                                                }
+                                                "RPG.GameCore.TargetSortByProperty" => {
+                                                    let prop = ssm
+                                                        .get("Property")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("CurrentHP");
+                                                    let hi = ssm
+                                                        .get("HighestFirst")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(true);
+                                                    let va = world.entity_property(a, prop);
+                                                    let vb = world.entity_property(b, prop);
+                                                    let o = va
+                                                        .partial_cmp(&vb)
+                                                        .unwrap_or(std::cmp::Ordering::Equal);
+                                                    if hi { o.reverse() } else { o }
+                                                }
+                                                _ => std::cmp::Ordering::Equal,
+                                            };
+                                            if ord != std::cmp::Ordering::Equal {
+                                                return ord;
+                                            }
+                                        }
+                                        std::cmp::Ordering::Equal
+                                    });
+                                }
+                            }
+                            "RPG.GameCore.TargetFetchUnstageTarget" => {
+                                cur.retain(|tid| {
+                                    world
+                                        .get_entity(tid)
+                                        .map(|e| e.is_departed)
+                                        .unwrap_or(false)
+                                });
+                            }
+                            "RPG.GameCore.TargetMapSkillTarget" => {
+                                let primary = if !ctx.skill_target_ids.is_empty() {
+                                    vec![ctx.skill_target_ids[0].clone()]
+                                } else if !ctx.param_skill_targets.is_empty() {
+                                    vec![ctx.param_skill_targets[0].clone()]
+                                } else if !ctx.ability_target_ids.is_empty() {
+                                    vec![ctx.ability_target_ids[0].clone()]
+                                } else {
+                                    Vec::new()
+                                };
+                                cur = primary;
+                            }
+                            "RPG.GameCore.TargetMapSkillSubTarget" => {
+                                let src = if !ctx.skill_target_ids.is_empty() {
+                                    &ctx.skill_target_ids
+                                } else if !ctx.param_skill_targets.is_empty() {
+                                    &ctx.param_skill_targets
+                                } else {
+                                    &ctx.ability_target_ids
+                                };
+                                cur = if src.len() > 1 {
+                                    src[1..].to_vec()
+                                } else {
+                                    Vec::new()
+                                };
                             }
                             _ => {
                                 cur = resolve_target_type(world, Some(step), ctx);

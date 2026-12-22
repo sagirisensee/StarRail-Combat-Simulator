@@ -781,6 +781,16 @@ pub trait PredicateWorld: TargetWorld {
     fn next_unused_insert_action(&self) -> Option<(String, String, Vec<String>)> {
         None
     }
+    fn check_insert_action(
+        &self,
+        _caster_filter: Option<&[String]>,
+        _action_type: Option<&str>,
+        _custom_tag: Option<&str>,
+        _selection: &str,
+        _ctx: &ExecutionContext,
+    ) -> bool {
+        false
+    }
 }
 
 #[inline]
@@ -3176,6 +3186,80 @@ fn eval_predicate_rare(
             })
         }
 
+        "ByCheckInsertAction" => {
+            let casters = pred
+                .get("CasterIs")
+                .map(|v| resolve_target_type(world, Some(v), ctx));
+            let action_type = pred.get("ActionTypeIs").and_then(Value::as_str);
+            let custom_tag = pred.get("CustomTagIs").and_then(Value::as_str);
+            let selection = pred
+                .get("Selection")
+                .and_then(Value::as_str)
+                .unwrap_or("Executing");
+            Ok(world.check_insert_action(
+                casters.as_deref(),
+                action_type,
+                custom_tag,
+                selection,
+                ctx,
+            ))
+        }
+
+        "ByCurrentSkillEffect" => {
+            let cur_eff = ctx.current_skill_type.as_str();
+            let cur_atk = ctx.current_attack_type.as_str();
+            let Some(Value::Array(list)) = pred.get("SkillEffectList") else {
+                return Ok(false);
+            };
+            let matched = list.iter().filter_map(Value::as_str).any(|want| {
+                want == cur_eff
+                    || want == cur_atk
+                    || (want == "Damage"
+                        && matches!(
+                            cur_eff,
+                            "SingleAttack" | "Blast" | "AoEAttack" | "Bounce" | "Damage"
+                        ))
+            });
+            Ok(matched)
+        }
+
+        "ByDamageSourceContainBehaviorFlag" => {
+            let mut flags: Vec<&str> = Vec::new();
+            if let Some(Value::Array(arr)) = pred.get("BehaviorFlags") {
+                flags.extend(arr.iter().filter_map(Value::as_str));
+            }
+            if let Some(f) = pred
+                .get("BehaviorFlag")
+                .or_else(|| pred.get("Flag"))
+                .and_then(Value::as_str)
+            {
+                flags.push(f);
+            }
+            if flags.is_empty() {
+                return Ok(false);
+            }
+            let in_cb = flags
+                .iter()
+                .any(|fl| ctx.callback_behavior_flags.iter().any(|x| x == fl));
+            if in_cb {
+                return Ok(true);
+            }
+            if let Some(mod_uid) = ctx.callback_modifier_uid {
+                if let Some(src_caster) = world.modifier_caster_id(mod_uid) {
+                    if flags
+                        .iter()
+                        .any(|fl| world.has_behavior_flag(src_caster, fl, None))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        // Body-part / gender headless-simulation deterministic predicates
+        "ByIsBodyPart" | "ByIsBodyPartClientOnly" | "ByHeroGender" => Ok(false),
+
         "ByCompareWaveCount" => {
             compare_values(world.current_wave() as f64, eval_num("CompareValue", 1.0), cmp_type())
         }
@@ -3786,7 +3870,6 @@ fn eval_predicate_rare(
         | "ByCompareSomatoType"
         | "NDFKINKPKHF"
         | "LKAKGGLAHGA"
-        | "ByCheckInsertAction"
         | "DCGNLKPJHKF"
         | "ByIsHitAllCallBackStack" => Ok(false),
 

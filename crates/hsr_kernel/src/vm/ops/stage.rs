@@ -1488,4 +1488,326 @@ impl BattleWorld {
         Ok(())
     }
 
+
+    pub(crate) fn exec_arm_set_monster_phase(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let mode = map
+            .get("SetMode")
+            .or_else(|| map.get("Mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("Set");
+        let val_spec = map
+            .get("PhaseValue")
+            .or_else(|| map.get("PhaseNum"))
+            .or_else(|| map.get("Value"));
+        let val = if val_spec.is_some() {
+            Some(self.eval_dynamic_value(val_spec, ctx, 1.0).round() as i32)
+        } else if mode == "Set" {
+            Some(1)
+        } else {
+            None
+        };
+        let mut targets = if let Some(tt_spec) = map.get("TargetType") {
+            resolve_target_type(self, Some(tt_spec), ctx)
+        } else {
+            vec![ctx.caster_id.clone()]
+        };
+        if targets.is_empty() {
+            targets.push(ctx.caster_id.clone());
+        }
+        for tid in targets {
+            let Some((old_phase, max_phase, old_hp, was_broken_before, was_limbo_before)) = self
+                .get_entity(&tid)
+                .map(|e| {
+                    (
+                        e.monster_phase.max(1),
+                        e.max_phase.max(e.phase_max_hps.len() as i32).max(1),
+                        e.current_hp,
+                        e.is_broken,
+                        e.vm_limbo_pending,
+                    )
+                })
+            else {
+                continue;
+            };
+            let new_phase = if mode == "Set" {
+                val.unwrap_or(1).max(1)
+            } else {
+                (old_phase + 1).clamp(1, max_phase)
+            };
+            if new_phase == old_phase {
+                continue;
+            }
+
+            let mut new_hp = old_hp;
+            let mut now_broken = was_broken_before;
+            if let Some(e) = self.get_entity_mut(&tid) {
+                e.monster_phase = new_phase;
+                e.hp_lock_ratio = 0.0;
+                e.locked_hp_thresholds.remove("__lock_hp_stage__");
+                e.vm_limbo_pending = false;
+                let idx = (new_phase - 1) as usize;
+                if new_phase >= 1 && idx < e.phase_max_hps.len() {
+                    let ph_hp = e.phase_max_hps[idx];
+                    e.base_max_hp = ph_hp;
+                    e.current_hp = ph_hp;
+                    new_hp = ph_hp;
+                    if idx < e.phase_max_toughnesses.len() {
+                        let new_t = e.phase_max_toughnesses[idx];
+                        if new_t > 0.0 {
+                            let old_t = e.max_toughness;
+                            e.max_toughness = new_t;
+                            if old_t > 0.0
+                                && e.max_red_stance > 0.0
+                                && (new_t - old_t).abs() > 1e-6
+                            {
+                                e.max_red_stance *= new_t / old_t;
+                            }
+                        }
+                    }
+                    let was_broken_stance = e.is_broken || e.current_toughness <= 0.0;
+                    e.is_broken = false;
+                    e.current_toughness = e.max_toughness;
+                    e.current_stance_count = e.max_stance_count.max(1);
+                    if e.max_red_stance > 0.0 {
+                        e.current_red_stance = e.max_red_stance;
+                    }
+                    if new_phase >= 2 && was_broken_stance {
+                        if e.phase_saved_toughness_dmg_reduction.is_none() {
+                            e.phase_saved_toughness_dmg_reduction =
+                                Some(e.toughness_dmg_reduction);
+                        }
+                        e.toughness_dmg_reduction = 0.0;
+                    }
+                } else {
+                    e.current_hp = e.base_max_hp;
+                    new_hp = e.current_hp;
+                    e.is_broken = false;
+                    e.current_toughness = e.max_toughness;
+                    e.current_stance_count = e.max_stance_count.max(1);
+                }
+                now_broken = e.is_broken;
+            }
+            self.sync_views_fast();
+            if was_broken_before && !now_broken {
+                if was_limbo_before {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.current_hp = old_hp;
+                        e.vm_limbo_pending = true;
+                    }
+                    self.sync_views_fast();
+                }
+                let mut br_ctx = ExecutionContext::new(tid.clone(), "");
+                br_ctx.param_entity_id = Some(tid.clone());
+                let br_res = self
+                    .dispatch_event("OnEndBreak", Some(&tid), &mut br_ctx)
+                    .and_then(|_| self.dispatch_event("OnListenEndBreak", None, &mut br_ctx));
+                if was_limbo_before {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.current_hp = new_hp;
+                        e.vm_limbo_pending = false;
+                    }
+                    self.sync_views_fast();
+                }
+                br_res?;
+            }
+            self.sync_hp_shared_subtargets(&tid);
+            if new_hp > old_hp + 1e-6 {
+                let delta_hp = new_hp - old_hp;
+                let mut hp_ctx = ExecutionContext::new(tid.clone(), "");
+                hp_ctx.param_entity_id = Some(tid.clone());
+                hp_ctx.change_value = delta_hp;
+                self.dispatch_event("OnHPChange", Some(&tid), &mut hp_ctx)?;
+                self.dispatch_event("OnListenHPChange", None, &mut hp_ctx)?;
+            }
+            if was_limbo_before {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.current_hp = old_hp;
+                    e.vm_limbo_pending = true;
+                }
+                self.sync_views_fast();
+            }
+            let mut ph_ctx = ExecutionContext::new(tid.clone(), "");
+            ph_ctx.param_entity_id = Some(tid.clone());
+            let ph_res = self
+                .dispatch_event("OnMonsterPhaseChanged", Some(&tid), &mut ph_ctx)
+                .and_then(|_| self.dispatch_event("OnListenMonsterPhaseChanged", None, &mut ph_ctx));
+            if was_limbo_before {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.current_hp = new_hp;
+                    e.vm_limbo_pending = false;
+                }
+                self.sync_views_fast();
+            }
+            ph_res?;
+            self.recompute_dirty_hp_ratio(&tid)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_destroy_battle_character(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let uniq = map
+            .get("CharacterUniqueName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let targets: Vec<String> = if !uniq.is_empty() {
+            let mut t = self
+                .named_targets_map
+                .get(&uniq)
+                .cloned()
+                .unwrap_or_default();
+            if t.is_empty() && self.get_entity(&uniq).is_some() {
+                t.push(uniq.clone());
+            }
+            t
+        } else if let Some(tt_spec) = map.get("TargetType") {
+            resolve_target_type(self, Some(tt_spec), ctx)
+        } else {
+            Vec::new()
+        };
+        for tid in targets {
+            let mut should_remove = false;
+            if let Some(ent) = self.get_entity_mut(&tid) {
+                ent.current_hp = 0.0;
+                should_remove = (ent.is_battle_event || ent.is_countdown)
+                    && self.current_turn_entity.as_deref() != Some(tid.as_str());
+            }
+            self.destroy_all_modifiers_with_lifecycle(&tid)?;
+            self.ready_queue.retain(|x| x != &tid);
+            self.natural_due_names.remove(&tid);
+            if should_remove {
+                self.entities.retain(|e| e.name != tid);
+                self.mark_entities_dirty();
+            }
+            let keys: Vec<String> = self.named_targets_map.keys().cloned().collect();
+            for k in keys {
+                if let Some(v) = self.named_targets_map.get_mut(&k) {
+                    v.retain(|x| x != &tid);
+                    if v.is_empty() {
+                        self.named_targets_map.remove(&k);
+                    }
+                }
+            }
+        }
+        if !uniq.is_empty() {
+            self.named_targets_map.remove(&uniq);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_change_character_row_data(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = if map.get("TargetType").is_some_and(|v| !v.is_null()) {
+            resolve_target_type(self, map.get("TargetType"), ctx)
+        } else {
+            let fallback = ctx
+                .modifier_owner_id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ctx.caster_id.clone());
+            vec![fallback]
+        };
+        let sp_need_set = map
+            .get("SPNeedSet")
+            .filter(|v| !v.is_null())
+            .map(|v| self.eval_dynamic_value(Some(v), ctx, 0.0));
+        let mut skill_overrides: Vec<(String, Option<f64>, Vec<(usize, f64)>)> = Vec::new();
+        if let Some(Value::Array(skills)) = map.get("Skills") {
+            for sk in skills {
+                let Some(skm) = sk.as_object() else {
+                    continue;
+                };
+                let tkey = skm
+                    .get("TriggerKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if tkey.is_empty() {
+                    continue;
+                }
+                let sk_sp = skm
+                    .get("SPNeedSet")
+                    .filter(|v| !v.is_null())
+                    .map(|v| self.eval_dynamic_value(Some(v), ctx, 0.0));
+                let mut pmap: Vec<(usize, f64)> = Vec::new();
+                if let Some(Value::Object(raw_plist)) = skm.get("ParamList") {
+                    for (raw_k, raw_v) in raw_plist {
+                        let Ok(raw_i) = raw_k.parse::<i64>() else {
+                            continue;
+                        };
+                        let zero_idx = if raw_i >= 1 { (raw_i - 1) as usize } else { 0 };
+                        let val = self.eval_dynamic_value(Some(raw_v), ctx, 0.0);
+                        pmap.push((zero_idx, val));
+                    }
+                }
+                skill_overrides.push((tkey, sk_sp, pmap));
+            }
+        }
+        for tid in targets {
+            if tid.is_empty() {
+                continue;
+            }
+            if let Some(sp_val) = sp_need_set {
+                self.character_row_sp_need_overrides
+                    .insert(tid.clone(), sp_val);
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.max_energy = sp_val;
+                }
+            }
+            let servant_names: Vec<String> = self
+                .entities
+                .iter()
+                .filter(|e| e.master_name.as_deref() == Some(tid.as_str()) && e.name != tid)
+                .map(|e| e.name.clone())
+                .collect();
+            for (tkey, sk_sp, pmap) in &skill_overrides {
+                if let Some(sk_val) = *sk_sp {
+                    self.skill_row_sp_need_overrides
+                        .insert((tid.clone(), tkey.clone()), sk_val);
+                    self.entity_skill_props
+                        .entry((tid.clone(), tkey.clone()))
+                        .or_default()
+                        .insert("SPNeed".to_string(), sk_val);
+                    if tkey == "Skill03" && sp_need_set.is_none() {
+                        if let Some(e) = self.get_entity_mut(&tid) {
+                            e.max_energy = sk_val;
+                        }
+                    }
+                }
+                if !pmap.is_empty() {
+                    let mut sync_targets = vec![tid.clone()];
+                    sync_targets.extend(servant_names.iter().cloned());
+                    for st in sync_targets {
+                        if let Some(bindings) = self
+                            .skill_param_dyn_bindings
+                            .get(&(st.clone(), tkey.clone()))
+                            .cloned()
+                        {
+                            for (b_idx, h) in bindings {
+                                if let Some((_, v)) = pmap.iter().find(|(pi, _)| *pi == b_idx) {
+                                    self.set_entity_dynamic_and_notify(&st, h, *v)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
 }

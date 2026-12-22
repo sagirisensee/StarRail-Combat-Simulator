@@ -3047,4 +3047,1141 @@ impl BattleWorld {
         Ok(())
     }
 
+
+    pub(crate) fn exec_arm_modify_action_delay(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets: Vec<String> = resolve_target_type(self, map.get("TargetType"), ctx)
+            .into_iter()
+            .filter(|tid| {
+                !self.get_entity(tid).is_some_and(|e| {
+                    !e.action_state_false_keys.is_empty()
+                        || (e.action_delay_locked
+                            && !e.action_delay_lock_whitelist.contains(&ctx.caster_id))
+                })
+            })
+            .collect();
+        let has_add_norm = map.get("AddNormalizedValue").is_some()
+            || map.get("NormalizedValue").is_some();
+        let has_add_val = !has_add_norm && map.get("AddValue").is_some();
+        let delta = self.eval_dynamic_value(
+            map.get("AddNormalizedValue")
+                .or_else(|| map.get("NormalizedValue"))
+                .or_else(|| map.get("AddValue"))
+                .or_else(|| map.get("DelayValue"))
+                .or_else(|| map.get("Value")),
+            ctx,
+            0.0,
+        );
+        let pre_rq_rank: FxHashMap<String, usize> = self
+            .ready_queue
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i))
+            .collect();
+        let mut batch_prev_av: FxHashMap<String, f64> = FxHashMap::default();
+        for tid in &targets {
+            let spd = self.calculate_entity_stat(tid, StatType::Speed, false, None);
+            let old_dist = self
+                .get_entity(tid)
+                .map(|e| e.distance_remaining)
+                .unwrap_or(0.0);
+            let old_av = if spd > 0.0 { old_dist / spd } else { 0.0 };
+            let is_cur_turn = self.current_turn_entity.as_deref() == Some(tid.as_str());
+            if has_add_val {
+                if spd <= 0.0 {
+                    continue;
+                }
+                if delta < 0.0 {
+                    batch_prev_av.insert(tid.clone(), old_av);
+                }
+                if is_cur_turn
+                    && self.turn_primary_action_done
+                    && self.get_entity(tid).is_some_and(|e| {
+                        !e.is_enemy && e.distance_remaining <= 1e-6
+                    })
+                {
+                    let base_d = self.pending_turn_reset_distance.unwrap_or(10000.0);
+                    self.pending_turn_reset_distance =
+                        Some((base_d + delta * 10.0 * spd).max(0.0));
+                    continue;
+                }
+                let new_dist = (old_dist + delta * 10.0 * spd).max(0.0);
+                if let Some(e) = self.get_entity_mut(tid) {
+                    e.distance_remaining = new_dist;
+                }
+                if !is_cur_turn {
+                    if new_dist <= 1e-6 {
+                        self.notify_entity_ready(tid, true);
+                    } else {
+                        self.ready_queue.retain(|n| n != tid);
+                        self.natural_due_names.remove(tid);
+                    }
+                }
+                continue;
+            }
+            if delta > -1.0 + 1e-6 && delta < 0.0 {
+                batch_prev_av.insert(tid.clone(), old_av);
+            }
+            if delta <= -1.0 + 1e-6 && !self.in_retarget_ready_batch {
+                if is_cur_turn {
+                    self.pending_turn_reset_distance = Some(0.0);
+                }
+                if let Some(e) = self.get_entity_mut(tid) {
+                    e.distance_remaining = 0.0;
+                }
+                self.notify_entity_ready(tid, !is_cur_turn);
+                continue;
+            }
+            if delta.abs() <= 1e-9 {
+                if !self.in_retarget_ready_batch
+                    && old_dist <= 1e-6
+                    && self.ready_queue.iter().any(|n| n == tid)
+                    && !self.natural_due_names.contains(tid)
+                {
+                    self.ready_queue.retain(|n| n != tid);
+                    self.notify_entity_ready(tid, false);
+                }
+                continue;
+            }
+            if is_cur_turn
+                && self.turn_primary_action_done
+                && self.get_entity(tid).is_some_and(|e| {
+                    !e.is_enemy && e.distance_remaining <= 1e-6
+                })
+            {
+                let base_d = self.pending_turn_reset_distance.unwrap_or(10000.0);
+                let next_d = (base_d + delta * 10000.0).max(0.0);
+                self.pending_turn_reset_distance = Some(next_d);
+                continue;
+            }
+            let (became_ready, pushed_back) = if let Some(e) = self.get_entity_mut(tid) {
+                if delta < 0.0 {
+                    e.advance_action(-delta);
+                } else if delta > 0.0 {
+                    e.delay_action(delta);
+                }
+                (
+                    e.distance_remaining <= 1e-6 && delta < 0.0,
+                    e.distance_remaining > 1e-6 && delta > 0.0,
+                )
+            } else {
+                (false, false)
+            };
+            if !is_cur_turn {
+                if became_ready {
+                    self.notify_entity_ready(tid, false);
+                } else if pushed_back {
+                    self.ready_queue.retain(|n| n != tid);
+                    self.natural_due_names.remove(tid);
+                }
+            }
+        }
+        if targets.len() > 1 && batch_prev_av.len() >= 2 {
+            let mut batch_ready: Vec<String> = self
+                .ready_queue
+                .iter()
+                .filter(|n| {
+                    batch_prev_av.contains_key(*n) && !self.natural_due_names.contains(*n)
+                })
+                .cloned()
+                .collect();
+            if batch_ready.len() >= 2 {
+                if let Some(first_idx) = self
+                    .ready_queue
+                    .iter()
+                    .position(|n| batch_ready.contains(n))
+                {
+                    let batch_set: FxHashSet<String> =
+                        batch_ready.iter().cloned().collect();
+                    let mut sort_keys: FxHashMap<String, (u8, usize, i64, i64, usize)> =
+                        FxHashMap::default();
+                    for name in &batch_ready {
+                        let in_pre = if pre_rq_rank.contains_key(name) { 0u8 } else { 1u8 };
+                        let pre_r = pre_rq_rank.get(name).copied().unwrap_or(0);
+                        let prev_av_q = (batch_prev_av.get(name).copied().unwrap_or(0.0)
+                            * 10000.0)
+                            .round() as i64;
+                        let spd_q = (self.calculate_entity_stat(
+                            name,
+                            StatType::Speed,
+                            false,
+                            None,
+                        ) * 10000.0)
+                            .round() as i64;
+                        let pos = self
+                            .entities
+                            .iter()
+                            .position(|e| e.name == *name)
+                            .unwrap_or(usize::MAX);
+                        sort_keys.insert(name.clone(), (in_pre, pre_r, prev_av_q, -spd_q, pos));
+                    }
+                    batch_ready.sort_by_key(|n| sort_keys[n]);
+                    let mut new_rq: Vec<String> = Vec::with_capacity(self.ready_queue.len());
+                    for n in &self.ready_queue[..first_idx] {
+                        if !batch_set.contains(n) {
+                            new_rq.push(n.clone());
+                        }
+                    }
+                    new_rq.extend(batch_ready);
+                    for n in &self.ready_queue[first_idx..] {
+                        if !batch_set.contains(n) {
+                            new_rq.push(n.clone());
+                        }
+                    }
+                    self.ready_queue = new_rq;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_modify_current_skill_delay_cost(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let ratio = self.eval_dynamic_value(
+            map.get("NormalizedValue")
+                .or_else(|| map.get("AddNormalizedValue"))
+                .or_else(|| map.get("Value")),
+            ctx,
+            0.0,
+        );
+        let mfunc = map
+            .get("ModifyFunction")
+            .and_then(Value::as_str)
+            .unwrap_or("Add");
+        let base = self.pending_turn_reset_distance.unwrap_or(10000.0);
+        let next_dist = match mfunc {
+            "Set" => (ratio * 10000.0).max(0.0),
+            "Mul" => (base * ratio).max(0.0),
+            _ => (base + ratio * 10000.0).max(0.0),
+        };
+        self.pending_turn_reset_distance = Some(next_dist);
+        if let Some(cur_name) = self.current_turn_entity.clone() {
+            if let Some(e) = self.get_entity_mut(&cur_name) {
+                if e.skip_reset_dist_on_turn_end {
+                    e.skip_reset_dist_on_turn_end = false;
+                }
+            }
+        }
+        if next_dist <= 1e-6 {
+            self.pending_turn_immediate_jump = true;
+        }
+        if self.diag.trace_enabled {
+            self.diag.delay_diag.push((
+                self.current_av,
+                self.current_turn_entity.clone().unwrap_or_default(),
+                base,
+                next_dist,
+                format!("mod_delay_cost({:.2}->{:.1})", ratio, next_dist),
+                self.current_turn_entity.clone().unwrap_or_default(),
+                self.ready_queue.clone(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_action_delay_near_target(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let ref_tid = resolve_target_type(
+            self,
+            map.get("ReferenceTargetType").or_else(|| map.get("NearTargetType")),
+            ctx,
+        )
+        .into_iter()
+        .next();
+        let near_type = map
+            .get("NearType")
+            .and_then(Value::as_str)
+            .unwrap_or("After");
+        if let Some(rtid) = ref_tid {
+            let ref_spd = self.calculate_entity_stat(&rtid, StatType::Speed, false, None);
+            let (near_dist, ref_av) = self
+                .get_entity(&rtid)
+                .map(|e| {
+                    let d = e.distance_remaining;
+                    let av = if ref_spd > 0.0 { d / ref_spd } else { 0.0 };
+                    (d, av)
+                })
+                .unwrap_or((0.0, 0.0));
+            for tid in targets {
+                if tid.is_empty() || tid == rtid {
+                    continue;
+                }
+                let skip = self.get_entity(&tid).map_or(true, |e| {
+                    !e.action_state_false_keys.is_empty()
+                        || (e.action_delay_locked
+                            && !e.action_delay_lock_whitelist.contains(&ctx.caster_id))
+                });
+                if skip {
+                    continue;
+                }
+                let spd = self.calculate_entity_stat(&tid, StatType::Speed, false, None);
+                if near_dist <= 1e-6 {
+                    let alive = if let Some(e) = self.get_entity_mut(&tid) {
+                        e.distance_remaining = 0.0;
+                        e.current_hp > 0.0 || e.is_infinite_hp
+                    } else {
+                        false
+                    };
+                    if alive && self.current_turn_entity.as_deref() != Some(tid.as_str()) {
+                        self.ready_queue.retain(|n| n != &tid);
+                        self.natural_due_names.remove(&tid);
+                        if let Some(idx) = self.ready_queue.iter().position(|n| n == &rtid) {
+                            let insert_at = if near_type == "After" { idx + 1 } else { idx };
+                            self.ready_queue.insert(insert_at, tid.clone());
+                        } else {
+                            self.notify_entity_ready(&tid, near_type == "Before");
+                        }
+                    }
+                } else {
+                    let eps_av = if near_type == "After" { 1e-4 } else { -1e-4 };
+                    let target_dist = if spd > 0.0 {
+                        ((ref_av + eps_av) * spd).max(0.0)
+                    } else {
+                        (near_dist + if near_type == "After" { 1e-2 } else { -1e-2 }).max(0.0)
+                    };
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.distance_remaining = target_dist;
+                    }
+                    if target_dist <= 1e-6 {
+                        if self.current_turn_entity.as_deref() != Some(tid.as_str()) {
+                            self.notify_entity_ready(&tid, near_type == "Before");
+                        }
+                    } else {
+                        self.ready_queue.retain(|n| n != &tid);
+                        self.natural_due_names.remove(&tid);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_action_delay_link(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let is_force_sync = map.get("$type").and_then(Value::as_str)
+            == Some("RPG.GameCore.ForceSyncActionDelayLink");
+        let is_init = map
+            .get("IsInit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_force_sync || is_init {
+            let owner_id = resolve_target_type(self, map.get("LinkOwner"), ctx)
+                .into_iter()
+                .next();
+            let followers = resolve_target_type(self, map.get("Follower"), ctx);
+            let order = map
+                .get("OrderInLink")
+                .and_then(Value::as_i64)
+                .unwrap_or(1);
+            let after = order >= 0;
+            if let Some(rtid) = owner_id {
+                let ref_spd =
+                    self.calculate_entity_stat(&rtid, StatType::Speed, false, None);
+                let (near_dist, ref_av) = self
+                    .get_entity(&rtid)
+                    .map(|e| {
+                        let d = e.distance_remaining;
+                        let av = if ref_spd > 0.0 { d / ref_spd } else { 0.0 };
+                        (d, av)
+                    })
+                    .unwrap_or((0.0, 0.0));
+                for tid in followers {
+                    if tid.is_empty() || tid == rtid {
+                        continue;
+                    }
+                    let skip = self.get_entity(&tid).map_or(true, |e| {
+                        !e.action_state_false_keys.is_empty()
+                            || (e.action_delay_locked
+                                && !e.action_delay_lock_whitelist.contains(&ctx.caster_id))
+                    });
+                    if skip {
+                        continue;
+                    }
+                    let spd =
+                        self.calculate_entity_stat(&tid, StatType::Speed, false, None);
+                    if near_dist <= 1e-6 {
+                        let alive = if let Some(e) = self.get_entity_mut(&tid) {
+                            e.distance_remaining = 0.0;
+                            e.current_hp > 0.0 || e.is_infinite_hp
+                        } else {
+                            false
+                        };
+                        if alive
+                            && self.current_turn_entity.as_deref() != Some(tid.as_str())
+                        {
+                            self.ready_queue.retain(|n| n != &tid);
+                            self.natural_due_names.remove(&tid);
+                            if let Some(idx) =
+                                self.ready_queue.iter().position(|n| n == &rtid)
+                            {
+                                let insert_at = if after { idx + 1 } else { idx };
+                                self.ready_queue.insert(insert_at, tid.clone());
+                            } else {
+                                self.notify_entity_ready(&tid, !after);
+                            }
+                        }
+                    } else {
+                        let eps_av = if after { 1e-4 } else { -1e-4 };
+                        let target_dist = if spd > 0.0 {
+                            ((ref_av + eps_av) * spd).max(0.0)
+                        } else {
+                            (near_dist + if after { 1e-2 } else { -1e-2 }).max(0.0)
+                        };
+                        if let Some(e) = self.get_entity_mut(&tid) {
+                            e.distance_remaining = target_dist;
+                        }
+                        if target_dist <= 1e-6 {
+                            if self.current_turn_entity.as_deref() != Some(tid.as_str()) {
+                                self.notify_entity_ready(&tid, !after);
+                            }
+                        } else {
+                            self.ready_queue.retain(|n| n != &tid);
+                            self.natural_due_names.remove(&tid);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_lock_action_delay_change(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = if let Some(ts) = map.get("LockTargetType").or_else(|| map.get("TargetType")) {
+            resolve_target_type(self, Some(ts), ctx)
+        } else if let Some(ref oid) = ctx.modifier_owner_id {
+            vec![oid.clone()]
+        } else {
+            Vec::new()
+        };
+        let is_lock = map.get("IsLock").and_then(Value::as_bool).unwrap_or(true);
+        let wl_ids: FxHashSet<String> = map
+            .get("WhitelistSourceEntity")
+            .map(|ws| resolve_target_type(self, Some(ws), ctx).into_iter().collect())
+            .unwrap_or_default();
+        for tid in targets {
+            if is_lock {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.action_delay_locked = true;
+                    e.action_delay_lock_whitelist = wl_ids.clone();
+                }
+                if let Some(muid) = ctx.modifier_uid {
+                    if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(muid) {
+                        m.applied_lock_action_delay = true;
+                    }
+                }
+            } else {
+                let other_lock = self
+                    .modifier_engine
+                    .get_owner_modifier_uids(&tid, None)
+                    .into_iter()
+                    .any(|uid| {
+                        ctx.modifier_uid != Some(uid)
+                            && self
+                                .modifier_engine
+                                .get_modifier(uid)
+                                .is_some_and(|m| !m.destroyed && m.applied_lock_action_delay)
+                    });
+                if !other_lock {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.action_delay_locked = false;
+                        e.action_delay_lock_whitelist.clear();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_lock_target_action_delay(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let lock = map.get("Lock").and_then(Value::as_bool).unwrap_or(true);
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        for tid in targets {
+            if let Some(e) = self.get_entity_mut(&tid) {
+                e.action_delay_locked = lock;
+                if !lock {
+                    e.action_delay_lock_whitelist.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_turn_insert(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let ab_name = str_val(map.get("AbilityName"));
+        let mut prio = map
+            .get("InsertAbilityPriority")
+            .or_else(|| map.get("InsertActionPriority"))
+            .and_then(Value::as_str)
+            .unwrap_or("Character_ChainSkill")
+            .to_string();
+        if let Some(Value::Object(cp)) = map.get("InsertConditionPriority") {
+            if let Some(ov) = cp.get("OverridePriority").and_then(Value::as_str) {
+                if !ov.is_empty() {
+                    let ok = cp
+                        .get("Predicate")
+                        .map(|p| eval_predicate(self, Some(p), ctx).unwrap_or(false))
+                        .unwrap_or(true);
+                    if ok {
+                        prio = ov.to_string();
+                    }
+                }
+            }
+        }
+        let actors = if let Some(tt_spec) = map.get("TargetType") {
+            resolve_target_type(self, Some(tt_spec), ctx)
+        } else if ctx.modifier_owner_id.is_some()
+            && (prio.starts_with("Monster")
+                || map
+                    .get("OwnerAliveState")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("Limbo"))
+                || self
+                    .get_entity(&ctx.caster_id)
+                    .is_none_or(|e| e.current_hp <= 0.0 && !e.is_infinite_hp))
+        {
+            vec![ctx.modifier_owner_id.clone().unwrap()]
+        } else {
+            vec![ctx.caster_id.clone()]
+        };
+        let targets = if map.contains_key("AbilityTarget") {
+            resolve_target_type(self, map.get("AbilityTarget"), ctx)
+        } else if map.contains_key("AutoCastTargetType") {
+            resolve_target_type(self, map.get("AutoCastTargetType"), ctx)
+        } else {
+            Vec::new()
+        };
+        let mut dvals = FxHashMap::default();
+        if let Some(Value::Object(dmap)) = map.get("DynamicValues") {
+            for (dk, dv) in dmap {
+                dvals.insert(dotnet_hash(dk), self.eval_dynamic_value(Some(dv), ctx, 0.0));
+            }
+        }
+        let mut dstrs = FxHashMap::default();
+        if let Some(Value::Object(smap)) = map.get("DynamicStrings") {
+            for (sk, sv) in smap {
+                let resolved = match sv {
+                    Value::Object(vm) => {
+                        if vm.get("Custom").and_then(Value::as_bool).unwrap_or(false) {
+                            let ck = vm.get("Key").and_then(Value::as_str).unwrap_or("");
+                            ctx.custom_strings.get(ck).cloned().unwrap_or_default()
+                        } else {
+                            let raw_s = vm
+                                .get("Value")
+                                .or_else(|| vm.get("RawString"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            ctx.custom_strings
+                                .get(raw_s)
+                                .cloned()
+                                .unwrap_or_else(|| raw_s.to_string())
+                        }
+                    }
+                    Value::String(s) => s.clone(),
+                    _ => str_val(Some(sv)),
+                };
+                dstrs.insert(sk.clone(), resolved);
+            }
+        }
+        let abort_behavior_flags: Vec<String> = map
+            .get("AbortBehaviorFlags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pre_check_limit: Option<usize> = map.get("PreCheck").and_then(|pc| {
+            let obj = pc.as_object()?;
+            let pc_type = obj.get("Type").and_then(Value::as_str).unwrap_or("");
+            let pc_dollar = obj.get("$type").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                pc_type,
+                "AbilityOwnerInsertUnusedCount" | "AbilityOwnerInsertCount"
+            ) || matches!(
+                pc_dollar,
+                "AbilityOwnerInsertUnusedCount" | "IKDAKCBKFAB"
+            ) {
+                let cnt_spec = obj.get("HOCMHABKLGJ").or_else(|| obj.get("Count"));
+                let cnt = self
+                    .eval_dynamic_value(cnt_spec, ctx, 1.0)
+                    .round()
+                    .max(0.0) as usize;
+                Some(cnt)
+            } else {
+                None
+            }
+        });
+        let owner_alive_state = map
+            .get("OwnerAliveState")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let allow_limbo = owner_alive_state.contains("Limbo")
+            || owner_alive_state == "Anyone";
+        let can_run_unselectable = map
+            .get("CanRunOnUnselectableTarget")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active_predicate = map.get("ActivePredicate").cloned();
+        if !ab_name.is_empty() {
+            if self.diag.trace_enabled && (actors.is_empty() || ab_name.contains("Summon")) {
+                self.diag.delay_diag.push((
+                    self.current_av,
+                    ctx.caster_id.clone(),
+                    0.0,
+                    0.0,
+                    format!("insert_ab({ab_name})"),
+                    self.current_turn_entity.clone().unwrap_or_default(),
+                    actors.clone(),
+                ));
+            }
+            for actor_id in actors {
+                let is_level_caster = actor_id == "__LEVEL__";
+                if !is_level_caster
+                    && self
+                        .get_entity(&actor_id)
+                        .is_some_and(|e| e.avatar_change_target_id.is_some() && !e.is_enemy)
+                {
+                    continue;
+                }
+                let is_enemy_caster = !is_level_caster
+                    && self.get_entity(&actor_id).is_some_and(|e| e.is_enemy);
+                if !is_level_caster
+                    && !is_enemy_caster
+                    && !can_run_unselectable
+                    && !self.entities.iter().any(|e| {
+                        e.is_enemy
+                            && !e.is_countdown
+                            && !e.is_unselectable
+                            && !e.removed_from_battle
+                            && (e.current_hp > 0.0 || e.is_infinite_hp)
+                    })
+                {
+                    if let Some(Value::Array(on_abort)) = map.get("OnInsertAbort") {
+                        let mut ab_ctx = ctx.clone();
+                        ab_ctx.caster_id = actor_id.clone();
+                        self.execute_tasks(on_abort, &mut ab_ctx)?;
+                    } else if self
+                        .bundle
+                        .abilities
+                        .get(&ab_name)
+                        .is_some_and(|ab| !ab.on_insert_abort.is_empty())
+                    {
+                        let mut ab_ev_ctx = ExecutionContext::new(actor_id.clone(), ab_name.clone());
+                        ab_ev_ctx.param_strings.push(ab_name.clone());
+                        self.dispatch_event("OnInsertAbilityAbort", Some(&actor_id), &mut ab_ev_ctx)?;
+                        let mut ab_ctx = ctx.clone();
+                        ab_ctx.caster_id = actor_id.clone();
+                        ab_ctx.ability_name = ab_name.clone();
+                        self.execute_ability(&ab_name, ab_ctx, "OnInsertAbort")?;
+                    }
+                    continue;
+                }
+                if let Some(limit) = pre_check_limit {
+                    let cur = self.count_pending_actions(&actor_id, &ab_name);
+                    if cur >= limit {
+                        continue;
+                    }
+                }
+                let is_limbo_insert = prio == "MonsterDeathRattle"
+                    || prio == "MonsterForceKill"
+                    || (self.get_entity(&actor_id).is_some_and(|e| e.in_deathrattle_limbo)
+                        && (prio.starts_with("MonsterBuffOthers")
+                            || owner_alive_state.contains("Limbo")));
+                if is_limbo_insert {
+                    if let Some(e) = self.get_entity_mut(&actor_id) {
+                        e.pending_deathrattle_actions += 1;
+                    }
+                }
+                if prio == "MonsterDeathRattleTogether"
+                    || prio == "DuringElationTime_MonsterDeathRattleTogether"
+                {
+                    self.pending_deathrattle_together += 1;
+                }
+                if prio == "MonsterChangePhase" && self.include_phase_limbo {
+                    if let Some(e) = self.get_entity_mut(&actor_id) {
+                        e.vm_limbo_pending = true;
+                        e.vm_phase_change_pending = true;
+                    }
+                }
+                let mut pctx = ctx.clone();
+                pctx.param_entity_id = Some(actor_id.clone());
+                self.enqueue_insert_ability(PendingInsertAbility {
+                    actor_id,
+                    ability_name: ab_name.clone(),
+                    target_ids: targets.clone(),
+                    priority_key: prio.clone(),
+                    skill_type: "FollowUp".to_string(),
+                    attack_type: "Insert".to_string(),
+                    dynamic_values: dvals.clone(),
+                    custom_strings: dstrs.clone(),
+                    abort_behavior_flags: abort_behavior_flags.clone(),
+                    active_predicate: active_predicate.clone(),
+                    pred_ctx: Some(pctx),
+                    allow_limbo,
+                });
+            }
+        } else if map.contains_key("SkillIndex") {
+            let sk_idx = self.eval_dynamic_value(map.get("SkillIndex"), ctx, 0.0).round() as isize;
+            if sk_idx >= 0 {
+                let idx = sk_idx as usize;
+                for actor_id in actors {
+                    if actor_id == "__LEVEL__" {
+                        continue;
+                    }
+                    let entry = self
+                        .entity_skill_lists
+                        .get(&actor_id)
+                        .and_then(|list| list.get(idx))
+                        .cloned();
+                    if let Some((entry_ab, sk_type)) = entry {
+                        if !entry_ab.is_empty() {
+                            if let Some(limit) = pre_check_limit {
+                                let cur = self.count_pending_actions(&actor_id, &entry_ab);
+                                if cur >= limit {
+                                    continue;
+                                }
+                            }
+                            let st = if sk_type.is_empty() {
+                                "Elation".to_string()
+                            } else {
+                                sk_type
+                            };
+                            let mut pctx = ctx.clone();
+                            pctx.param_entity_id = Some(actor_id.clone());
+                            self.enqueue_insert_ability(PendingInsertAbility {
+                                actor_id,
+                                ability_name: entry_ab,
+                                target_ids: targets.clone(),
+                                priority_key: prio.clone(),
+                                skill_type: st.clone(),
+                                attack_type: st,
+                                dynamic_values: dvals.clone(),
+                                custom_strings: dstrs.clone(),
+                                abort_behavior_flags: abort_behavior_flags.clone(),
+                                active_predicate: active_predicate.clone(),
+                                pred_ctx: Some(pctx),
+                                allow_limbo,
+                            });
+                        }
+                    }
+                }
+            }
+        } else if let Some(st) = map.get("SkillType").and_then(Value::as_str) {
+            let act_kind_opt = match st {
+                "ControlSkill01" => Some(ActionKind::Basic),
+                "ControlSkill02" => Some(ActionKind::Skill),
+                "ControlSkill03" => Some(ActionKind::Ultimate),
+                _ => None,
+            };
+            if let Some(act_kind) = act_kind_opt {
+                let can_insert_ultra_skill = map
+                    .get("CanInsertUltraSkill")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cat = if map.get("AutoCast").and_then(Value::as_bool).unwrap_or(false) {
+                    ActionScheduleCategory::AutoSkill
+                } else {
+                    ActionScheduleCategory::ImmediateExtraTurn
+                };
+                let custom_tags: Vec<String> = map
+                    .get("CustomTags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| str_val(Some(v)))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let active_pred = map.get("ActivePredicate").cloned();
+                let on_abort = map.get("OnInsertAbort").cloned();
+                for actor_id in actors {
+                    if actor_id.is_empty() || actor_id == "__LEVEL__" {
+                        continue;
+                    }
+                    let is_dummy = self
+                        .get_entity(&actor_id)
+                        .is_some_and(|e| e.is_dummy);
+                    let actor_cat = if is_dummy {
+                        ActionScheduleCategory::ImmediateExtraTurn
+                    } else {
+                        cat
+                    };
+                    let ins_name = custom_tags
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| format!("{actor_id}_{st}"));
+                    if self.diag.trace_enabled {
+                        self.diag.delay_diag.push((
+                            self.current_av,
+                            actor_id.clone(),
+                            0.0,
+                            0.0,
+                            format!("insert_act({ins_name})"),
+                            self.current_turn_entity.clone().unwrap_or_default(),
+                            targets.clone(),
+                        ));
+                    }
+                    self.enqueue_insert_action(PendingInsertAction {
+                        actor_id,
+                        name: ins_name,
+                        action_kind: act_kind,
+                        category: actor_cat,
+                        target_ids: targets.clone(),
+                        custom_tags: custom_tags.clone(),
+                        active_predicate: active_pred.clone(),
+                        on_insert_abort: on_abort.clone(),
+                        pred_ctx: ctx.clone(),
+                        abort_on_wave_clear: false,
+                        emit_insert_events: true,
+                        can_insert_ultra_skill,
+                    });
+                }
+            }
+        } else {
+            let custom_tags: Vec<String> = map
+                .get("CustomTags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| str_val(Some(v)))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let raw_prio = map
+                .get("InsertActionPriority")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ins_cat = if raw_prio == "Character_ChainSkill" {
+                ActionScheduleCategory::ImmediateExtraTurn
+            } else {
+                ActionScheduleCategory::ReservedExtraTurn
+            };
+            let can_insert_ultra_skill = map
+                .get("CanInsertUltraSkill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let active_pred = map.get("ActivePredicate").cloned();
+            let on_abort = map.get("OnInsertAbort").cloned();
+            for actor_id in actors {
+                if actor_id.is_empty() || actor_id == "__LEVEL__" {
+                    continue;
+                }
+                let ins_name = custom_tags
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| format!("{actor_id}_InsertAction"));
+                if let Some(limit) = pre_check_limit {
+                    if self.count_pending_actions(&actor_id, &ins_name) >= limit {
+                        continue;
+                    }
+                }
+                let is_dummy = self
+                    .get_entity(&actor_id)
+                    .is_some_and(|e| e.is_dummy);
+                let actor_cat = if is_dummy {
+                    ActionScheduleCategory::ImmediateExtraTurn
+                } else {
+                    ins_cat
+                };
+                self.enqueue_insert_action(PendingInsertAction {
+                    actor_id,
+                    name: ins_name,
+                    action_kind: ActionKind::Basic,
+                    category: actor_cat,
+                    target_ids: targets.clone(),
+                    custom_tags: custom_tags.clone(),
+                    active_predicate: active_pred.clone(),
+                    on_insert_abort: on_abort.clone(),
+                    pred_ctx: ctx.clone(),
+                    abort_on_wave_clear: true,
+                    emit_insert_events: true,
+                    can_insert_ultra_skill,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_entity_action_state(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let active = map
+            .get("ActionState")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let uname = map
+            .get("UniqueName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("__default__")
+            .to_string();
+        let cur_turn = self.current_turn_entity.clone();
+        for tid in targets {
+            let is_cur_turn = cur_turn.as_deref() == Some(tid.as_str());
+            let mut remove_from_ready = false;
+            if let Some(e) = self.get_entity_mut(&tid) {
+                if !active {
+                    if e.action_state_false_keys.is_empty()
+                        && !is_cur_turn
+                        && e.distance_remaining < 1e11
+                    {
+                        e.saved_distance_before_action_state_false =
+                            Some(e.distance_remaining);
+                    }
+                    e.action_state_false_keys.insert(uname.clone());
+                    e.distance_remaining = 1e12;
+                    if !is_cur_turn {
+                        remove_from_ready = true;
+                    }
+                } else {
+                    e.action_state_false_keys.remove(&uname);
+                    if e.action_state_false_keys.is_empty()
+                        && e.distance_remaining >= 1e11
+                    {
+                        e.distance_remaining = e
+                            .saved_distance_before_action_state_false
+                            .take()
+                            .unwrap_or(10000.0);
+                    }
+                }
+            }
+            if remove_from_ready {
+                self.ready_queue.retain(|n| n != &tid);
+                self.natural_due_names.remove(&tid);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_stack_custom_unselectable(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = if let Some(tt_spec) = map.get("TargetType") {
+            resolve_target_type(self, Some(tt_spec), ctx)
+        } else {
+            vec![ctx
+                .modifier_owner_id
+                .clone()
+                .unwrap_or_else(|| ctx.caster_id.clone())]
+        };
+        let mut team_tokens: Vec<String> = Vec::new();
+        if let Some(raw_tt) = map.get("TeamTypes").or_else(|| map.get("Team")) {
+            match raw_tt {
+                Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let st = s.trim();
+                            if !st.is_empty() {
+                                team_tokens.push(st.to_string());
+                            }
+                        }
+                    }
+                }
+                Value::String(raw_str) => {
+                    let mut matched_known = false;
+                    for tok in ["TeamLight", "TeamDark", "TeamNeutral", "All"] {
+                        if raw_str.contains(tok) {
+                            team_tokens.push(tok.to_string());
+                            matched_known = true;
+                        }
+                    }
+                    if !matched_known {
+                        for part in raw_str.split(|c: char| c == ',' || c == '|' || c.is_whitespace()) {
+                            let st = part.trim();
+                            if !st.is_empty() {
+                                team_tokens.push(st.to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let has_light = team_tokens.iter().any(|t| t == "TeamLight");
+        let has_dark = team_tokens.iter().any(|t| t == "TeamDark");
+        let has_all = team_tokens.iter().any(|t| t == "All");
+        let is_global = team_tokens.is_empty() || has_all || (has_light && has_dark);
+        let scoped_teams: Vec<String> = team_tokens
+            .into_iter()
+            .filter(|t| t == "TeamLight" || t == "TeamDark" || t == "TeamNeutral")
+            .collect();
+        for tid in targets {
+            if is_global {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.is_unselectable = true;
+                }
+                if let Some(uid) = ctx.modifier_uid {
+                    if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
+                        m.attached_unselectable = true;
+                        m.attached_unselectable_targets.insert(tid);
+                    }
+                } else if let Some(e) = self.get_entity_mut(&tid) {
+                    e.static_unselectable = true;
+                }
+            } else if !scoped_teams.is_empty() {
+                for team in &scoped_teams {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.unselectable_by_teams.insert(team.clone());
+                    }
+                    self.mark_views_dirty();
+                    if let Some(uid) = ctx.modifier_uid {
+                        if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
+                            m.attached_unselectable_team_entries
+                                .push((tid.clone(), team.clone()));
+                        }
+                    } else if let Some(e) = self.get_entity_mut(&tid) {
+                        e.static_unselectable_by_teams.insert(team.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_action_delay(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let has_norm = map.contains_key("NormalizedValue");
+        let raw = self.eval_dynamic_value(
+            map.get("NormalizedValue")
+                .or_else(|| map.get("DelayValue"))
+                .or_else(|| map.get("Value")),
+            ctx,
+            0.0,
+        );
+        let multi_target = targets.len() > 1;
+        let mut multi_batch: Vec<String> = Vec::new();
+        let mut multi_prev_av: FxHashMap<String, f64> = FxHashMap::default();
+        for tid in targets {
+            let spd = self.calculate_entity_stat(&tid, StatType::Speed, false, None);
+            let (old_dist, is_alive_ent) = self
+                .get_entity(&tid)
+                .map(|e| (e.distance_remaining, e.current_hp > 0.0 || e.is_infinite_hp))
+                .unwrap_or((0.0, false));
+            let prev_av = if spd > 0.0 { old_dist / spd } else { 0.0 };
+            let dist = if has_norm {
+                (raw * 10000.0).max(0.0)
+            } else {
+                (raw * 10.0 * spd).max(0.0)
+            };
+            let is_cur_turn = self.current_turn_entity.as_deref() == Some(tid.as_str());
+            if dist <= 1e-6 {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.distance_remaining = 0.0;
+                }
+                if is_cur_turn {
+                    self.pending_turn_set_delay_dist = None;
+                }
+                if is_alive_ent && !self.ready_queue.iter().any(|n| n == &tid) {
+                    self.natural_due_names.remove(&tid);
+                    let (batch_ids, batch_prev_av) = if multi_target {
+                        (&mut multi_batch, &mut multi_prev_av)
+                    } else {
+                        (&mut ctx.set_delay_zero_batch, &mut ctx.set_delay_zero_prev_av)
+                    };
+                    batch_prev_av.entry(tid.clone()).or_insert(prev_av);
+                    batch_ids.push(tid.clone());
+                    let batch_set: FxHashSet<&str> =
+                        batch_ids.iter().map(String::as_str).collect();
+                    let mut rest: Vec<String> = Vec::new();
+                    let mut batch_in_rq: Vec<String> = Vec::new();
+                    for name in self.ready_queue.drain(..) {
+                        if batch_set.contains(name.as_str()) {
+                            batch_in_rq.push(name);
+                        } else {
+                            rest.push(name);
+                        }
+                    }
+                    batch_in_rq.push(tid.clone());
+                    let sort_keys: FxHashMap<String, (i64, f64, usize)> = batch_in_rq
+                        .iter()
+                        .map(|name| {
+                            let pav = batch_prev_av.get(name).copied().unwrap_or(0.0);
+                            let pav_r4 = (pav * 10000.0).round() as i64;
+                            let es = self.calculate_entity_stat(name, StatType::Speed, false, None);
+                            let seq = self.get_entity(name).map(|e| e.spawn_seq).unwrap_or(0);
+                            (name.clone(), (pav_r4, -es, seq))
+                        })
+                        .collect();
+                    batch_in_rq.sort_by(|a, b| {
+                        let ka = sort_keys[a];
+                        let kb = sort_keys[b];
+                        ka.0.cmp(&kb.0)
+                            .then_with(|| ka.1.total_cmp(&kb.1))
+                            .then_with(|| ka.2.cmp(&kb.2))
+                    });
+                    batch_in_rq.extend(rest);
+                    self.ready_queue = batch_in_rq;
+                    if self.diag.trace_enabled {
+                        self.diag.delay_diag.push((
+                            self.current_av,
+                            tid.clone(),
+                            old_dist,
+                            0.0,
+                            "notify_jump".to_string(),
+                            self.current_turn_entity.clone().unwrap_or_default(),
+                            self.ready_queue.clone(),
+                        ));
+                    }
+                }
+            } else if is_cur_turn {
+                self.pending_turn_set_delay_dist = Some(dist);
+            } else {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.distance_remaining = dist;
+                }
+                self.ready_queue.retain(|n| n != &tid);
+                self.natural_due_names.remove(&tid);
+            }
+        }
+        Ok(())
+    }
+
 }

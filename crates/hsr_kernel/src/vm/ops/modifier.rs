@@ -2248,4 +2248,817 @@ impl BattleWorld {
         res
     }
 
+
+    pub(crate) fn exec_arm_remodifier(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let mname = str_val(map.get("ModifierName"));
+        let mname_opt = if mname.is_empty() { None } else { Some(mname.as_str()) };
+        let bf_filter: Vec<String> = map
+            .get("BehaviorFlagFilter")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pred_filter = map.get("PredicateFilter");
+        if let Some(Value::Array(tl)) = map.get("TaskList") {
+            for tid in targets {
+                let uids = self.modifier_engine.get_owner_modifier_uids(&tid, mname_opt);
+                for uid in uids {
+                    let Some((mod_name, mod_flags, mod_status)) = self
+                        .modifier_engine
+                        .get_modifier(uid)
+                        .filter(|m| !m.destroyed)
+                        .map(|m| {
+                            (
+                                m.name.clone(),
+                                m.behavior_flags.iter().cloned().collect::<Vec<_>>(),
+                                m.status_type.clone(),
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    if !bf_filter.is_empty()
+                        && !bf_filter.iter().any(|f| mod_flags.iter().any(|mf| mf == f))
+                    {
+                        continue;
+                    }
+                    let mut sub = ctx.clone();
+                    sub.modifier_owner_id = Some(tid.clone());
+                    sub.modifier_uid = Some(uid);
+                    sub.param_entity_id = Some(tid.clone());
+                    sub.callback_modifier_name = mod_name;
+                    sub.callback_behavior_flags = mod_flags;
+                    sub.callback_status_type = mod_status;
+                    sub.callback_modifier_uid = Some(uid);
+                    if let Some(pf) = pred_filter {
+                        if !self.eval_filter_predicate(pf, &sub) {
+                            continue;
+                        }
+                    }
+                    self.execute_tasks(tl, &mut sub)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_add_modifier(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let ref_name = str_val(map.get("ReferenceModifierName"));
+        let mut mod_name = resolve_custom_str(map.get("ModifierName"), ctx);
+        if mod_name.is_empty() {
+            mod_name = ref_name.clone();
+        }
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let life_time = map
+            .get("LifeTime")
+            .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0));
+        let count = map
+            .get("Count")
+            .or_else(|| map.get("LayerAddWhenStack"))
+            .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0).round_ties_even() as i32);
+        let max_layer = map
+            .get("MaxLayer")
+            .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0).round_ties_even() as i32);
+        let is_layer_add = map.contains_key("LayerAddWhenStack");
+
+        let mut resolved_dyn = FxHashMap::default();
+        if let Some(Value::Object(dmap)) = map.get("DynamicValues") {
+            for (dk, dv) in dmap {
+                let dh = dk.parse::<i32>().unwrap_or_else(|_| dotnet_hash(dk));
+                resolved_dyn.insert(dh, self.eval_dynamic_value(Some(dv), ctx, 0.0));
+            }
+        }
+        let mut custom_strings = FxHashMap::default();
+        if let Some(Value::Object(smap)) = map.get("DynamicStrings") {
+            for (sk, sv) in smap {
+                custom_strings.insert(sk.clone(), resolve_custom_str(Some(sv), ctx));
+            }
+        }
+
+        let inherit = map.get("InheritCaster").and_then(Value::as_str).unwrap_or("");
+        let alive_only = map.get("AliveOnly").and_then(Value::as_bool).unwrap_or(true);
+        let chance_val = map
+            .get("Chance")
+            .map(|v| self.eval_dynamic_value(Some(v), ctx, 1.0));
+        let has_success_tasks = map
+            .get("SuccessTaskList")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_fail_tasks = map
+            .get("FailTaskList")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        for tid in targets {
+            if alive_only && tid != "__LEVEL__" && tid != "__LIGHT_TEAM__" {
+                let alive = self.get_entity(&tid).is_some_and(|e| {
+                    (e.current_hp > 0.0 || e.is_infinite_hp || e.in_servant_init)
+                        && !e.vm_limbo_pending
+                });
+                if !alive {
+                    continue;
+                }
+            }
+            let prev_caster = if inherit == "TargetSelf" {
+                Some(std::mem::replace(&mut ctx.caster_id, tid.clone()))
+            } else if inherit == "CasterSelf" {
+                ctx.modifier_owner_id
+                    .clone()
+                    .map(|oid| std::mem::replace(&mut ctx.caster_id, oid))
+            } else {
+                None
+            };
+            let mut hit_ok = true;
+            let mut oracle_consumed = false;
+            if let Some(c) = chance_val {
+                if c <= 0.0 {
+                    hit_ok = false;
+                } else {
+                    let caster_is_enemy = self.get_entity(&ctx.caster_id).map(|e| e.is_enemy);
+                    let tgt_is_enemy = self.get_entity(&tid).map(|e| e.is_enemy);
+                    if let (Some(c_enemy), Some(t_enemy)) = (caster_is_enemy, tgt_is_enemy) {
+                        if c_enemy && !t_enemy {
+                            if self.oracle.v2_modifier_oracle_enabled {
+                                hit_ok = self.check_v2_modifier_oracle(&ctx.caster_id, &tid, &mod_name, &ctx.ability_name);
+                                oracle_consumed = hit_ok;
+                            } else {
+                                let eff_res = self.calculate_entity_stat(&tid, StatType::EffectRes, false, None);
+                                let atk_ehr = self
+                                    .get_entity(&ctx.caster_id)
+                                    .map(|e| e.base_effect_hit_rate)
+                                    .unwrap_or(0.0);
+                                if c * (1.0 + atk_ehr) * (1.0 - eff_res).max(0.0) < 0.5 {
+                                    hit_ok = false;
+                                }
+                            }
+                        } else if t_enemy {
+                            let atk_ehr = self.calculate_entity_stat(&ctx.caster_id, StatType::Ehr, false, None);
+                            let eff_res = self.calculate_entity_stat(&tid, StatType::EffectRes, false, None);
+                            let eff_prob = c * (1.0 + atk_ehr) * (1.0 - eff_res).max(0.0);
+                            if eff_prob <= 1e-9 {
+                                hit_ok = false;
+                            } else if eff_prob < 1.0 - 1e-9 {
+                                if self.oracle.v2_modifier_oracle_enabled {
+                                    hit_ok = self.check_v2_modifier_oracle(&ctx.caster_id, &tid, &mod_name, &ctx.ability_name);
+                                    oracle_consumed = hit_ok;
+                                } else if has_success_tasks || has_fail_tasks {
+                                    hit_ok = eff_prob >= 0.5;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let add_res = if hit_ok {
+                self.add_modifier_with_lifecycle(
+                    &tid,
+                    &mod_name,
+                    &ref_name,
+                    life_time,
+                    count,
+                    max_layer,
+                    is_layer_add,
+                    None,
+                    false,
+                    resolved_dyn.clone(),
+                    custom_strings.clone(),
+                    ctx,
+                )
+            } else {
+                Ok(None)
+            };
+            let add_caster = if prev_caster.is_some() {
+                Some(std::mem::replace(&mut ctx.caster_id, prev_caster.unwrap()))
+            } else {
+                None
+            };
+            let succeeded = add_res?.is_some();
+            if succeeded {
+                if self.oracle.v2_modifier_oracle_enabled && !oracle_consumed {
+                    let eff_c = add_caster.as_deref().unwrap_or(&ctx.caster_id);
+                    if !self.oracle.v2_modifier_timeline.borrow().is_empty() {
+                        self.consume_v2_mod_applied(eff_c, &tid, &mod_name);
+                    } else {
+                        let _ = self.check_v2_modifier_oracle(eff_c, &tid, &mod_name, &ctx.ability_name);
+                    }
+                }
+                if let Some(Value::Array(st)) = map.get("SuccessTaskList") {
+                    let prev_p1 = std::mem::replace(&mut ctx.param_entity_id, Some(tid.clone()));
+                    let saved_ld = if ctx.local_dynamics.is_empty() { None } else { Some(ctx.local_dynamics.clone()) };
+                    let saved_td = ctx.template_dynamics.clone();
+                    let saved_cs = if ctx.custom_strings.is_empty() { None } else { Some(ctx.custom_strings.clone()) };
+                    let r = self.execute_tasks(st, ctx);
+                    ctx.param_entity_id = prev_p1;
+                    if let Some(p) = saved_ld { ctx.local_dynamics = p; } else if !ctx.local_dynamics.is_empty() { ctx.local_dynamics.clear(); }
+                    ctx.template_dynamics = saved_td;
+                    if let Some(p) = saved_cs { ctx.custom_strings = p; } else if !ctx.custom_strings.is_empty() { ctx.custom_strings.clear(); }
+                    r?;
+                }
+            } else if let Some(Value::Array(ft)) = map.get("FailTaskList") {
+                let prev_p1 = std::mem::replace(&mut ctx.param_entity_id, Some(tid.clone()));
+                let saved_ld = if ctx.local_dynamics.is_empty() { None } else { Some(ctx.local_dynamics.clone()) };
+                let saved_td = ctx.template_dynamics.clone();
+                let saved_cs = if ctx.custom_strings.is_empty() { None } else { Some(ctx.custom_strings.clone()) };
+                let r = self.execute_tasks(ft, ctx);
+                ctx.param_entity_id = prev_p1;
+                if let Some(p) = saved_ld { ctx.local_dynamics = p; } else if !ctx.local_dynamics.is_empty() { ctx.local_dynamics.clear(); }
+                ctx.template_dynamics = saved_td;
+                if let Some(p) = saved_cs { ctx.custom_strings = p; } else if !ctx.custom_strings.is_empty() { ctx.custom_strings.clear(); }
+                r?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_remove_modifier(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let mod_name = resolve_custom_str(map.get("ModifierName"), ctx);
+        let only_caster = map
+            .get("OnlyRemoveCasterAdded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prev_limbo = self.include_limbo;
+        let prev_phase_limbo = self.include_phase_limbo;
+        self.include_limbo = true;
+        self.include_phase_limbo = true;
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        self.include_limbo = prev_limbo;
+        self.include_phase_limbo = prev_phase_limbo;
+        if mod_name == "ParamModifier" {
+            if let Some(cb_uid) = ctx.callback_modifier_uid {
+                let should_destroy = self
+                    .modifier_engine
+                    .get_modifier(cb_uid)
+                    .is_some_and(|m| {
+                        (!map.contains_key("TargetType")
+                            || targets.iter().any(|t| t == &m.owner_id))
+                            && (!only_caster || m.caster_id == ctx.caster_id)
+                    });
+                if should_destroy {
+                    self.destroy_modifier_with_lifecycle(cb_uid)?;
+                }
+                return Ok(());
+            }
+        }
+        for tid in targets {
+            let uids: Vec<u64> = self
+                .modifier_engine
+                .owner_modifier_uids_slice(&tid, Some(&mod_name))
+                .iter()
+                .copied()
+                .filter(|&uid| {
+                    self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                        !only_caster || m.caster_id == ctx.caster_id
+                    })
+                })
+                .collect();
+            for uid in uids {
+                self.destroy_modifier_with_lifecycle(uid)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_infect_modifier(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        if !targets.is_empty() {
+            let infect_type = map
+                .get("InfectType")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let use_param = map
+                .get("UseParamModifierToInfect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut to_infect: Vec<(
+                String,
+                String,
+                String,
+                String,
+                Option<f64>,
+                i32,
+                FxHashMap<i32, f64>,
+                FxHashMap<String, String>,
+            )> = Vec::new();
+            if use_param {
+                if let Some(cb_uid) = ctx.callback_modifier_uid {
+                    if let Some(m) = self
+                        .modifier_engine
+                        .get_modifier(cb_uid)
+                        .filter(|m| !m.destroyed)
+                    {
+                        to_infect.push((
+                            m.owner_id.clone(),
+                            m.caster_id.clone(),
+                            m.name.clone(),
+                            m.ability_name.clone(),
+                            m.life_time,
+                            m.layer,
+                            m.dynamic_values.clone(),
+                            m.custom_strings.clone(),
+                        ));
+                    }
+                }
+            } else {
+                let sources = resolve_target_type(self, map.get("SourceType"), ctx);
+                let want_name = str_val(map.get("ModifierName"));
+                let want_st = map
+                    .get("StatusType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let st_list: Vec<String> = map
+                    .get("StatusTypeListFilter")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for sid in sources {
+                    let uids = self.modifier_engine.get_owner_modifier_uids(&sid, None);
+                    for uid in uids {
+                        let Some(m) = self
+                            .modifier_engine
+                            .get_modifier(uid)
+                            .filter(|m| !m.destroyed)
+                        else {
+                            continue;
+                        };
+                        if !want_name.is_empty() && m.name != want_name {
+                            continue;
+                        }
+                        if !want_st.is_empty() && m.status_type != want_st {
+                            continue;
+                        }
+                        if !st_list.is_empty()
+                            && !st_list.iter().any(|s| s == &m.status_type)
+                        {
+                            continue;
+                        }
+                        to_infect.push((
+                            sid.clone(),
+                            m.caster_id.clone(),
+                            m.name.clone(),
+                            m.ability_name.clone(),
+                            m.life_time,
+                            m.layer,
+                            m.dynamic_values.clone(),
+                            m.custom_strings.clone(),
+                        ));
+                    }
+                }
+            }
+            for (src_owner, caster_id, mod_name, ab_name, life_time, layer, dyn_vals, cstrings) in to_infect {
+                for tid in &targets {
+                    if tid == &src_owner {
+                        continue;
+                    }
+                    if infect_type == "Override" {
+                        let rem_uids = self
+                            .modifier_engine
+                            .get_owner_modifier_uids(tid, Some(&mod_name));
+                        for ruid in rem_uids {
+                            self.destroy_modifier_with_lifecycle(ruid)?;
+                        }
+                    }
+                    let mut add_ctx = ExecutionContext::new(caster_id.clone(), ab_name.clone());
+                    add_ctx.ability_target_ids = vec![tid.clone()];
+                    self.add_modifier_with_lifecycle(
+                        tid,
+                        &mod_name,
+                        "",
+                        life_time,
+                        Some(layer),
+                        None,
+                        false,
+                        None,
+                        false,
+                        dyn_vals.clone(),
+                        cstrings.clone(),
+                        &add_ctx,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_stack_or_modify_property(
+        &mut self,
+        t: &str,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let prop_name = map.get("Property").and_then(Value::as_str).unwrap_or("");
+        let val = self.eval_dynamic_value(
+            map.get("ModifyValue")
+                .or_else(|| map.get("PropertyValue"))
+                .or_else(|| map.get("Value")),
+            ctx,
+            0.0,
+        );
+        if t == "RPG.GameCore.ModifyProperty" && prop_name == "CurExtraSpecialSP" {
+            self.sync_views_fast();
+            let targets = if let Some(tt_spec) = map.get("TargetType") {
+                resolve_target_type(self, Some(tt_spec), ctx)
+            } else {
+                vec![ctx
+                    .modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())]
+            };
+            let mfunc = map
+                .get("ModifyFunction")
+                .and_then(Value::as_str)
+                .unwrap_or("Add");
+            for tid in targets {
+                if tid.is_empty() || tid == "__LEVEL__" {
+                    continue;
+                }
+                let Some(cur_val) = self.get_entity(&tid).map(|e| e.extra_special_sp) else {
+                    continue;
+                };
+                let raw_nxt = match mfunc {
+                    "Set" => val,
+                    "Sub" | "Minus" => cur_val - val,
+                    _ => cur_val + val,
+                };
+                let max_extra = self
+                    .modifier_engine
+                    .get_modifier_property_sum(&tid, "MaxExtraSpecialSP");
+                let nxt = if max_extra > 0.0 {
+                    raw_nxt.clamp(0.0, max_extra)
+                } else {
+                    raw_nxt.max(0.0)
+                };
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.extra_special_sp = nxt;
+                }
+                self.check_property_changes(Some(&tid))?;
+            }
+            return Ok(());
+        }
+        let is_refresh = map.get("IsRefresh").and_then(Value::as_bool).unwrap_or(false)
+            || t == "RPG.GameCore.ModifyProperty";
+        let is_convert = prop_name.ends_with("Convert");
+        if let Some(uid) = ctx.modifier_uid {
+            let is_deferred = self.deferred_hp_sync_uids.contains(&uid);
+            let owner_opt = self
+                .modifier_engine
+                .get_modifier(uid)
+                .map(|m| m.owner_id.clone());
+            if t == "RPG.GameCore.StackProperty"
+                && map.get("AliveOnly").and_then(Value::as_bool).unwrap_or(true)
+            {
+                if let Some(oid) = owner_opt.as_deref() {
+                    if oid != "__LEVEL__"
+                        && oid != "__LIGHT_TEAM__"
+                        && self.get_entity(oid).is_some_and(|e| e.vm_limbo_pending)
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            let old_max = if !is_deferred && is_max_hp_affecting_prop(prop_name) {
+                owner_opt
+                    .as_deref()
+                    .map(|oid| self.calculate_entity_stat(oid, StatType::MaxHpPercent, false, None))
+            } else {
+                None
+            };
+            self.modifier_engine
+                .stack_property(uid, prop_name, val, is_convert, is_refresh);
+            if !is_deferred {
+                if let Some(oid) = owner_opt {
+                    if prop_name == "DirtyHPRatio" {
+                        self.recompute_dirty_hp_ratio(&oid)?;
+                    } else if prop_name == "SpeedOverride" {
+                        let cur_val = self
+                            .modifier_engine
+                            .get_modifier(uid)
+                            .and_then(|m| m.properties.get("SpeedOverride").copied())
+                            .unwrap_or(val);
+                        self.apply_speed_override_side_effect(&oid, cur_val);
+                    } else if prop_name == "BaseSpeed" {
+                        self.recompute_countdown_base_speed(&oid);
+                    }
+                    if let Some(om) = old_max {
+                        self.sync_entity_hp_after_max_hp_change(&oid, om, false);
+                    }
+                    self.check_property_changes(Some(&oid))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_modifier_dynamic_value(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let kh = map
+            .get("DynamicKey")
+            .or_else(|| map.get("Key"))
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let val = self.eval_dynamic_value(
+            map.get("NewValue").or_else(|| map.get("Value")),
+            ctx,
+            0.0,
+        );
+        let mfunc = map
+            .get("ModifyFunction")
+            .and_then(Value::as_str)
+            .unwrap_or("Set");
+        let mod_name = resolve_custom_str(map.get("ModifierName"), ctx);
+        let mut target_uids: Vec<u64> = Vec::new();
+        if !mod_name.is_empty() {
+            self.sync_views_fast();
+            let targets = if let Some(tt_spec) = map.get("TargetType") {
+                resolve_target_type(self, Some(tt_spec), ctx)
+            } else {
+                vec![ctx
+                    .modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())]
+            };
+            for tid in targets {
+                target_uids.extend(
+                    self.modifier_engine
+                        .get_owner_modifier_uids(&tid, Some(&mod_name)),
+                );
+            }
+        } else if let Some(uid) = ctx.modifier_uid {
+            target_uids.push(uid);
+        }
+        for uid in target_uids {
+            let old_val = self
+                .modifier_engine
+                .get_modifier(uid)
+                .and_then(|m| m.dynamic_values.get(&kh).copied())
+                .unwrap_or(0.0);
+            let new_val = match mfunc {
+                "Add" => old_val + val,
+                "Sub" | "Minus" => old_val - val,
+                "Multiply" | "Mul" => old_val * val,
+                "MaxSet" => old_val.max(val),
+                "MinSet" => old_val.min(val),
+                _ => val,
+            };
+            if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
+                m.dynamic_values.insert(kh, new_val);
+            }
+            if (new_val - old_val).abs() > 1e-12 {
+                self.check_dynamic_value_changes(None, Some(uid), kh, old_val, new_val)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_dispel_status(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let limit = self
+            .eval_dynamic_value(map.get("Numbers"), ctx, 99.0)
+            .round_ties_even()
+            .max(0.0) as usize;
+        let req_flags: FxHashSet<String> = map
+            .get("BehaviorFlags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let last_added = map
+            .get("Order")
+            .and_then(Value::as_str)
+            .unwrap_or("LastAdded")
+            == "LastAdded";
+        for tid in targets {
+            let uids = self.modifier_engine.get_owner_modifier_uids(&tid, None);
+            let mut cands: Vec<(bool, u64)> = Vec::new();
+            for uid in uids {
+                let Some(m) = self.modifier_engine.get_modifier(uid) else {
+                    continue;
+                };
+                let def_opt = self.bundle.lookup_modifier_with_ref(
+                    &m.name,
+                    &m.reference_mod_name,
+                    &m.ability_name,
+                );
+                let dispellable = self.bundle.can_dispel_modifier_for_name(
+                    &m.name,
+                    def_opt,
+                    &m.behavior_flags,
+                );
+                if m.halo_parent_uid.is_some() || !dispellable {
+                    continue;
+                }
+                let matched = if !req_flags.is_empty() {
+                    m.behavior_flags.iter().any(|f| req_flags.contains(f))
+                } else {
+                    m.status_type == "Debuff"
+                        || m.behavior_flags.contains("STAT_CTRL")
+                        || m.behavior_flags.contains("DisableAction")
+                        || m.properties
+                            .get("AllDamageTypeTakenRatio")
+                            .copied()
+                            .unwrap_or(0.0)
+                            > 0.0
+                };
+                if matched {
+                    let hi = m.behavior_flags.contains("DispelPriorityHigh");
+                    cands.push((hi, uid));
+                }
+            }
+            if last_added {
+                cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            } else {
+                cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            for (_, uid) in cands.into_iter().take(limit) {
+                self.destroy_modifier_with_lifecycle(uid)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_add_behavior_flag_for_modifier(
+        &mut self,
+        t: &str,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let is_add = t == "RPG.GameCore.AddBehaviorFlagForModifier";
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let mname = str_val(map.get("ModifierName"));
+        let raw_key = if is_add {
+            "AddBehaviorFlags"
+        } else {
+            "RemoveBehaviorFlags"
+        };
+        let flags: Vec<String> = map
+            .get(raw_key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !flags.is_empty() {
+            let caster_filter: Option<FxHashSet<String>> = map
+                .get("CasterFilter")
+                .map(|cf| resolve_target_type(self, Some(cf), ctx).into_iter().collect());
+            for tid in targets {
+                let uids = self.modifier_engine.get_owner_modifier_uids(
+                    &tid,
+                    if mname.is_empty() { None } else { Some(mname.as_str()) },
+                );
+                for uid in uids {
+                    let mut tb_delta: isize = 0;
+                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                        if caster_filter
+                            .as_ref()
+                            .is_some_and(|cf| !cf.contains(&m.caster_id))
+                        {
+                            continue;
+                        }
+                        for fl in &flags {
+                            if is_add {
+                                if m.behavior_flags.insert(fl.clone()) && fl == "TeamBlock" {
+                                    tb_delta += 1;
+                                }
+                            } else if m.behavior_flags.remove(fl) && fl == "TeamBlock" {
+                                tb_delta -= 1;
+                            }
+                        }
+                    }
+                    if tb_delta > 0 {
+                        self.modifier_engine.record_team_block_uid(uid);
+                    } else if tb_delta < 0 {
+                        self.modifier_engine.remove_team_block_uid(uid);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_modifier_value(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let targets = if let Some(tt_spec) = map.get("TargetType") {
+            resolve_target_type(self, Some(tt_spec), ctx)
+        } else {
+            vec![ctx
+                .modifier_owner_id
+                .as_deref()
+                .unwrap_or(&ctx.caster_id)
+                .to_string()]
+        };
+        let mname = str_val(map.get("ModifierName"));
+        let mfunc = map
+            .get("ModifyFunction")
+            .and_then(Value::as_str)
+            .unwrap_or("Set");
+        let vtype = map
+            .get("ValueType")
+            .and_then(Value::as_str)
+            .unwrap_or("Layer");
+        let def_val = if mfunc == "Add" { -1.0 } else { 0.0 };
+        let val = self.eval_dynamic_value(map.get("Value"), ctx, def_val);
+        let mut uids_to_modify: Vec<u64> = Vec::new();
+        if mname == "ParamModifier" {
+            if let Some(cb_uid) = ctx.callback_modifier_uid {
+                uids_to_modify.push(cb_uid);
+            }
+        } else {
+            for tid in &targets {
+                if mname.is_empty() {
+                    if let Some(u) = ctx.modifier_uid {
+                        uids_to_modify.push(u);
+                    }
+                } else {
+                    uids_to_modify.extend(
+                        self.modifier_engine
+                            .get_owner_modifier_uids(tid, Some(&mname)),
+                    );
+                }
+            }
+        }
+        let mut to_destroy: Vec<u64> = Vec::new();
+        for uid in uids_to_modify {
+            if let Some(m) = self.modifier_engine.by_uid.get_mut(&uid) {
+                if vtype == "LifeTime" {
+                    match mfunc {
+                        "Add" => m.life_time = Some(m.life_time.unwrap_or(0.0) + val),
+                        "Sub" | "Minus" => {
+                            m.life_time = Some((m.life_time.unwrap_or(0.0) - val).max(0.0))
+                        }
+                        _ => m.life_time = if val < 0.0 { None } else { Some(val) },
+                    }
+                } else if vtype == "Layer" {
+                    let new_layer = match mfunc {
+                        "Add" => (m.layer as f64 + val).round().max(0.0) as i32,
+                        "Sub" | "Minus" => (m.layer as f64 - val).round().max(0.0) as i32,
+                        _ => val.round().max(0.0) as i32,
+                    };
+                    m.layer = new_layer;
+                    if mfunc != "Set"
+                        && m.layer <= 0
+                        && !m.behavior_flags.contains("RetainCountZero")
+                    {
+                        to_destroy.push(uid);
+                    }
+                }
+            }
+        }
+        for uid in to_destroy {
+            self.destroy_modifier_with_lifecycle(uid)?;
+        }
+        Ok(())
+    }
+
 }

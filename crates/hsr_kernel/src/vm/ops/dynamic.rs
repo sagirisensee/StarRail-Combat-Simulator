@@ -715,4 +715,627 @@ impl BattleWorld {
         self.check_dynamic_value_changes(Some(entity_id), None, key_hash, old_val, new_val)
     }
 
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_add_value(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let kh = map
+            .get("DynamicKey")
+            .or_else(|| map.get("Key"))
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let delta = self.eval_dynamic_value(
+            map.get("AddValue").or_else(|| map.get("Value")),
+            ctx,
+            0.0,
+        );
+        let lo = map.get("Min").map(|v| self.eval_dynamic_value(Some(v), ctx, -1e18));
+        let hi = map.get("Max").map(|v| self.eval_dynamic_value(Some(v), ctx, 1e18));
+        let scope = map.get("ContextScope").and_then(Value::as_str).unwrap_or("");
+        if scope == "ContextTaskTemplate"
+            || (scope.is_empty()
+                && ctx
+                    .template_dynamics
+                    .as_ref()
+                    .is_some_and(|td| td.contains_key(&kh)))
+        {
+            let cur = self.resolve_hash_value(kh, ctx);
+            let mut nxt = cur + delta;
+            if let Some(min_v) = lo {
+                nxt = nxt.max(min_v);
+            }
+            if let Some(max_v) = hi {
+                nxt = nxt.min(max_v);
+            }
+            if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
+                td.insert(kh, nxt);
+            } else {
+                ctx.local_dynamics.insert(kh, nxt);
+            }
+        } else {
+            let targets = self.dyn_scope_entities(map, ctx);
+            for tid in targets {
+                let mod_cur = if let Some(uid) = ctx.modifier_uid {
+                    if scope == "Modifier" || scope == "ContextModifier" {
+                        self.modifier_engine
+                            .get_modifier(uid)
+                            .and_then(|m| m.dynamic_values.get(&kh).copied())
+                    } else if !matches!(
+                        scope,
+                        "ContextCaster" | "SummonerEntity" | "TargetEntity"
+                    ) {
+                        self.modifier_engine.get_modifier(uid).and_then(|m| {
+                            let owner_ok =
+                                !map.contains_key("TargetType") || tid == m.owner_id;
+                            let belongs = owner_ok
+                                && (m.dynamic_values.contains_key(&kh)
+                                    || self
+                                        .bundle
+                                        .lookup_modifier(&m.name, &m.ability_name)
+                                        .is_some_and(|def| {
+                                            def.dynamic_float_keys.contains(&kh)
+                                        }));
+                            if belongs {
+                                m.dynamic_values.get(&kh).copied()
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let cur = mod_cur
+                    .or_else(|| self.entity_dynamics.get_str(&tid, kh))
+                    .unwrap_or_else(|| self.resolve_hash_value(kh, ctx));
+                let mut nxt = cur + delta;
+                if let Some(min_v) = lo {
+                    nxt = nxt.max(min_v);
+                }
+                if let Some(max_v) = hi {
+                    nxt = nxt.min(max_v);
+                }
+                self.write_dynamic_to_target(map, ctx, &tid, kh, nxt)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_count_of_base_type(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let kh = map
+            .get("DynamicKey")
+            .or_else(|| map.get("Key"))
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let default_spec = serde_json::json!({"Alias": "AllLightTeamIgnoreServant"});
+        let tspec = map
+            .get("TargetType")
+            .or_else(|| map.get("ReadTargetType"))
+            .unwrap_or(&default_spec);
+        let targets = resolve_target_type(self, Some(tspec), ctx);
+        let canon_path = |s: &str| -> String {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "warrior" | "destruction" | "毁灭" => "destruction".to_string(),
+                "rogue" | "hunt" | "巡猎" => "hunt".to_string(),
+                "mage" | "erudition" | "智识" => "erudition".to_string(),
+                "shaman" | "harmony" | "同谐" => "harmony".to_string(),
+                "warlock" | "nihility" | "虚无" => "nihility".to_string(),
+                "knight" | "preservation" | "存护" => "preservation".to_string(),
+                "priest" | "abundance" | "丰饶" => "abundance".to_string(),
+                "memory" | "remembrance" | "记忆" => "remembrance".to_string(),
+                "elation" | "joy" | "欢愉" => "elation".to_string(),
+                other => other.to_string(),
+            }
+        };
+        let want: Vec<String> = map
+            .get("BaseTypeList")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(canon_path)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cnt = targets
+            .iter()
+            .filter(|tid| {
+                self.get_entity(tid).is_some_and(|e| {
+                    let bt = canon_path(&e.avatar_base_type);
+                    !bt.is_empty() && (want.is_empty() || want.contains(&bt))
+                })
+            })
+            .count() as f64;
+        self.write_dynamic_scoped(map, ctx, kh, cnt)?;
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_property(
+        &mut self,
+        t: &str,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let kh = map
+            .get("DynamicKey")
+            .or_else(|| map.get("Key"))
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let prop = if t == "RPG.GameCore.SetDynamicValueByHPRatio" {
+            "HPRatio"
+        } else {
+            map.get("Property")
+                .or_else(|| map.get("Value"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
+        let is_snap_alias = map
+            .get("ReadTargetType")
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("Alias"))
+            .and_then(Value::as_str)
+            == Some("SnapshotPropertyEntity");
+        let mut snap_val: Option<f64> = None;
+        if is_snap_alias {
+            if let Some(uid) = ctx.modifier_uid {
+                if let Some(m) = self.modifier_engine.get_modifier(uid) {
+                    let live_alive = self
+                        .get_entity(&m.caster_id)
+                        .map(|e| e.current_hp > 0.0)
+                        .unwrap_or(false);
+                    if !live_alive {
+                        if let Some(snap) = &m.caster_snapshot {
+                            snap_val = snap.read_property(prop);
+                        }
+                    }
+                }
+            }
+        }
+        let val = if let Some(sv) = snap_val {
+            sv
+        } else {
+            let read_tid = if map.contains_key("ReadTargetType") {
+                resolve_target_type(self, map.get("ReadTargetType"), ctx)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| {
+                        ctx.modifier_owner_id
+                            .clone()
+                            .unwrap_or_else(|| ctx.caster_id.clone())
+                    })
+            } else {
+                ctx.modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())
+            };
+            self.read_property_mut(&read_tid, prop)
+        };
+        self.write_dynamic_scoped(map, ctx, kh, val)?;
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_modifier_value(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let kh = map
+            .get("DynamicKey")
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let mname = resolve_custom_str(map.get("ModifierName"), ctx);
+        let vtype = map.get("ValueType").and_then(Value::as_str).unwrap_or("Layer");
+        let has_read_target = map.contains_key("ReadTargetType");
+        let read_spec = map.get("ReadTargetType").or_else(|| map.get("TargetType"));
+        let read_tid = if let Some(spec) = read_spec {
+            resolve_target_type(self, Some(spec), ctx)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| {
+                    ctx.modifier_owner_id
+                        .clone()
+                        .unwrap_or_else(|| ctx.caster_id.clone())
+                })
+        } else {
+            ctx.modifier_owner_id
+                .clone()
+                .unwrap_or_else(|| ctx.caster_id.clone())
+        };
+        let ctx_mod_val = ctx.modifier_uid.and_then(|u| {
+            let m = self.modifier_engine.get_modifier(u)?;
+            if (mname.is_empty() || m.name == mname)
+                && (!has_read_target || m.owner_id == read_tid)
+            {
+                Some(m.read_value(vtype))
+            } else {
+                None
+            }
+        });
+        let val = ctx_mod_val
+            .or_else(|| {
+                // A halo sub-modifier often reads a stack counter from its
+                // parent halo (which lives on the caster, not on this
+                // sub-modifier's owner). Prefer an explicitly named/read
+                // target, then the parent link recorded at attachment.
+                if !has_read_target {
+                    if let Some(parent_uid) = ctx
+                        .modifier_uid
+                        .and_then(|u| self.modifier_engine.get_modifier(u))
+                        .and_then(|m| m.halo_parent_uid)
+                    {
+                        if let Some(parent) = self.modifier_engine.get_modifier(parent_uid) {
+                            if !parent.destroyed
+                                && (mname.is_empty() || parent.name == mname)
+                            {
+                                return Some(parent.read_value(vtype));
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .or_else(|| self.read_modifier_value(&read_tid, &mname, vtype, ctx.modifier_uid))
+            .unwrap_or(0.0);
+        self.write_dynamic_scoped(map, ctx, kh, val)?;
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_skill_property(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        // 对齐 `dynamic_ops.py::_op_set_dynamic_value_by_skill_property`：
+        // 从读目标单位指定 SkillTriggerKey 的技能行读取属性（常见为 BPNeed/SPNeed），
+        // 再叠加 `skill_property_overrides` 的 Set/Mul/Add。
+        self.sync_views_fast();
+        let read_tid = if map.contains_key("ReadTargetType") {
+            resolve_target_type(self, map.get("ReadTargetType"), ctx)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| ctx.caster_id.clone())
+        } else {
+            ctx.caster_id.clone()
+        };
+        let sk_key = str_val(
+            map.get("SkillTriggerKey")
+                .or_else(|| map.get("SkillName")),
+        );
+        let prop_type = str_val(map.get("PropertyType"));
+        let mut val = 0.0f64;
+        if let Some(row) = self
+            .entity_skill_props
+            .get(&(read_tid.clone(), sk_key.clone()))
+        {
+            if let Some(v) = row.get(&prop_type) {
+                val = *v;
+            }
+        }
+        if matches!(prop_type.as_str(), "BPNeed" | "BPAdd" | "SPBase") && val < 0.0 {
+            val = 0.0;
+        }
+        if prop_type == "SPNeed" {
+            if let Some(&ov_sp) = self
+                .skill_row_sp_need_overrides
+                .get(&(read_tid.clone(), sk_key.clone()))
+            {
+                val = ov_sp;
+            } else if sk_key == "Skill03" {
+                if let Some(&ov_sp) = self.character_row_sp_need_overrides.get(&read_tid) {
+                    val = ov_sp;
+                }
+            }
+        }
+        if let Some(ovs) = self.skill_property_overrides.get(&read_tid) {
+            for ov in ovs {
+                if ov.property_type == prop_type
+                    && (ov.skill_name.is_empty() || ov.skill_name == sk_key)
+                {
+                    val = match ov.operator_type.as_str() {
+                        "Mul" => val * ov.value,
+                        "Add" => val + ov.value,
+                        _ => ov.value,
+                    };
+                }
+            }
+        }
+        let kh = map
+            .get("DynamicKey")
+            .or_else(|| map.get("Key"))
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        self.write_dynamic_scoped(map, ctx, kh, val)?;
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_variate_type(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let kh = map
+            .get("DynamicKey")
+            .or_else(|| map.get("Key"))
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let vtype = map.get("VariateType").and_then(Value::as_str).unwrap_or("");
+        let owner_or_caster = || {
+            ctx.modifier_owner_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.caster_id)
+                .to_string()
+        };
+        let read_tid = if map.contains_key("ReadTargetType") {
+            resolve_target_type(self, map.get("ReadTargetType"), ctx)
+                .into_iter()
+                .next()
+                .unwrap_or_else(owner_or_caster)
+        } else if vtype == "TargetCharacterID" && map.contains_key("TargetType") {
+            resolve_target_type(self, map.get("TargetType"), ctx)
+                .into_iter()
+                .next()
+                .unwrap_or_else(owner_or_caster)
+        } else {
+            owner_or_caster()
+        };
+        let val = match vtype {
+            "ParamValue" => ctx.change_value,
+            "ParamValue2" => ctx.change_value2,
+            "MaxMonsterPhase" => self
+                .get_entity(&read_tid)
+                .map(|e| e.max_phase.max(1) as f64)
+                .unwrap_or(1.0),
+            "TargetCharacterID" => self
+                .get_entity(&read_tid)
+                .map(|e| {
+                    if e.is_enemy && e.monster_id > 0 {
+                        e.monster_id as f64
+                    } else {
+                        e.avatar_id as f64
+                    }
+                })
+                .unwrap_or(0.0),
+            _ => 0.0,
+        };
+        self.write_dynamic_scoped(map, ctx, kh, val)?;
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_character_count(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let kh = map
+            .get("DynamicKey")
+            .or_else(|| map.get("Key"))
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let mut targets = resolve_target_type(
+            self,
+            map.get("ReadTargetType").or_else(|| map.get("TargetType")),
+            ctx,
+        );
+        if map.get("AliveOnly").and_then(Value::as_bool).unwrap_or(false) {
+            targets.retain(|tid| {
+                self.get_entity(tid).is_some_and(|e| {
+                    !e.in_deathrattle_limbo
+                        && !(e.vm_limbo_pending
+                            && self
+                                .modifier_engine
+                                .has_behavior_flag(tid, "Deathrattle", None))
+                        && (e.current_hp > 0.0 || e.is_infinite_hp)
+                })
+            });
+        }
+        if let Some(pred) = map.get("Predicate") {
+            let mut kept = Vec::new();
+            for tid in targets {
+                let prev_p1 = std::mem::replace(&mut ctx.param_entity_id, Some(tid.clone()));
+                ctx.param_entity_stack.push(prev_p1.clone());
+                let r = eval_predicate(self, Some(pred), ctx);
+                ctx.param_entity_stack.pop();
+                ctx.param_entity_id = prev_p1;
+                if r? {
+                    kept.push(tid);
+                }
+            }
+            targets = kept;
+        }
+        self.write_dynamic_scoped(map, ctx, kh, targets.len() as f64)?;
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_copying(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let from_kh = map
+            .get("FromDynamicKey")
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let to_kh = map
+            .get("ToDynamicKey")
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let from_tid = resolve_target_type(self, map.get("FromTargetType"), ctx)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| ctx.caster_id.clone());
+        let from_mod = str_val(map.get("FromModifierName"));
+        let mod_val = if !from_mod.is_empty() {
+            let uids = self
+                .modifier_engine
+                .get_owner_modifier_uids(&from_tid, Some(&from_mod));
+            uids.first().and_then(|&u| {
+                self.modifier_engine
+                    .get_modifier(u)
+                    .and_then(|m| m.dynamic_values.get(&from_kh).copied())
+            })
+        } else {
+            None
+        };
+        let val = mod_val.unwrap_or_else(|| self.get_dynamic_value(&from_tid, from_kh, ctx));
+        let scope = map
+            .get("TargetContextScope")
+            .or_else(|| map.get("ContextScope"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if scope == "ContextTaskTemplate"
+            || (scope.is_empty()
+                && ctx
+                    .template_dynamics
+                    .as_ref()
+                    .is_some_and(|td| td.contains_key(&to_kh)))
+        {
+            if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
+                td.insert(to_kh, val);
+            }
+            ctx.local_dynamics.insert(to_kh, val);
+        } else if scope == "ContextAbility" {
+            ctx.local_dynamics.insert(to_kh, val);
+        } else {
+            let to_targets = if map.contains_key("ToTargetType") {
+                resolve_target_type(self, map.get("ToTargetType"), ctx)
+            } else {
+                vec![ctx
+                    .modifier_owner_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.caster_id.clone())]
+            };
+            let mut mod_target: Option<u64> = None;
+            if let Some(uid) = ctx.modifier_uid {
+                if scope == "ContextModifier" || scope == "Modifier" {
+                    mod_target = Some(uid);
+                } else if !matches!(scope, "ContextCaster" | "SummonerEntity" | "TargetEntity") {
+                    let belongs_to_mod = self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                        let owner_ok = !map.contains_key("ToTargetType")
+                            || to_targets.first().is_some_and(|t| t == &m.owner_id);
+                        if !owner_ok {
+                            return false;
+                        }
+                        m.dynamic_values.contains_key(&to_kh)
+                            || self
+                                .bundle
+                                .lookup_modifier_with_ref(
+                                    &m.name,
+                                    &m.reference_mod_name,
+                                    &m.ability_name,
+                                )
+                                .is_some_and(|def| def.dynamic_float_keys.contains(&to_kh))
+                    });
+                    if belongs_to_mod {
+                        mod_target = Some(uid);
+                    }
+                }
+            }
+            if let Some(uid) = mod_target {
+                let old_val = self.read_modifier_dynamic(uid, to_kh);
+                if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
+                    m.dynamic_values.insert(to_kh, val);
+                }
+                self.check_dynamic_value_changes(None, Some(uid), to_kh, old_val, val)?;
+            } else {
+                for tid in to_targets {
+                    self.set_entity_dynamic_and_notify(&tid, to_kh, val)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_weakness_count(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let kh = map
+            .get("DynamicKey")
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        let wf = map
+            .get("WeaknessFilter")
+            .and_then(Value::as_str)
+            .unwrap_or("All");
+        let src_targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let count: usize = src_targets
+            .first()
+            .and_then(|tid| self.get_entity(tid))
+            .map(|e| match wf {
+                "Original" => e.base_weaknesses.as_ref().map_or(e.weaknesses.len(), Vec::len),
+                "Added" => {
+                    let Some(bw) = e.base_weaknesses.as_ref() else {
+                        return 0;
+                    };
+                    e.weaknesses.iter().filter(|w| !bw.contains(w)).count()
+                }
+                _ => e.weaknesses.len(),
+            })
+            .unwrap_or(0);
+        if map.contains_key("WriteTargetType") {
+            let scope = map.get("ContextScope").and_then(Value::as_str).unwrap_or("");
+            if scope == "ContextTaskTemplate" || scope == "ContextAbility" {
+                self.write_dynamic_scoped(map, ctx, kh, count as f64)?;
+            } else {
+                let wtargets = resolve_target_type(self, map.get("WriteTargetType"), ctx);
+                for wt in wtargets {
+                    self.write_dynamic_to_target(map, ctx, &wt, kh, count as f64)?;
+                }
+            }
+        } else {
+            self.write_dynamic_scoped(map, ctx, kh, count as f64)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_battle_target_id(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let kh = map
+            .get("BattleTargetIDKey")
+            .or_else(|| map.get("DynamicKey"))
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        if kh != 0 {
+            self.write_dynamic_scoped(map, ctx, kh, 0.0)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_battle_target_param(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let kh = map
+            .get("DynamicKey")
+            .or_else(|| map.get("TargetParamKey"))
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        if kh != 0 {
+            self.write_dynamic_scoped(map, ctx, kh, 0.0)?;
+        }
+        Ok(())
+    }
+
 }
