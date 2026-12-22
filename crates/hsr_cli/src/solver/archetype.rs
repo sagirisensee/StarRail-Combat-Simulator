@@ -491,7 +491,8 @@ impl TeamSignals {
             }
 
             // Also scan active modifiers owned by this actor (captures passive/relic/LC/eidolon abilities).
-            if let Some(uids) = sim.world.modifier_engine.by_owner.get(&name) {
+            let uids = sim.world.modifier_engine.owner_modifier_uids_slice(&name, None);
+            if !uids.is_empty() {
                 for &uid in uids {
                     if let Some(m) = sim.world.modifier_engine.get_modifier(uid) {
                         if !m.ability_name.is_empty() {

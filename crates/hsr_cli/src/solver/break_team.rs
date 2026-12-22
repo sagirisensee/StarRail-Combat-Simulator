@@ -210,15 +210,13 @@ fn is_transform_modifier(m: &hsr_kernel::vm::modifier_engine::VmModifierInstance
 fn has_active_transform_state(sim: &TurnSimulator, actor: &str) -> bool {
     sim.world
         .modifier_engine
-        .by_owner
-        .get(actor)
-        .is_some_and(|uids| {
-            uids.iter().any(|&uid| {
-                sim.world
-                    .modifier_engine
-                    .get_modifier(uid)
-                    .is_some_and(is_transform_modifier)
-            })
+        .owner_modifier_uids_slice(actor, None)
+        .iter()
+        .any(|&uid| {
+            sim.world
+                .modifier_engine
+                .get_modifier(uid)
+                .is_some_and(is_transform_modifier)
         })
 }
 
@@ -235,7 +233,8 @@ fn active_transform_states(sim: &TurnSimulator, exclude_actor: &str) -> Vec<(Str
         {
             continue;
         }
-        if let Some(uids) = sim.world.modifier_engine.by_owner.get(&e.name) {
+        let uids = sim.world.modifier_engine.owner_modifier_uids_slice(&e.name, None);
+        if !uids.is_empty() {
             for &uid in uids {
                 if let Some(m) = sim.world.modifier_engine.get_modifier(uid) {
                     if is_transform_modifier(m) {

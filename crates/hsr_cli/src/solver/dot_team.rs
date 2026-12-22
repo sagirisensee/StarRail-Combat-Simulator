@@ -402,7 +402,8 @@ fn enemy_has_active_dot_from(sim: &TurnSimulator, caster: &str) -> bool {
         if !is_living_enemy(e) {
             continue;
         }
-        if let Some(uids) = sim.world.modifier_engine.by_owner.get(&e.name) {
+        let uids = sim.world.modifier_engine.owner_modifier_uids_slice(&e.name, None);
+        if !uids.is_empty() {
             for &uid in uids {
                 if let Some(m) = sim.world.modifier_engine.get_modifier(uid) {
                     if m.caster_id == caster && is_dot_modifier_instance(m) {
@@ -421,7 +422,8 @@ fn count_active_enemy_dot_score(sim: &TurnSimulator) -> f64 {
         if !is_living_enemy(e) {
             continue;
         }
-        if let Some(uids) = sim.world.modifier_engine.by_owner.get(&e.name) {
+        let uids = sim.world.modifier_engine.owner_modifier_uids_slice(&e.name, None);
+        if !uids.is_empty() {
             for &uid in uids {
                 if let Some(m) = sim.world.modifier_engine.get_modifier(uid) {
                     if is_dot_modifier_instance(m) {

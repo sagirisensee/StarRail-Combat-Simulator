@@ -181,7 +181,10 @@ fn ranked_elation_allies(
 /// Active non-halo `Endurance` modifier on `target` (captures Elation overflow/enhanced states
 /// whose names do not necessarily end in `_Ultra`).
 fn active_endurance_modifier(sim: &TurnSimulator, target: &str) -> Option<u64> {
-    let uids = sim.world.modifier_engine.by_owner.get(target)?;
+    let uids = sim.world.modifier_engine.owner_modifier_uids_slice(target, None);
+    if uids.is_empty() {
+        return None;
+    }
     for &uid in uids {
         if let Some(m) = sim.world.modifier_engine.get_modifier(uid) {
             if m.behavior_flags.contains("Endurance") && !m.is_halo && !m.name.ends_with("_Ultra") {

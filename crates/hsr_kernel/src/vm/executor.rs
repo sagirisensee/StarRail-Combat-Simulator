@@ -857,9 +857,10 @@ impl BattleWorld {
     }
 
     pub fn skill_count_layers(&self, entity_name: &str) -> i32 {
-        let Some(uids) = self.modifier_engine.by_owner.get(entity_name) else {
+        let uids = self.modifier_engine.owner_modifier_uids_slice(entity_name, None);
+        if uids.is_empty() {
             return 0;
-        };
+        }
         let mut total = 0i32;
         for uid in uids {
             if let Some(m) = self.modifier_engine.by_uid.get(uid) {
@@ -10711,9 +10712,7 @@ mod tests {
         // Attach a personal shield value of 500 to M_ShieldBuff and sync entity shield.
         let uid = *world
             .modifier_engine
-            .by_owner
-            .get("Tank")
-            .unwrap()
+            .owner_modifier_uids_slice("Tank", None)
             .first()
             .unwrap();
         world

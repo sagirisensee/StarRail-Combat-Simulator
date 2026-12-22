@@ -696,7 +696,8 @@ fn active_transform_states(sim: &TurnSimulator, exclude_actor: &str) -> Vec<(Str
         if !is_living_actor(sim, &e.name) || e.name == exclude_actor {
             continue;
         }
-        if let Some(uids) = sim.world.modifier_engine.by_owner.get(&e.name) {
+        let uids = sim.world.modifier_engine.owner_modifier_uids_slice(&e.name, None);
+        if !uids.is_empty() {
             for &uid in uids {
                 if let Some(m) = sim.world.modifier_engine.get_modifier(uid) {
                     let is_endurance_ultra =

@@ -654,7 +654,11 @@ impl BattleWorld {
                     && self
                         .modifier_engine
                         .has_event_listeners("OnModifierRemove", Some(&m.owner_id)));
-            let on_destroy_tasks: Vec<std::sync::Arc<[Value]>> = self
+            let need_raw_multi = self.oracle.v2_modifier_oracle_enabled;
+            let on_destroy_tasks: Vec<(
+                std::sync::Arc<[crate::vm::ir::CompiledTask]>,
+                Option<std::sync::Arc<[Value]>>,
+            )> = self
                 .bundle
                 .lookup_instance_modifier(
                     m.def_id,
@@ -663,7 +667,18 @@ impl BattleWorld {
                     &m.ability_name,
                 )
                 .and_then(|def| def.callbacks_by_event.get("OnDestroy"))
-                .map(|cbs| cbs.iter().map(|c| c.tasks.clone()).collect())
+                .map(|cbs| {
+                    cbs.iter()
+                        .map(|c| {
+                            let raw = if need_raw_multi && c.tasks.len() >= 2 {
+                                Some(std::sync::Arc::clone(&c.tasks))
+                            } else {
+                                None
+                            };
+                            (std::sync::Arc::clone(&c.compiled_tasks), raw)
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
             Some((
                 m.owner_id.clone(),
@@ -758,8 +773,12 @@ impl BattleWorld {
             d_ctx.modifier_owner_id = Some(owner_id.clone());
             d_ctx.modifier_uid = Some(uid);
             d_ctx.custom_strings = custom_strings;
-            for tasks in on_destroy_tasks {
-                self.execute_tasks(&tasks, &mut d_ctx)?;
+            for (ctasks, raw_opt) in on_destroy_tasks {
+                if let Some(raw) = raw_opt {
+                    self.execute_tasks(&raw, &mut d_ctx)?;
+                } else {
+                    self.execute_compiled_tasks(&ctasks, &mut d_ctx)?;
+                }
             }
         }
         for child_uid in child_uids {
@@ -1595,6 +1614,7 @@ impl BattleWorld {
         event_name: &str,
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
+        let need_raw_multi = self.oracle.v2_modifier_oracle_enabled;
         let Some((first_task, extra_tasks)) = self.modifier_engine.get_modifier(uid).and_then(|m| {
             let def = self.bundle.lookup_instance_modifier(
                 m.def_id,
@@ -1604,18 +1624,45 @@ impl BattleWorld {
             )?;
             let cbs = def.callbacks_by_event.get(event_name)?;
             let (first, rest) = cbs.split_first()?;
+            let first_pair = (
+                std::sync::Arc::clone(&first.compiled_tasks),
+                if need_raw_multi && first.tasks.len() >= 2 {
+                    Some(std::sync::Arc::clone(&first.tasks))
+                } else {
+                    None
+                },
+            );
             let extra = if rest.is_empty() {
                 Vec::new()
             } else {
-                rest.iter().map(|c| c.tasks.clone()).collect()
+                rest.iter()
+                    .map(|c| {
+                        (
+                            std::sync::Arc::clone(&c.compiled_tasks),
+                            if need_raw_multi && c.tasks.len() >= 2 {
+                                Some(std::sync::Arc::clone(&c.tasks))
+                            } else {
+                                None
+                            },
+                        )
+                    })
+                    .collect()
             };
-            Some((first.tasks.clone(), extra))
+            Some((first_pair, extra))
         }) else {
             return Ok(());
         };
-        self.execute_tasks(&first_task, ctx)?;
-        for tasks in extra_tasks {
-            self.execute_tasks(&tasks, ctx)?;
+        if let Some(raw) = first_task.1 {
+            self.execute_tasks(&raw, ctx)?;
+        } else {
+            self.execute_compiled_tasks(&first_task.0, ctx)?;
+        }
+        for (ctasks, raw_opt) in extra_tasks {
+            if let Some(raw) = raw_opt {
+                self.execute_tasks(&raw, ctx)?;
+            } else {
+                self.execute_compiled_tasks(&ctasks, ctx)?;
+            }
         }
         Ok(())
     }

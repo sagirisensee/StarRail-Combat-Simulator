@@ -2526,7 +2526,8 @@ impl TurnSimulator {
             }
             let mut min_life: Option<f64> = None;
             let mut check_owner = |owner: &str| {
-                if let Some(uids) = self.world.modifier_engine.by_owner.get(owner) {
+                let uids = self.world.modifier_engine.owner_modifier_uids_slice(owner, None);
+                if !uids.is_empty() {
                     for uid in uids {
                         if let Some(m) = self.world.modifier_engine.by_uid.get(uid) {
                             if m.caster_id == actor_name && m.status_type != "Debuff" {
@@ -2609,10 +2610,9 @@ impl TurnSimulator {
             .retain(|e| !removed_names.contains(&e.name));
         for name in &removed_names {
             self.skill_sets.remove(name);
-            if let Some(uids) = self.world.modifier_engine.by_owner.remove(name) {
-                for uid in uids {
-                    self.world.modifier_engine.by_uid.remove(&uid);
-                }
+            let uids = self.world.modifier_engine.take_owner_modifier_uids(name);
+            for uid in uids {
+                self.world.modifier_engine.by_uid.remove(&uid);
             }
             self.world.status_mgr.remove_all_for_target(name);
         }

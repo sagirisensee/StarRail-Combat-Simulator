@@ -259,7 +259,7 @@ fn accumulate_stat_entry(
 
 fn compute_stat_table_into(
     out: &mut [(f64, f64); STAT_TYPE_COUNT],
-    by_owner: &FxHashMap<String, Vec<u64>>,
+    uids: &[u64],
     by_uid: &ModifierMap,
     deferred_prev_props_by_uid: &FxHashMap<u64, FxHashMap<String, f64>>,
     reinit_zero_props_by_owner: &FxHashMap<String, FxHashSet<String>>,
@@ -269,9 +269,6 @@ fn compute_stat_table_into(
     is_enemy: bool,
 ) {
     *out = [(0.0, 0.0); STAT_TYPE_COUNT];
-    let Some(uids) = by_owner.get(entity_name) else {
-        return;
-    };
     if uids.is_empty() {
         return;
     }
@@ -472,6 +469,7 @@ pub struct VmModifierInstance {
     pub uid: u64,
     pub spawn_order: u64,
     pub def_id: u32,
+    pub owner_slot: u16,
     pub name: String,
     pub caster_id: String,
     pub owner_id: String,
@@ -792,17 +790,18 @@ pub struct ModifierEngine {
     next_uid: u64,
     next_order: u64,
     pub by_uid: ModifierMap,
-    pub by_owner: FxHashMap<String, Vec<u64>>,
+    owner_to_id: FxHashMap<String, u16>,
+    by_owner: Vec<Vec<u64>>,
     by_owner_name: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
     by_event_hot: [Vec<u64>; crate::vm::ir::HOT_EVENT_COUNT],
-    by_event_owner_hot: [FxHashMap<String, Vec<u64>>; crate::vm::ir::HOT_EVENT_COUNT],
+    by_event_owner_hot: [FxHashMap<u16, Vec<u64>>; crate::vm::ir::HOT_EVENT_COUNT],
     by_event: FxHashMap<String, Vec<u64>>,
     by_event_owner: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
-    stat_cache_by_owner: FxHashMap<String, OwnerStatCache>,
+    stat_cache_by_owner: Vec<OwnerStatCache>,
     pub stat_epoch: u64,
     pub entity_stat_epoch: u64,
     pub view_stat_epoch: u64,
-    owner_stat_epochs: FxHashMap<String, u64>,
+    owner_stat_epochs: Vec<u64>,
     global_stat_epoch: u64,
     reinit_zero_props_by_owner: FxHashMap<String, FxHashSet<String>>,
     deferred_prev_props_by_uid: FxHashMap<u64, FxHashMap<String, f64>>,
@@ -815,12 +814,12 @@ pub struct ModifierEngine {
     dvc_watcher_uids: Vec<u64>,
     dvc_watcher_by_key: FxHashMap<i32, Vec<u64>>,
     epc_watcher_uids: Vec<u64>,
-    owner_flag_bits: FxHashMap<String, u32>,
+    owner_flag_bits: Vec<u32>,
     owner_flag_counts: FxHashMap<String, FxHashMap<String, u32>>,
     owner_flags_dirty: FxHashSet<String>,
     pub team_block_count: usize,
     pub team_block_uids: Vec<u64>,
-    owner_prop_uids: FxHashMap<String, Vec<u64>>,
+    owner_prop_uids: Vec<Vec<u64>>,
 }
 
 impl ModifierEngine {
@@ -849,37 +848,64 @@ impl ModifierEngine {
     }
 
     #[inline]
+    pub fn get_owner_id(&self, owner_id: &str) -> Option<u16> {
+        self.owner_to_id.get(owner_id).copied()
+    }
+
+    #[inline]
+    fn intern_owner_id(&mut self, owner_id: &str) -> u16 {
+        if let Some(&id) = self.owner_to_id.get(owner_id) {
+            return id;
+        }
+        let id = self.by_owner.len();
+        debug_assert!(id < u16::MAX as usize, "too many interned modifier owners");
+        let id_u16 = id as u16;
+        self.by_owner.push(Vec::new());
+        self.stat_cache_by_owner.push(OwnerStatCache::default());
+        self.owner_stat_epochs.push(0);
+        self.owner_flag_bits.push(0);
+        self.owner_prop_uids.push(Vec::new());
+        self.owner_to_id.insert(owner_id.to_string(), id_u16);
+        id_u16
+    }
+
+    #[inline]
+    pub fn take_owner_modifier_uids(&mut self, owner_id: &str) -> Vec<u64> {
+        match self.owner_to_id.get(owner_id).copied() {
+            Some(slot) => std::mem::take(&mut self.by_owner[slot as usize]),
+            None => Vec::new(),
+        }
+    }
+
+    #[inline]
     fn mark_uid_has_props(&mut self, owner_id: &str, uid: u64) {
         if owner_id.is_empty() {
             return;
         }
-        if let Some(list) = self.owner_prop_uids.get_mut(owner_id) {
-            if !list.contains(&uid) {
-                list.push(uid);
-            }
-        } else {
-            self.owner_prop_uids.insert(owner_id.to_string(), vec![uid]);
+        let slot = self.intern_owner_id(owner_id) as usize;
+        let list = &mut self.owner_prop_uids[slot];
+        if !list.contains(&uid) {
+            list.push(uid);
         }
     }
 
     #[inline]
     fn unmark_uid_has_props(&mut self, owner_id: &str, uid: u64) {
-        if let Some(list) = self.owner_prop_uids.get_mut(owner_id) {
-            if let Some(pos) = list.iter().position(|&u| u == uid) {
-                list.swap_remove(pos);
-            }
-            if list.is_empty() {
-                self.owner_prop_uids.remove(owner_id);
-            }
+        let Some(slot) = self.get_owner_id(owner_id) else {
+            return;
+        };
+        let list = &mut self.owner_prop_uids[slot as usize];
+        if let Some(pos) = list.iter().position(|&u| u == uid) {
+            list.swap_remove(pos);
         }
     }
 
     #[inline]
     pub fn owner_prop_uids_slice(&self, entity_id: &str) -> &[u64] {
-        self.owner_prop_uids
-            .get(entity_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        match self.get_owner_id(entity_id) {
+            Some(slot) => self.owner_prop_uids[slot as usize].as_slice(),
+            None => &[],
+        }
     }
 
     #[inline]
@@ -914,13 +940,18 @@ impl ModifierEngine {
     }
 
     #[inline]
-    fn register_event_uid(&mut self, ev_name: &str, owner_id: &str, uid: u64) {
+    fn register_event_uid(&mut self, ev_name: &str, owner_id: &str, owner_slot: u16, uid: u64) {
         if let Some(hi) = crate::vm::ir::hot_event_index(ev_name) {
             Self::push_uid_unique(&mut self.by_event_hot[hi], uid);
-            if let Some(v) = self.by_event_owner_hot[hi].get_mut(owner_id) {
+            let slot = if owner_slot != u16::MAX {
+                owner_slot
+            } else {
+                self.intern_owner_id(owner_id)
+            };
+            if let Some(v) = self.by_event_owner_hot[hi].get_mut(&slot) {
                 Self::push_uid_unique(v, uid);
             } else {
-                self.by_event_owner_hot[hi].insert(owner_id.to_string(), vec![uid]);
+                self.by_event_owner_hot[hi].insert(slot, vec![uid]);
             }
         } else {
             if let Some(v) = self.by_event.get_mut(ev_name) {
@@ -943,13 +974,20 @@ impl ModifierEngine {
     }
 
     #[inline]
-    fn unregister_event_uid(&mut self, ev_name: &str, owner_id: &str, uid: u64) {
+    fn unregister_event_uid(&mut self, ev_name: &str, owner_id: &str, owner_slot: u16, uid: u64) {
         if let Some(hi) = crate::vm::ir::hot_event_index(ev_name) {
             Self::remove_uid(&mut self.by_event_hot[hi], uid);
-            if let Some(ob) = self.by_event_owner_hot[hi].get_mut(owner_id) {
-                Self::remove_uid(ob, uid);
-                if ob.is_empty() {
-                    self.by_event_owner_hot[hi].remove(owner_id);
+            let slot_opt = if owner_slot != u16::MAX {
+                Some(owner_slot)
+            } else {
+                self.get_owner_id(owner_id)
+            };
+            if let Some(slot) = slot_opt {
+                if let Some(ob) = self.by_event_owner_hot[hi].get_mut(&slot) {
+                    Self::remove_uid(ob, uid);
+                    if ob.is_empty() {
+                        self.by_event_owner_hot[hi].remove(&slot);
+                    }
                 }
             }
         } else {
@@ -977,8 +1015,9 @@ impl ModifierEngine {
     ) -> Option<&[u64]> {
         if let Some(hi) = hot_ev {
             if is_owner_scoped {
+                let slot = self.get_owner_id(owner_id.unwrap())?;
                 self.by_event_owner_hot[hi]
-                    .get(owner_id.unwrap())
+                    .get(&slot)
                     .map(Vec::as_slice)
             } else {
                 Some(self.by_event_hot[hi].as_slice())
@@ -999,31 +1038,22 @@ impl ModifierEngine {
         if owner_id.is_empty() {
             self.global_stat_epoch = self.stat_epoch;
             self.entity_stat_epoch = self.stat_epoch;
-        } else if owner_id.starts_with("__") {
-            if let Some(slot) = self.owner_stat_epochs.get_mut(owner_id) {
-                *slot = self.stat_epoch;
-            } else {
-                self.owner_stat_epochs
-                    .insert(owner_id.to_string(), self.stat_epoch);
-            }
         } else {
-            self.entity_stat_epoch = self.stat_epoch;
-            if let Some(slot) = self.owner_stat_epochs.get_mut(owner_id) {
-                *slot = self.stat_epoch;
-            } else {
-                self.owner_stat_epochs
-                    .insert(owner_id.to_string(), self.stat_epoch);
+            if !owner_id.starts_with("__") {
+                self.entity_stat_epoch = self.stat_epoch;
             }
+            let slot = self.intern_owner_id(owner_id) as usize;
+            self.owner_stat_epochs[slot] = self.stat_epoch;
         }
     }
 
     #[inline]
     pub fn owner_stat_epoch(&self, owner_id: &str) -> u64 {
-        self.owner_stat_epochs
-            .get(owner_id)
-            .copied()
-            .unwrap_or(0)
-            .max(self.global_stat_epoch)
+        let own_ep = match self.get_owner_id(owner_id) {
+            Some(slot) => self.owner_stat_epochs[slot as usize],
+            None => 0,
+        };
+        own_ep.max(self.global_stat_epoch)
     }
 
     #[inline]
@@ -1038,10 +1068,17 @@ impl ModifierEngine {
     }
 
     fn invalidate_stat_cache_ex(&mut self, owner_id: &str, affects_view: bool) {
-        if let Some(cache) = self.stat_cache_by_owner.get_mut(owner_id) {
-            cache.valid_mask = 0;
+        if !owner_id.is_empty() {
+            let slot = self.intern_owner_id(owner_id) as usize;
+            self.stat_cache_by_owner[slot].valid_mask = 0;
+            self.stat_epoch = self.stat_epoch.wrapping_add(1);
+            if !owner_id.starts_with("__") {
+                self.entity_stat_epoch = self.stat_epoch;
+            }
+            self.owner_stat_epochs[slot] = self.stat_epoch;
+        } else {
+            self.bump_stat_epoch_for_owner(owner_id);
         }
-        self.bump_stat_epoch_for_owner(owner_id);
         self.flush_owner_flags_if_dirty(owner_id);
         if affects_view {
             self.bump_view_stat_epoch(owner_id);
@@ -1052,8 +1089,9 @@ impl ModifierEngine {
         self.bump_view_stat_epoch(owner_id);
         let mut counts: FxHashMap<String, u32> = FxHashMap::default();
         let mut bits: u32 = 0;
-        if let Some(uids) = self.by_owner.get(owner_id) {
-            for &uid in uids {
+        let slot_opt = self.get_owner_id(owner_id);
+        if let Some(slot) = slot_opt {
+            for &uid in &self.by_owner[slot as usize] {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if m.destroyed || m.behavior_flags.is_empty() {
                         continue;
@@ -1071,14 +1109,12 @@ impl ModifierEngine {
         }
         if counts.is_empty() {
             self.owner_flag_counts.remove(owner_id);
-            self.owner_flag_bits.remove(owner_id);
+            if let Some(slot) = slot_opt {
+                self.owner_flag_bits[slot as usize] = 0;
+            }
         } else {
-            if bits == 0 {
-                self.owner_flag_bits.remove(owner_id);
-            } else if let Some(b) = self.owner_flag_bits.get_mut(owner_id) {
-                *b = bits;
-            } else {
-                self.owner_flag_bits.insert(owner_id.to_string(), bits);
+            if let Some(slot) = slot_opt {
+                self.owner_flag_bits[slot as usize] = bits;
             }
             if let Some(c) = self.owner_flag_counts.get_mut(owner_id) {
                 *c = counts;
@@ -1118,11 +1154,8 @@ impl ModifierEngine {
             if (add_bits & 1) != 0 {
                 self.bump_view_stat_epoch(owner_id);
             }
-            if let Some(b) = self.owner_flag_bits.get_mut(owner_id) {
-                *b |= add_bits;
-            } else {
-                self.owner_flag_bits.insert(owner_id.to_string(), add_bits);
-            }
+            let slot = self.intern_owner_id(owner_id) as usize;
+            self.owner_flag_bits[slot] |= add_bits;
         }
     }
 
@@ -1150,23 +1183,20 @@ impl ModifierEngine {
             became_empty = counts.is_empty();
         }
         if became_empty {
-            if self
-                .owner_flag_bits
-                .remove(owner_id)
-                .is_some_and(|b| (b & 1) != 0)
-            {
-                self.bump_view_stat_epoch(owner_id);
+            if let Some(slot) = self.get_owner_id(owner_id) {
+                let s = slot as usize;
+                if (self.owner_flag_bits[s] & 1) != 0 {
+                    self.bump_view_stat_epoch(owner_id);
+                }
+                self.owner_flag_bits[s] = 0;
             }
             self.owner_flag_counts.remove(owner_id);
         } else if clear_bits != 0 {
             if (clear_bits & 1) != 0 {
                 self.bump_view_stat_epoch(owner_id);
             }
-            if let Some(b) = self.owner_flag_bits.get_mut(owner_id) {
-                *b &= !clear_bits;
-                if *b == 0 {
-                    self.owner_flag_bits.remove(owner_id);
-                }
+            if let Some(slot) = self.get_owner_id(owner_id) {
+                self.owner_flag_bits[slot as usize] &= !clear_bits;
             }
         }
     }
@@ -1237,7 +1267,9 @@ impl ModifierEngine {
         }
         if self.owner_flags_dirty.is_empty() || !self.owner_flags_dirty.contains(&m.owner_id) {
             self.owner_flag_counts.remove(&m.owner_id);
-            self.owner_flag_bits.remove(&m.owner_id);
+            if m.owner_slot != u16::MAX {
+                self.owner_flag_bits[m.owner_slot as usize] = 0;
+            }
             self.owner_flags_dirty.insert(m.owner_id.clone());
         }
         Some(m)
@@ -1259,7 +1291,7 @@ impl ModifierEngine {
     pub fn owner_modifier_uids_slice(&self, owner_id: &str, name: Option<&str>) -> &[u64] {
         let src = match name {
             Some(n) => self.by_owner_name.get(owner_id).and_then(|m| m.get(n)),
-            None => self.by_owner.get(owner_id),
+            None => self.get_owner_id(owner_id).map(|s| &self.by_owner[s as usize]),
         };
         src.map(Vec::as_slice).unwrap_or(&[])
     }
@@ -1267,7 +1299,7 @@ impl ModifierEngine {
     pub fn get_owner_modifier_uids(&self, owner_id: &str, name: Option<&str>) -> Vec<u64> {
         let src = match name {
             Some(n) => self.by_owner_name.get(owner_id).and_then(|m| m.get(n)),
-            None => self.by_owner.get(owner_id),
+            None => self.get_owner_id(owner_id).map(|s| &self.by_owner[s as usize]),
         };
         let Some(uids) = src else {
             return Vec::new();
@@ -1315,9 +1347,10 @@ impl ModifierEngine {
         exclude_uid: u64,
         exclude_stats_detached: bool,
     ) -> Vec<u64> {
-        let Some(uids) = self.by_owner.get(owner_id) else {
+        let Some(slot) = self.get_owner_id(owner_id) else {
             return Vec::new();
         };
+        let uids = &self.by_owner[slot as usize];
         let mut out = Vec::new();
         for &u in uids {
             if u == exclude_uid {
@@ -1346,18 +1379,18 @@ impl ModifierEngine {
             let bit = behavior_flag_bit(flag);
             if bit != 0 {
                 return self
-                    .owner_flag_bits
-                    .get(owner_id)
-                    .is_some_and(|&bits| (bits & bit) != 0);
+                    .get_owner_id(owner_id)
+                    .is_some_and(|s| (self.owner_flag_bits[s as usize] & bit) != 0);
             }
             return self
                 .owner_flag_counts
                 .get(owner_id)
                 .is_some_and(|counts| counts.get(flag).is_some_and(|&c| c > 0));
         }
-        let Some(uids) = self.by_owner.get(owner_id) else {
+        let Some(slot) = self.get_owner_id(owner_id) else {
             return false;
         };
+        let uids = &self.by_owner[slot as usize];
         for &uid in uids {
             if let Some(m) = self.by_uid.get(&uid) {
                 if m.destroyed || m.behavior_flags.is_empty() {
@@ -1381,8 +1414,8 @@ impl ModifierEngine {
             return 1.0;
         }
         let mut mult = 1.0;
-        if let Some(uids) = self.owner_prop_uids.get(entity_id) {
-            for &uid in uids {
+        if let Some(slot) = self.get_owner_id(entity_id) {
+            for &uid in &self.owner_prop_uids[slot as usize] {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if !m.destroyed && !m.properties.is_empty() {
                         if let Some(&v) = m.properties.get("BaseDamageMultiRatio") {
@@ -1405,8 +1438,8 @@ impl ModifierEngine {
             return 0.0;
         };
         let mut total = 0.0;
-        if let Some(uids) = self.owner_prop_uids.get(entity_id) {
-            for &uid in uids {
+        if let Some(slot) = self.get_owner_id(entity_id) {
+            for &uid in &self.owner_prop_uids[slot as usize] {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if !m.destroyed && !m.properties.is_empty() {
                         if let Some(&v) = m.properties.get(prop) {
@@ -1424,8 +1457,8 @@ impl ModifierEngine {
             return 0.0;
         }
         let mut total = 0.0;
-        if let Some(uids) = self.owner_prop_uids.get(entity_id) {
-            for &uid in uids {
+        if let Some(slot) = self.get_owner_id(entity_id) {
+            for &uid in &self.owner_prop_uids[slot as usize] {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if !m.destroyed && !m.properties.is_empty() {
                         if let Some(&v) = m.properties.get(prop) {
@@ -1443,8 +1476,8 @@ impl ModifierEngine {
             return None;
         }
         let mut best: Option<f64> = None;
-        if let Some(uids) = self.owner_prop_uids.get(entity_id) {
-            for &uid in uids {
+        if let Some(slot) = self.get_owner_id(entity_id) {
+            for &uid in &self.owner_prop_uids[slot as usize] {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if !m.destroyed && !m.properties.is_empty() {
                         if let Some(&v) = m.properties.get(prop) {
@@ -1817,10 +1850,16 @@ impl ModifierEngine {
             let status_type = bundle
                 .get_modifier_status_type_for_name(eff_mod_name, def)
                 .to_string();
+            let owner_slot = if params.owner_id.is_empty() {
+                u16::MAX
+            } else {
+                self.intern_owner_id(params.owner_id)
+            };
             let inst = VmModifierInstance {
                 uid: new_uid,
                 spawn_order: order,
                 def_id,
+                owner_slot,
                 name: eff_mod_name.to_string(),
                 caster_id: params.caster_id.to_string(),
                 owner_id: params.owner_id.to_string(),
@@ -1878,11 +1917,8 @@ impl ModifierEngine {
             };
 
             self.by_uid.insert(new_uid, inst);
-            if let Some(list) = self.by_owner.get_mut(params.owner_id) {
-                list.push(new_uid);
-            } else {
-                self.by_owner
-                    .insert(params.owner_id.to_string(), vec![new_uid]);
+            if owner_slot != u16::MAX {
+                self.by_owner[owner_slot as usize].push(new_uid);
             }
             if let Some(by_name) = self.by_owner_name.get_mut(params.owner_id) {
                 if let Some(list) = by_name.get_mut(eff_mod_name) {
@@ -1897,7 +1933,7 @@ impl ModifierEngine {
                     .insert(params.owner_id.to_string(), by_name);
             }
             for ev_name in def.callbacks_by_event.keys() {
-                self.register_event_uid(ev_name, params.owner_id, new_uid);
+                self.register_event_uid(ev_name, params.owner_id, owner_slot, new_uid);
             }
             if !def.on_property_change.is_empty() {
                 self.apc_watcher_uids.push(new_uid);
@@ -2153,8 +2189,8 @@ impl ModifierEngine {
                 }
             }
             if had_stat_props || wrote_stat_props {
-                if let Some(cache) = self.stat_cache_by_owner.get_mut(&m.owner_id) {
-                    cache.valid_mask = 0;
+                if m.owner_slot != u16::MAX {
+                    self.stat_cache_by_owner[m.owner_slot as usize].valid_mask = 0;
                 }
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
                 if (had_view_props || wrote_view_props)
@@ -2165,20 +2201,12 @@ impl ModifierEngine {
                 if m.owner_id.is_empty() {
                     self.global_stat_epoch = self.stat_epoch;
                     self.entity_stat_epoch = self.stat_epoch;
-                } else if m.owner_id.starts_with("__") {
-                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
-                        *slot = self.stat_epoch;
-                    } else {
-                        self.owner_stat_epochs
-                            .insert(m.owner_id.clone(), self.stat_epoch);
-                    }
                 } else {
-                    self.entity_stat_epoch = self.stat_epoch;
-                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
-                        *slot = self.stat_epoch;
-                    } else {
-                        self.owner_stat_epochs
-                            .insert(m.owner_id.clone(), self.stat_epoch);
+                    if !m.owner_id.starts_with("__") {
+                        self.entity_stat_epoch = self.stat_epoch;
+                    }
+                    if m.owner_slot != u16::MAX {
+                        self.owner_stat_epochs[m.owner_slot as usize] = self.stat_epoch;
                     }
                 }
             } else if had_props || wrote_static {
@@ -2186,20 +2214,12 @@ impl ModifierEngine {
                 if m.owner_id.is_empty() {
                     self.global_stat_epoch = self.stat_epoch;
                     self.entity_stat_epoch = self.stat_epoch;
-                } else if m.owner_id.starts_with("__") {
-                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
-                        *slot = self.stat_epoch;
-                    } else {
-                        self.owner_stat_epochs
-                            .insert(m.owner_id.clone(), self.stat_epoch);
-                    }
                 } else {
-                    self.entity_stat_epoch = self.stat_epoch;
-                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
-                        *slot = self.stat_epoch;
-                    } else {
-                        self.owner_stat_epochs
-                            .insert(m.owner_id.clone(), self.stat_epoch);
+                    if !m.owner_id.starts_with("__") {
+                        self.entity_stat_epoch = self.stat_epoch;
+                    }
+                    if m.owner_slot != u16::MAX {
+                        self.owner_stat_epochs[m.owner_slot as usize] = self.stat_epoch;
                     }
                 }
             }
@@ -2279,10 +2299,8 @@ impl ModifierEngine {
                 }
             }
             if changed {
-                if is_stat_affecting_prop(prop_name) {
-                    if let Some(cache) = self.stat_cache_by_owner.get_mut(&m.owner_id) {
-                        cache.valid_mask = 0;
-                    }
+                if is_stat_affecting_prop(prop_name) && m.owner_slot != u16::MAX {
+                    self.stat_cache_by_owner[m.owner_slot as usize].valid_mask = 0;
                 }
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
                 if is_view_stat_prop(prop_name)
@@ -2293,30 +2311,23 @@ impl ModifierEngine {
                 if m.owner_id.is_empty() {
                     self.global_stat_epoch = self.stat_epoch;
                     self.entity_stat_epoch = self.stat_epoch;
-                } else if m.owner_id.starts_with("__") {
-                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
-                        *slot = self.stat_epoch;
-                    } else {
-                        self.owner_stat_epochs
-                            .insert(m.owner_id.clone(), self.stat_epoch);
-                    }
                 } else {
-                    self.entity_stat_epoch = self.stat_epoch;
-                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
-                        *slot = self.stat_epoch;
-                    } else {
-                        self.owner_stat_epochs
-                            .insert(m.owner_id.clone(), self.stat_epoch);
+                    if !m.owner_id.starts_with("__") {
+                        self.entity_stat_epoch = self.stat_epoch;
+                    }
+                    if m.owner_slot != u16::MAX {
+                        self.owner_stat_epochs[m.owner_slot as usize] = self.stat_epoch;
                     }
                 }
             }
             let bn = was_empty && !m.properties.is_empty();
-            let oid = if bn { Some(m.owner_id.clone()) } else { None };
-            (bn, oid)
+            let oslot = if bn { m.owner_slot } else { u16::MAX };
+            (bn, oslot)
         };
-        if became_nonempty {
-            if let Some(oid) = owner_for_idx {
-                self.mark_uid_has_props(&oid, uid);
+        if became_nonempty && owner_for_idx != u16::MAX {
+            let list = &mut self.owner_prop_uids[owner_for_idx as usize];
+            if !list.contains(&uid) {
+                list.push(uid);
             }
         }
     }
@@ -2328,8 +2339,8 @@ impl ModifierEngine {
         base_prop_name: &str,
     ) -> f64 {
         let mut total = 0.0;
-        if let Some(uids) = self.by_owner.get(entity_id) {
-            for &uid in uids {
+        if let Some(slot) = self.get_owner_id(entity_id) {
+            for &uid in &self.by_owner[slot as usize] {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if m.destroyed || m.stats_detached {
                         continue;
@@ -2357,58 +2368,37 @@ impl ModifierEngine {
         let slot = stat_cache_slot(exclude_transfers, category, is_enemy);
         let mask = 1u16 << slot;
         let bucket = canonical_stat_bucket(stat_type) as usize;
-        if let Some(owner_cache) = self.stat_cache_by_owner.get(entity_name) {
-            if (owner_cache.valid_mask & mask) != 0 {
-                let idx = owner_cache.slot_idx[slot] as usize;
-                return owner_cache.tables[idx][bucket];
-            }
-        }
-        let by_owner = &self.by_owner;
-        let by_uid = &self.by_uid;
-        let deferred = &self.deferred_prev_props_by_uid;
-        let zero_props = &self.reinit_zero_props_by_owner;
-        if let Some(owner_cache) = self.stat_cache_by_owner.get_mut(entity_name) {
-            let idx = if owner_cache.slot_idx[slot] != u8::MAX {
-                owner_cache.slot_idx[slot] as usize
-            } else {
-                let new_idx = owner_cache.tables.len();
-                owner_cache.tables.push([(0.0, 0.0); STAT_TYPE_COUNT]);
-                owner_cache.slot_idx[slot] = new_idx as u8;
-                new_idx
-            };
-            compute_stat_table_into(
-                &mut owner_cache.tables[idx],
-                by_owner,
-                by_uid,
-                deferred,
-                zero_props,
-                entity_name,
-                exclude_transfers,
-                category,
-                is_enemy,
-            );
-            owner_cache.valid_mask |= mask;
+        let Some(owner_slot) = self.get_owner_id(entity_name) else {
+            return (0.0, 0.0);
+        };
+        let oslot = owner_slot as usize;
+        let owner_cache = &self.stat_cache_by_owner[oslot];
+        if (owner_cache.valid_mask & mask) != 0 {
+            let idx = owner_cache.slot_idx[slot] as usize;
             return owner_cache.tables[idx][bucket];
         }
-        let mut owner_cache = OwnerStatCache::default();
-        owner_cache.tables.push([(0.0, 0.0); STAT_TYPE_COUNT]);
-        owner_cache.slot_idx[slot] = 0;
+        let owner_cache = &mut self.stat_cache_by_owner[oslot];
+        let idx = if owner_cache.slot_idx[slot] != u8::MAX {
+            owner_cache.slot_idx[slot] as usize
+        } else {
+            let new_idx = owner_cache.tables.len();
+            owner_cache.tables.push([(0.0, 0.0); STAT_TYPE_COUNT]);
+            owner_cache.slot_idx[slot] = new_idx as u8;
+            new_idx
+        };
         compute_stat_table_into(
-            &mut owner_cache.tables[0],
-            by_owner,
-            by_uid,
-            deferred,
-            zero_props,
+            &mut owner_cache.tables[idx],
+            self.by_owner[oslot].as_slice(),
+            &self.by_uid,
+            &self.deferred_prev_props_by_uid,
+            &self.reinit_zero_props_by_owner,
             entity_name,
             exclude_transfers,
             category,
             is_enemy,
         );
-        owner_cache.valid_mask = mask;
-        let res = owner_cache.tables[0][bucket];
-        self.stat_cache_by_owner
-            .insert(entity_name.to_string(), owner_cache);
-        res
+        owner_cache.valid_mask |= mask;
+        owner_cache.tables[idx][bucket]
     }
 
     pub fn get_stat_sums_ref(
@@ -2419,19 +2409,22 @@ impl ModifierEngine {
         category: Option<StatusCategory>,
         is_enemy: bool,
     ) -> (f64, f64) {
+        let Some(owner_slot) = self.get_owner_id(entity_name) else {
+            return (0.0, 0.0);
+        };
+        let oslot = owner_slot as usize;
         let slot = stat_cache_slot(exclude_transfers, category, is_enemy);
         let mask = 1u16 << slot;
         let bucket = canonical_stat_bucket(stat_type) as usize;
-        if let Some(owner_cache) = self.stat_cache_by_owner.get(entity_name) {
-            if (owner_cache.valid_mask & mask) != 0 {
-                let idx = owner_cache.slot_idx[slot] as usize;
-                return owner_cache.tables[idx][bucket];
-            }
+        let owner_cache = &self.stat_cache_by_owner[oslot];
+        if (owner_cache.valid_mask & mask) != 0 {
+            let idx = owner_cache.slot_idx[slot] as usize;
+            return owner_cache.tables[idx][bucket];
         }
         let mut table = [(0.0, 0.0); STAT_TYPE_COUNT];
         compute_stat_table_into(
             &mut table,
-            &self.by_owner,
+            self.by_owner[oslot].as_slice(),
             &self.by_uid,
             &self.deferred_prev_props_by_uid,
             &self.reinit_zero_props_by_owner,
@@ -2457,7 +2450,7 @@ impl ModifierEngine {
         uid: u64,
         destroyed_uids: &mut Vec<u64>,
     ) {
-        let (def_id, owner_id, mod_name, ref_name, ability_name, sub_links, had_props, had_stat_props, had_view_props, removed_flags) = {
+        let (def_id, owner_slot, owner_id, mod_name, ref_name, ability_name, sub_links, had_props, had_stat_props, had_view_props, removed_flags) = {
             let Some(m) = self.by_uid.get_mut(&uid) else {
                 return;
             };
@@ -2476,6 +2469,7 @@ impl ModifierEngine {
             let hvp = hsp && m.properties.keys().any(|k| is_view_stat_prop(k));
             (
                 m.def_id,
+                m.owner_slot,
                 std::mem::take(&mut m.owner_id),
                 std::mem::take(&mut m.name),
                 std::mem::take(&mut m.reference_mod_name),
@@ -2515,7 +2509,7 @@ impl ModifierEngine {
 
         if let Some(def) = bundle.lookup_instance_modifier(def_id, &mod_name, &ref_name, &ability_name) {
             for ev_name in def.callbacks_by_event.keys() {
-                self.unregister_event_uid(ev_name, &owner_id, uid);
+                self.unregister_event_uid(ev_name, &owner_id, owner_slot, uid);
             }
             if !def.on_property_change.is_empty() {
                 if !self.apc_watcher_uids.is_empty() {
@@ -2565,11 +2559,14 @@ impl ModifierEngine {
                 self.epc_watcher_uids.retain(|&u| u != uid);
             }
         }
-        if let Some(list) = self.by_owner.get_mut(&owner_id) {
-            list.retain(|&u| u != uid);
+        if owner_slot != u16::MAX {
+            self.by_owner[owner_slot as usize].retain(|&u| u != uid);
         }
-        if had_props {
-            self.unmark_uid_has_props(&owner_id, uid);
+        if had_props && owner_slot != u16::MAX {
+            let list = &mut self.owner_prop_uids[owner_slot as usize];
+            if let Some(pos) = list.iter().position(|&u| u == uid) {
+                list.swap_remove(pos);
+            }
         }
         if let Some(by_name) = self.by_owner_name.get_mut(&owner_id) {
             if let Some(list) = by_name.get_mut(&mod_name) {
@@ -2683,9 +2680,10 @@ impl ModifierEngine {
                 self.turn_end_ticked_turn_key = Some((actor_id.to_string(), current_turn_id));
             }
         }
-        let Some(uids) = self.by_owner.get(actor_id) else {
+        let Some(slot) = self.get_owner_id(actor_id) else {
             return Vec::new();
         };
+        let uids = &self.by_owner[slot as usize];
         let mut expired = Vec::new();
         for &uid in uids {
             let should_destroy = {
@@ -2754,9 +2752,11 @@ impl ModifierEngine {
         let is_listen = event_name.starts_with("OnListen");
         if let (Some(oid), false) = (owner_id, is_listen) {
             if let Some(hi) = hot_ev {
-                self.by_event_owner_hot[hi]
-                    .get(oid)
-                    .is_some_and(|v| !v.is_empty())
+                self.get_owner_id(oid).is_some_and(|s| {
+                    self.by_event_owner_hot[hi]
+                        .get(&s)
+                        .is_some_and(|v| !v.is_empty())
+                })
             } else {
                 self.by_event_owner
                     .get(event_name)
@@ -3122,6 +3122,12 @@ impl ModifierEngine {
         let mut watch_apc = false;
         let mut watch_dvc_keys: Vec<i32> = Vec::new();
         let mut watch_epc = false;
+        let owner_slot = if inst.owner_id.is_empty() {
+            u16::MAX
+        } else {
+            self.intern_owner_id(&inst.owner_id)
+        };
+        inst.owner_slot = owner_slot;
         if let Some(def) = bundle.lookup_instance_modifier(
             inst.def_id,
             &inst.name,
@@ -3140,7 +3146,7 @@ impl ModifierEngine {
                 inst.dependency_on_remove = def.dependency_on_remove.clone();
             }
             for ev_name in def.callbacks_by_event.keys() {
-                self.register_event_uid(ev_name, &inst.owner_id, uid);
+                self.register_event_uid(ev_name, &inst.owner_id, owner_slot, uid);
             }
             watch_apc = !def.on_property_change.is_empty();
             if !def.on_dynamic_value_change.is_empty() {
@@ -3177,7 +3183,9 @@ impl ModifierEngine {
         } else {
             self.remove_team_block_uid(uid);
         }
-        self.by_owner.entry(owner_id.clone()).or_default().push(uid);
+        if owner_slot != u16::MAX {
+            self.by_owner[owner_slot as usize].push(uid);
+        }
         self.by_owner_name
             .entry(owner_id.clone())
             .or_default()
@@ -3716,7 +3724,7 @@ mod tests {
         eng.destroy_modifier(&bundle, o_plain.uid);
         assert!(!eng.has_behavior_flag("A", "Deathrattle", None));
         assert!(eng.owner_flag_counts.get("A").is_none());
-        assert!(eng.owner_flag_bits.get("A").is_none());
+        assert_eq!(eng.owner_flag_bits[eng.get_owner_id("A").unwrap() as usize], 0);
     }
 
     #[test]
@@ -3806,7 +3814,7 @@ mod tests {
         // Destroying M_CC2 clears all remaining bits and removes both map entries
         eng.destroy_modifier(&bundle, o2.uid);
         assert!(!eng.has_behavior_flag("E1", "Stun", None));
-        assert!(eng.owner_flag_bits.get("E1").is_none());
+        assert_eq!(eng.owner_flag_bits[eng.get_owner_id("E1").unwrap() as usize], 0);
         assert!(eng.owner_flag_counts.get("E1").is_none());
     }
 
@@ -3842,7 +3850,7 @@ mod tests {
             )
             .unwrap();
 
-        let bits_before = eng.owner_flag_bits.get("E1").copied();
+        let bits_before = eng.get_owner_id("E1").map(|s| eng.owner_flag_bits[s as usize]);
         assert_ne!(bits_before, None);
         assert!(eng.owner_flags_dirty.is_empty());
 
@@ -3853,7 +3861,7 @@ mod tests {
             m.shield_value = 100.0;
         }
         assert!(eng.owner_flags_dirty.is_empty());
-        assert_eq!(eng.owner_flag_bits.get("E1").copied(), bits_before);
+        assert_eq!(eng.get_owner_id("E1").map(|s| eng.owner_flag_bits[s as usize]), bits_before);
         assert!(eng.has_behavior_flag("E1", "MuteSpeed", None));
         assert!(eng.has_behavior_flag("E1", "Stun", None));
         assert!(!eng.has_behavior_flag("E1", "Freeze", None));
@@ -3951,6 +3959,7 @@ mod tests {
             uid: 99,
             spawn_order: 99,
             def_id: u32::MAX,
+            owner_slot: u16::MAX,
             name: "M_TB".to_string(),
             caster_id: "C1".to_string(),
             owner_id: "E1".to_string(),
@@ -4075,18 +4084,20 @@ mod tests {
         // Populate caches for A and B
         assert_eq!(eng.get_stat_sums("A", StatType::Atk, false, None, false), (0.0, 0.25));
         assert_eq!(eng.get_stat_sums("B", StatType::Atk, false, None, false), (0.0, 0.25));
-        let mask_b_before = eng.stat_cache_by_owner.get("B").unwrap().valid_mask;
+        let sa = eng.get_owner_id("A").unwrap() as usize;
+        let sb = eng.get_owner_id("B").unwrap() as usize;
+        let mask_b_before = eng.stat_cache_by_owner[sb].valid_mask;
         assert_ne!(mask_b_before, 0);
 
         // Mutating A's stat property invalidates A ONLY; B's cache remains valid
         eng.stack_property(a_atk.uid, "AttackDelta", 100.0, false, false);
-        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, 0);
-        assert_eq!(eng.stat_cache_by_owner.get("B").unwrap().valid_mask, mask_b_before);
+        assert_eq!(eng.stat_cache_by_owner[sa].valid_mask, 0);
+        assert_eq!(eng.stat_cache_by_owner[sb].valid_mask, mask_b_before);
         assert_eq!(eng.get_stat_sums("A", StatType::Atk, false, None, false), (100.0, 0.25));
         assert_eq!(eng.get_stat_sums_ref("A", StatType::Atk, false, None, false), (100.0, 0.25));
 
         // Adding empty or non-stat-only modifier on A preserves A's valid stat cache
-        let mask_a_before = eng.stat_cache_by_owner.get("A").unwrap().valid_mask;
+        let mask_a_before = eng.stat_cache_by_owner[sa].valid_mask;
         assert_ne!(mask_a_before, 0);
         let a_empty = eng
             .add_modifier(
@@ -4114,20 +4125,20 @@ mod tests {
                 |_| 0.0,
             )
             .unwrap();
-        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, mask_a_before);
+        assert_eq!(eng.stat_cache_by_owner[sa].valid_mask, mask_a_before);
 
         // Refreshing a stat property with the identical bit-pattern also keeps cache valid
         eng.stack_property(a_atk.uid, "AttackDelta", 100.0, false, true);
-        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, mask_a_before);
+        assert_eq!(eng.stat_cache_by_owner[sa].valid_mask, mask_a_before);
 
         // Destroying non-stat modifier preserves A's cache; destroying B's stat mod invalidates B only
         eng.destroy_modifier(&bundle, a_empty.uid);
         eng.destroy_modifier(&bundle, a_nonstat.uid);
-        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, mask_a_before);
+        assert_eq!(eng.stat_cache_by_owner[sa].valid_mask, mask_a_before);
 
         eng.destroy_modifier(&bundle, b_atk.uid);
-        assert_eq!(eng.stat_cache_by_owner.get("B").unwrap().valid_mask, 0);
-        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, mask_a_before);
+        assert_eq!(eng.stat_cache_by_owner[sb].valid_mask, 0);
+        assert_eq!(eng.stat_cache_by_owner[sa].valid_mask, mask_a_before);
         assert_eq!(eng.get_stat_sums("B", StatType::Atk, false, None, false), (0.0, 0.0));
         assert_eq!(eng.get_stat_sums("A", StatType::Atk, false, None, false), (100.0, 0.25));
     }
@@ -4203,6 +4214,7 @@ mod tests {
             uid,
             spawn_order,
             def_id: u32::MAX,
+            owner_slot: u16::MAX,
             name: "M_APC".to_string(),
             caster_id: "E1".to_string(),
             owner_id: "E1".to_string(),
@@ -4489,6 +4501,75 @@ mod tests {
 
         eng.invalidate_stat_cache("");
         assert!(eng.view_stat_epoch > v5);
+    }
+
+    #[test]
+    fn test_owner_id_interning_dense_slots_and_hot_events() {
+        let mut eng = ModifierEngine::new();
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_Slot",
+                r#"{"Modifiers":{
+                    "M_Ev":{
+                        "Properties":{"SpeedDelta":5},
+                        "_CallbackList":[{"Event":"OnAfterAttack","CallbackConfig":[]}]
+                    }
+                }}"#,
+            )
+            .unwrap();
+        assert_eq!(eng.get_owner_id("Unseen"), None);
+        assert_eq!(eng.get_stat_sums("Unseen", StatType::Speed, false, None, false), (0.0, 0.0));
+        assert!(!eng.has_event_listeners("OnAfterAttack", Some("Unseen")));
+
+        let o1 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "Hero1",
+                    caster_id: "Hero1",
+                    mod_name: "M_Ev",
+                    ability_name: "Ab_Slot",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let o2 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "Hero2",
+                    caster_id: "Hero2",
+                    mod_name: "M_Ev",
+                    ability_name: "Ab_Slot",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let s1 = eng.get_owner_id("Hero1").unwrap();
+        let s2 = eng.get_owner_id("Hero2").unwrap();
+        assert_ne!(s1, s2);
+        assert_eq!(eng.get_modifier(o1.uid).unwrap().owner_slot, s1);
+        assert_eq!(eng.get_modifier(o2.uid).unwrap().owner_slot, s2);
+        assert!(eng.has_event_listeners("OnAfterAttack", Some("Hero1")));
+        assert!(eng.has_event_listeners("OnAfterAttack", Some("Hero2")));
+
+        let snap = eng.get_modifier(o1.uid).unwrap().clone();
+        eng.destroy_modifier(&bundle, o1.uid);
+        assert!(!eng.has_event_listeners("OnAfterAttack", Some("Hero1")));
+        assert!(eng.has_event_listeners("OnAfterAttack", Some("Hero2")));
+
+        // Restoring keeps dense slot stable and re-registers hot owner event
+        eng.restore_modifier_instance(&bundle, snap);
+        assert_eq!(eng.get_owner_id("Hero1"), Some(s1));
+        assert_eq!(eng.get_modifier(o1.uid).unwrap().owner_slot, s1);
+        assert!(eng.has_event_listeners("OnAfterAttack", Some("Hero1")));
+
+        let taken = eng.take_owner_modifier_uids("Hero2");
+        assert_eq!(taken, vec![o2.uid]);
+        assert!(eng.owner_modifier_uids_slice("Hero2", None).is_empty());
     }
 
     #[test]

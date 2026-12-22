@@ -78,10 +78,10 @@ impl TargetWorld for BattleWorld {
     }
 
     fn has_any_modifier(&self, entity_id: &str) -> bool {
-        self.modifier_engine
-            .by_owner
-            .get(entity_id)
-            .is_some_and(|v| !v.is_empty())
+        !self
+            .modifier_engine
+            .owner_modifier_uids_slice(entity_id, None)
+            .is_empty()
     }
 
     fn is_pending_dead_enemy(&self, entity_id: &str) -> bool {
