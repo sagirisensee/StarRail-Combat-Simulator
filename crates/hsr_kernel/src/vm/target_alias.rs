@@ -358,11 +358,31 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     }
 }
 
-pub fn dedup_preserve(items: Vec<String>) -> Vec<String> {
+pub fn dedup_preserve(mut items: Vec<String>) -> Vec<String> {
     if items.len() <= 1 {
-        return items.into_iter().filter(|s| !s.is_empty()).collect();
+        if items.len() == 1 && items[0].is_empty() {
+            items.clear();
+        }
+        return items;
     }
-    let mut seen = FxHashSet::default();
+    if items.len() <= 16 {
+        let mut write = 0;
+        for read in 0..items.len() {
+            if items[read].is_empty() {
+                continue;
+            }
+            let dup = items[..write].iter().any(|prev| prev == &items[read]);
+            if !dup {
+                if write != read {
+                    items.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        items.truncate(write);
+        return items;
+    }
+    let mut seen = FxHashSet::with_capacity_and_hasher(items.len(), Default::default());
     let mut out = Vec::with_capacity(items.len());
     for s in items {
         if !s.is_empty() && seen.insert(s.clone()) {

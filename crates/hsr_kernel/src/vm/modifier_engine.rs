@@ -453,6 +453,7 @@ impl CasterSnapshot {
 pub struct VmModifierInstance {
     pub uid: u64,
     pub spawn_order: u64,
+    pub def_id: u32,
     pub name: String,
     pub caster_id: String,
     pub owner_id: String,
@@ -781,6 +782,7 @@ pub struct ModifierEngine {
     by_event_owner: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
     stat_cache_by_owner: FxHashMap<String, OwnerStatCache>,
     pub stat_epoch: u64,
+    pub entity_stat_epoch: u64,
     owner_stat_epochs: FxHashMap<String, u64>,
     global_stat_epoch: u64,
     reinit_zero_props_by_owner: FxHashMap<String, FxHashSet<String>>,
@@ -975,13 +977,24 @@ impl ModifierEngine {
     #[inline]
     fn bump_stat_epoch_for_owner(&mut self, owner_id: &str) {
         self.stat_epoch = self.stat_epoch.wrapping_add(1);
-        if owner_id.is_empty() || owner_id.starts_with("__") {
+        if owner_id.is_empty() {
             self.global_stat_epoch = self.stat_epoch;
-        } else if let Some(slot) = self.owner_stat_epochs.get_mut(owner_id) {
-            *slot = self.stat_epoch;
+            self.entity_stat_epoch = self.stat_epoch;
+        } else if owner_id.starts_with("__") {
+            if let Some(slot) = self.owner_stat_epochs.get_mut(owner_id) {
+                *slot = self.stat_epoch;
+            } else {
+                self.owner_stat_epochs
+                    .insert(owner_id.to_string(), self.stat_epoch);
+            }
         } else {
-            self.owner_stat_epochs
-                .insert(owner_id.to_string(), self.stat_epoch);
+            self.entity_stat_epoch = self.stat_epoch;
+            if let Some(slot) = self.owner_stat_epochs.get_mut(owner_id) {
+                *slot = self.stat_epoch;
+            } else {
+                self.owner_stat_epochs
+                    .insert(owner_id.to_string(), self.stat_epoch);
+            }
         }
     }
 
@@ -1420,19 +1433,24 @@ impl ModifierEngine {
             return None;
         }
 
-        let def_opt = bundle
-            .lookup_modifier(eff_mod_name, params.ability_name)
+        let def_with_id = bundle
+            .lookup_modifier_with_id(eff_mod_name, params.ability_name)
             .or_else(|| {
                 if !params.reference_mod_name.is_empty()
                     && params.reference_mod_name != eff_mod_name
                 {
-                    bundle.lookup_modifier(params.reference_mod_name, params.ability_name)
+                    bundle.lookup_modifier_with_id(params.reference_mod_name, params.ability_name)
                 } else {
                     None
                 }
             });
-        let default_def = ModifierDef::default();
-        let def = def_opt.unwrap_or(&default_def);
+        static DEFAULT_MODIFIER_DEF: std::sync::OnceLock<ModifierDef> = std::sync::OnceLock::new();
+        let (def_id, def) = def_with_id.unwrap_or_else(|| {
+            (
+                u32::MAX,
+                DEFAULT_MODIFIER_DEF.get_or_init(ModifierDef::default),
+            )
+        });
 
         // DependencyOnAdd check
         if let Some(dep_name) = &def.dependency_on_add {
@@ -1756,6 +1774,7 @@ impl ModifierEngine {
             let inst = VmModifierInstance {
                 uid: new_uid,
                 spawn_order: order,
+                def_id,
                 name: eff_mod_name.to_string(),
                 caster_id: params.caster_id.to_string(),
                 owner_id: params.owner_id.to_string(),
@@ -2035,9 +2054,12 @@ impl ModifierEngine {
                 m.properties.clear();
                 m.convert_properties.clear();
             }
-            if let Some(def) =
-                bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
-            {
+            if let Some(def) = bundle.lookup_instance_modifier(
+                m.def_id,
+                &m.name,
+                &m.reference_mod_name,
+                &m.ability_name,
+            ) {
                 if !def.static_properties.is_empty() {
                     for (prop_name, spec) in &def.static_properties {
                         let val = spec.eval(
@@ -2071,23 +2093,45 @@ impl ModifierEngine {
                     cache.valid_mask = 0;
                 }
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
-                if m.owner_id.is_empty() || m.owner_id.starts_with("__") {
+                if m.owner_id.is_empty() {
                     self.global_stat_epoch = self.stat_epoch;
-                } else if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
-                    *slot = self.stat_epoch;
+                    self.entity_stat_epoch = self.stat_epoch;
+                } else if m.owner_id.starts_with("__") {
+                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
+                        *slot = self.stat_epoch;
+                    } else {
+                        self.owner_stat_epochs
+                            .insert(m.owner_id.clone(), self.stat_epoch);
+                    }
                 } else {
-                    self.owner_stat_epochs
-                        .insert(m.owner_id.clone(), self.stat_epoch);
+                    self.entity_stat_epoch = self.stat_epoch;
+                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
+                        *slot = self.stat_epoch;
+                    } else {
+                        self.owner_stat_epochs
+                            .insert(m.owner_id.clone(), self.stat_epoch);
+                    }
                 }
             } else if had_props || wrote_static {
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
-                if m.owner_id.is_empty() || m.owner_id.starts_with("__") {
+                if m.owner_id.is_empty() {
                     self.global_stat_epoch = self.stat_epoch;
-                } else if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
-                    *slot = self.stat_epoch;
+                    self.entity_stat_epoch = self.stat_epoch;
+                } else if m.owner_id.starts_with("__") {
+                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
+                        *slot = self.stat_epoch;
+                    } else {
+                        self.owner_stat_epochs
+                            .insert(m.owner_id.clone(), self.stat_epoch);
+                    }
                 } else {
-                    self.owner_stat_epochs
-                        .insert(m.owner_id.clone(), self.stat_epoch);
+                    self.entity_stat_epoch = self.stat_epoch;
+                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
+                        *slot = self.stat_epoch;
+                    } else {
+                        self.owner_stat_epochs
+                            .insert(m.owner_id.clone(), self.stat_epoch);
+                    }
                 }
             }
             if wrote_static {
@@ -2172,13 +2216,24 @@ impl ModifierEngine {
                     }
                 }
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
-                if m.owner_id.is_empty() || m.owner_id.starts_with("__") {
+                if m.owner_id.is_empty() {
                     self.global_stat_epoch = self.stat_epoch;
-                } else if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
-                    *slot = self.stat_epoch;
+                    self.entity_stat_epoch = self.stat_epoch;
+                } else if m.owner_id.starts_with("__") {
+                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
+                        *slot = self.stat_epoch;
+                    } else {
+                        self.owner_stat_epochs
+                            .insert(m.owner_id.clone(), self.stat_epoch);
+                    }
                 } else {
-                    self.owner_stat_epochs
-                        .insert(m.owner_id.clone(), self.stat_epoch);
+                    self.entity_stat_epoch = self.stat_epoch;
+                    if let Some(slot) = self.owner_stat_epochs.get_mut(m.owner_id.as_str()) {
+                        *slot = self.stat_epoch;
+                    } else {
+                        self.owner_stat_epochs
+                            .insert(m.owner_id.clone(), self.stat_epoch);
+                    }
                 }
             }
             let bn = was_empty && !m.properties.is_empty();
@@ -2328,7 +2383,7 @@ impl ModifierEngine {
         uid: u64,
         destroyed_uids: &mut Vec<u64>,
     ) {
-        let (owner_id, mod_name, ref_name, ability_name, sub_links, had_props, had_stat_props, removed_flags) = {
+        let (def_id, owner_id, mod_name, ref_name, ability_name, sub_links, had_props, had_stat_props, removed_flags) = {
             let Some(m) = self.by_uid.get_mut(&uid) else {
                 return;
             };
@@ -2345,6 +2400,7 @@ impl ModifierEngine {
             let hp = !m.properties.is_empty();
             let hsp = hp && m.properties.keys().any(|k| is_stat_affecting_prop(k));
             (
+                m.def_id,
                 std::mem::take(&mut m.owner_id),
                 std::mem::take(&mut m.name),
                 std::mem::take(&mut m.reference_mod_name),
@@ -2381,7 +2437,7 @@ impl ModifierEngine {
         self.skip_turn_end_uids.remove(&uid);
         self.by_uid.remove(&uid);
 
-        if let Some(def) = bundle.lookup_modifier_with_ref(&mod_name, &ref_name, &ability_name) {
+        if let Some(def) = bundle.lookup_instance_modifier(def_id, &mod_name, &ref_name, &ability_name) {
             for ev_name in def.callbacks_by_event.keys() {
                 self.unregister_event_uid(ev_name, &owner_id, uid);
             }
@@ -2707,9 +2763,12 @@ impl ModifierEngine {
                     return CompactCallbackList::Empty;
                 }
             }
-            let Some(def) =
-                bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
-            else {
+            let Some(def) = bundle.lookup_instance_modifier(
+                m.def_id,
+                &m.name,
+                &m.reference_mod_name,
+                &m.ability_name,
+            ) else {
                 return CompactCallbackList::Empty;
             };
             let cbs: &[crate::vm::ir::CallbackDef] = if let Some(hi) = hot_ev {
@@ -2776,9 +2835,12 @@ impl ModifierEngine {
                     continue;
                 }
             }
-            let Some(def) =
-                bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
-            else {
+            let Some(def) = bundle.lookup_instance_modifier(
+                m.def_id,
+                &m.name,
+                &m.reference_mod_name,
+                &m.ability_name,
+            ) else {
                 continue;
             };
             let cbs: &[crate::vm::ir::CallbackDef] = if let Some(hi) = hot_ev {
@@ -2981,7 +3043,12 @@ impl ModifierEngine {
         let mut watch_apc = false;
         let mut watch_dvc_keys: Vec<i32> = Vec::new();
         let mut watch_epc = false;
-        if let Some(def) = bundle.lookup_modifier_with_ref(&inst.name, &inst.reference_mod_name, &inst.ability_name) {
+        if let Some(def) = bundle.lookup_instance_modifier(
+            inst.def_id,
+            &inst.name,
+            &inst.reference_mod_name,
+            &inst.ability_name,
+        ) {
             if inst.status_type.is_empty() {
                 inst.status_type = bundle
                     .get_modifier_status_type_for_name(&inst.name, def)
@@ -3064,7 +3131,11 @@ impl ModifierEngine {
 
     pub fn active_count(&self, owner_id: Option<&str>) -> usize {
         match owner_id {
-            Some(oid) => self.get_owner_modifier_uids(oid, None).len(),
+            Some(oid) => self
+                .owner_modifier_uids_slice(oid, None)
+                .iter()
+                .filter(|u| self.by_uid.get(u).is_some_and(|m| !m.destroyed))
+                .count(),
             None => self.by_uid.values().filter(|m| !m.destroyed).count(),
         }
     }
@@ -3800,6 +3871,7 @@ mod tests {
         let mut snap = VmModifierInstance {
             uid: 99,
             spawn_order: 99,
+            def_id: u32::MAX,
             name: "M_TB".to_string(),
             caster_id: "C1".to_string(),
             owner_id: "E1".to_string(),
@@ -4051,6 +4123,7 @@ mod tests {
         let make_inst = |uid: u64, spawn_order: u64| VmModifierInstance {
             uid,
             spawn_order,
+            def_id: u32::MAX,
             name: "M_APC".to_string(),
             caster_id: "E1".to_string(),
             owner_id: "E1".to_string(),
@@ -4226,6 +4299,7 @@ mod tests {
         assert!(eng.owner_stat_epoch("AllyA") > a1);
         assert_eq!(eng.owner_stat_epoch("AllyB"), b0);
 
+        let e1 = eng.entity_stat_epoch;
         eng.add_modifier(
             &bundle,
             AddModifierParams {
@@ -4237,6 +4311,11 @@ mod tests {
             },
             |_| 0.0,
         );
+        assert_eq!(eng.owner_stat_epoch("AllyB"), b0);
+        assert_eq!(eng.entity_stat_epoch, e1);
+
+        eng.invalidate_stat_cache("");
+        assert!(eng.entity_stat_epoch > e1);
         assert!(eng.owner_stat_epoch("AllyB") > b0);
     }
 

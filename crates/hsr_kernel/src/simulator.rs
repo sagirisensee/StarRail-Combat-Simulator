@@ -1297,9 +1297,9 @@ impl TurnSimulator {
         }
         self.world
             .modifier_engine
-            .get_owner_modifier_uids(actor_name, None)
-            .into_iter()
-            .any(|u| {
+            .owner_modifier_uids_slice(actor_name, None)
+            .iter()
+            .any(|&u| {
                 self.world
                     .modifier_engine
                     .get_modifier(u)

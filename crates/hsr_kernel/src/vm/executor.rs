@@ -1240,7 +1240,7 @@ impl BattleWorld {
     #[inline]
     fn sync_views_inner(&mut self, check_links: bool) {
         let count = self.entities.len();
-        let cur_epoch = (self.modifier_engine.stat_epoch, self.status_mgr.stat_epoch);
+        let cur_epoch = (self.modifier_engine.entity_stat_epoch, self.status_mgr.stat_epoch);
         let cur_mod_sig = (cur_epoch.0, 0usize, 0u64);
         let cur_meta_epoch = self.views_meta_epoch;
         let cur_ent_epoch = self.views_entity_epoch;
@@ -1407,7 +1407,7 @@ impl BattleWorld {
         self.view_base_snaps.truncate(count);
         self.view_owner_stat_epochs.truncate(count);
         self.view_dist_snaps.truncate(count);
-        let cur_epoch = (self.modifier_engine.stat_epoch, self.status_mgr.stat_epoch);
+        let cur_epoch = (self.modifier_engine.entity_stat_epoch, self.status_mgr.stat_epoch);
         let cur_mod_sig = (cur_epoch.0, 0usize, 0u64);
         let cur_meta_epoch = self.views_meta_epoch;
         let cur_ent_epoch = self.views_entity_epoch;

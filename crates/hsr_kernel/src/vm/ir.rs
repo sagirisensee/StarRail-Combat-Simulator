@@ -2023,7 +2023,10 @@ pub struct CompiledAbilityBundle {
     pub modifier_status_types: FxHashMap<String, String>,
     pub modifier_can_dispel: FxHashMap<String, bool>,
     modifier_index: FxHashMap<String, String>,
-    modifier_flat: FxHashMap<String, Option<Box<ModifierDef>>>,
+    modifier_flat: FxHashMap<String, Option<(u32, Arc<ModifierDef>)>>,
+    modifier_defs_by_id: Vec<Arc<ModifierDef>>,
+    modifier_id_by_ab_mod: FxHashMap<(String, String), u32>,
+    global_modifier_ids: FxHashMap<String, u32>,
     flat_ability_count: usize,
     flat_global_count: usize,
     template_index: FxHashMap<String, String>,
@@ -2042,6 +2045,9 @@ impl Clone for CompiledAbilityBundle {
             modifier_can_dispel: self.modifier_can_dispel.clone(),
             modifier_index: self.modifier_index.clone(),
             modifier_flat: self.modifier_flat.clone(),
+            modifier_defs_by_id: self.modifier_defs_by_id.clone(),
+            modifier_id_by_ab_mod: self.modifier_id_by_ab_mod.clone(),
+            global_modifier_ids: self.global_modifier_ids.clone(),
             flat_ability_count: self.flat_ability_count,
             flat_global_count: self.flat_global_count,
             template_index: self.template_index.clone(),
@@ -2222,10 +2228,8 @@ impl CompiledAbilityBundle {
         for mdef in self.global_modifiers.values() {
             index_modifier_caches(mdef, &mut self.postfix_cache);
         }
-        for slot in self.modifier_flat.values() {
-            if let Some(flat) = slot {
-                index_modifier_caches(flat, &mut self.postfix_cache);
-            }
+        for def in &self.modifier_defs_by_id {
+            index_modifier_caches(def, &mut self.postfix_cache);
         }
         for tasks in self.global_templates.values() {
             index_slice_postfix(tasks, &mut self.postfix_cache);
@@ -2270,27 +2274,37 @@ impl CompiledAbilityBundle {
             }
         }
         for (mname, mdef) in &def.modifiers {
+            let key = (name.to_string(), mname.clone());
+            let arc_def = Arc::new(mdef.clone());
+            index_modifier_caches(&arc_def, &mut self.postfix_cache);
+            let def_id = if let Some(&existing_id) = self.modifier_id_by_ab_mod.get(&key) {
+                if let Some(slot) = self.modifier_defs_by_id.get_mut(existing_id as usize) {
+                    *slot = Arc::clone(&arc_def);
+                }
+                existing_id
+            } else {
+                let id = self.modifier_defs_by_id.len() as u32;
+                self.modifier_defs_by_id.push(Arc::clone(&arc_def));
+                self.modifier_id_by_ab_mod.insert(key, id);
+                id
+            };
             let prev_owner = self.modifier_index.get(mname).map(String::as_str);
             match prev_owner {
                 None => {
                     // Ability modifier shadows any global modifier with the same name.
-                    let flat_copy = Box::new(mdef.clone());
-                    index_modifier_caches(&flat_copy, &mut self.postfix_cache);
                     self.modifier_index.insert(mname.clone(), name.to_string());
-                    self.modifier_flat.insert(mname.clone(), Some(flat_copy));
+                    self.modifier_flat
+                        .insert(mname.clone(), Some((def_id, arc_def)));
                 }
                 Some(owner) if owner == name => {
                     // Reloading the same ability: keep unique if not already marked ambiguous.
                     if let Some(slot) = self.modifier_flat.get_mut(mname) {
                         if slot.is_some() {
-                            let flat_copy = Box::new(mdef.clone());
-                            index_modifier_caches(&flat_copy, &mut self.postfix_cache);
-                            *slot = Some(flat_copy);
+                            *slot = Some((def_id, arc_def));
                         }
                     } else {
-                        let flat_copy = Box::new(mdef.clone());
-                        index_modifier_caches(&flat_copy, &mut self.postfix_cache);
-                        self.modifier_flat.insert(mname.clone(), Some(flat_copy));
+                        self.modifier_flat
+                            .insert(mname.clone(), Some((def_id, arc_def)));
                     }
                 }
                 Some(_) => {
@@ -2321,10 +2335,22 @@ impl CompiledAbilityBundle {
         let def = ModifierDef::from_json(name, val);
         index_modifier_caches(&def, &mut self.postfix_cache);
         let is_new_global = !self.global_modifiers.contains_key(name);
+        let arc_def = Arc::new(def.clone());
+        index_modifier_caches(&arc_def, &mut self.postfix_cache);
+        let def_id = if let Some(&existing_id) = self.global_modifier_ids.get(name) {
+            if let Some(slot) = self.modifier_defs_by_id.get_mut(existing_id as usize) {
+                *slot = Arc::clone(&arc_def);
+            }
+            existing_id
+        } else {
+            let id = self.modifier_defs_by_id.len() as u32;
+            self.modifier_defs_by_id.push(Arc::clone(&arc_def));
+            self.global_modifier_ids.insert(name.to_string(), id);
+            id
+        };
         if !self.modifier_index.contains_key(name) {
-            let flat_copy = Box::new(def.clone());
-            index_modifier_caches(&flat_copy, &mut self.postfix_cache);
-            self.modifier_flat.insert(name.to_string(), Some(flat_copy));
+            self.modifier_flat
+                .insert(name.to_string(), Some((def_id, arc_def)));
         }
         self.global_modifiers.insert(name.to_string(), def);
         if is_new_global {
@@ -2456,12 +2482,95 @@ impl CompiledAbilityBundle {
     }
 
     #[inline]
+    pub fn get_modifier_by_id(&self, def_id: u32) -> Option<&ModifierDef> {
+        self.modifier_defs_by_id
+            .get(def_id as usize)
+            .map(Arc::as_ref)
+    }
+
+    #[inline]
+    pub fn lookup_modifier_with_id(
+        &self,
+        mod_name: &str,
+        ability_name: &str,
+    ) -> Option<(u32, &ModifierDef)> {
+        if self.abilities.len() == self.flat_ability_count
+            && self.global_modifiers.len() == self.flat_global_count
+        {
+            match self.modifier_flat.get(mod_name) {
+                Some(Some((id, m))) => return Some((*id, m.as_ref())),
+                None => return None,
+                Some(None) => {
+                    // Ambiguous modifier name: fall through to exact precedence search.
+                }
+            }
+        }
+        if !ability_name.is_empty() {
+            if let Some(&id) = self
+                .modifier_id_by_ab_mod
+                .get(&(ability_name.to_string(), mod_name.to_string()))
+            {
+                if let Some(m) = self.get_modifier_by_id(id) {
+                    return Some((id, m));
+                }
+            }
+            if let Some(ab) = self.abilities.get(ability_name) {
+                if let Some(m) = ab.modifiers.get(mod_name) {
+                    return Some((u32::MAX, m));
+                }
+            }
+        }
+        if let Some(owner_ab) = self.modifier_index.get(mod_name) {
+            if owner_ab != ability_name {
+                if let Some(&id) = self
+                    .modifier_id_by_ab_mod
+                    .get(&(owner_ab.clone(), mod_name.to_string()))
+                {
+                    if let Some(m) = self.get_modifier_by_id(id) {
+                        return Some((id, m));
+                    }
+                }
+                if let Some(ab) = self.abilities.get(owner_ab) {
+                    if let Some(m) = ab.modifiers.get(mod_name) {
+                        return Some((u32::MAX, m));
+                    }
+                }
+            }
+        }
+        if let Some(&id) = self.global_modifier_ids.get(mod_name) {
+            if let Some(m) = self.get_modifier_by_id(id) {
+                return Some((id, m));
+            }
+        }
+        self.global_modifiers.get(mod_name).map(|m| (u32::MAX, m))
+    }
+
+    #[inline]
+    pub fn lookup_instance_modifier(
+        &self,
+        def_id: u32,
+        mod_name: &str,
+        ref_name: &str,
+        ability_name: &str,
+    ) -> Option<&ModifierDef> {
+        if def_id != u32::MAX
+            && self.abilities.len() == self.flat_ability_count
+            && self.global_modifiers.len() == self.flat_global_count
+        {
+            if let Some(m) = self.get_modifier_by_id(def_id) {
+                return Some(m);
+            }
+        }
+        self.lookup_modifier_with_ref(mod_name, ref_name, ability_name)
+    }
+
+    #[inline]
     pub fn lookup_modifier(&self, mod_name: &str, ability_name: &str) -> Option<&ModifierDef> {
         if self.abilities.len() == self.flat_ability_count
             && self.global_modifiers.len() == self.flat_global_count
         {
             match self.modifier_flat.get(mod_name) {
-                Some(Some(m)) => return Some(m.as_ref()),
+                Some(Some((_, m))) => return Some(m.as_ref()),
                 None => return None,
                 Some(None) => {
                     // Ambiguous modifier name: fall through to exact precedence search.

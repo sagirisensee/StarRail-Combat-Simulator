@@ -341,8 +341,12 @@ impl BattleWorld {
             .modifier_engine
             .get_modifier(out.uid)
             .and_then(|m| {
-                self.bundle
-                    .lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
+                self.bundle.lookup_instance_modifier(
+                    m.def_id,
+                    &m.name,
+                    &m.reference_mod_name,
+                    &m.ability_name,
+                )
             })
             .map(|d| d.use_snapshot_entity)
             .unwrap_or(false);
@@ -652,7 +656,12 @@ impl BattleWorld {
                         .has_event_listeners("OnModifierRemove", Some(&m.owner_id)));
             let on_destroy_tasks: Vec<std::sync::Arc<[Value]>> = self
                 .bundle
-                .lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
+                .lookup_instance_modifier(
+                    m.def_id,
+                    &m.name,
+                    &m.reference_mod_name,
+                    &m.ability_name,
+                )
                 .and_then(|def| def.callbacks_by_event.get("OnDestroy"))
                 .map(|cbs| cbs.iter().map(|c| c.tasks.clone()).collect())
                 .unwrap_or_default();
@@ -792,9 +801,9 @@ impl BattleWorld {
         if owner_id != "__LEVEL__" && is_single_block {
             let has_other_lock = self
                 .modifier_engine
-                .get_owner_modifier_uids(&owner_id, None)
-                .into_iter()
-                .any(|u| {
+                .owner_modifier_uids_slice(&owner_id, None)
+                .iter()
+                .any(|&u| {
                     u != uid
                         && self.modifier_engine.get_modifier(u).is_some_and(|m| {
                             !m.destroyed
@@ -902,9 +911,9 @@ impl BattleWorld {
         if applied_lock_action_delay {
             let still_locked = self
                 .modifier_engine
-                .get_owner_modifier_uids(&owner_id, None)
-                .into_iter()
-                .any(|luid| {
+                .owner_modifier_uids_slice(&owner_id, None)
+                .iter()
+                .any(|&luid| {
                     self.modifier_engine
                         .get_modifier(luid)
                         .is_some_and(|m| !m.destroyed && m.applied_lock_action_delay)
@@ -1321,7 +1330,12 @@ impl BattleWorld {
             .modifier_engine
             .get_modifier(uid)
             .and_then(|m| {
-                let def = self.bundle.lookup_modifier(&m.name, &m.ability_name)?;
+                let def = self.bundle.lookup_instance_modifier(
+                    m.def_id,
+                    &m.name,
+                    &m.reference_mod_name,
+                    &m.ability_name,
+                )?;
                 if def.on_dynamic_value_change.is_empty() {
                     return None;
                 }
@@ -1582,9 +1596,12 @@ impl BattleWorld {
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
         let Some((first_task, extra_tasks)) = self.modifier_engine.get_modifier(uid).and_then(|m| {
-            let def = self
-                .bundle
-                .lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)?;
+            let def = self.bundle.lookup_instance_modifier(
+                m.def_id,
+                &m.name,
+                &m.reference_mod_name,
+                &m.ability_name,
+            )?;
             let cbs = def.callbacks_by_event.get(event_name)?;
             let (first, rest) = cbs.split_first()?;
             let extra = if rest.is_empty() {
@@ -1745,7 +1762,12 @@ impl BattleWorld {
                 let Some(m) = self.modifier_engine.get_modifier(uid) else {
                     continue;
                 };
-                match self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                match self.bundle.lookup_instance_modifier(
+                    m.def_id,
+                    &m.name,
+                    &m.reference_mod_name,
+                    &m.ability_name,
+                ) {
                     Some(def) if !def.on_property_change.is_empty() => {
                         (m.owner_id.clone(), std::sync::Arc::clone(&def.on_property_change))
                     }
@@ -1856,7 +1878,12 @@ impl BattleWorld {
         let mut extra_uids: Vec<u64> = Vec::new();
         if let Some(u) = mod_uid {
             if let Some(m) = self.modifier_engine.get_modifier(u) {
-                if let Some(def) = self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                if let Some(def) = self.bundle.lookup_instance_modifier(
+                    m.def_id,
+                    &m.name,
+                    &m.reference_mod_name,
+                    &m.ability_name,
+                ) {
                     let has_match = def.on_dynamic_value_change.iter().any(|w| {
                         w.key_hash == key_hash
                             && target_entity.is_none_or(|te| {
@@ -1879,7 +1906,12 @@ impl BattleWorld {
             }
             for &uid in self.modifier_engine.dvc_watcher_slice_for_key(key_hash) {
                 if let Some(m) = self.modifier_engine.get_modifier(uid) {
-                    if let Some(def) = self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                    if let Some(def) = self.bundle.lookup_instance_modifier(
+                        m.def_id,
+                        &m.name,
+                        &m.reference_mod_name,
+                        &m.ability_name,
+                    ) {
                         let has_match = def.on_dynamic_value_change.iter().any(|w| {
                             w.key_hash == key_hash
                                 && target_entity.is_none_or(|te| {
@@ -1916,7 +1948,12 @@ impl BattleWorld {
                 let Some(m) = self.modifier_engine.get_modifier(uid) else {
                     continue;
                 };
-                match self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                match self.bundle.lookup_instance_modifier(
+                    m.def_id,
+                    &m.name,
+                    &m.reference_mod_name,
+                    &m.ability_name,
+                ) {
                     Some(def) if !def.on_dynamic_value_change.is_empty() => {
                         std::sync::Arc::clone(&def.on_dynamic_value_change)
                     }
@@ -2071,7 +2108,12 @@ impl BattleWorld {
                 let Some(m) = self.modifier_engine.get_modifier(uid) else {
                     continue;
                 };
-                match self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                match self.bundle.lookup_instance_modifier(
+                    m.def_id,
+                    &m.name,
+                    &m.reference_mod_name,
+                    &m.ability_name,
+                ) {
                     Some(def) if !def.on_elation_point_change.is_empty() => {
                         std::sync::Arc::clone(&def.on_elation_point_change)
                     }
