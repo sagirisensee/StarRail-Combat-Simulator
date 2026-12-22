@@ -258,9 +258,10 @@ impl PredicateWorld for BattleWorld {
         }
         let uids = self
             .modifier_engine
-            .get_owner_modifier_uids(owner_id, Some(mod_name));
-        uids.first()
-            .and_then(|&u| self.modifier_engine.get_modifier(u))
+            .owner_modifier_uids_slice(owner_id, Some(mod_name));
+        uids.iter()
+            .filter_map(|&u| self.modifier_engine.get_modifier(u))
+            .next()
             .map(|m| m.read_value(value_type))
     }
 
@@ -284,9 +285,9 @@ impl PredicateWorld for BattleWorld {
         status_type: &str,
         caster_filter: Option<&FxHashSet<String>>,
     ) -> usize {
-        let uids = self.modifier_engine.get_owner_modifier_uids(owner_id, None);
-        uids.into_iter()
-            .filter(|&u| {
+        let uids = self.modifier_engine.owner_modifier_uids_slice(owner_id, None);
+        uids.iter()
+            .filter(|&&u| {
                 self.modifier_engine.get_modifier(u).is_some_and(|m| {
                     m.status_type == status_type
                         && caster_filter.map_or(true, |cf| cf.contains(&m.caster_id))

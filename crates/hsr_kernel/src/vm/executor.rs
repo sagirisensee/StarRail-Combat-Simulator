@@ -1035,12 +1035,21 @@ impl BattleWorld {
         Ok(())
     }
 
+    #[inline]
     pub fn get_entity(&self, name: &str) -> Option<&Entity> {
-        self.entities.iter().find(|e| e.name == name)
+        let nb = name.as_bytes();
+        self.entities
+            .iter()
+            .find(|e| e.name.len() == nb.len() && e.name.as_bytes() == nb)
     }
 
+    #[inline]
     pub fn get_entity_mut(&mut self, name: &str) -> Option<&mut Entity> {
-        let idx = self.entities.iter().position(|e| e.name == name)?;
+        let nb = name.as_bytes();
+        let idx = self
+            .entities
+            .iter()
+            .position(|e| e.name.len() == nb.len() && e.name.as_bytes() == nb)?;
         self.views_dirty_mask |= if idx < 64 { 1u64 << idx } else { u64::MAX };
         self.views_entity_epoch = self.views_entity_epoch.wrapping_add(1);
         Some(&mut self.entities[idx])
@@ -2523,12 +2532,22 @@ impl BattleWorld {
         let Some(map) = task.as_object() else {
             return Ok(());
         };
-        if let Some(&tag) = self
-            .bundle
-            .task_tag_cache
-            .get(&(task as *const Value as usize))
-        {
-            self.task_count += 1;
+        let t = if let Some((k, v)) = map.iter().next() {
+            let kb = k.as_bytes();
+            if kb.len() == 5 && kb == b"$type" {
+                v.as_str().unwrap_or("")
+            } else {
+                map.get("$type").and_then(Value::as_str).unwrap_or("")
+            }
+        } else {
+            ""
+        };
+        if t.is_empty() {
+            return Ok(());
+        }
+        self.task_count += 1;
+        let short_t = t.strip_prefix("RPG.GameCore.").unwrap_or(t);
+        if let Some(tag) = crate::vm::ir::TaskOpTag::from_type_str(short_t) {
             use crate::vm::ir::TaskOpTag as T;
             match tag {
                 T::SequenceConfig | T::ApplyOperation => {
@@ -2626,13 +2645,6 @@ impl BattleWorld {
                 }
             }
         }
-        let t = map.get("$type").and_then(Value::as_str).unwrap_or("");
-        if t.is_empty() {
-            return Ok(());
-        }
-        self.task_count += 1;
-
-        let short_t = t.strip_prefix("RPG.GameCore.").unwrap_or(t);
         let stb = short_t.as_bytes();
         // Ultra-hot task fast-path dispatch via (len, first_byte) to avoid linear string compares.
         match (stb.len(), stb.first().copied()) {
@@ -4372,14 +4384,13 @@ impl BattleWorld {
                 for tid in targets {
                     let uids: Vec<u64> = self
                         .modifier_engine
-                        .get_owner_modifier_uids(&tid, Some(&mod_name))
-                        .into_iter()
+                        .owner_modifier_uids_slice(&tid, Some(&mod_name))
+                        .iter()
+                        .copied()
                         .filter(|&uid| {
-                            !only_caster
-                                || self
-                                    .modifier_engine
-                                    .get_modifier(uid)
-                                    .is_some_and(|m| m.caster_id == ctx.caster_id)
+                            self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                                !only_caster || m.caster_id == ctx.caster_id
+                            })
                         })
                         .collect();
                     for uid in uids {

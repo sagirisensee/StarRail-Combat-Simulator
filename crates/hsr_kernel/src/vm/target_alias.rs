@@ -166,8 +166,12 @@ impl TargetEntityView {
 /// Read-only world interface consumed by `resolve_target_alias` & `resolve_target_type`.
 pub trait TargetWorld {
     fn entities(&self) -> &[TargetEntityView];
+    #[inline]
     fn get_entity(&self, id: &str) -> Option<&TargetEntityView> {
-        self.entities().iter().find(|e| e.name == id)
+        let nb = id.as_bytes();
+        self.entities()
+            .iter()
+            .find(|e| e.name.len() == nb.len() && e.name.as_bytes() == nb)
     }
     fn current_turn_entity(&self) -> Option<&str> {
         None

@@ -1055,9 +1055,9 @@ impl BattleWorld {
         }
         let has_flag_lock = self
             .modifier_engine
-            .get_owner_modifier_uids(entity_id, None)
-            .into_iter()
-            .any(|uid| {
+            .owner_modifier_uids_slice(entity_id, None)
+            .iter()
+            .any(|&uid| {
                 self.modifier_engine.get_modifier(uid).is_some_and(|m| {
                     !m.destroyed
                         && (m.behavior_flags.contains("MuteBreak")

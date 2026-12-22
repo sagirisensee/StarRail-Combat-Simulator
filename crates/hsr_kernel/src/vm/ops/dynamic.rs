@@ -36,9 +36,9 @@ impl BattleWorld {
         if prop_name == "Shield" && entity_name == "__LIGHT_TEAM__" {
             return self
                 .modifier_engine
-                .get_owner_modifier_uids("__LIGHT_TEAM__", None)
-                .into_iter()
-                .filter_map(|uid| {
+                .owner_modifier_uids_slice("__LIGHT_TEAM__", None)
+                .iter()
+                .filter_map(|&uid| {
                     let m = self.modifier_engine.get_modifier(uid)?;
                     if m.destroyed || m.shield_value <= 0.0 {
                         None
@@ -156,9 +156,9 @@ impl BattleWorld {
             }
             "RallyHP" => self
                 .modifier_engine
-                .get_owner_modifier_uids(entity_name, None)
-                .into_iter()
-                .filter_map(|uid| self.modifier_engine.get_modifier(uid))
+                .owner_prop_uids_slice(entity_name)
+                .iter()
+                .filter_map(|&uid| self.modifier_engine.get_modifier(uid))
                 .filter(|m| !m.stats_detached)
                 .map(|m| m.properties.get("RallyHP").copied().unwrap_or(0.0))
                 .sum(),
@@ -178,9 +178,9 @@ impl BattleWorld {
         if prop_name == "Shield" && entity_name == "__LIGHT_TEAM__" {
             return self
                 .modifier_engine
-                .get_owner_modifier_uids("__LIGHT_TEAM__", None)
-                .into_iter()
-                .filter_map(|uid| {
+                .owner_modifier_uids_slice("__LIGHT_TEAM__", None)
+                .iter()
+                .filter_map(|&uid| {
                     let m = self.modifier_engine.get_modifier(uid)?;
                     if m.destroyed || m.shield_value <= 0.0 {
                         None
@@ -308,9 +308,9 @@ impl BattleWorld {
             "AdditionalBP" => self.entity_boost_points.get(entity_name).copied().unwrap_or(0.0),
             "RallyHP" => self
                 .modifier_engine
-                .get_owner_modifier_uids(entity_name, None)
-                .into_iter()
-                .filter_map(|uid| self.modifier_engine.get_modifier(uid))
+                .owner_prop_uids_slice(entity_name)
+                .iter()
+                .filter_map(|&uid| self.modifier_engine.get_modifier(uid))
                 .filter(|m| !m.stats_detached)
                 .map(|m| m.properties.get("RallyHP").copied().unwrap_or(0.0))
                 .sum(),
@@ -476,46 +476,55 @@ impl BattleWorld {
             Value::Bool(b) => if *b { 1.0 } else { 0.0 },
             Value::String(s) => s.parse::<f64>().unwrap_or(default),
             Value::Object(map) => {
-                if map.len() == 1 {
-                    if let Some((k, fv)) = map.iter().next() {
-                        if k == "FixedValue" || k == "Value" {
-                            if let Some(f) = fv.as_f64() {
-                                return f;
-                            }
+                // Single pass over the BTreeMap avoids up to 5 separate tree descents.
+                let mut is_dyn = false;
+                let mut pe_val: Option<&Value> = None;
+                let mut dk_val: Option<&Value> = None;
+                let mut fv_val: Option<&Value> = None;
+                let mut val_val: Option<&Value> = None;
+                for (k, item) in map {
+                    let kb = k.as_bytes();
+                    match (kb.len(), kb.first().copied()) {
+                        (9, Some(b'I')) if kb == b"IsDynamic" => {
+                            is_dyn = item.as_bool().unwrap_or(false)
                         }
+                        (11, Some(b'P')) if kb == b"PostfixExpr" => pe_val = Some(item),
+                        (10, Some(b'D')) if kb == b"DynamicKey" => dk_val = Some(item),
+                        (10, Some(b'F')) if kb == b"FixedValue" => fv_val = Some(item),
+                        (5, Some(b'V')) if kb == b"Value" => val_val = Some(item),
+                        _ => {}
                     }
                 }
-                let is_dyn = map.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false);
                 if is_dyn {
-                    if let Some(pe_val) = map.get("PostfixExpr") {
-                        let ptr = pe_val as *const Value as usize;
+                    if let Some(pe_v) = pe_val {
+                        let ptr = pe_v as *const Value as usize;
                         if let Some(pe) = self.bundle.postfix_cache.get(&ptr) {
                             return eval_compiled_expr(pe, &mut |h| self.resolve_hash_value(h, ctx))
                                 .unwrap_or(default);
                         }
-                        if let Ok(pe) = parse_postfix_expr(pe_val) {
+                        if let Ok(pe) = parse_postfix_expr(pe_v) {
                             return eval_compiled_expr(&pe, &mut |h| self.resolve_hash_value(h, ctx))
                                 .unwrap_or(default);
                         }
                     }
-                    if let Some(dk) = map.get("DynamicKey") {
+                    if let Some(dk) = dk_val {
                         if let Some(h) = parse_hash_from_value(dk) {
                             return self.resolve_hash_value(h, ctx);
                         }
                     }
                 }
-                if let Some(fv) = map.get("FixedValue") {
+                if let Some(fv) = fv_val {
                     if let Some(f) = fv.as_f64() {
                         return f;
                     }
                 }
-                if let Some(val) = map.get("Value") {
+                if let Some(val) = val_val {
                     if let Some(f) = val.as_f64() {
                         return f;
                     }
                 }
-                if let Some(pe_val) = map.get("PostfixExpr") {
-                    let ptr = pe_val as *const Value as usize;
+                if let Some(pe_v) = pe_val {
+                    let ptr = pe_v as *const Value as usize;
                     if let Some(pe) = self.bundle.postfix_cache.get(&ptr) {
                         return eval_compiled_expr(pe, &mut |h| self.resolve_hash_value(h, ctx))
                             .unwrap_or(default);

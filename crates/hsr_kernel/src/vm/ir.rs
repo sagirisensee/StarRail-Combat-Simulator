@@ -1301,7 +1301,6 @@ pub struct CompiledAbilityBundle {
     flat_global_count: usize,
     template_index: FxHashMap<String, String>,
     pub postfix_cache: FxHashMap<usize, CompiledPostfixExpr>,
-    pub task_tag_cache: FxHashMap<usize, TaskOpTag>,
     pub pred_cache: FxHashMap<usize, CompiledPred>,
 }
 
@@ -1320,7 +1319,6 @@ impl Clone for CompiledAbilityBundle {
             flat_global_count: self.flat_global_count,
             template_index: self.template_index.clone(),
             postfix_cache: FxHashMap::default(),
-            task_tag_cache: FxHashMap::default(),
             pred_cache: FxHashMap::default(),
         };
         cloned.rebuild_ptr_caches();
@@ -1331,23 +1329,24 @@ impl Clone for CompiledAbilityBundle {
 fn index_value_caches(
     v: &Value,
     postfix_cache: &mut FxHashMap<usize, CompiledPostfixExpr>,
-    task_tag_cache: &mut FxHashMap<usize, TaskOpTag>,
     pred_cache: &mut FxHashMap<usize, CompiledPred>,
 ) {
     match v {
         Value::Array(arr) => {
             for item in arr {
-                index_value_caches(item, postfix_cache, task_tag_cache, pred_cache);
+                index_value_caches(item, postfix_cache, pred_cache);
             }
         }
         Value::Object(map) => {
             let ptr = v as *const Value as usize;
-            if let Some(t) = map.get("$type").and_then(Value::as_str) {
-                if let Some(tag) = TaskOpTag::from_type_str(t) {
-                    task_tag_cache.entry(ptr).or_insert(tag);
-                } else if t.contains(".By") || t.starts_with("By") {
-                    if let Some(cp) = try_compile_predicate(map) {
-                        pred_cache.entry(ptr).or_insert(cp);
+            if let Some((k, tv)) = map.iter().next() {
+                if k == "$type" {
+                    if let Some(t) = tv.as_str() {
+                        if t.contains(".By") || t.starts_with("By") {
+                            if let Some(cp) = try_compile_predicate(map) {
+                                pred_cache.entry(ptr).or_insert(cp);
+                            }
+                        }
                     }
                 }
             }
@@ -1361,7 +1360,7 @@ fn index_value_caches(
             }
             for (k, val) in map {
                 if k != "PostfixExpr" {
-                    index_value_caches(val, postfix_cache, task_tag_cache, pred_cache);
+                    index_value_caches(val, postfix_cache, pred_cache);
                 }
             }
         }
@@ -1372,54 +1371,52 @@ fn index_value_caches(
 fn index_slice_caches(
     tasks: &[Value],
     postfix_cache: &mut FxHashMap<usize, CompiledPostfixExpr>,
-    task_tag_cache: &mut FxHashMap<usize, TaskOpTag>,
     pred_cache: &mut FxHashMap<usize, CompiledPred>,
 ) {
     for t in tasks {
-        index_value_caches(t, postfix_cache, task_tag_cache, pred_cache);
+        index_value_caches(t, postfix_cache, pred_cache);
     }
 }
 
 fn index_modifier_caches(
     def: &ModifierDef,
     postfix_cache: &mut FxHashMap<usize, CompiledPostfixExpr>,
-    task_tag_cache: &mut FxHashMap<usize, TaskOpTag>,
     pred_cache: &mut FxHashMap<usize, CompiledPred>,
 ) {
     for cbs in def.callbacks_by_event.values() {
         for cb in cbs {
-            index_slice_caches(&cb.tasks, postfix_cache, task_tag_cache, pred_cache);
+            index_slice_caches(&cb.tasks, postfix_cache, pred_cache);
         }
     }
     for w in def.on_property_change.iter() {
         for r in &w.ranges {
-            index_slice_caches(&r.on_enter, postfix_cache, task_tag_cache, pred_cache);
-            index_slice_caches(&r.on_change, postfix_cache, task_tag_cache, pred_cache);
-            index_slice_caches(&r.on_exit, postfix_cache, task_tag_cache, pred_cache);
+            index_slice_caches(&r.on_enter, postfix_cache, pred_cache);
+            index_slice_caches(&r.on_change, postfix_cache, pred_cache);
+            index_slice_caches(&r.on_exit, postfix_cache, pred_cache);
         }
     }
     for w in def.on_dynamic_value_change.iter() {
         for r in &w.ranges {
-            index_slice_caches(&r.on_enter, postfix_cache, task_tag_cache, pred_cache);
-            index_slice_caches(&r.on_change, postfix_cache, task_tag_cache, pred_cache);
-            index_slice_caches(&r.on_exit, postfix_cache, task_tag_cache, pred_cache);
+            index_slice_caches(&r.on_enter, postfix_cache, pred_cache);
+            index_slice_caches(&r.on_change, postfix_cache, pred_cache);
+            index_slice_caches(&r.on_exit, postfix_cache, pred_cache);
         }
     }
     for r in def.on_elation_point_change.iter() {
-        index_slice_caches(&r.on_enter, postfix_cache, task_tag_cache, pred_cache);
-        index_slice_caches(&r.on_change, postfix_cache, task_tag_cache, pred_cache);
-        index_slice_caches(&r.on_exit, postfix_cache, task_tag_cache, pred_cache);
+        index_slice_caches(&r.on_enter, postfix_cache, pred_cache);
+        index_slice_caches(&r.on_change, postfix_cache, pred_cache);
+        index_slice_caches(&r.on_exit, postfix_cache, pred_cache);
     }
     for sub in &def.sub_modifiers {
         if let Some(pred) = &sub.predicate {
-            index_value_caches(pred, postfix_cache, task_tag_cache, pred_cache);
+            index_value_caches(pred, postfix_cache, pred_cache);
         }
         if let Some(tt) = &sub.target_type {
-            index_value_caches(tt, postfix_cache, task_tag_cache, pred_cache);
+            index_value_caches(tt, postfix_cache, pred_cache);
         }
     }
     for t in def.task_list_templates.values() {
-        index_slice_caches(t, postfix_cache, task_tag_cache, pred_cache);
+        index_slice_caches(t, postfix_cache, pred_cache);
     }
 }
 
@@ -1431,69 +1428,32 @@ impl CompiledAbilityBundle {
     /// Rebuild all pointer-keyed caches from live `Arc<[Value]>` / `Box<ModifierDef>` storage.
     pub fn rebuild_ptr_caches(&mut self) {
         self.postfix_cache.clear();
-        self.task_tag_cache.clear();
         self.pred_cache.clear();
         for ab in self.abilities.values() {
-            index_slice_caches(
-                &ab.on_start,
-                &mut self.postfix_cache,
-                &mut self.task_tag_cache,
-                &mut self.pred_cache,
-            );
-            index_slice_caches(
-                &ab.on_add,
-                &mut self.postfix_cache,
-                &mut self.task_tag_cache,
-                &mut self.pred_cache,
-            );
+            index_slice_caches(&ab.on_start, &mut self.postfix_cache, &mut self.pred_cache);
+            index_slice_caches(&ab.on_add, &mut self.postfix_cache, &mut self.pred_cache);
             index_slice_caches(
                 &ab.on_insert_abort,
                 &mut self.postfix_cache,
-                &mut self.task_tag_cache,
                 &mut self.pred_cache,
             );
             for t in ab.task_list_templates.values() {
-                index_slice_caches(
-                    t,
-                    &mut self.postfix_cache,
-                    &mut self.task_tag_cache,
-                    &mut self.pred_cache,
-                );
+                index_slice_caches(t, &mut self.postfix_cache, &mut self.pred_cache);
             }
             for mdef in ab.modifiers.values() {
-                index_modifier_caches(
-                    mdef,
-                    &mut self.postfix_cache,
-                    &mut self.task_tag_cache,
-                    &mut self.pred_cache,
-                );
+                index_modifier_caches(mdef, &mut self.postfix_cache, &mut self.pred_cache);
             }
         }
         for mdef in self.global_modifiers.values() {
-            index_modifier_caches(
-                mdef,
-                &mut self.postfix_cache,
-                &mut self.task_tag_cache,
-                &mut self.pred_cache,
-            );
+            index_modifier_caches(mdef, &mut self.postfix_cache, &mut self.pred_cache);
         }
         for slot in self.modifier_flat.values() {
             if let Some(flat) = slot {
-                index_modifier_caches(
-                    flat,
-                    &mut self.postfix_cache,
-                    &mut self.task_tag_cache,
-                    &mut self.pred_cache,
-                );
+                index_modifier_caches(flat, &mut self.postfix_cache, &mut self.pred_cache);
             }
         }
         for tasks in self.global_templates.values() {
-            index_slice_caches(
-                tasks,
-                &mut self.postfix_cache,
-                &mut self.task_tag_cache,
-                &mut self.pred_cache,
-            );
+            index_slice_caches(tasks, &mut self.postfix_cache, &mut self.pred_cache);
         }
     }
 
@@ -1506,39 +1466,18 @@ impl CompiledAbilityBundle {
 
     pub fn load_ability_value(&mut self, name: &str, val: &Value) {
         let def = AbilityDef::from_json(name, val);
-        index_slice_caches(
-            &def.on_start,
-            &mut self.postfix_cache,
-            &mut self.task_tag_cache,
-            &mut self.pred_cache,
-        );
-        index_slice_caches(
-            &def.on_add,
-            &mut self.postfix_cache,
-            &mut self.task_tag_cache,
-            &mut self.pred_cache,
-        );
+        index_slice_caches(&def.on_start, &mut self.postfix_cache, &mut self.pred_cache);
+        index_slice_caches(&def.on_add, &mut self.postfix_cache, &mut self.pred_cache);
         index_slice_caches(
             &def.on_insert_abort,
             &mut self.postfix_cache,
-            &mut self.task_tag_cache,
             &mut self.pred_cache,
         );
         for t in def.task_list_templates.values() {
-            index_slice_caches(
-                t,
-                &mut self.postfix_cache,
-                &mut self.task_tag_cache,
-                &mut self.pred_cache,
-            );
+            index_slice_caches(t, &mut self.postfix_cache, &mut self.pred_cache);
         }
         for mdef in def.modifiers.values() {
-            index_modifier_caches(
-                mdef,
-                &mut self.postfix_cache,
-                &mut self.task_tag_cache,
-                &mut self.pred_cache,
-            );
+            index_modifier_caches(mdef, &mut self.postfix_cache, &mut self.pred_cache);
         }
         let is_new_ability = !self.abilities.contains_key(name);
         if let Some(prev_ab) = self.abilities.get(name) {
@@ -1556,12 +1495,7 @@ impl CompiledAbilityBundle {
                 None => {
                     // Ability modifier shadows any global modifier with the same name.
                     let flat_copy = Box::new(mdef.clone());
-                    index_modifier_caches(
-                        &flat_copy,
-                        &mut self.postfix_cache,
-                        &mut self.task_tag_cache,
-                        &mut self.pred_cache,
-                    );
+                    index_modifier_caches(&flat_copy, &mut self.postfix_cache, &mut self.pred_cache);
                     self.modifier_index.insert(mname.clone(), name.to_string());
                     self.modifier_flat.insert(mname.clone(), Some(flat_copy));
                 }
@@ -1573,7 +1507,6 @@ impl CompiledAbilityBundle {
                             index_modifier_caches(
                                 &flat_copy,
                                 &mut self.postfix_cache,
-                                &mut self.task_tag_cache,
                                 &mut self.pred_cache,
                             );
                             *slot = Some(flat_copy);
@@ -1583,7 +1516,6 @@ impl CompiledAbilityBundle {
                         index_modifier_caches(
                             &flat_copy,
                             &mut self.postfix_cache,
-                            &mut self.task_tag_cache,
                             &mut self.pred_cache,
                         );
                         self.modifier_flat.insert(mname.clone(), Some(flat_copy));
@@ -1615,21 +1547,11 @@ impl CompiledAbilityBundle {
 
     pub fn load_global_modifier_value(&mut self, name: &str, val: &Value) {
         let def = ModifierDef::from_json(name, val);
-        index_modifier_caches(
-            &def,
-            &mut self.postfix_cache,
-            &mut self.task_tag_cache,
-            &mut self.pred_cache,
-        );
+        index_modifier_caches(&def, &mut self.postfix_cache, &mut self.pred_cache);
         let is_new_global = !self.global_modifiers.contains_key(name);
         if !self.modifier_index.contains_key(name) {
             let flat_copy = Box::new(def.clone());
-            index_modifier_caches(
-                &flat_copy,
-                &mut self.postfix_cache,
-                &mut self.task_tag_cache,
-                &mut self.pred_cache,
-            );
+            index_modifier_caches(&flat_copy, &mut self.postfix_cache, &mut self.pred_cache);
             self.modifier_flat.insert(name.to_string(), Some(flat_copy));
         }
         self.global_modifiers.insert(name.to_string(), def);
@@ -1655,12 +1577,7 @@ impl CompiledAbilityBundle {
                 .unwrap_or_else(|| Arc::from([])),
             _ => Arc::from([]),
         };
-        index_slice_caches(
-            &tasks,
-            &mut self.postfix_cache,
-            &mut self.task_tag_cache,
-            &mut self.pred_cache,
-        );
+        index_slice_caches(&tasks, &mut self.postfix_cache, &mut self.pred_cache);
         self.global_templates.insert(name.to_string(), tasks);
     }
 
@@ -1867,10 +1784,6 @@ mod tests {
         bundle.load_ability_json("Ab_Ptr", raw).unwrap();
         let ab = bundle.abilities.get("Ab_Ptr").unwrap();
         let p0 = &ab.on_start[0];
-        assert_eq!(
-            bundle.task_tag_cache.get(&(p0 as *const Value as usize)),
-            Some(&TaskOpTag::PredicateTaskList)
-        );
         let pred_v = p0.get("Predicate").unwrap();
         assert!(matches!(
             bundle.pred_cache.get(&(pred_v as *const Value as usize)),
@@ -1885,10 +1798,6 @@ mod tests {
         let cab = cloned.abilities.get("Ab_Ptr").unwrap();
         let cp0 = &cab.on_start[0];
         let cpred_v = cp0.get("Predicate").unwrap();
-        assert_eq!(
-            cloned.task_tag_cache.get(&(cp0 as *const Value as usize)),
-            Some(&TaskOpTag::PredicateTaskList)
-        );
         assert!(cloned
             .pred_cache
             .contains_key(&(cpred_v as *const Value as usize)));

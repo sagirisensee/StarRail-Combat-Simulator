@@ -36,9 +36,9 @@ impl BattleWorld {
         }
         let max_sh = self
             .modifier_engine
-            .get_owner_modifier_uids(entity_id, None)
-            .into_iter()
-            .filter_map(|uid| {
+            .owner_modifier_uids_slice(entity_id, None)
+            .iter()
+            .filter_map(|&uid| {
                 let m = self.modifier_engine.get_modifier(uid)?;
                 if m.destroyed { None } else { Some(m.shield_value) }
             })
@@ -1352,7 +1352,7 @@ impl BattleWorld {
                 red_mult *= (1.0 - def_red_dd).max(0.0);
             }
             let mut tgt_res_mod = 0.0;
-            for uid in self.modifier_engine.get_owner_modifier_uids(tid, None) {
+            for &uid in self.modifier_engine.owner_prop_uids_slice(tid) {
                 if let Some(m) = self.modifier_engine.get_modifier(uid) {
                     if !m.stats_detached {
                         if let Some(&m_red) = m.properties.get("AllDamageReduce") {
@@ -1921,7 +1921,7 @@ impl BattleWorld {
                         sp_input.vuln = self.calculate_entity_stat(&st_id, StatType::Vulnerability, false, None)
                             + sg("Defender_AllDamageTypeTakenRatio");
                     }
-                    for uid in self.modifier_engine.get_owner_modifier_uids(&st_id, None) {
+                    for &uid in self.modifier_engine.owner_prop_uids_slice(&st_id) {
                         if let Some(m) = self.modifier_engine.get_modifier(uid) {
                             if !m.stats_detached {
                                 if let Some(&mr) = m.properties.get("AllDamageReduce") {
@@ -2392,7 +2392,7 @@ impl BattleWorld {
                 }
             }
             if let Some((bh_lo, bh_hi)) = bh_span {
-                for uid in self.modifier_engine.get_owner_modifier_uids(attacker_id, None) {
+                for &uid in self.modifier_engine.owner_prop_uids_slice(attacker_id) {
                     if let Some(m) = self.modifier_engine.get_modifier(uid) {
                         if !m.stats_detached && m.spawn_order >= bh_lo && m.spawn_order < bh_hi {
                             be -= m.properties.get("BreakDamageAddedRatioBase").copied().unwrap_or(0.0);
@@ -2415,7 +2415,7 @@ impl BattleWorld {
             let mut res_pen = self.calculate_entity_stat(attacker_id, StatType::ResPen, false, None);
             let mut vuln = self.calculate_entity_stat(tid, StatType::Vulnerability, false, None);
             if did_normal_break_this_hit && is_red_stance_break {
-                for uid in self.modifier_engine.get_owner_modifier_uids(tid, None) {
+                for &uid in self.modifier_engine.owner_prop_uids_slice(tid) {
                     if let Some(m) = self.modifier_engine.get_modifier(uid) {
                         if !m.stats_detached && m.spawn_order >= break_loop_start_order {
                             vuln -= m.properties.get("AllDamageTypeTakenRatio").copied().unwrap_or(0.0);
@@ -2477,7 +2477,7 @@ impl BattleWorld {
                     res_pen += self.modifier_engine.get_element_res_pen(attacker_id, elem);
                 }
             }
-            for uid in self.modifier_engine.get_owner_modifier_uids(attacker_id, None) {
+            for &uid in self.modifier_engine.owner_prop_uids_slice(attacker_id) {
                 if let Some(m) = self.modifier_engine.get_modifier(uid) {
                     if !m.stats_detached {
                         extra_break_boost += m
@@ -2528,7 +2528,7 @@ impl BattleWorld {
                         red_mult = 0.0;
                     }
                 }
-                for uid in self.modifier_engine.get_owner_modifier_uids(tid, None) {
+                for &uid in self.modifier_engine.owner_prop_uids_slice(tid) {
                     if let Some(m) = self.modifier_engine.get_modifier(uid) {
                         if m.stats_detached {
                             continue;

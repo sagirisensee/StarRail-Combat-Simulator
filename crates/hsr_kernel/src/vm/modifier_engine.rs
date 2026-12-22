@@ -893,6 +893,17 @@ impl ModifierEngine {
         self.by_uid.get_mut(&uid).filter(|m| !m.destroyed)
     }
 
+    /// Zero-allocation slice of modifier UIDs for `owner_id` (optionally filtered by `name`).
+    /// Callers must check `!m.destroyed` when reading each UID from `by_uid`.
+    #[inline]
+    pub fn owner_modifier_uids_slice(&self, owner_id: &str, name: Option<&str>) -> &[u64] {
+        let src = match name {
+            Some(n) => self.by_owner_name.get(owner_id).and_then(|m| m.get(n)),
+            None => self.by_owner.get(owner_id),
+        };
+        src.map(Vec::as_slice).unwrap_or(&[])
+    }
+
     pub fn get_owner_modifier_uids(&self, owner_id: &str, name: Option<&str>) -> Vec<u64> {
         let src = match name {
             Some(n) => self.by_owner_name.get(owner_id).and_then(|m| m.get(n)),
@@ -2364,6 +2375,63 @@ impl ModifierEngine {
         let is_listen_create = event_name == "OnListenCharacterCreate";
         let is_trigger_break = event_name == "OnTriggerBreak";
 
+        // Fast path for the common single-listener case: zero RawEntry Vec allocation and no sort.
+        if uids.len() == 1 {
+            let Some(&uid) = uids.iter().next() else {
+                return Vec::new();
+            };
+            let Some(m) = self.by_uid.get(&uid) else {
+                return Vec::new();
+            };
+            if m.destroyed || m.stats_detached || Some(uid) == exclude_modifier_uid {
+                return Vec::new();
+            }
+            if is_listen_create && param_entity_id.is_some_and(|pe| m.owner_id == pe) {
+                return Vec::new();
+            }
+            if is_before_hit_all {
+                if let Some(cutoff) = self.active_hit_order_cutoff {
+                    if m.spawn_order >= cutoff {
+                        return Vec::new();
+                    }
+                }
+            }
+            if is_trigger_break && m.name == "TriggerStanceCountDown_Test" {
+                return Vec::new();
+            }
+            if is_owner_scoped && Some(m.owner_id.as_str()) != owner_id {
+                return Vec::new();
+            }
+            if let Some(oset) = owner_ids {
+                if !is_listen && !oset.contains(&m.owner_id) {
+                    return Vec::new();
+                }
+            }
+            let Some(def) =
+                bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
+            else {
+                return Vec::new();
+            };
+            let Some(cbs) = def.callbacks_by_event.get(event_name) else {
+                return Vec::new();
+            };
+            if cbs.is_empty() {
+                return Vec::new();
+            }
+            if cbs.len() == 1 {
+                let cb = &cbs[0];
+                if already_done.is_some_and(|ad| ad.contains(&(uid, cb.cb_idx))) {
+                    return Vec::new();
+                }
+                return vec![CompactCallbackRef {
+                    priority: cb.priority,
+                    spawn_order: m.spawn_order,
+                    cb_idx: cb.cb_idx,
+                    mod_uid: uid,
+                }];
+            }
+        }
+
         let mut raw: Vec<RawEntry> = Vec::with_capacity(uids.len());
         for &uid in uids {
             let Some(m) = self.by_uid.get(&uid) else {
@@ -3033,6 +3101,22 @@ mod tests {
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].mod_name, "M_SuperBreak");
         assert_eq!(after[1].mod_name, "M_LC_Debuff");
+        assert_eq!(
+            eng.owner_modifier_uids_slice("DPS", Some("M_SuperBreak"))
+                .iter()
+                .copied()
+                .filter(|u| eng.get_modifier(*u).is_some())
+                .collect::<Vec<_>>(),
+            eng.get_owner_modifier_uids("DPS", Some("M_SuperBreak"))
+        );
+        assert_eq!(
+            eng.owner_modifier_uids_slice("DPS", None)
+                .iter()
+                .copied()
+                .filter(|u| eng.get_modifier(*u).is_some())
+                .collect::<Vec<_>>(),
+            eng.get_owner_modifier_uids("DPS", None)
+        );
         let after_compact = eng.collect_event_callbacks_compact(
             &bundle,
             "OnAfterAttack",
