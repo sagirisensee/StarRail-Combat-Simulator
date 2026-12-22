@@ -1,5 +1,6 @@
 //! `hsr` — Pure-Rust Star Rail Combat Simulator & Archetype Auto-Solver CLI.
 
+mod audit_coverage;
 mod beam;
 mod freerun;
 mod goal;
@@ -32,6 +33,7 @@ fn print_usage() {
   hsr bench --config <path.json> [--iters <n>] [--av <val>] [--max-turns <n>] [--jobs <n>]
   hsr serve [--host <127.0.0.1>] [--port <8765>]
   hsr query [<SymbolOrSubstr> [--list] | --hash <int...> | --buff <id> | --equip <id> | --monster <id> | --battle-event <id>]
+  hsr audit-coverage [--all] [--top <N>]
   hsr pack-web-data [--out <dir>] [--avatars <id,id,...>] [--stages <id,id,...>] [--verify]
 "
     );
@@ -90,6 +92,9 @@ fn main() {
             }
         },
         "query" => std::process::exit(query::run_query(&repo_root, &raw_all[1..])),
+        "audit-coverage" => {
+            std::process::exit(audit_coverage::run_audit_coverage(&repo_root, &raw_all[1..]))
+        }
         "pack-web-data" => match pack_web_data::parse_pack_web_data_args(&raw_all[1..]) {
             Ok(pa) => std::process::exit(pack_web_data::run_pack_web_data(&repo_root, &pa)),
             Err(msg) => {

@@ -10,6 +10,7 @@
 //! - `world_traits`: `TargetWorld` & `PredicateWorld` trait implementations
 //! - `ops`: Categorized ConfigAbility task operator implementations (`combat`, `dynamic`, `modifier`, `stage`, `turn`)
 
+pub mod coverage;
 pub mod death;
 pub mod executor;
 pub mod ir;
