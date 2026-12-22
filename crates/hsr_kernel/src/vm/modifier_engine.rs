@@ -674,8 +674,10 @@ pub struct ModifierEngine {
     pub by_uid: FxHashMap<u64, VmModifierInstance>,
     pub by_owner: FxHashMap<String, Vec<u64>>,
     by_owner_name: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
-    by_event: FxHashMap<String, FxHashSet<u64>>,
-    by_event_owner: FxHashMap<String, FxHashMap<String, FxHashSet<u64>>>,
+    by_event_hot: [Vec<u64>; crate::vm::ir::HOT_EVENT_COUNT],
+    by_event_owner_hot: [FxHashMap<String, Vec<u64>>; crate::vm::ir::HOT_EVENT_COUNT],
+    by_event: FxHashMap<String, Vec<u64>>,
+    by_event_owner: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
     stat_cache_by_owner: FxHashMap<String, OwnerStatCache>,
     pub stat_epoch: u64,
     owner_stat_epochs: FxHashMap<String, u64>,
@@ -772,6 +774,100 @@ impl ModifierEngine {
     fn flush_owner_flags_if_dirty(&mut self, owner_id: &str) {
         if !self.owner_flags_dirty.is_empty() && self.owner_flags_dirty.remove(owner_id) {
             self.rebuild_owner_flag_counts(owner_id);
+        }
+    }
+
+    #[inline]
+    fn push_uid_unique(v: &mut Vec<u64>, uid: u64) {
+        if !v.contains(&uid) {
+            v.push(uid);
+        }
+    }
+
+    #[inline]
+    fn remove_uid(v: &mut Vec<u64>, uid: u64) {
+        if let Some(pos) = v.iter().position(|&u| u == uid) {
+            v.swap_remove(pos);
+        }
+    }
+
+    #[inline]
+    fn register_event_uid(&mut self, ev_name: &str, owner_id: &str, uid: u64) {
+        if let Some(hi) = crate::vm::ir::hot_event_index(ev_name) {
+            Self::push_uid_unique(&mut self.by_event_hot[hi], uid);
+            if let Some(v) = self.by_event_owner_hot[hi].get_mut(owner_id) {
+                Self::push_uid_unique(v, uid);
+            } else {
+                self.by_event_owner_hot[hi].insert(owner_id.to_string(), vec![uid]);
+            }
+        } else {
+            if let Some(v) = self.by_event.get_mut(ev_name) {
+                Self::push_uid_unique(v, uid);
+            } else {
+                self.by_event.insert(ev_name.to_string(), vec![uid]);
+            }
+            if let Some(by_own) = self.by_event_owner.get_mut(ev_name) {
+                if let Some(v) = by_own.get_mut(owner_id) {
+                    Self::push_uid_unique(v, uid);
+                } else {
+                    by_own.insert(owner_id.to_string(), vec![uid]);
+                }
+            } else {
+                let mut by_own = FxHashMap::default();
+                by_own.insert(owner_id.to_string(), vec![uid]);
+                self.by_event_owner.insert(ev_name.to_string(), by_own);
+            }
+        }
+    }
+
+    #[inline]
+    fn unregister_event_uid(&mut self, ev_name: &str, owner_id: &str, uid: u64) {
+        if let Some(hi) = crate::vm::ir::hot_event_index(ev_name) {
+            Self::remove_uid(&mut self.by_event_hot[hi], uid);
+            if let Some(ob) = self.by_event_owner_hot[hi].get_mut(owner_id) {
+                Self::remove_uid(ob, uid);
+                if ob.is_empty() {
+                    self.by_event_owner_hot[hi].remove(owner_id);
+                }
+            }
+        } else {
+            if let Some(b) = self.by_event.get_mut(ev_name) {
+                Self::remove_uid(b, uid);
+            }
+            if let Some(by_own) = self.by_event_owner.get_mut(ev_name) {
+                if let Some(ob) = by_own.get_mut(owner_id) {
+                    Self::remove_uid(ob, uid);
+                    if ob.is_empty() {
+                        by_own.remove(owner_id);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn event_bucket_slice(
+        &self,
+        event_name: &str,
+        hot_ev: Option<usize>,
+        owner_id: Option<&str>,
+        is_owner_scoped: bool,
+    ) -> Option<&[u64]> {
+        if let Some(hi) = hot_ev {
+            if is_owner_scoped {
+                self.by_event_owner_hot[hi]
+                    .get(owner_id.unwrap())
+                    .map(Vec::as_slice)
+            } else {
+                Some(self.by_event_hot[hi].as_slice())
+            }
+        } else if is_owner_scoped {
+            self.by_event_owner
+                .get(event_name)
+                .and_then(|m| m.get(owner_id.unwrap()))
+                .map(Vec::as_slice)
+        } else {
+            self.by_event.get(event_name).map(Vec::as_slice)
         }
     }
 
@@ -1635,28 +1731,7 @@ impl ModifierEngine {
                     .insert(params.owner_id.to_string(), by_name);
             }
             for ev_name in def.callbacks_by_event.keys() {
-                if let Some(set) = self.by_event.get_mut(ev_name.as_str()) {
-                    set.insert(new_uid);
-                } else {
-                    let mut set = FxHashSet::default();
-                    set.insert(new_uid);
-                    self.by_event.insert(ev_name.clone(), set);
-                }
-                if let Some(by_own) = self.by_event_owner.get_mut(ev_name.as_str()) {
-                    if let Some(set) = by_own.get_mut(params.owner_id) {
-                        set.insert(new_uid);
-                    } else {
-                        let mut set = FxHashSet::default();
-                        set.insert(new_uid);
-                        by_own.insert(params.owner_id.to_string(), set);
-                    }
-                } else {
-                    let mut set = FxHashSet::default();
-                    set.insert(new_uid);
-                    let mut by_own = FxHashMap::default();
-                    by_own.insert(params.owner_id.to_string(), set);
-                    self.by_event_owner.insert(ev_name.clone(), by_own);
-                }
+                self.register_event_uid(ev_name, params.owner_id, new_uid);
             }
             if !def.on_property_change.is_empty() {
                 self.apc_watcher_uids.push(new_uid);
@@ -2207,17 +2282,7 @@ impl ModifierEngine {
 
         if let Some(def) = bundle.lookup_modifier_with_ref(&mod_name, &ref_name, &ability_name) {
             for ev_name in def.callbacks_by_event.keys() {
-                if let Some(b) = self.by_event.get_mut(ev_name) {
-                    b.remove(&uid);
-                }
-                if let Some(by_own) = self.by_event_owner.get_mut(ev_name) {
-                    if let Some(ob) = by_own.get_mut(&owner_id) {
-                        ob.remove(&uid);
-                        if ob.is_empty() {
-                            by_own.remove(&owner_id);
-                        }
-                    }
-                }
+                self.unregister_event_uid(ev_name, &owner_id, uid);
             }
             if !def.on_property_change.is_empty() {
                 if !self.apc_watcher_uids.is_empty() {
@@ -2439,18 +2504,29 @@ impl ModifierEngine {
     /// Collect and sort all matching callbacks for `event_name` in exact official priority order.
     #[inline]
     pub fn has_event_listeners(&self, event_name: &str, owner_id: Option<&str>) -> bool {
-        let Some(all_uids) = self.by_event.get(event_name) else {
-            return false;
+        let hot_ev = crate::vm::ir::hot_event_index(event_name);
+        let all_empty = if let Some(hi) = hot_ev {
+            self.by_event_hot[hi].is_empty()
+        } else {
+            self.by_event
+                .get(event_name)
+                .is_none_or(|v| v.is_empty())
         };
-        if all_uids.is_empty() {
+        if all_empty {
             return false;
         }
         let is_listen = event_name.starts_with("OnListen");
         if let (Some(oid), false) = (owner_id, is_listen) {
-            self.by_event_owner
-                .get(event_name)
-                .and_then(|m| m.get(oid))
-                .is_some_and(|s| !s.is_empty())
+            if let Some(hi) = hot_ev {
+                self.by_event_owner_hot[hi]
+                    .get(oid)
+                    .is_some_and(|v| !v.is_empty())
+            } else {
+                self.by_event_owner
+                    .get(event_name)
+                    .and_then(|m| m.get(oid))
+                    .is_some_and(|v| !v.is_empty())
+            }
         } else {
             true
         }
@@ -2472,14 +2548,9 @@ impl ModifierEngine {
     ) -> CompactCallbackList {
         let is_listen = event_name.starts_with("OnListen");
         let is_owner_scoped = owner_id.is_some() && !is_listen;
-        let bucket = if is_owner_scoped {
-            self.by_event_owner
-                .get(event_name)
-                .and_then(|m| m.get(owner_id.unwrap()))
-        } else {
-            self.by_event.get(event_name)
-        };
-        let Some(uids) = bucket else {
+        let hot_ev = crate::vm::ir::hot_event_index(event_name);
+        let Some(uids) = self.event_bucket_slice(event_name, hot_ev, owner_id, is_owner_scoped)
+        else {
             return CompactCallbackList::Empty;
         };
         if uids.is_empty() {
@@ -2507,9 +2578,7 @@ impl ModifierEngine {
 
         // Fast path for the common single-listener case: zero heap allocation and no sort.
         if uids.len() == 1 {
-            let Some(&uid) = uids.iter().next() else {
-                return CompactCallbackList::Empty;
-            };
+            let uid = uids[0];
             let Some(m) = self.by_uid.get(&uid) else {
                 return CompactCallbackList::Empty;
             };
@@ -2542,8 +2611,16 @@ impl ModifierEngine {
             else {
                 return CompactCallbackList::Empty;
             };
-            let Some(cbs) = def.callbacks_by_event.get(event_name) else {
-                return CompactCallbackList::Empty;
+            let cbs: &[crate::vm::ir::CallbackDef] = if let Some(hi) = hot_ev {
+                let Some(slice) = def.hot_callbacks[hi].as_deref() else {
+                    return CompactCallbackList::Empty;
+                };
+                slice
+            } else {
+                let Some(vec) = def.callbacks_by_event.get(event_name) else {
+                    return CompactCallbackList::Empty;
+                };
+                vec.as_slice()
             };
             if cbs.is_empty() {
                 return CompactCallbackList::Empty;
@@ -2603,8 +2680,16 @@ impl ModifierEngine {
             else {
                 continue;
             };
-            let Some(cbs) = def.callbacks_by_event.get(event_name) else {
-                continue;
+            let cbs: &[crate::vm::ir::CallbackDef] = if let Some(hi) = hot_ev {
+                let Some(slice) = def.hot_callbacks[hi].as_deref() else {
+                    continue;
+                };
+                slice
+            } else {
+                let Some(vec) = def.callbacks_by_event.get(event_name) else {
+                    continue;
+                };
+                vec.as_slice()
             };
             if cbs.is_empty() {
                 continue;
@@ -2808,16 +2893,7 @@ impl ModifierEngine {
                 inst.dependency_on_remove = def.dependency_on_remove.clone();
             }
             for ev_name in def.callbacks_by_event.keys() {
-                self.by_event
-                    .entry(ev_name.clone())
-                    .or_default()
-                    .insert(uid);
-                self.by_event_owner
-                    .entry(ev_name.clone())
-                    .or_default()
-                    .entry(inst.owner_id.clone())
-                    .or_default()
-                    .insert(uid);
+                self.register_event_uid(ev_name, &inst.owner_id, uid);
             }
             watch_apc = !def.on_property_change.is_empty();
             if !def.on_dynamic_value_change.is_empty() {

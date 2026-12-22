@@ -1064,6 +1064,59 @@ fn eval_compiled_pred(
             let res = matches!(ctx.current_attack_type.as_str(), "Insert" | "Pursued");
             Some(if *inverse { !res } else { res })
         }
+        CP::CompareChangeValue { rhs, cmp, inverse } => {
+            let res = cmp.eval(ctx.change_value, *rhs);
+            Some(if *inverse { !res } else { res })
+        }
+        CP::CompareAbilityProperty {
+            target,
+            prop,
+            rhs,
+            cmp,
+            inverse,
+        } => {
+            let lhs = match resolve_compiled_alias(world, *target, ctx, param_override) {
+                SimpleTarget::None => 0.0,
+                SimpleTarget::One(tid) => world.entity_property(tid, prop.as_ref()),
+                SimpleTarget::Fallback => return None,
+            };
+            let res = cmp.eval(lhs, *rhs);
+            Some(if *inverse { !res } else { res })
+        }
+        CP::CheckModifierCallBackBehaviorFlag { flag, inverse } => {
+            let res = ctx
+                .callback_behavior_flags
+                .iter()
+                .any(|f| f == flag.as_ref());
+            Some(if *inverse { !res } else { res })
+        }
+        CP::CheckModifierCallBackIsSelf { inverse } => {
+            let res = if let (Some(cb_u), Some(cur_u)) =
+                (ctx.callback_modifier_uid, ctx.modifier_uid)
+            {
+                cb_u == cur_u
+            } else {
+                let oid = ctx.modifier_owner_id.as_deref().unwrap_or(&ctx.caster_id);
+                !oid.is_empty()
+                    && param_override.or(ctx.param_entity_id.as_deref()) == Some(oid)
+            };
+            Some(if *inverse { !res } else { res })
+        }
+        CP::IsCurrentModifierAlive { inverse } => {
+            let res = ctx.modifier_uid.is_some_and(|u| world.is_modifier_alive(u));
+            Some(if *inverse { !res } else { res })
+        }
+        CP::TargetListIntersects { t1, t2, inverse } => {
+            let res = match (
+                resolve_compiled_alias(world, *t1, ctx, param_override),
+                resolve_compiled_alias(world, *t2, ctx, param_override),
+            ) {
+                (SimpleTarget::None, _) | (_, SimpleTarget::None) => false,
+                (SimpleTarget::One(a), SimpleTarget::One(b)) => a == b,
+                _ => return None,
+            };
+            Some(if *inverse { !res } else { res })
+        }
     }
 }
 

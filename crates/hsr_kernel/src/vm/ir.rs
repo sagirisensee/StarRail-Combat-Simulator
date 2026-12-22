@@ -299,6 +299,48 @@ pub struct SubModifierSpec {
     pub dynamic_values: Vec<(i32, DynamicFloatSpec)>,
 }
 
+pub const HOT_EVENT_COUNT: usize = 32;
+
+#[inline]
+pub fn hot_event_index(name: &str) -> Option<usize> {
+    let b = name.as_bytes();
+    match (b.len(), b.get(2).copied(), b.last().copied()) {
+        (14, Some(b'B'), Some(b'l')) if b == b"OnBeforeHitAll" => Some(0),
+        (19, Some(b'B'), Some(b'l')) if b == b"OnBeforeBeingHitAll" => Some(1),
+        (11, Some(b'B'), Some(b't')) if b == b"OnBeforeHit" => Some(2),
+        (16, Some(b'B'), Some(b't')) if b == b"OnBeforeBeingHit" => Some(3),
+        (10, Some(b'A'), Some(b't')) if b == b"OnAfterHit" => Some(4),
+        (15, Some(b'A'), Some(b't')) if b == b"OnAfterBeingHit" => Some(5),
+        (13, Some(b'A'), Some(b'k')) if b == b"OnAfterAttack" => Some(6),
+        (20, Some(b'A'), Some(b'd')) if b == b"OnAfterBeingAttacked" => Some(7),
+        (15, Some(b'P'), Some(b'k')) if b == b"OnPrepareAttack" => Some(8),
+        (21, Some(b'B'), Some(b'd')) if b == b"OnBeforeBeingAttacked" => Some(9),
+        (16, Some(b'B'), Some(b'e')) if b == b"OnBeforeSkillUse" => Some(10),
+        (15, Some(b'A'), Some(b'e')) if b == b"OnAfterSkillUse" => Some(11),
+        (22, Some(b'L'), Some(b'e')) if b == b"OnListenBeforeSkillUse" => Some(12),
+        (21, Some(b'L'), Some(b'e')) if b == b"OnListenAfterSkillUse" => Some(13),
+        (11, Some(b'T'), Some(b'n')) if b == b"OnTurnBegin" => Some(14),
+        (9, Some(b'T'), Some(b'd')) if b == b"OnTurnEnd" => Some(15),
+        (17, Some(b'L'), Some(b'n')) if b == b"OnListenTurnBegin" => Some(16),
+        (15, Some(b'L'), Some(b'd')) if b == b"OnListenTurnEnd" => Some(17),
+        (11, Some(b'A'), Some(b'd')) if b == b"OnActionEnd" => Some(18),
+        (17, Some(b'L'), Some(b'd')) if b == b"OnListenActionEnd" => Some(19),
+        (13, Some(b'A'), Some(b'n')) if b == b"OnAfterAction" => Some(20),
+        (19, Some(b'L'), Some(b'n')) if b == b"OnListenAfterAction" => Some(21),
+        (10, Some(b'H'), Some(b'e')) if b == b"OnHPChange" => Some(22),
+        (16, Some(b'L'), Some(b'e')) if b == b"OnListenHPChange" => Some(23),
+        (10, Some(b'S'), Some(b'e')) if b == b"OnSPChange" => Some(24),
+        (8, Some(b'P'), Some(b'1')) if b == b"OnPhase1" => Some(25),
+        (13, Some(b'M'), Some(b'd')) if b == b"OnModifierAdd" => Some(26),
+        (16, Some(b'M'), Some(b'e')) if b == b"OnModifierRemove" => Some(27),
+        (17, Some(b'M'), Some(b'k')) if b == b"OnModifierOnStack" => Some(28),
+        (19, Some(b'L'), Some(b'd')) if b == b"OnListenModifierAdd" => Some(29),
+        (22, Some(b'L'), Some(b'e')) if b == b"OnListenModifierRemove" => Some(30),
+        (23, Some(b'L'), Some(b'k')) if b == b"OnListenModifierOnStack" => Some(31),
+        _ => None,
+    }
+}
+
 /// Pre-compiled `ConfigAbility` Modifier definition.
 #[derive(Debug, Clone)]
 pub struct ModifierDef {
@@ -323,6 +365,7 @@ pub struct ModifierDef {
     pub value_binds: Vec<ValueBindSpec>,
     pub sub_modifiers: Vec<SubModifierSpec>,
     pub callbacks_by_event: FxHashMap<String, Vec<CallbackDef>>,
+    pub hot_callbacks: [Option<Arc<[CallbackDef]>>; HOT_EVENT_COUNT],
     pub on_property_change: Arc<[PropertyChangeWatch]>,
     pub on_dynamic_value_change: Arc<[DynamicValueChangeWatch]>,
     pub on_elation_point_change: Arc<[RangeWatchDef]>,
@@ -355,6 +398,7 @@ impl Default for ModifierDef {
             value_binds: Vec::new(),
             sub_modifiers: Vec::new(),
             callbacks_by_event: FxHashMap::default(),
+            hot_callbacks: std::array::from_fn(|_| None),
             on_property_change: Arc::from([]),
             on_dynamic_value_change: Arc::from([]),
             on_elation_point_change: Arc::from([]),
@@ -736,6 +780,12 @@ impl ModifierDef {
             }
         }
 
+        for (ev, cbs) in &def.callbacks_by_event {
+            if let Some(hi) = hot_event_index(ev) {
+                def.hot_callbacks[hi] = Some(Arc::from(cbs.as_slice()));
+            }
+        }
+
         def
     }
 }
@@ -1099,6 +1149,33 @@ pub enum CompiledPred {
     IsInsertAction {
         inverse: bool,
     },
+    CompareChangeValue {
+        rhs: f64,
+        cmp: CompareOp,
+        inverse: bool,
+    },
+    CompareAbilityProperty {
+        target: CompiledTargetAlias,
+        prop: Box<str>,
+        rhs: f64,
+        cmp: CompareOp,
+        inverse: bool,
+    },
+    CheckModifierCallBackBehaviorFlag {
+        flag: Box<str>,
+        inverse: bool,
+    },
+    CheckModifierCallBackIsSelf {
+        inverse: bool,
+    },
+    IsCurrentModifierAlive {
+        inverse: bool,
+    },
+    TargetListIntersects {
+        t1: CompiledTargetAlias,
+        t2: CompiledTargetAlias,
+        inverse: bool,
+    },
 }
 
 fn compile_elem_bit(raw: &str) -> u8 {
@@ -1424,6 +1501,54 @@ fn try_compile_predicate(map: &serde_json::Map<String, Value>) -> Option<Compile
         }
         (16, Some(b'B')) if sb == b"ByIsInsertAction" => {
             Some(CompiledPred::IsInsertAction { inverse })
+        }
+        (20, Some(b'B')) if sb == b"ByCompareChangeValue" => {
+            let rhs = compile_fixed_float_opt(map.get("CompareValue"), 0.0)?;
+            let cmp = CompareOp::from_str_name(
+                map.get("CompareType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Equal"),
+            )?;
+            Some(CompiledPred::CompareChangeValue { rhs, cmp, inverse })
+        }
+        (24, Some(b'B')) if sb == b"ByCompareAbilityProperty" => {
+            let target = CompiledTargetAlias::from_spec(map.get("TargetType"))?;
+            let prop = map.get("Property").and_then(Value::as_str).unwrap_or("");
+            let rhs = compile_fixed_float_opt(map.get("CompareValue"), 0.0)?;
+            let cmp = CompareOp::from_str_name(
+                map.get("CompareType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Equal"),
+            )?;
+            Some(CompiledPred::CompareAbilityProperty {
+                target,
+                prop: prop.into(),
+                rhs,
+                cmp,
+                inverse,
+            })
+        }
+        (35, Some(b'B')) if sb == b"ByCheckModifierCallBackBehaviorFlag" => {
+            let want = map
+                .get("BehaviorFlag")
+                .and_then(Value::as_str)
+                .or_else(|| map.get("Flag").and_then(Value::as_str))
+                .unwrap_or("");
+            Some(CompiledPred::CheckModifierCallBackBehaviorFlag {
+                flag: want.into(),
+                inverse,
+            })
+        }
+        (29, Some(b'B')) if sb == b"ByCheckModifierCallBackIsSelf" => {
+            Some(CompiledPred::CheckModifierCallBackIsSelf { inverse })
+        }
+        (24, Some(b'B')) if sb == b"ByIsCurrentModifierAlive" => {
+            Some(CompiledPred::IsCurrentModifierAlive { inverse })
+        }
+        (22, Some(b'B')) if sb == b"ByTargetListIntersects" => {
+            let t1 = CompiledTargetAlias::from_spec(map.get("FirstTargetType"))?;
+            let t2 = CompiledTargetAlias::from_spec(map.get("SecondTargetType"))?;
+            Some(CompiledPred::TargetListIntersects { t1, t2, inverse })
         }
         _ => None,
     }
@@ -1910,6 +2035,14 @@ fn index_modifier_caches(
         for cb in cbs {
             index_slice_postfix(&cb.tasks, postfix_cache);
             index_compiled_slice_postfix(&cb.compiled_tasks, postfix_cache);
+        }
+    }
+    for slot in &def.hot_callbacks {
+        if let Some(cbs) = slot {
+            for cb in cbs.iter() {
+                index_slice_postfix(&cb.tasks, postfix_cache);
+                index_compiled_slice_postfix(&cb.compiled_tasks, postfix_cache);
+            }
         }
     }
     for w in def.on_property_change.iter() {
