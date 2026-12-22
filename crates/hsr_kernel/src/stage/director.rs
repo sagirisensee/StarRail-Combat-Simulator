@@ -550,6 +550,11 @@ impl TurnSimulator {
         for ename in &prev_enemy_names {
             self.world.record_infinite_seen_name(ename);
         }
+        for e in &self.world.entities {
+            if (e.is_enemy || e.is_countdown) && !(e.current_hp > 0.0 || e.is_infinite_hp) {
+                self.world.removed_non_player_names.insert(e.name.clone());
+            }
+        }
         self.world
             .entities
             .retain(|e| !e.is_enemy || e.current_hp > 0.0 || e.is_infinite_hp);
@@ -570,6 +575,7 @@ impl TurnSimulator {
                     e.distance_remaining = 10000.0;
                 }
             }
+            self.world.mark_entities_dirty();
             self.world.ready_queue.clear();
             self.world.natural_due_names.clear();
         }
@@ -586,7 +592,8 @@ impl TurnSimulator {
         let mut spawned_entries: Vec<(String, SummonMonsterBlueprint)> = Vec::new();
         if next_wave.is_infinite_wave {
             self.world.is_infinite_wave = true;
-            self.world.infinite_wave_pool = next_wave.enemy_blueprints.clone();
+            self.world.infinite_wave_pool =
+                crate::vm::executor::Shared::new(next_wave.enemy_blueprints.clone());
             self.world.infinite_wave_cursor = 0;
             let max_count = if next_wave.infinite_wave_max_count > 0 {
                 next_wave.infinite_wave_max_count

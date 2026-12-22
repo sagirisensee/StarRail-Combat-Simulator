@@ -10,6 +10,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Runtime context for executing an Ability, Modifier callback, Task, or Predicate.
 #[derive(Debug, Clone, Default)]
@@ -25,7 +26,7 @@ pub struct ExecutionContext {
     pub param_entity2_id: Option<String>,
     pub param_skill_targets: Vec<String>,
     pub template_param_targets: Vec<String>,
-    pub template_param_target_spec: Option<Value>,
+    pub template_param_target_spec: Option<Arc<Value>>,
     pub local_dynamics: FxHashMap<i32, f64>,
     pub template_dynamics: Option<FxHashMap<i32, f64>>,
     pub damage_data: Option<FxHashMap<String, f64>>,
@@ -51,7 +52,7 @@ pub struct ExecutionContext {
     pub change_clamped_add: f64,
     pub attack_attacker_id: Option<String>,
     pub param_entity_stack: Vec<Option<String>>,
-    pub template_param_sequences: FxHashMap<String, Vec<Value>>,
+    pub template_param_sequences: Option<Arc<FxHashMap<String, Arc<[Value]>>>>,
 }
 
 impl ExecutionContext {

@@ -27,27 +27,45 @@ impl DynamicFloatSpec {
             Value::Bool(b) => Self::Fixed(if *b { 1.0 } else { 0.0 }),
             Value::String(s) => Self::Fixed(s.parse::<f64>().unwrap_or(default)),
             Value::Object(map) => {
-                let is_dyn = map.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false);
+                // Single pass over the BTreeMap leaf avoids up to 5 separate tree descents.
+                let mut is_dyn = false;
+                let mut pe_val: Option<&Value> = None;
+                let mut dk_val: Option<&Value> = None;
+                let mut fv_val: Option<&Value> = None;
+                let mut val_val: Option<&Value> = None;
+                for (k, item) in map {
+                    let b = k.as_bytes();
+                    match (b.len(), b.first().copied()) {
+                        (9, Some(b'I')) if b == b"IsDynamic" => {
+                            is_dyn = item.as_bool().unwrap_or(false)
+                        }
+                        (11, Some(b'P')) if b == b"PostfixExpr" => pe_val = Some(item),
+                        (10, Some(b'D')) if b == b"DynamicKey" => dk_val = Some(item),
+                        (10, Some(b'F')) if b == b"FixedValue" => fv_val = Some(item),
+                        (5, Some(b'V')) if b == b"Value" => val_val = Some(item),
+                        _ => {}
+                    }
+                }
                 if is_dyn {
-                    if let Some(pe_val) = map.get("PostfixExpr") {
-                        if let Ok(pe) = parse_postfix_expr(pe_val) {
+                    if let Some(pe_v) = pe_val {
+                        if let Ok(pe) = parse_postfix_expr(pe_v) {
                             return Self::Postfix(pe);
                         }
                     }
-                    if let Some(dk) = map.get("DynamicKey") {
+                    if let Some(dk) = dk_val {
                         if let Some(h) = parse_hash_from_value(dk) {
                             return Self::DynamicKey(h);
                         }
                     }
                 }
-                if let Some(fv) = map.get("FixedValue") {
+                if let Some(fv) = fv_val {
                     return Self::Fixed(extract_fixed_number(fv, default));
                 }
-                if let Some(val) = map.get("Value") {
+                if let Some(val) = val_val {
                     return Self::Fixed(extract_fixed_number(val, default));
                 }
-                if let Some(pe_val) = map.get("PostfixExpr") {
-                    if let Ok(pe) = parse_postfix_expr(pe_val) {
+                if let Some(pe_v) = pe_val {
+                    if let Ok(pe) = parse_postfix_expr(pe_v) {
                         return Self::Postfix(pe);
                     }
                 }
@@ -78,31 +96,46 @@ impl DynamicFloatSpec {
     }
 }
 
+#[inline]
 fn extract_fixed_number(v: &Value, default: f64) -> f64 {
     match v {
         Value::Number(n) => n.as_f64().unwrap_or(default),
-        Value::Object(m) => m
-            .get("Value")
-            .and_then(Value::as_f64)
-            .unwrap_or(default),
+        Value::Object(m) => {
+            for (k, item) in m {
+                let b = k.as_bytes();
+                if b.len() == 5 && b == b"Value" {
+                    return item.as_f64().unwrap_or(default);
+                }
+            }
+            default
+        }
         Value::String(s) => s.parse::<f64>().unwrap_or(default),
         _ => default,
     }
 }
 
+#[inline]
 pub fn parse_hash_from_value(v: &Value) -> Option<i32> {
     match v {
         Value::Number(n) => n.as_i64().map(|x| x as i32),
         Value::String(s) => Some(dotnet_hash(s)),
         Value::Object(m) => {
-            if let Some(h) = m.get("Hash").and_then(Value::as_i64) {
-                return Some(h as i32);
+            let mut val_s: Option<&str> = None;
+            let mut raw_s: Option<&str> = None;
+            for (k, item) in m {
+                let b = k.as_bytes();
+                match (b.len(), b.first().copied()) {
+                    (4, Some(b'H')) if b == b"Hash" => {
+                        if let Some(h) = item.as_i64() {
+                            return Some(h as i32);
+                        }
+                    }
+                    (5, Some(b'V')) if b == b"Value" => val_s = item.as_str(),
+                    (9, Some(b'R')) if b == b"RawString" => raw_s = item.as_str(),
+                    _ => {}
+                }
             }
-            if let Some(s) = m
-                .get("Value")
-                .or_else(|| m.get("RawString"))
-                .and_then(Value::as_str)
-            {
+            if let Some(s) = val_s.or(raw_s) {
                 if !s.is_empty() {
                     return Some(dotnet_hash(s));
                 }
@@ -115,17 +148,25 @@ pub fn parse_hash_from_value(v: &Value) -> Option<i32> {
 
 pub fn parse_postfix_expr(v: &Value) -> Result<CompiledPostfixExpr, String> {
     let obj = v.as_object().ok_or_else(|| "PostfixExpr must be an object".to_string())?;
-    let op_codes_b64 = obj
-        .get("OpCodes")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let fixed_values: Vec<f64> = obj
-        .get("FixedValues")
+    let mut op_codes_b64 = "";
+    let mut fixed_val: Option<&Value> = None;
+    let mut dyn_val: Option<&Value> = None;
+    for (k, item) in obj {
+        let b = k.as_bytes();
+        match (b.len(), b.first().copied()) {
+            (7, Some(b'O')) if b == b"OpCodes" => {
+                op_codes_b64 = item.as_str().unwrap_or("");
+            }
+            (11, Some(b'F')) if b == b"FixedValues" => fixed_val = Some(item),
+            (13, Some(b'D')) if b == b"DynamicHashes" => dyn_val = Some(item),
+            _ => {}
+        }
+    }
+    let fixed_values: Vec<f64> = fixed_val
         .and_then(Value::as_array)
         .map(|arr| arr.iter().map(|item| extract_fixed_number(item, 0.0)).collect())
         .unwrap_or_default();
-    let dynamic_hashes: Vec<i32> = obj
-        .get("DynamicHashes")
+    let dynamic_hashes: Vec<i32> = dyn_val
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -278,9 +319,9 @@ pub struct ModifierDef {
     pub value_binds: Vec<ValueBindSpec>,
     pub sub_modifiers: Vec<SubModifierSpec>,
     pub callbacks_by_event: FxHashMap<String, Vec<CallbackDef>>,
-    pub on_property_change: Vec<PropertyChangeWatch>,
-    pub on_dynamic_value_change: Vec<DynamicValueChangeWatch>,
-    pub on_elation_point_change: Vec<RangeWatchDef>,
+    pub on_property_change: Arc<[PropertyChangeWatch]>,
+    pub on_dynamic_value_change: Arc<[DynamicValueChangeWatch]>,
+    pub on_elation_point_change: Arc<[RangeWatchDef]>,
     pub task_list_templates: FxHashMap<String, Arc<[Value]>>,
     pub ui_priority: String,
 }
@@ -309,9 +350,9 @@ impl Default for ModifierDef {
             value_binds: Vec::new(),
             sub_modifiers: Vec::new(),
             callbacks_by_event: FxHashMap::default(),
-            on_property_change: Vec::new(),
-            on_dynamic_value_change: Vec::new(),
-            on_elation_point_change: Vec::new(),
+            on_property_change: Arc::from([]),
+            on_dynamic_value_change: Arc::from([]),
+            on_elation_point_change: Arc::from([]),
             task_list_templates: FxHashMap::default(),
             ui_priority: String::new(),
         }
@@ -599,6 +640,7 @@ impl ModifierDef {
         }
 
         if let Some(Value::Array(apcs)) = map.get("OnAbilityPropertyChange") {
+            let mut list = Vec::with_capacity(apcs.len());
             for apc in apcs {
                 if let Some(am) = apc.as_object() {
                     let prop = am
@@ -614,15 +656,19 @@ impl ModifierDef {
                         .and_then(Value::as_array)
                         .map(|arr| arr.iter().filter_map(parse_range_watch).collect())
                         .unwrap_or_default();
-                    def.on_property_change.push(PropertyChangeWatch {
+                    list.push(PropertyChangeWatch {
                         property: prop,
                         ranges,
                     });
                 }
             }
+            if !list.is_empty() {
+                def.on_property_change = Arc::from(list);
+            }
         }
 
         if let Some(Value::Array(dvcs)) = map.get("OnDynamicValueChange") {
+            let mut list = Vec::with_capacity(dvcs.len());
             for dvc in dvcs {
                 if let Some(dm) = dvc.as_object() {
                     let key_hash = dm
@@ -636,17 +682,23 @@ impl ModifierDef {
                         .and_then(Value::as_array)
                         .map(|arr| arr.iter().filter_map(parse_range_watch).collect())
                         .unwrap_or_default();
-                    def.on_dynamic_value_change.push(DynamicValueChangeWatch {
+                    list.push(DynamicValueChangeWatch {
                         key_hash,
                         scope_is_caster,
                         ranges,
                     });
                 }
             }
+            if !list.is_empty() {
+                def.on_dynamic_value_change = Arc::from(list);
+            }
         }
 
         if let Some(Value::Array(epcs)) = map.get("OnElationPointChange") {
-            def.on_elation_point_change = epcs.iter().filter_map(parse_range_watch).collect();
+            let list: Vec<RangeWatchDef> = epcs.iter().filter_map(parse_range_watch).collect();
+            if !list.is_empty() {
+                def.on_elation_point_change = Arc::from(list);
+            }
         }
 
         if let Some(Value::Array(tpls)) = map.get("TaskListTemplate") {
@@ -778,6 +830,9 @@ pub struct CompiledAbilityBundle {
     pub modifier_status_types: FxHashMap<String, String>,
     pub modifier_can_dispel: FxHashMap<String, bool>,
     modifier_index: FxHashMap<String, String>,
+    modifier_flat: FxHashMap<String, Option<Box<ModifierDef>>>,
+    flat_ability_count: usize,
+    flat_global_count: usize,
     template_index: FxHashMap<String, String>,
     pub postfix_cache: FxHashMap<usize, CompiledPostfixExpr>,
 }
@@ -820,24 +875,32 @@ fn index_modifier_postfix_exprs(def: &ModifierDef, cache: &mut FxHashMap<usize, 
             index_postfix_exprs_in_slice(&cb.tasks, cache);
         }
     }
-    for w in &def.on_property_change {
+    for w in def.on_property_change.iter() {
         for r in &w.ranges {
             index_postfix_exprs_in_slice(&r.on_enter, cache);
             index_postfix_exprs_in_slice(&r.on_change, cache);
             index_postfix_exprs_in_slice(&r.on_exit, cache);
         }
     }
-    for w in &def.on_dynamic_value_change {
+    for w in def.on_dynamic_value_change.iter() {
         for r in &w.ranges {
             index_postfix_exprs_in_slice(&r.on_enter, cache);
             index_postfix_exprs_in_slice(&r.on_change, cache);
             index_postfix_exprs_in_slice(&r.on_exit, cache);
         }
     }
-    for r in &def.on_elation_point_change {
+    for r in def.on_elation_point_change.iter() {
         index_postfix_exprs_in_slice(&r.on_enter, cache);
         index_postfix_exprs_in_slice(&r.on_change, cache);
         index_postfix_exprs_in_slice(&r.on_exit, cache);
+    }
+    for sub in &def.sub_modifiers {
+        if let Some(pred) = &sub.predicate {
+            index_postfix_exprs_in_value(pred, cache);
+        }
+        if let Some(tt) = &sub.target_type {
+            index_postfix_exprs_in_value(tt, cache);
+        }
     }
     for t in def.task_list_templates.values() {
         index_postfix_exprs_in_slice(t, cache);
@@ -867,10 +930,45 @@ impl CompiledAbilityBundle {
         for mdef in def.modifiers.values() {
             index_modifier_postfix_exprs(mdef, &mut self.postfix_cache);
         }
-        for mname in def.modifiers.keys() {
-            self.modifier_index
-                .entry(mname.clone())
-                .or_insert_with(|| name.to_string());
+        let is_new_ability = !self.abilities.contains_key(name);
+        if let Some(prev_ab) = self.abilities.get(name) {
+            for old_m in prev_ab.modifiers.keys() {
+                if !def.modifiers.contains_key(old_m)
+                    && self.modifier_index.get(old_m).is_some_and(|o| o == name)
+                {
+                    self.modifier_flat.remove(old_m);
+                }
+            }
+        }
+        for (mname, mdef) in &def.modifiers {
+            let prev_owner = self.modifier_index.get(mname).map(String::as_str);
+            match prev_owner {
+                None => {
+                    // Ability modifier shadows any global modifier with the same name.
+                    let flat_copy = Box::new(mdef.clone());
+                    index_modifier_postfix_exprs(&flat_copy, &mut self.postfix_cache);
+                    self.modifier_index.insert(mname.clone(), name.to_string());
+                    self.modifier_flat.insert(mname.clone(), Some(flat_copy));
+                }
+                Some(owner) if owner == name => {
+                    // Reloading the same ability: keep unique if not already marked ambiguous.
+                    if let Some(slot) = self.modifier_flat.get_mut(mname) {
+                        if slot.is_some() {
+                            let flat_copy = Box::new(mdef.clone());
+                            index_modifier_postfix_exprs(&flat_copy, &mut self.postfix_cache);
+                            *slot = Some(flat_copy);
+                        }
+                    } else {
+                        let flat_copy = Box::new(mdef.clone());
+                        index_modifier_postfix_exprs(&flat_copy, &mut self.postfix_cache);
+                        self.modifier_flat.insert(mname.clone(), Some(flat_copy));
+                    }
+                }
+                Some(_) => {
+                    // Defined in multiple abilities: fall back to exact multi-step lookup.
+                    self.modifier_flat.insert(mname.clone(), None);
+                }
+            }
         }
         for tname in def.task_list_templates.keys() {
             self.template_index
@@ -878,6 +976,9 @@ impl CompiledAbilityBundle {
                 .or_insert_with(|| name.to_string());
         }
         self.abilities.insert(name.to_string(), def);
+        if is_new_ability {
+            self.flat_ability_count += 1;
+        }
     }
 
     pub fn load_global_modifier_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
@@ -890,7 +991,16 @@ impl CompiledAbilityBundle {
     pub fn load_global_modifier_value(&mut self, name: &str, val: &Value) {
         let def = ModifierDef::from_json(name, val);
         index_modifier_postfix_exprs(&def, &mut self.postfix_cache);
+        let is_new_global = !self.global_modifiers.contains_key(name);
+        if !self.modifier_index.contains_key(name) {
+            let flat_copy = Box::new(def.clone());
+            index_modifier_postfix_exprs(&flat_copy, &mut self.postfix_cache);
+            self.modifier_flat.insert(name.to_string(), Some(flat_copy));
+        }
         self.global_modifiers.insert(name.to_string(), def);
+        if is_new_global {
+            self.flat_global_count += 1;
+        }
     }
 
     pub fn load_global_template_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
@@ -958,7 +1068,19 @@ impl CompiledAbilityBundle {
         None
     }
 
+    #[inline]
     pub fn lookup_modifier(&self, mod_name: &str, ability_name: &str) -> Option<&ModifierDef> {
+        if self.abilities.len() == self.flat_ability_count
+            && self.global_modifiers.len() == self.flat_global_count
+        {
+            match self.modifier_flat.get(mod_name) {
+                Some(Some(m)) => return Some(m.as_ref()),
+                None => return None,
+                Some(None) => {
+                    // Ambiguous modifier name: fall through to exact precedence search.
+                }
+            }
+        }
         if !ability_name.is_empty() {
             if let Some(ab) = self.abilities.get(ability_name) {
                 if let Some(m) = ab.modifiers.get(mod_name) {
@@ -967,9 +1089,11 @@ impl CompiledAbilityBundle {
             }
         }
         if let Some(owner_ab) = self.modifier_index.get(mod_name) {
-            if let Some(ab) = self.abilities.get(owner_ab) {
-                if let Some(m) = ab.modifiers.get(mod_name) {
-                    return Some(m);
+            if owner_ab != ability_name {
+                if let Some(ab) = self.abilities.get(owner_ab) {
+                    if let Some(m) = ab.modifiers.get(mod_name) {
+                        return Some(m);
+                    }
                 }
             }
         }
@@ -1151,5 +1275,115 @@ mod tests {
             Some(default_def),
             &no_flags
         ));
+    }
+
+    #[test]
+    fn test_dynamic_float_spec_single_pass_and_sub_modifier_postfix_index() {
+        let dyn_expr_json: Value = serde_json::json!({
+            "IsDynamic": true,
+            "PostfixExpr": {
+                "OpCodes": "AQAR",
+                "FixedValues": [],
+                "DynamicHashes": [12345]
+            }
+        });
+        let spec = DynamicFloatSpec::from_json(&dyn_expr_json, 9.0);
+        assert_eq!(spec.eval(|h| if h == 12345 { 7.5 } else { 0.0 }, 0.0), 7.5);
+
+        let fixed_nested: Value = serde_json::json!({
+            "IsDynamic": false,
+            "FixedValue": {"Value": 2.25},
+            "PostfixExpr": {
+                "OpCodes": "AQAR",
+                "FixedValues": [],
+                "DynamicHashes": [12345]
+            }
+        });
+        assert_eq!(DynamicFloatSpec::from_json(&fixed_nested, 0.0).as_fixed(), Some(2.25));
+
+        let raw = r#"{
+            "Modifiers": {
+                "M_Parent": {
+                    "AdditionConfig": {
+                        "SubModifierList": [
+                            {
+                                "Name": "M_Child",
+                                "Predicate": {
+                                    "$type": "RPG.GameCore.ByCompareDynamicValue",
+                                    "CompareValue": {
+                                        "IsDynamic": true,
+                                        "PostfixExpr": {
+                                            "OpCodes": "AAAR",
+                                            "FixedValues": [{"Value": 3.0}],
+                                            "DynamicHashes": []
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }"#;
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle.load_ability_json("Ab_Sub", raw).unwrap();
+        let mdef = bundle.lookup_modifier("M_Parent", "Ab_Sub").unwrap();
+        let pe_ptr = mdef.sub_modifiers[0]
+            .predicate
+            .as_ref()
+            .unwrap()
+            .pointer("/CompareValue/PostfixExpr")
+            .unwrap() as *const Value as usize;
+        assert!(bundle.postfix_cache.contains_key(&pe_ptr));
+    }
+
+    #[test]
+    fn test_flat_modifier_lookup_unique_ambiguous_global_and_direct_insert() {
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_A",
+                r#"{"Modifiers": {"M_Unique": {"StatusType": "Buff"}, "M_Shared": {"StatusType": "Buff"}}}"#,
+            )
+            .unwrap();
+        bundle
+            .load_ability_json(
+                "Ab_B",
+                r#"{"Modifiers": {"M_Shared": {"StatusType": "Debuff"}}}"#,
+            )
+            .unwrap();
+        bundle
+            .load_global_modifier_json("M_Global", r#"{"StatusType": "Other"}"#)
+            .unwrap();
+        // Global modifier with same name as ability modifier must stay shadowed by ability.
+        bundle
+            .load_global_modifier_json("M_Unique", r#"{"StatusType": "Debuff"}"#)
+            .unwrap();
+
+        assert_eq!(bundle.lookup_modifier("M_Unique", "").unwrap().status_type, "Buff");
+        assert_eq!(bundle.lookup_modifier("M_Unique", "Ab_B").unwrap().status_type, "Buff");
+        assert_eq!(bundle.lookup_modifier("M_Shared", "Ab_A").unwrap().status_type, "Buff");
+        assert_eq!(bundle.lookup_modifier("M_Shared", "Ab_B").unwrap().status_type, "Debuff");
+        assert_eq!(bundle.lookup_modifier("M_Global", "Ab_A").unwrap().status_type, "Other");
+        assert!(bundle.lookup_modifier("M_Missing", "Ab_A").is_none());
+
+        // Direct mutation into `abilities` bypasses fast-miss shortcut safely.
+        let mut direct_ab = AbilityDef::default();
+        let mut direct_mod = ModifierDef::default();
+        direct_mod.status_type = "Direct".to_string();
+        direct_ab.modifiers.insert("M_Direct".to_string(), direct_mod);
+        bundle.abilities.insert("Ab_Direct".to_string(), direct_ab);
+        assert_eq!(
+            bundle.lookup_modifier("M_Direct", "Ab_Direct").unwrap().status_type,
+            "Direct"
+        );
+        assert_eq!(bundle.lookup_modifier("M_Unique", "Ab_B").unwrap().status_type, "Buff");
+
+        // Fast-path JSON parsers parity
+        let h_obj = serde_json::json!({"Hash": 42, "Value": "Ignored"});
+        assert_eq!(parse_hash_from_value(&h_obj), Some(42));
+        let s_obj = serde_json::json!({"RawString": "MyKey"});
+        assert_eq!(parse_hash_from_value(&s_obj), Some(dotnet_hash("MyKey")));
+        assert_eq!(extract_fixed_number(&serde_json::json!({"Value": 3.5}), 0.0), 3.5);
     }
 }

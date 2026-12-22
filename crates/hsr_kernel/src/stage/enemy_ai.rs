@@ -1191,29 +1191,33 @@ impl TurnSimulator {
             self.world.oracle.current_enemy_skill_has_damage = prev_enemy_has_damage;
             self.world.oracle.current_enemy_plan_idx = prev_enemy_plan_idx;
             frame_res?;
-            let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                .iter()
-                .map(|r| r.breakdown.final_damage)
-                .sum();
-            let mut logged_targets: Vec<String> = Vec::new();
-            for r in &self.world.damage_log[dmg_before..] {
-                if !logged_targets.contains(&r.target_id) {
-                    logged_targets.push(r.target_id.clone());
+            if self.world.score_only {
+                self.record_turn_score(actor_name, "EnemySkill", None);
+            } else {
+                let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
+                    .iter()
+                    .map(|r| r.breakdown.final_damage)
+                    .sum();
+                let mut logged_targets: Vec<String> = Vec::new();
+                for r in &self.world.damage_log[dmg_before..] {
+                    if !logged_targets.contains(&r.target_id) {
+                        logged_targets.push(r.target_id.clone());
+                    }
                 }
+                self.turn_log.push(TurnEventRecord {
+                    turn_id: self.world.current_turn_id,
+                    action_seq: self.action_seq,
+                    wave: self.world.current_wave,
+                    av: self.world.current_av,
+                    cycle: self.current_cycle(),
+                    actor_name: actor_name.to_string(),
+                    action_kind: "EnemySkill".to_string(),
+                    ability_name: sk_meta.entry_ability,
+                    sp_after: self.world.sp.current_sp,
+                    damage_dealt: dmg_dealt,
+                    targets: logged_targets,
+                });
             }
-            self.turn_log.push(TurnEventRecord {
-                turn_id: self.world.current_turn_id,
-                action_seq: self.action_seq,
-                wave: self.world.current_wave,
-                av: self.world.current_av,
-                cycle: self.current_cycle(),
-                actor_name: actor_name.to_string(),
-                action_kind: "EnemySkill".to_string(),
-                ability_name: sk_meta.entry_ability,
-                sp_after: self.world.sp.current_sp,
-                damage_dealt: dmg_dealt,
-                targets: logged_targets,
-            });
 
             if state.vm_manages_one_more
                 || self

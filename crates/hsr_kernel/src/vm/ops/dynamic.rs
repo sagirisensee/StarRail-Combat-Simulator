@@ -381,20 +381,26 @@ impl BattleWorld {
         };
         if !eff_ab.is_empty() {
             if let Some(entries) = self.equip_dynamics.get(&key_hash) {
-                if let Some(oid) = &ctx.modifier_owner_id {
+                let oid_str = ctx.modifier_owner_id.as_deref();
+                let cid_str = ctx.caster_id.as_str();
+                if let Some(oid) = oid_str {
                     if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == oid && a == eff_ab) {
                         return *v;
                     }
                 }
-                if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == &ctx.caster_id && a == eff_ab) {
-                    return *v;
-                }
-                if let Some(mc) = mod_caster {
-                    if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == mc && a == eff_ab) {
+                if oid_str != Some(cid_str) {
+                    if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == cid_str && a == eff_ab) {
                         return *v;
                     }
                 }
-                if let Some(master) = self.get_entity(&ctx.caster_id).and_then(|e| e.master_name.as_deref()) {
+                if let Some(mc) = mod_caster {
+                    if mc != cid_str && oid_str != Some(mc) {
+                        if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == mc && a == eff_ab) {
+                            return *v;
+                        }
+                    }
+                }
+                if let Some(master) = self.get_entity(cid_str).and_then(|e| e.master_name.as_deref()) {
                     if let Some((_, _, v)) = entries.iter().find(|(o, a, _)| o == master && a == eff_ab) {
                         return *v;
                     }
@@ -402,26 +408,43 @@ impl BattleWorld {
             }
         }
         if let Some(entries) = self.entity_dynamics.get_hash_entries(key_hash) {
-            if let Some(oid) = &ctx.modifier_owner_id {
-                if let Some((_, v)) = entries.iter().find(|(o, _)| o == oid) {
+            let oid_str = ctx.modifier_owner_id.as_deref();
+            let cid_str = ctx.caster_id.as_str();
+            if entries.len() == 1 {
+                let (ref o, v) = entries[0];
+                let os = o.as_str();
+                if oid_str == Some(os) || os == cid_str || mod_caster == Some(os) || os == "__LEVEL__" {
+                    return v;
+                }
+                if self.get_entity(cid_str).and_then(|e| e.master_name.as_deref()) == Some(os) {
+                    return v;
+                }
+            } else {
+                if let Some(oid) = oid_str {
+                    if let Some((_, v)) = entries.iter().find(|(o, _)| o == oid) {
+                        return *v;
+                    }
+                }
+                if oid_str != Some(cid_str) {
+                    if let Some((_, v)) = entries.iter().find(|(o, _)| o == cid_str) {
+                        return *v;
+                    }
+                }
+                if let Some(mc) = mod_caster {
+                    if mc != cid_str && oid_str != Some(mc) {
+                        if let Some((_, v)) = entries.iter().find(|(o, _)| o == mc) {
+                            return *v;
+                        }
+                    }
+                }
+                if let Some(master) = self.get_entity(cid_str).and_then(|e| e.master_name.as_deref()) {
+                    if let Some((_, v)) = entries.iter().find(|(o, _)| o == master) {
+                        return *v;
+                    }
+                }
+                if let Some((_, v)) = entries.iter().find(|(o, _)| o == "__LEVEL__") {
                     return *v;
                 }
-            }
-            if let Some((_, v)) = entries.iter().find(|(o, _)| o == &ctx.caster_id) {
-                return *v;
-            }
-            if let Some(mc) = mod_caster {
-                if let Some((_, v)) = entries.iter().find(|(o, _)| o == mc) {
-                    return *v;
-                }
-            }
-            if let Some(master) = self.get_entity(&ctx.caster_id).and_then(|e| e.master_name.as_deref()) {
-                if let Some((_, v)) = entries.iter().find(|(o, _)| o == master) {
-                    return *v;
-                }
-            }
-            if let Some((_, v)) = entries.iter().find(|(o, _)| o == "__LEVEL__") {
-                return *v;
             }
         }
         match key_hash {
@@ -453,6 +476,15 @@ impl BattleWorld {
             Value::Bool(b) => if *b { 1.0 } else { 0.0 },
             Value::String(s) => s.parse::<f64>().unwrap_or(default),
             Value::Object(map) => {
+                if map.len() == 1 {
+                    if let Some((k, fv)) = map.iter().next() {
+                        if k == "FixedValue" || k == "Value" {
+                            if let Some(f) = fv.as_f64() {
+                                return f;
+                            }
+                        }
+                    }
+                }
                 let is_dyn = map.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false);
                 if is_dyn {
                     if let Some(pe_val) = map.get("PostfixExpr") {
@@ -514,8 +546,8 @@ impl BattleWorld {
             };
         }
         if scope == "TargetEntity" {
-            if map.contains_key("TargetType") {
-                return resolve_target_type(self, map.get("TargetType"), ctx);
+            if let Some(tt_spec) = map.get("TargetType") {
+                return resolve_target_type(self, Some(tt_spec), ctx);
             }
             let tid = ctx
                 .modifier_owner_id
@@ -523,8 +555,8 @@ impl BattleWorld {
                 .unwrap_or_else(|| ctx.caster_id.clone());
             return vec![tid];
         }
-        if map.contains_key("TargetType") {
-            let t = resolve_target_type(self, map.get("TargetType"), ctx);
+        if let Some(tt_spec) = map.get("TargetType") {
+            let t = resolve_target_type(self, Some(tt_spec), ctx);
             if !t.is_empty() {
                 return t;
             }
@@ -583,7 +615,7 @@ impl BattleWorld {
                 .get_modifier(uid)
                 .and_then(|m| m.dynamic_values.get(&kh).copied())
                 .unwrap_or(0.0);
-            if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+            if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                 m.dynamic_values.insert(kh, val);
             }
             self.check_dynamic_value_changes(None, Some(uid), kh, old_val, val)
@@ -601,7 +633,7 @@ impl BattleWorld {
             if scope == "ContextAbility" && !eff_ab.is_empty() {
                 let old_val = self
                     .get_equip_dynamic(target_id, &eff_ab, kh)
-                    .or_else(|| self.entity_dynamics.get(&(target_id.to_string(), kh)).copied())
+                    .or_else(|| self.entity_dynamics.get_str(target_id, kh))
                     .unwrap_or(0.0);
                 self.set_equip_dynamic(target_id.to_string(), eff_ab, kh, val);
                 return self.check_dynamic_value_changes(Some(target_id), None, kh, old_val, val);
@@ -669,7 +701,7 @@ impl BattleWorld {
     ) -> Result<(), String> {
         let old_val = self
             .entity_dynamics
-            .insert((entity_id.to_string(), key_hash), new_val)
+            .insert_str(entity_id, key_hash, new_val)
             .unwrap_or(0.0);
         self.check_dynamic_value_changes(Some(entity_id), None, key_hash, old_val, new_val)
     }

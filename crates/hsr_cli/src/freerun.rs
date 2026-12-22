@@ -354,42 +354,67 @@ pub(crate) fn collect_metrics(
     policies: Vec<(String, String)>,
     elapsed_ms: f64,
 ) -> RolloutMetrics {
-    let mut non_player: FxHashSet<&str> = FxHashSet::default();
-    for e in &sim.world.entities {
-        if e.is_enemy || e.is_countdown {
-            non_player.insert(e.name.as_str());
-        }
-    }
-    let mut player_damage = 0.0_f64;
-    let mut player_hits = 0usize;
-    let mut by_actor_damage: BTreeMap<String, f64> = BTreeMap::new();
-    for rec in &sim.world.damage_log {
-        if non_player.contains(rec.attacker_id.as_str()) {
-            continue;
-        }
-        player_damage += rec.breakdown.final_damage;
-        player_hits += 1;
-        *by_actor_damage
-            .entry(rec.attacker_id.clone())
-            .or_insert(0.0) += rec.breakdown.final_damage;
-    }
-    let ult_count = sim
-        .turn_log
-        .iter()
-        .filter(|t| t.action_kind == "Ultimate")
-        .count();
-    let mut wave_clear_avs: Vec<f64> = Vec::new();
-    let mut prev_wave: Option<i32> = None;
-    let mut prev_av = 0.0_f64;
-    for ev in &sim.turn_log {
-        if let Some(pw) = prev_wave {
-            if ev.wave > pw {
-                wave_clear_avs.push(prev_av);
+    let (player_damage, player_hits, by_actor_damage, ult_count, wave_clear_avs) =
+        if sim.world.score_only {
+            let mut by_actor: BTreeMap<String, f64> = BTreeMap::new();
+            for (k, &v) in &sim.world.score_by_actor_damage {
+                by_actor.insert(k.clone(), v);
             }
-        }
-        prev_wave = Some(ev.wave);
-        prev_av = ev.av;
-    }
+            (
+                sim.world.score_player_damage,
+                sim.world.score_player_hits,
+                by_actor,
+                sim.world.score_ult_count,
+                sim.world.score_wave_clear_avs.clone(),
+            )
+        } else {
+            let mut non_player: FxHashSet<&str> = FxHashSet::default();
+            for e in &sim.world.entities {
+                if e.is_enemy || e.is_countdown {
+                    non_player.insert(e.name.as_str());
+                }
+            }
+            for name in &sim.world.removed_non_player_names {
+                non_player.insert(name.as_str());
+            }
+            let mut player_damage = 0.0_f64;
+            let mut player_hits = 0usize;
+            let mut by_actor_damage: BTreeMap<String, f64> = BTreeMap::new();
+            for rec in &sim.world.damage_log {
+                if non_player.contains(rec.attacker_id.as_str()) {
+                    continue;
+                }
+                player_damage += rec.breakdown.final_damage;
+                player_hits += 1;
+                *by_actor_damage
+                    .entry(rec.attacker_id.clone())
+                    .or_insert(0.0) += rec.breakdown.final_damage;
+            }
+            let ult_count = sim
+                .turn_log
+                .iter()
+                .filter(|t| t.action_kind == "Ultimate")
+                .count();
+            let mut wave_clear_avs: Vec<f64> = Vec::new();
+            let mut prev_wave: Option<i32> = None;
+            let mut prev_av = 0.0_f64;
+            for ev in &sim.turn_log {
+                if let Some(pw) = prev_wave {
+                    if ev.wave > pw {
+                        wave_clear_avs.push(prev_av);
+                    }
+                }
+                prev_wave = Some(ev.wave);
+                prev_av = ev.av;
+            }
+            (
+                player_damage,
+                player_hits,
+                by_actor_damage,
+                ult_count,
+                wave_clear_avs,
+            )
+        };
     let remaining_enemy_hp_ratio = if summary.victory {
         0.0
     } else {
@@ -446,8 +471,30 @@ pub(crate) fn evaluate_cloned_rollout(
     max_av: f64,
     max_turns: usize,
 ) -> Result<(RolloutMetrics, TurnSimulator), String> {
+    evaluate_cloned_rollout_mode(base_sim, policies, max_av, max_turns, false)
+}
+
+pub(crate) fn evaluate_cloned_rollout_score_only(
+    base_sim: &TurnSimulator,
+    policies: Vec<(String, String)>,
+    max_av: f64,
+    max_turns: usize,
+) -> Result<RolloutMetrics, String> {
+    evaluate_cloned_rollout_mode(base_sim, policies, max_av, max_turns, true).map(|(m, _)| m)
+}
+
+fn evaluate_cloned_rollout_mode(
+    base_sim: &TurnSimulator,
+    policies: Vec<(String, String)>,
+    max_av: f64,
+    max_turns: usize,
+    score_only: bool,
+) -> Result<(RolloutMetrics, TurnSimulator), String> {
     let t0 = Instant::now();
     let mut sim = base_sim.clone();
+    if score_only {
+        sim.enable_score_only();
+    }
     for (name, pol) in &policies {
         if let Some(e) = sim.world.get_entity_mut(name) {
             e.policy = pol.clone();
@@ -746,7 +793,10 @@ fn score_spec_variant(
     max_turns: usize,
     n_jobs: usize,
 ) -> Result<(RolloutMetrics, TurnSimulator), String> {
-    let sim = build_battle(loader, spec)?;
+    let mut sim = build_battle(loader, spec)?;
+    if !sim.battle_started {
+        sim.start_battle(false)?;
+    }
     let jobs = n_jobs.min(probe_policies.len().max(1)).max(1);
     let results: Mutex<Vec<RolloutMetrics>> = Mutex::new(Vec::with_capacity(probe_policies.len()));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
@@ -773,13 +823,13 @@ fn score_spec_variant(
                         *g += 1;
                         cur
                     };
-                    match evaluate_cloned_rollout(
+                    match evaluate_cloned_rollout_score_only(
                         &worker_base,
                         probe_policies[idx].clone(),
                         max_av,
                         max_turns,
                     ) {
-                        Ok((m, _)) => results.lock().unwrap().push(m),
+                        Ok(m) => results.lock().unwrap().push(m),
                         Err(e) => {
                             let mut eg = first_err.lock().unwrap();
                             if eg.is_none() {
@@ -943,16 +993,11 @@ fn fast_verify_opening_candidate(
     n_jobs: usize,
 ) -> Result<RolloutMetrics, String> {
     let mut sim = base_sim.clone();
-    let mut sig_sim = sim.clone();
-    sig_sim.auto_ult = false;
-    sig_sim.world.auto_ult = false;
-    let sig_ref = if !sig_sim.battle_started && sig_sim.start_battle(false).is_ok() {
-        &sig_sim
-    } else {
-        &sim
-    };
+    if !sim.battle_started {
+        sim.start_battle(false)?;
+    }
     let profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
-        sig_ref,
+        &sim,
         Some(solver_priors),
     ));
     let _ = crate::beam::seed_default_ally_targets(&mut sim, &profile);
@@ -1002,8 +1047,8 @@ fn fast_verify_opening_candidate(
                         )
                         .min(max_av)
                     };
-                    match evaluate_cloned_rollout(&wb, grid[idx].clone(), dyn_max_av, max_turns) {
-                        Ok((m, _)) => {
+                    match evaluate_cloned_rollout_score_only(&wb, grid[idx].clone(), dyn_max_av, max_turns) {
+                        Ok(m) => {
                             if m.victory && !has_infinite_enemy {
                                 let nc = (m.final_av + 0.05).min(max_av);
                                 let mut cur = best_clear_av_bits
@@ -1122,7 +1167,7 @@ fn optimize_opening_and_buffs(
     let base_metrics = {
         let mut ranked = Vec::with_capacity(probes.len());
         for p in &probes {
-            let (m, _) = evaluate_cloned_rollout(base_sim, p.clone(), max_av, max_turns)?;
+            let m = evaluate_cloned_rollout_score_only(base_sim, p.clone(), max_av, max_turns)?;
             ranked.push(m);
         }
         ranked.sort_by(compare_rollouts_desc);
@@ -2049,18 +2094,18 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
 
     // Unified comprehensive auto-solver mode (--auto)
     let solver_priors = crate::beam::SolverPriors::from_setup(&spec);
-    // Run `start_battle(false)` on a lightweight clone so archetype signal extraction sees
-    // battle-start passive state (e.g. `elation_echo_point_max`, initial modifiers/summons).
-    let mut signal_sim = base_sim.clone();
-    signal_sim.auto_ult = false;
-    signal_sim.world.auto_ult = false;
-    let signal_ref = if !signal_sim.battle_started && signal_sim.start_battle(false).is_ok() {
-        &signal_sim
-    } else {
-        &base_sim
-    };
+    // Pre-start `base_sim` once before archetype detection and all downstream rollouts:
+    // `start_battle(false)` never reads `policy`, `default_ally_target`, `enemy_target_policy`,
+    // or `auto_ult`, so Grid/Probe/Smart/Beam/Guard rollouts clone the already-started state
+    // instead of replaying `OnEnterBattle` passives/buffs/relics/techniques on every rollout.
+    if !base_sim.battle_started {
+        if let Err(e) = base_sim.start_battle(false) {
+            eprintln!("Failed to start battle: {e}");
+            return 1;
+        }
+    }
     let mut solver_profile = std::sync::Arc::new(crate::solver::detect_profiles_with_priors(
-        signal_ref,
+        &base_sim,
         Some(&solver_priors),
     ));
     let mut seeded_targets = crate::beam::seed_default_ally_targets(&mut base_sim, &solver_profile);
@@ -2111,17 +2156,14 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                 base_sim = new_sim;
                 opening_diffs = diffs;
                 if !opening_diffs.is_empty() {
-                    let mut new_sig_sim = base_sim.clone();
-                    new_sig_sim.auto_ult = false;
-                    new_sig_sim.world.auto_ult = false;
-                    let new_sig_ref =
-                        if !new_sig_sim.battle_started && new_sig_sim.start_battle(false).is_ok() {
-                            &new_sig_sim
-                        } else {
-                            &base_sim
-                        };
+                    if !base_sim.battle_started {
+                        if let Err(e) = base_sim.start_battle(false) {
+                            eprintln!("Failed to start battle after opening change: {e}");
+                            return 1;
+                        }
+                    }
                     solver_profile = std::sync::Arc::new(
-                        crate::solver::detect_profiles_with_priors(new_sig_ref, Some(&solver_priors)),
+                        crate::solver::detect_profiles_with_priors(&base_sim, Some(&solver_priors)),
                     );
                     let extra_seeded =
                         crate::beam::seed_default_ally_targets(&mut base_sim, &solver_profile);
@@ -2206,13 +2248,13 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                         )
                         .min(max_av)
                     };
-                    match evaluate_cloned_rollout(
+                    match evaluate_cloned_rollout_score_only(
                         &worker_base,
                         grid[idx].clone(),
                         dyn_max_av,
                         args.max_turns,
                     ) {
-                        Ok((m, _)) => {
+                        Ok(m) => {
                             if m.victory && !has_infinite_enemy {
                                 let nc = (m.final_av + 0.05).min(max_av);
                                 let mut cur =
@@ -2330,13 +2372,13 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                     )
                                     .min(max_av)
                                 };
-                                match evaluate_cloned_rollout(
+                                match evaluate_cloned_rollout_score_only(
                                     &wb,
                                     alt_grid[idx].clone(),
                                     dyn_max_av,
                                     args.max_turns,
                                 ) {
-                                    Ok((m, _)) => {
+                                    Ok(m) => {
                                         if m.victory && !has_infinite_enemy {
                                             let nc = (m.final_av + 0.05).min(max_av);
                                             let mut cur = best_clear_av_bits
@@ -2541,7 +2583,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                 *g += 1;
                                 cur
                             };
-                            if let Ok((m, _)) = evaluate_cloned_rollout(
+                            if let Ok(m) = evaluate_cloned_rollout_score_only(
                                 &wb,
                                 smart_cands[idx].clone(),
                                 smart_cutoff,
@@ -3089,7 +3131,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
                                 *g += 1;
                                 c
                             };
-                            if let Ok((m, _)) = evaluate_cloned_rollout(
+                            if let Ok(m) = evaluate_cloned_rollout_score_only(
                                 &wb,
                                 orig_probe_pols[idx].clone(),
                                 max_av,
@@ -3714,13 +3756,17 @@ pub fn run_bench(repo_root: &Path, args: &BenchArgs) -> i32 {
             }
         };
         let t_build = Instant::now();
-        let base_sim = match build_battle(&mut loader, &spec) {
+        let mut base_sim = match build_battle(&mut loader, &spec) {
             Ok(sim) => sim,
             Err(e) => {
                 eprintln!("[{:02}/{:02}] ERR  {short:<26} {e}", ci + 1, targets.len());
                 return 1;
             }
         };
+        if let Err(e) = base_sim.start_battle(false) {
+            eprintln!("[{:02}/{:02}] ERR  {short:<26} {e}", ci + 1, targets.len());
+            return 1;
+        }
         let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
         let policies: Vec<(String, String)> = spec
             .team
@@ -3755,8 +3801,8 @@ pub fn run_bench(repo_root: &Path, args: &BenchArgs) -> i32 {
                             }
                             *g += 1;
                         }
-                        match evaluate_cloned_rollout(&worker_base, policies.clone(), args.av, args.max_turns) {
-                            Ok((m, _)) => {
+                        match evaluate_cloned_rollout_score_only(&worker_base, policies.clone(), args.av, args.max_turns) {
+                            Ok(m) => {
                                 dmgs.lock().unwrap().push(m.player_damage);
                                 *sample_turns.lock().unwrap() = m.total_turns;
                             }

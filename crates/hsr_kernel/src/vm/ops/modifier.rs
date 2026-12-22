@@ -28,6 +28,10 @@ use crate::vm::target_alias::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
+const RANGE_KEY_APC: u8 = 0;
+const RANGE_KEY_DVC: u8 = 1;
+const RANGE_KEY_EPC: u8 = 2;
+
 impl BattleWorld {
     /// Grant a named modifier to `owner_id` from `caster_id` with full VM lifecycle.
     pub fn grant_modifier_simple(
@@ -230,7 +234,6 @@ impl BattleWorld {
         custom_strings: FxHashMap<String, String>,
         ctx: &ExecutionContext,
     ) -> Result<Option<u64>, String> {
-        let cur_turn_ent = self.current_turn_entity.clone();
         let cur_turn_id = self.current_turn_id;
         let mut parent_ab = String::new();
         let mut parent_dyn: Option<FxHashMap<i32, f64>> = None;
@@ -239,7 +242,9 @@ impl BattleWorld {
                 if !pm.dynamic_values.is_empty() {
                     parent_dyn = Some(pm.dynamic_values.clone());
                 }
-                parent_ab = pm.ability_name.clone();
+                if ctx.ability_name.is_empty() && !pm.ability_name.is_empty() {
+                    parent_ab = pm.ability_name.clone();
+                }
             }
         }
         let eff_ab = if !ctx.ability_name.is_empty() {
@@ -250,10 +255,16 @@ impl BattleWorld {
         let master_opt = self
             .get_entity(&ctx.caster_id)
             .and_then(|e| e.master_name.clone());
-        let old_max = self.calculate_entity_stat(owner_id, StatType::MaxHpPercent, false, None);
+        let is_virtual_owner = owner_id == "__LEVEL__" || owner_id == "__LIGHT_TEAM__";
+        let old_max = if is_virtual_owner {
+            0.0
+        } else {
+            self.calculate_entity_stat(owner_id, StatType::MaxHpPercent, false, None)
+        };
         let equip_dyns = &self.equip_dynamics;
         let entity_dyns = &self.entity_dynamics;
         let master_ref = master_opt.as_deref();
+        let cur_turn_ent = self.current_turn_entity.as_deref();
         let outcome = self.modifier_engine.add_modifier(
             &self.bundle,
             AddModifierParams {
@@ -269,7 +280,7 @@ impl BattleWorld {
                 resolved_dynamics: resolved_dyn,
                 custom_strings,
                 is_layer_add,
-                current_turn_entity: cur_turn_ent.as_deref(),
+                current_turn_entity: cur_turn_ent,
                 current_turn_id: cur_turn_id,
             },
             |h| {
@@ -418,73 +429,143 @@ impl BattleWorld {
             if inserted_defer {
                 self.deferred_hp_sync_uids.remove(&out.uid);
             }
-            self.sync_entity_hp_after_max_hp_change(owner_id, old_max, false);
-            if self
-                .modifier_engine
-                .get_modifier(out.uid)
-                .is_some_and(|m| m.properties.contains_key("DirtyHPRatio"))
-            {
-                self.recompute_dirty_hp_ratio(owner_id)?;
+            if !is_virtual_owner {
+                self.sync_entity_hp_after_max_hp_change(owner_id, old_max, false);
             }
-            if let Some(spd_ov) = self
-                .modifier_engine
-                .get_modifier(out.uid)
-                .and_then(|m| m.properties.get("SpeedOverride").copied())
-            {
-                self.apply_speed_override_side_effect(owner_id, spd_ov);
-            }
-            if self
-                .modifier_engine
-                .get_modifier(out.uid)
-                .is_some_and(|m| m.properties.contains_key("BaseSpeed"))
-            {
-                self.recompute_countdown_base_speed(owner_id);
-            }
-            if self.modifier_engine.get_modifier(out.uid).is_some_and(|m| {
-                m.properties
-                    .keys()
-                    .any(|k| crate::vm::modifier_engine::element_resistance_delta_prop(k).is_some())
-            }) {
-                self.recompute_entity_damage_res(owner_id);
-            }
-            if let Some((m_name, m_flags, m_status, m_caster)) = self
+            let (has_dirty_hp, spd_ov, has_base_speed, has_res_delta) = self
                 .modifier_engine
                 .get_modifier(out.uid)
                 .map(|m| {
-                    (
+                    if m.properties.is_empty() {
+                        (false, None, false, false)
+                    } else {
+                        (
+                            m.properties.contains_key("DirtyHPRatio"),
+                            m.properties.get("SpeedOverride").copied(),
+                            m.properties.contains_key("BaseSpeed"),
+                            m.properties.keys().any(|k| {
+                                crate::vm::modifier_engine::element_resistance_delta_prop(k)
+                                    .is_some()
+                            }),
+                        )
+                    }
+                })
+                .unwrap_or((false, None, false, false));
+            if has_dirty_hp {
+                self.recompute_dirty_hp_ratio(owner_id)?;
+            }
+            if let Some(spd_ov) = spd_ov {
+                self.apply_speed_override_side_effect(owner_id, spd_ov);
+            }
+            if has_base_speed {
+                self.recompute_countdown_base_speed(owner_id);
+            }
+            if has_res_delta {
+                self.recompute_entity_damage_res(owner_id);
+            }
+            let has_add_ev = out.is_new
+                && !out.replaced_existing
+                && (self
+                    .modifier_engine
+                    .has_event_listeners("OnModifierAdd", Some(owner_id))
+                    || self
+                        .modifier_engine
+                        .has_event_listeners("OnListenModifierAdd", None));
+            let has_stack_ev = self
+                .modifier_engine
+                .has_event_listeners("OnModifierOnStack", Some(owner_id))
+                || self
+                    .modifier_engine
+                    .has_event_listeners("OnListenModifierOnStack", None);
+            let has_any_add_suc = self
+                .modifier_engine
+                .has_event_listeners("OnAddModifierSuc", None);
+            let trace_on = self.diag.trace_enabled;
+            if trace_on || has_add_ev || has_stack_ev || has_any_add_suc {
+                let lc_info = self.modifier_engine.get_modifier(out.uid).and_then(|m| {
+                    let is_debuff_trace = trace_on && m.status_type == "Debuff";
+                    let has_add_suc = has_any_add_suc
+                        && !m.caster_id.is_empty()
+                        && self
+                            .modifier_engine
+                            .has_event_listeners("OnAddModifierSuc", Some(&m.caster_id));
+                    if !(is_debuff_trace || has_add_ev || has_stack_ev || has_add_suc) {
+                        return None;
+                    }
+                    Some((
+                        is_debuff_trace,
+                        has_add_ev || has_stack_ev || has_add_suc,
                         m.name.clone(),
-                        m.behavior_flags.iter().cloned().collect::<Vec<_>>(),
+                        if has_add_ev || has_stack_ev || has_add_suc {
+                            m.behavior_flags.iter().cloned().collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        },
                         m.status_type.clone(),
                         m.caster_id.clone(),
-                    )
-                })
-            {
-                if self.diag.trace_enabled && m_status == "Debuff" {
-                    self.diag.debuff_stack_diag.push((
-                        self.current_av,
-                        owner_id.to_string(),
-                        m_name.clone(),
-                        m_caster.clone(),
-                    ));
-                }
-                let mut lc_ctx = ExecutionContext::new(&m_caster, &ctx.ability_name);
-                lc_ctx.param_entity_id = Some(owner_id.to_string());
-                lc_ctx.param_entity2_id = Some(m_caster.clone());
-                lc_ctx.callback_modifier_name = m_name;
-                lc_ctx.callback_behavior_flags = m_flags;
-                lc_ctx.callback_status_type = m_status;
-                lc_ctx.callback_modifier_uid = Some(out.uid);
-                if out.is_new && !out.replaced_existing {
-                    self.dispatch_event_ex("OnModifierAdd", Some(owner_id), None, &mut lc_ctx)?;
-                    self.dispatch_event_ex("OnListenModifierAdd", None, None, &mut lc_ctx)?;
-                }
-                self.dispatch_event_ex("OnModifierOnStack", Some(owner_id), Some(out.uid), &mut lc_ctx)?;
-                self.dispatch_event_ex("OnListenModifierOnStack", None, Some(out.uid), &mut lc_ctx)?;
-                if !m_caster.is_empty() {
-                    self.dispatch_event_ex("OnAddModifierSuc", Some(&m_caster), Some(out.uid), &mut lc_ctx)?;
+                    ))
+                });
+                if let Some((is_debuff_trace, need_dispatch, m_name, m_flags, m_status, m_caster)) =
+                    lc_info
+                {
+                    if is_debuff_trace {
+                        self.diag.debuff_stack_diag.push((
+                            self.current_av,
+                            owner_id.to_string(),
+                            m_name.clone(),
+                            m_caster.clone(),
+                        ));
+                    }
+                    if need_dispatch {
+                        let mut lc_ctx = ExecutionContext::new(&m_caster, &ctx.ability_name);
+                        lc_ctx.param_entity_id = Some(owner_id.to_string());
+                        lc_ctx.param_entity2_id = Some(m_caster.clone());
+                        lc_ctx.callback_modifier_name = m_name;
+                        lc_ctx.callback_behavior_flags = m_flags;
+                        lc_ctx.callback_status_type = m_status;
+                        lc_ctx.callback_modifier_uid = Some(out.uid);
+                        if out.is_new && !out.replaced_existing {
+                            self.dispatch_event_ex(
+                                "OnModifierAdd",
+                                Some(owner_id),
+                                None,
+                                &mut lc_ctx,
+                            )?;
+                            self.dispatch_event_ex(
+                                "OnListenModifierAdd",
+                                None,
+                                None,
+                                &mut lc_ctx,
+                            )?;
+                        }
+                        self.dispatch_event_ex(
+                            "OnModifierOnStack",
+                            Some(owner_id),
+                            Some(out.uid),
+                            &mut lc_ctx,
+                        )?;
+                        self.dispatch_event_ex(
+                            "OnListenModifierOnStack",
+                            None,
+                            Some(out.uid),
+                            &mut lc_ctx,
+                        )?;
+                        if !m_caster.is_empty() {
+                            self.dispatch_event_ex(
+                                "OnAddModifierSuc",
+                                Some(&m_caster),
+                                Some(out.uid),
+                                &mut lc_ctx,
+                            )?;
+                        }
+                    }
                 }
             }
-            self.dirty_apc_entities.insert(owner_id.to_string());
+            if !self.dirty_apc_entities.contains(owner_id)
+                && self.modifier_engine.has_apc_watcher_for_owner(owner_id)
+            {
+                self.dirty_apc_entities.insert(owner_id.to_string());
+            }
             Ok(())
         })();
         if inserted_defer {
@@ -528,12 +609,19 @@ impl BattleWorld {
     }
 
     pub fn destroy_modifier_with_lifecycle(&mut self, uid: u64) -> Result<(), String> {
+        let has_listen_rem = self
+            .modifier_engine
+            .has_event_listeners("OnListenModifierRemove", None);
+        let has_any_rem = self
+            .modifier_engine
+            .has_event_listeners("OnModifierRemove", None);
         let Some((
             owner_id,
             caster_id,
             mod_name,
             ab_name,
             flags,
+            is_single_block,
             status_type,
             child_uids,
             attached_departed,
@@ -551,65 +639,107 @@ impl BattleWorld {
             has_res_delta_prop,
             stacked_red_stance,
             attached_blocked_command_targets,
-        )) = self.modifier_engine.get_modifier(uid).map(|m| {
-            (
+            on_destroy_tasks,
+            need_rem_event,
+        )) = self.modifier_engine.get_modifier(uid).and_then(|m| {
+            if m.destroyed || m.stats_detached {
+                return None;
+            }
+            let need_rem = has_listen_rem
+                || (has_any_rem
+                    && self
+                        .modifier_engine
+                        .has_event_listeners("OnModifierRemove", Some(&m.owner_id)));
+            let on_destroy_tasks: Vec<std::sync::Arc<[Value]>> = self
+                .bundle
+                .lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
+                .and_then(|def| def.callbacks_by_event.get("OnDestroy"))
+                .map(|cbs| cbs.iter().map(|c| c.tasks.clone()).collect())
+                .unwrap_or_default();
+            Some((
                 m.owner_id.clone(),
                 m.caster_id.clone(),
                 m.name.clone(),
                 m.ability_name.clone(),
-                m.behavior_flags.iter().cloned().collect::<Vec<_>>(),
-                m.status_type.clone(),
-                m.sub_modifier_links
-                    .iter()
-                    .map(|(_, _, cuid)| *cuid)
-                    .collect::<Vec<_>>(),
+                if need_rem {
+                    m.behavior_flags.iter().cloned().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
+                m.behavior_flags.contains("SingleBlock"),
+                if need_rem {
+                    m.status_type.clone()
+                } else {
+                    String::new()
+                },
+                if m.sub_modifier_links.is_empty() {
+                    Vec::new()
+                } else {
+                    m.sub_modifier_links
+                        .iter()
+                        .map(|(_, _, cuid)| *cuid)
+                        .collect::<Vec<_>>()
+                },
                 m.attached_departed,
-                m.attached_departed_targets.iter().cloned().collect::<Vec<_>>(),
+                if m.attached_departed_targets.is_empty() {
+                    Vec::new()
+                } else {
+                    m.attached_departed_targets.iter().cloned().collect::<Vec<_>>()
+                },
                 m.attached_unselectable,
-                m.attached_unselectable_targets
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>(),
+                if m.attached_unselectable_targets.is_empty() {
+                    Vec::new()
+                } else {
+                    m.attached_unselectable_targets
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                },
                 m.attached_unselectable_team_entries.clone(),
                 m.enabled_negative_hp,
-                m.enabled_negative_hp_targets.iter().cloned().collect::<Vec<_>>(),
+                if m.enabled_negative_hp_targets.is_empty() {
+                    Vec::new()
+                } else {
+                    m.enabled_negative_hp_targets.iter().cloned().collect::<Vec<_>>()
+                },
                 m.applied_lock_action_delay,
-                m.stacked_weaknesses.keys().cloned().collect::<Vec<_>>(),
-                m.weak_resistance_deltas.keys().cloned().collect::<Vec<_>>(),
-                m.stacked_status_resistance.keys().cloned().collect::<Vec<_>>(),
+                if m.stacked_weaknesses.is_empty() {
+                    Vec::new()
+                } else {
+                    m.stacked_weaknesses.keys().cloned().collect::<Vec<_>>()
+                },
+                if m.weak_resistance_deltas.is_empty() {
+                    Vec::new()
+                } else {
+                    m.weak_resistance_deltas.keys().cloned().collect::<Vec<_>>()
+                },
+                if m.stacked_status_resistance.is_empty() {
+                    Vec::new()
+                } else {
+                    m.stacked_status_resistance.keys().cloned().collect::<Vec<_>>()
+                },
                 m.shield_value > 0.0,
-                m.properties
-                    .keys()
-                    .any(|k| crate::vm::modifier_engine::element_resistance_delta_prop(k).is_some()),
+                !m.properties.is_empty()
+                    && m.properties.keys().any(|k| {
+                        crate::vm::modifier_engine::element_resistance_delta_prop(k).is_some()
+                    }),
                 m.stacked_red_stance,
-                m.attached_blocked_commands.keys().cloned().collect::<Vec<_>>(),
-            )
+                if m.attached_blocked_commands.is_empty() {
+                    Vec::new()
+                } else {
+                    m.attached_blocked_commands.keys().cloned().collect::<Vec<_>>()
+                },
+                on_destroy_tasks,
+                need_rem,
+            ))
         })
         else {
             return Ok(());
         };
-        if self
-            .modifier_engine
-            .get_modifier(uid)
-            .is_some_and(|m| m.destroyed || m.stats_detached)
-        {
-            return Ok(());
-        }
-        let ref_name = self
-            .modifier_engine
-            .get_modifier(uid)
-            .map(|m| m.reference_mod_name.clone())
-            .unwrap_or_default();
-        let on_destroy_tasks: Vec<std::sync::Arc<[Value]>> = self
-            .bundle
-            .lookup_modifier_with_ref(&mod_name, &ref_name, &ab_name)
-            .and_then(|def| def.callbacks_by_event.get("OnDestroy"))
-            .map(|cbs| cbs.iter().map(|c| c.tasks.clone()).collect())
-            .unwrap_or_default();
         if !on_destroy_tasks.is_empty() {
             let custom_strings = self
                 .modifier_engine
-                .get_modifier_mut(uid)
+                .get_modifier_mut_preserving_flags(uid)
                 .map(|m| {
                     m.stats_detached = true;
                     m.custom_strings.clone()
@@ -630,31 +760,13 @@ impl BattleWorld {
         }
         // Cascade AdditionConfig.DependencyOnRemove via full lifecycle so OnDestroy,
         // damage_res/weakness recomputation, and OnModifierRemove run on dependent modifiers.
-        let has_other_same = self
+        if !self
             .modifier_engine
-            .get_owner_modifier_uids(&owner_id, Some(&mod_name))
-            .into_iter()
-            .any(|u| {
-                u != uid
-                    && self
-                        .modifier_engine
-                        .get_modifier(u)
-                        .is_some_and(|m| !m.destroyed && !m.stats_detached)
-            });
-        if !has_other_same {
-            let dep_uids: Vec<u64> = self
+            .has_other_active_modifier(&owner_id, &mod_name, uid, true)
+        {
+            let dep_uids = self
                 .modifier_engine
-                .get_owner_modifier_uids(&owner_id, None)
-                .into_iter()
-                .filter(|&u| {
-                    u != uid
-                        && self.modifier_engine.get_modifier(u).is_some_and(|dm| {
-                            !dm.destroyed
-                                && !dm.stats_detached
-                                && dm.dependency_on_remove.as_deref() == Some(mod_name.as_str())
-                        })
-                })
-                .collect();
+                .collect_dependency_on_remove_uids(&owner_id, &mod_name, uid, true);
             for du in dep_uids {
                 self.destroy_modifier_with_lifecycle(du)?;
             }
@@ -662,15 +774,22 @@ impl BattleWorld {
         let (had_dirty_hp, had_base_speed, saved_single_block_tdr) = self
             .modifier_engine
             .get_modifier(uid)
-            .map(|m| (
-                m.properties.contains_key("DirtyHPRatio"),
-                m.properties.contains_key("BaseSpeed"),
-                m.saved_toughness_dmg_reduction,
-            ))
+            .map(|m| {
+                (
+                    m.properties.contains_key("DirtyHPRatio"),
+                    m.properties.contains_key("BaseSpeed"),
+                    m.saved_toughness_dmg_reduction,
+                )
+            })
             .unwrap_or((false, false, None));
-        let old_max = self.calculate_entity_stat(&owner_id, StatType::MaxHpPercent, false, None);
+        let is_virtual_owner = owner_id == "__LEVEL__" || owner_id == "__LIGHT_TEAM__";
+        let old_max = if is_virtual_owner {
+            0.0
+        } else {
+            self.calculate_entity_stat(&owner_id, StatType::MaxHpPercent, false, None)
+        };
         self.modifier_engine.destroy_modifier(&self.bundle, uid);
-        if owner_id != "__LEVEL__" && flags.iter().any(|f| f == "SingleBlock") {
+        if owner_id != "__LEVEL__" && is_single_block {
             let has_other_lock = self
                 .modifier_engine
                 .get_owner_modifier_uids(&owner_id, None)
@@ -693,9 +812,13 @@ impl BattleWorld {
                 }
             }
         }
-        let mod_lock_key = format!("__lock_hp_mod_{}", uid);
-        for e in &mut self.entities {
-            e.locked_hp_thresholds.remove(&mod_lock_key);
+        if self.entities.iter().any(|e| !e.locked_hp_thresholds.is_empty()) {
+            let mod_lock_key = format!("__lock_hp_mod_{}", uid);
+            for e in &mut self.entities {
+                if !e.locked_hp_thresholds.is_empty() {
+                    e.locked_hp_thresholds.remove(&mod_lock_key);
+                }
+            }
         }
         if attached_departed && !attached_departed_targets.is_empty() {
             let live_uids = self.modifier_engine.all_active_uids();
@@ -826,16 +949,20 @@ impl BattleWorld {
                 }
             }
         }
-        self.sync_entity_hp_after_max_hp_change(&owner_id, old_max, true);
-        let mut rem_ctx = ExecutionContext::new(&caster_id, &ab_name);
-        rem_ctx.param_entity_id = Some(owner_id.clone());
-        rem_ctx.param_entity2_id = Some(caster_id);
-        rem_ctx.callback_modifier_name = mod_name;
-        rem_ctx.callback_behavior_flags = flags;
-        rem_ctx.callback_status_type = status_type;
-        rem_ctx.callback_modifier_uid = Some(uid);
-        self.dispatch_event_ex("OnModifierRemove", Some(&owner_id), None, &mut rem_ctx)?;
-        self.dispatch_event_ex("OnListenModifierRemove", None, None, &mut rem_ctx)?;
+        if !is_virtual_owner {
+            self.sync_entity_hp_after_max_hp_change(&owner_id, old_max, true);
+        }
+        if need_rem_event {
+            let mut rem_ctx = ExecutionContext::new(&caster_id, &ab_name);
+            rem_ctx.param_entity_id = Some(owner_id.clone());
+            rem_ctx.param_entity2_id = Some(caster_id);
+            rem_ctx.callback_modifier_name = mod_name;
+            rem_ctx.callback_behavior_flags = flags;
+            rem_ctx.callback_status_type = status_type;
+            rem_ctx.callback_modifier_uid = Some(uid);
+            self.dispatch_event_ex("OnModifierRemove", Some(&owner_id), None, &mut rem_ctx)?;
+            self.dispatch_event_ex("OnListenModifierRemove", None, None, &mut rem_ctx)?;
+        }
         self.check_property_changes(Some(&owner_id))?;
         Ok(())
     }
@@ -1188,28 +1315,24 @@ impl BattleWorld {
     /// Initialize `OnDynamicValueChange` range states for a newly created modifier
     /// and fire `OnEnterRange` if its current value is already in range.
     pub(crate) fn init_dynamic_value_ranges(&mut self, uid: u64) -> Result<(), String> {
-        let Some((owner_id, caster_id, mod_name, ability_name)) = self
+        let Some((owner_id, caster_id, ability_name, dvc_list)) = self
             .modifier_engine
             .get_modifier(uid)
-            .map(|m| {
-                (
+            .and_then(|m| {
+                let def = self.bundle.lookup_modifier(&m.name, &m.ability_name)?;
+                if def.on_dynamic_value_change.is_empty() {
+                    return None;
+                }
+                Some((
                     m.owner_id.clone(),
                     m.caster_id.clone(),
-                    m.name.clone(),
                     m.ability_name.clone(),
-                )
+                    std::sync::Arc::clone(&def.on_dynamic_value_change),
+                ))
             })
         else {
             return Ok(());
         };
-        let dvc_list = self
-            .bundle
-            .lookup_modifier(&mod_name, &ability_name)
-            .map(|d| d.on_dynamic_value_change.clone())
-            .unwrap_or_default();
-        if dvc_list.is_empty() {
-            return Ok(());
-        }
         for (w_idx, watch) in dvc_list.iter().enumerate() {
             let cur_val = if watch.scope_is_caster {
                 self.entity_dynamics
@@ -1238,9 +1361,9 @@ impl BattleWorld {
                 let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
                 let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
                 let in_range = cur_val >= lo - 1e-9 && cur_val <= hi + 1e-9;
-                if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                     m.range_states
-                        .insert(("dvc".to_string(), w_idx, r_idx), in_range);
+                        .insert((RANGE_KEY_DVC, w_idx, r_idx), in_range);
                 }
                 if in_range && !rng.on_enter.is_empty() {
                     self.execute_tasks(&rng.on_enter, &mut cb_ctx)?;
@@ -1392,7 +1515,13 @@ impl BattleWorld {
                 let v = spec.eval(|h| self.resolve_hash_value(h, parent_ctx), 0.0);
                 sub_dyn.insert(*dh, v);
             }
-            for stid in sub_targets {
+            let target_count = sub_targets.len();
+            for (idx, stid) in sub_targets.into_iter().enumerate() {
+                let dyn_map = if idx + 1 == target_count {
+                    std::mem::take(&mut sub_dyn)
+                } else {
+                    sub_dyn.clone()
+                };
                 if let Some(child_uid) = self.add_modifier_with_lifecycle(
                     &stid,
                     &sub.name,
@@ -1403,7 +1532,7 @@ impl BattleWorld {
                     false,
                     Some(parent_uid),
                     sub.is_halo,
-                    sub_dyn.clone(),
+                    dyn_map,
                     FxHashMap::default(),
                     parent_ctx,
                 )? {
@@ -1450,23 +1579,23 @@ impl BattleWorld {
         event_name: &str,
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
-        let Some((mod_name, ref_name, ability_name)) = self
-            .modifier_engine
-            .get_modifier(uid)
-            .map(|m| (m.name.clone(), m.reference_mod_name.clone(), m.ability_name.clone()))
-        else {
+        let Some((first_task, extra_tasks)) = self.modifier_engine.get_modifier(uid).and_then(|m| {
+            let def = self
+                .bundle
+                .lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)?;
+            let cbs = def.callbacks_by_event.get(event_name)?;
+            let (first, rest) = cbs.split_first()?;
+            let extra = if rest.is_empty() {
+                Vec::new()
+            } else {
+                rest.iter().map(|c| c.tasks.clone()).collect()
+            };
+            Some((first.tasks.clone(), extra))
+        }) else {
             return Ok(());
         };
-        let tasks_list: Vec<std::sync::Arc<[Value]>> = {
-            let Some(def) = self.bundle.lookup_modifier_with_ref(&mod_name, &ref_name, &ability_name) else {
-                return Ok(());
-            };
-            let Some(cbs) = def.callbacks_by_event.get(event_name) else {
-                return Ok(());
-            };
-            cbs.iter().map(|c| c.tasks.clone()).collect()
-        };
-        for tasks in tasks_list {
+        self.execute_tasks(&first_task, ctx)?;
+        for tasks in extra_tasks {
             self.execute_tasks(&tasks, ctx)?;
         }
         Ok(())
@@ -1499,8 +1628,8 @@ impl BattleWorld {
                     let lo = rng.min.eval(|h| self.resolve_hash_value(h, &ctx), -1e18);
                     let hi = rng.max.eval(|h| self.resolve_hash_value(h, &ctx), 1e18);
                     let in_range = rng.contains(cur_val, lo, hi);
-                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
-                        m.range_states.insert(("apc".to_string(), w_idx, r_idx), in_range);
+                    if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
+                        m.range_states.insert((RANGE_KEY_APC, w_idx, r_idx), in_range);
                     }
                 }
             }
@@ -1524,8 +1653,8 @@ impl BattleWorld {
                     let lo = rng.min.eval(|h| self.resolve_hash_value(h, &ctx), -1e18);
                     let hi = rng.max.eval(|h| self.resolve_hash_value(h, &ctx), 1e18);
                     let in_range = rng.contains(cur_val, lo, hi);
-                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
-                        m.range_states.insert(("dvc".to_string(), w_idx, r_idx), in_range);
+                    if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
+                        m.range_states.insert((RANGE_KEY_DVC, w_idx, r_idx), in_range);
                     }
                 }
             }
@@ -1536,10 +1665,14 @@ impl BattleWorld {
     pub fn check_property_changes(&mut self, changed_owner: Option<&str>) -> Result<(), String> {
         if self.apc_defer_depth > 0 {
             if let Some(co) = changed_owner {
-                self.dirty_apc_entities.insert(co.to_string());
+                if !self.dirty_apc_entities.contains(co) {
+                    self.dirty_apc_entities.insert(co.to_string());
+                }
             } else {
-                for eid in self.entities.iter().map(|e| e.name.clone()) {
-                    self.dirty_apc_entities.insert(eid);
+                for e in &self.entities {
+                    if !self.dirty_apc_entities.contains(&e.name) {
+                        self.dirty_apc_entities.insert(e.name.clone());
+                    }
                 }
             }
             return Ok(());
@@ -1574,27 +1707,50 @@ impl BattleWorld {
         if !self.modifier_engine.has_apc_watchers() || self.watch_depth >= 8 {
             return Ok(());
         }
+        let slice = match changed_owner {
+            Some(co) => {
+                if !self.modifier_engine.has_apc_watcher_for_owner(co) {
+                    return Ok(());
+                }
+                self.modifier_engine.apc_watcher_slice_for_owner(co)
+            }
+            None => self.modifier_engine.apc_watcher_slice(),
+        };
+        let mut first_uid: Option<u64> = None;
+        let mut extra_uids: Vec<u64> = Vec::new();
+        for &uid in slice {
+            if let Some(m) = self.modifier_engine.get_modifier(uid) {
+                if changed_owner.is_some_and(|co| co != m.owner_id) {
+                    continue;
+                }
+                if first_uid.is_none() {
+                    first_uid = Some(uid);
+                } else {
+                    extra_uids.push(uid);
+                }
+            }
+        }
+        let Some(f_uid) = first_uid else {
+            return Ok(());
+        };
         self.watch_depth += 1;
-        let uids = self.modifier_engine.apc_watcher_uids();
         let mut res = Ok(());
-        for uid in uids {
+        for uid in std::iter::once(f_uid).chain(extra_uids) {
             if res.is_err() {
                 break;
             }
-            let Some((owner_id, caster_id, mod_name, ability_name)) = self
-                .modifier_engine
-                .get_modifier(uid)
-                .map(|m| (m.owner_id.clone(), m.caster_id.clone(), m.name.clone(), m.ability_name.clone()))
-            else {
-                continue;
+            let (owner_id, apc_list) = {
+                let Some(m) = self.modifier_engine.get_modifier(uid) else {
+                    continue;
+                };
+                match self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                    Some(def) if !def.on_property_change.is_empty() => {
+                        (m.owner_id.clone(), std::sync::Arc::clone(&def.on_property_change))
+                    }
+                    _ => continue,
+                }
             };
-            if changed_owner.is_some_and(|co| co != owner_id) {
-                continue;
-            }
-            let apc_list = match self.bundle.lookup_modifier(&mod_name, &ability_name) {
-                Some(def) if !def.on_property_change.is_empty() => def.on_property_change.clone(),
-                _ => continue,
-            };
+            let mut cached_meta: Option<(String, String)> = None;
             for (w_idx, watch) in apc_list.iter().enumerate() {
                 if res.is_err() {
                     break;
@@ -1609,32 +1765,71 @@ impl BattleWorld {
                     if res.is_err() {
                         break;
                     }
-                    let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
-                    cb_ctx.modifier_owner_id = Some(owner_id.clone());
-                    cb_ctx.modifier_uid = Some(uid);
-                    cb_ctx.param_entity_id = Some(owner_id.clone());
-                    cb_ctx.change_value = delta;
-                    cb_ctx.change_raw_delta = delta;
-                    cb_ctx.change_clamped_add = delta;
-                    let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
-                    let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
-                    let in_range = rng.contains(cur_val, lo, hi);
-                    let key = ("apc".to_string(), w_idx, r_idx);
-                    let was_in = self
-                        .modifier_engine
-                        .get_modifier(uid)
-                        .and_then(|m| m.range_states.get(&key).copied())
-                        .unwrap_or(false);
-                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
-                        m.range_states.insert(key, in_range);
-                    }
-                    if !was_in && in_range && !rng.on_enter.is_empty() {
-                        res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
-                    } else if was_in && !in_range && !rng.on_exit.is_empty() {
-                        res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
-                    }
-                    if res.is_ok() && (in_range || rng.trigger_clamped_change) && !rng.on_change.is_empty() {
-                        res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                    let key = (RANGE_KEY_APC, w_idx, r_idx);
+                    if let (Some(lo), Some(hi)) = (rng.min.as_fixed(), rng.max.as_fixed()) {
+                        let in_range = rng.contains(cur_val, lo, hi);
+                        let was_in = self
+                            .modifier_engine
+                            .get_modifier_mut_preserving_flags(uid)
+                            .and_then(|m| m.range_states.insert(key, in_range))
+                            .unwrap_or(false);
+                        let fire_enter = !was_in && in_range && !rng.on_enter.is_empty();
+                        let fire_exit = !fire_enter && was_in && !in_range && !rng.on_exit.is_empty();
+                        let fire_change = (in_range || rng.trigger_clamped_change) && !rng.on_change.is_empty();
+                        if !(fire_enter || fire_exit || fire_change) {
+                            continue;
+                        }
+                        let (caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
+                            self.modifier_engine
+                                .get_modifier(uid)
+                                .map(|m| (m.caster_id.clone(), m.ability_name.clone()))
+                                .unwrap_or_default()
+                        });
+                        let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
+                        cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                        cb_ctx.modifier_uid = Some(uid);
+                        cb_ctx.param_entity_id = Some(owner_id.clone());
+                        cb_ctx.change_value = delta;
+                        cb_ctx.change_raw_delta = delta;
+                        cb_ctx.change_clamped_add = delta;
+                        if fire_enter {
+                            res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                        } else if fire_exit {
+                            res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                        }
+                        if res.is_ok() && fire_change {
+                            res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                        }
+                    } else {
+                        let (caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
+                            self.modifier_engine
+                                .get_modifier(uid)
+                                .map(|m| (m.caster_id.clone(), m.ability_name.clone()))
+                                .unwrap_or_default()
+                        });
+                        let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
+                        cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                        cb_ctx.modifier_uid = Some(uid);
+                        cb_ctx.param_entity_id = Some(owner_id.clone());
+                        cb_ctx.change_value = delta;
+                        cb_ctx.change_raw_delta = delta;
+                        cb_ctx.change_clamped_add = delta;
+                        let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
+                        let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
+                        let in_range = rng.contains(cur_val, lo, hi);
+                        let was_in = self
+                            .modifier_engine
+                            .get_modifier_mut_preserving_flags(uid)
+                            .and_then(|m| m.range_states.insert(key, in_range))
+                            .unwrap_or(false);
+                        if !was_in && in_range && !rng.on_enter.is_empty() {
+                            res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                        } else if was_in && !in_range && !rng.on_exit.is_empty() {
+                            res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                        }
+                        if res.is_ok() && (in_range || rng.trigger_clamped_change) && !rng.on_change.is_empty() {
+                            res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                        }
                     }
                 }
             }
@@ -1655,31 +1850,78 @@ impl BattleWorld {
         if (new_val - old_val).abs() < 1e-12 || self.watch_depth >= 8 {
             return Ok(());
         }
-        if mod_uid.is_none() && !self.modifier_engine.has_dvc_watchers() {
-            return Ok(());
+        let mut first_uid: Option<u64> = None;
+        let mut extra_uids: Vec<u64> = Vec::new();
+        if let Some(u) = mod_uid {
+            if let Some(m) = self.modifier_engine.get_modifier(u) {
+                if let Some(def) = self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                    let has_match = def.on_dynamic_value_change.iter().any(|w| {
+                        w.key_hash == key_hash
+                            && target_entity.is_none_or(|te| {
+                                let expected = if w.scope_is_caster {
+                                    m.caster_id.as_str()
+                                } else {
+                                    m.owner_id.as_str()
+                                };
+                                expected == te
+                            })
+                    });
+                    if has_match {
+                        first_uid = Some(u);
+                    }
+                }
+            }
+        } else {
+            if !self.modifier_engine.has_dvc_watcher_for_key(key_hash) {
+                return Ok(());
+            }
+            for &uid in self.modifier_engine.dvc_watcher_slice_for_key(key_hash) {
+                if let Some(m) = self.modifier_engine.get_modifier(uid) {
+                    if let Some(def) = self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                        let has_match = def.on_dynamic_value_change.iter().any(|w| {
+                            w.key_hash == key_hash
+                                && target_entity.is_none_or(|te| {
+                                    let expected = if w.scope_is_caster {
+                                        m.caster_id.as_str()
+                                    } else {
+                                        m.owner_id.as_str()
+                                    };
+                                    expected == te
+                                })
+                        });
+                        if has_match {
+                            if first_uid.is_none() {
+                                first_uid = Some(uid);
+                            } else {
+                                extra_uids.push(uid);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        self.watch_depth += 1;
-        let uids = match mod_uid {
-            Some(u) => vec![u],
-            None => self.modifier_engine.dvc_watcher_uids(),
+        let Some(f_uid) = first_uid else {
+            return Ok(());
         };
+        self.watch_depth += 1;
         let mut res = Ok(());
         let delta = new_val - old_val;
-        for uid in uids {
+        for uid in std::iter::once(f_uid).chain(extra_uids) {
             if res.is_err() {
                 break;
             }
-            let Some((owner_id, caster_id, mod_name, ability_name)) = self
-                .modifier_engine
-                .get_modifier(uid)
-                .map(|m| (m.owner_id.clone(), m.caster_id.clone(), m.name.clone(), m.ability_name.clone()))
-            else {
-                continue;
+            let dvc_list = {
+                let Some(m) = self.modifier_engine.get_modifier(uid) else {
+                    continue;
+                };
+                match self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                    Some(def) if !def.on_dynamic_value_change.is_empty() => {
+                        std::sync::Arc::clone(&def.on_dynamic_value_change)
+                    }
+                    _ => continue,
+                }
             };
-            let dvc_list = match self.bundle.lookup_modifier(&mod_name, &ability_name) {
-                Some(def) if !def.on_dynamic_value_change.is_empty() => def.on_dynamic_value_change.clone(),
-                _ => continue,
-            };
+            let mut cached_meta: Option<(String, String, String)> = None;
             for (w_idx, watch) in dvc_list.iter().enumerate() {
                 if res.is_err() {
                     break;
@@ -1688,12 +1930,15 @@ impl BattleWorld {
                     continue;
                 }
                 if let Some(te) = target_entity {
-                    let expected = if watch.scope_is_caster {
-                        caster_id.as_str()
-                    } else {
-                        owner_id.as_str()
-                    };
-                    if expected != te {
+                    let matches = self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                        let expected = if watch.scope_is_caster {
+                            m.caster_id.as_str()
+                        } else {
+                            m.owner_id.as_str()
+                        };
+                        expected == te
+                    });
+                    if !matches {
                         continue;
                     }
                 }
@@ -1701,32 +1946,71 @@ impl BattleWorld {
                     if res.is_err() {
                         break;
                     }
-                    let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
-                    cb_ctx.modifier_owner_id = Some(owner_id.clone());
-                    cb_ctx.modifier_uid = Some(uid);
-                    cb_ctx.param_entity_id = Some(owner_id.clone());
-                    cb_ctx.change_value = delta;
-                    cb_ctx.change_raw_delta = delta;
-                    cb_ctx.change_clamped_add = delta;
-                    let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
-                    let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
-                    let in_range = rng.contains(new_val, lo, hi);
-                    let key = ("dvc".to_string(), w_idx, r_idx);
-                    let was_in = self
-                        .modifier_engine
-                        .get_modifier(uid)
-                        .and_then(|m| m.range_states.get(&key).copied())
-                        .unwrap_or(false);
-                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
-                        m.range_states.insert(key, in_range);
-                    }
-                    if !was_in && in_range && !rng.on_enter.is_empty() {
-                        res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
-                    } else if was_in && !in_range && !rng.on_exit.is_empty() {
-                        res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
-                    }
-                    if res.is_ok() && (in_range || rng.trigger_clamped_change) && !rng.on_change.is_empty() {
-                        res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                    let key = (RANGE_KEY_DVC, w_idx, r_idx);
+                    if let (Some(lo), Some(hi)) = (rng.min.as_fixed(), rng.max.as_fixed()) {
+                        let in_range = rng.contains(new_val, lo, hi);
+                        let was_in = self
+                            .modifier_engine
+                            .get_modifier_mut_preserving_flags(uid)
+                            .and_then(|m| m.range_states.insert(key, in_range))
+                            .unwrap_or(false);
+                        let fire_enter = !was_in && in_range && !rng.on_enter.is_empty();
+                        let fire_exit = !fire_enter && was_in && !in_range && !rng.on_exit.is_empty();
+                        let fire_change = (in_range || rng.trigger_clamped_change) && !rng.on_change.is_empty();
+                        if !(fire_enter || fire_exit || fire_change) {
+                            continue;
+                        }
+                        let (owner_id, caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
+                            self.modifier_engine
+                                .get_modifier(uid)
+                                .map(|m| (m.owner_id.clone(), m.caster_id.clone(), m.ability_name.clone()))
+                                .unwrap_or_default()
+                        });
+                        let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
+                        cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                        cb_ctx.modifier_uid = Some(uid);
+                        cb_ctx.param_entity_id = Some(owner_id.clone());
+                        cb_ctx.change_value = delta;
+                        cb_ctx.change_raw_delta = delta;
+                        cb_ctx.change_clamped_add = delta;
+                        if fire_enter {
+                            res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                        } else if fire_exit {
+                            res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                        }
+                        if res.is_ok() && fire_change {
+                            res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                        }
+                    } else {
+                        let (owner_id, caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
+                            self.modifier_engine
+                                .get_modifier(uid)
+                                .map(|m| (m.owner_id.clone(), m.caster_id.clone(), m.ability_name.clone()))
+                                .unwrap_or_default()
+                        });
+                        let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
+                        cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                        cb_ctx.modifier_uid = Some(uid);
+                        cb_ctx.param_entity_id = Some(owner_id.clone());
+                        cb_ctx.change_value = delta;
+                        cb_ctx.change_raw_delta = delta;
+                        cb_ctx.change_clamped_add = delta;
+                        let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
+                        let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
+                        let in_range = rng.contains(new_val, lo, hi);
+                        let was_in = self
+                            .modifier_engine
+                            .get_modifier_mut_preserving_flags(uid)
+                            .and_then(|m| m.range_states.insert(key, in_range))
+                            .unwrap_or(false);
+                        if !was_in && in_range && !rng.on_enter.is_empty() {
+                            res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                        } else if was_in && !in_range && !rng.on_exit.is_empty() {
+                            res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                        }
+                        if res.is_ok() && (in_range || rng.trigger_clamped_change) && !rng.on_change.is_empty() {
+                            res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                        }
                     }
                 }
             }
@@ -1761,65 +2045,111 @@ impl BattleWorld {
         if !self.modifier_engine.has_epc_watchers() || self.watch_depth >= 8 {
             return Ok(());
         }
+        let mut first_uid: Option<u64> = None;
+        let mut extra_uids: Vec<u64> = Vec::new();
+        for &uid in self.modifier_engine.epc_watcher_slice() {
+            if self.modifier_engine.get_modifier(uid).is_some() {
+                if first_uid.is_none() {
+                    first_uid = Some(uid);
+                } else {
+                    extra_uids.push(uid);
+                }
+            }
+        }
+        let Some(f_uid) = first_uid else {
+            return Ok(());
+        };
         self.watch_depth += 1;
-        let uids = self.modifier_engine.epc_watcher_uids();
         let mut res = Ok(());
-        for uid in uids {
+        for uid in std::iter::once(f_uid).chain(extra_uids) {
             if res.is_err() {
                 break;
             }
-            let Some((owner_id, caster_id, mod_name, ability_name)) = self
-                .modifier_engine
-                .get_modifier(uid)
-                .map(|m| {
-                    (
-                        m.owner_id.clone(),
-                        m.caster_id.clone(),
-                        m.name.clone(),
-                        m.ability_name.clone(),
-                    )
-                })
-            else {
-                continue;
-            };
-            let epc_list = match self.bundle.lookup_modifier(&mod_name, &ability_name) {
-                Some(def) if !def.on_elation_point_change.is_empty() => {
-                    def.on_elation_point_change.clone()
+            let epc_list = {
+                let Some(m) = self.modifier_engine.get_modifier(uid) else {
+                    continue;
+                };
+                match self.bundle.lookup_modifier(&m.name, &m.ability_name) {
+                    Some(def) if !def.on_elation_point_change.is_empty() => {
+                        std::sync::Arc::clone(&def.on_elation_point_change)
+                    }
+                    _ => continue,
                 }
-                _ => continue,
             };
+            let mut cached_meta: Option<(String, String, String)> = None;
             for (r_idx, rng) in epc_list.iter().enumerate() {
                 if res.is_err() {
                     break;
                 }
-                let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
-                cb_ctx.modifier_owner_id = Some(owner_id.clone());
-                cb_ctx.modifier_uid = Some(uid);
-                cb_ctx.param_entity_id = Some(owner_id.clone());
-                cb_ctx.change_value = delta;
-                cb_ctx.change_raw_delta = delta;
-                cb_ctx.change_clamped_add = delta;
-                let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
-                let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
-                let now_in = new_val >= lo - 1e-9 && new_val <= hi + 1e-9;
-                let default_was_in = old_val >= lo - 1e-9 && old_val <= hi + 1e-9;
-                let key = ("epc".to_string(), 0, r_idx);
-                let was_in = self
-                    .modifier_engine
-                    .get_modifier(uid)
-                    .and_then(|m| m.range_states.get(&key).copied())
-                    .unwrap_or(default_was_in);
-                if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
-                    m.range_states.insert(key, now_in);
-                }
-                if now_in && !was_in && !rng.on_enter.is_empty() {
-                    res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
-                }
-                if res.is_ok() && now_in && !rng.on_change.is_empty() {
-                    res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
-                }
-                if res.is_ok() && !now_in && was_in && !rng.on_exit.is_empty() {
-                    res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                let key = (RANGE_KEY_EPC, 0, r_idx);
+                if let (Some(lo), Some(hi)) = (rng.min.as_fixed(), rng.max.as_fixed()) {
+                    let now_in = new_val >= lo - 1e-9 && new_val <= hi + 1e-9;
+                    let default_was_in = old_val >= lo - 1e-9 && old_val <= hi + 1e-9;
+                    let was_in = self
+                        .modifier_engine
+                        .get_modifier_mut_preserving_flags(uid)
+                        .and_then(|m| m.range_states.insert(key, now_in))
+                        .unwrap_or(default_was_in);
+                    let fire_enter = now_in && !was_in && !rng.on_enter.is_empty();
+                    let fire_change = now_in && !rng.on_change.is_empty();
+                    let fire_exit = !now_in && was_in && !rng.on_exit.is_empty();
+                    if !(fire_enter || fire_change || fire_exit) {
+                        continue;
+                    }
+                    let (owner_id, caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
+                        self.modifier_engine
+                            .get_modifier(uid)
+                            .map(|m| (m.owner_id.clone(), m.caster_id.clone(), m.ability_name.clone()))
+                            .unwrap_or_default()
+                    });
+                    let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
+                    cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                    cb_ctx.modifier_uid = Some(uid);
+                    cb_ctx.param_entity_id = Some(owner_id.clone());
+                    cb_ctx.change_value = delta;
+                    cb_ctx.change_raw_delta = delta;
+                    cb_ctx.change_clamped_add = delta;
+                    if fire_enter {
+                        res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                    }
+                    if res.is_ok() && fire_change {
+                        res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                    }
+                    if res.is_ok() && fire_exit {
+                        res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                    }
+                } else {
+                    let (owner_id, caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
+                        self.modifier_engine
+                            .get_modifier(uid)
+                            .map(|m| (m.owner_id.clone(), m.caster_id.clone(), m.ability_name.clone()))
+                            .unwrap_or_default()
+                    });
+                    let mut cb_ctx = ExecutionContext::new(caster_id.clone(), ability_name.clone());
+                    cb_ctx.modifier_owner_id = Some(owner_id.clone());
+                    cb_ctx.modifier_uid = Some(uid);
+                    cb_ctx.param_entity_id = Some(owner_id.clone());
+                    cb_ctx.change_value = delta;
+                    cb_ctx.change_raw_delta = delta;
+                    cb_ctx.change_clamped_add = delta;
+                    let lo = rng.min.eval(|h| self.resolve_hash_value(h, &cb_ctx), -1e18);
+                    let hi = rng.max.eval(|h| self.resolve_hash_value(h, &cb_ctx), 1e18);
+                    let now_in = new_val >= lo - 1e-9 && new_val <= hi + 1e-9;
+                    let default_was_in = old_val >= lo - 1e-9 && old_val <= hi + 1e-9;
+                    let was_in = self
+                        .modifier_engine
+                        .get_modifier_mut_preserving_flags(uid)
+                        .and_then(|m| m.range_states.insert(key, now_in))
+                        .unwrap_or(default_was_in);
+                    if now_in && !was_in && !rng.on_enter.is_empty() {
+                        res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                    }
+                    if res.is_ok() && now_in && !rng.on_change.is_empty() {
+                        res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                    }
+                    if res.is_ok() && !now_in && was_in && !rng.on_exit.is_empty() {
+                        res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                    }
                 }
             }
         }

@@ -152,7 +152,7 @@ pub struct TurnSimulator {
     pub(crate) turn_began_broken: bool,
     pub(crate) turn_primary_action_done: bool,
 
-    pub skill_sets: FxHashMap<String, ActorSkillSet>,
+    pub skill_sets: crate::vm::executor::Shared<FxHashMap<String, ActorSkillSet>>,
     pub(crate) enemy_turn_cursor: FxHashMap<String, usize>,
     pub enemy_ai_states: FxHashMap<String, EnemyAIState>,
     pub(crate) pending_waves: Vec<WaveSpec>,
@@ -198,7 +198,7 @@ impl TurnSimulator {
             av_batch_seq: 0,
             turn_began_broken: false,
             turn_primary_action_done: false,
-            skill_sets: FxHashMap::default(),
+            skill_sets: crate::vm::executor::Shared::default(),
             enemy_turn_cursor: FxHashMap::default(),
             enemy_ai_states: FxHashMap::default(),
             pending_waves: Vec::new(),
@@ -215,6 +215,110 @@ impl TurnSimulator {
             enemy_windwalk_names: FxHashSet::default(),
             enemy_windwalk_events: Vec::new(),
             has_windwalk_events: false,
+        }
+    }
+
+    /// Enable fast search-only mode on this simulator, seeding aggregate score accumulators
+    /// from any existing `damage_log` / `turn_log` entries so mid-battle clones remain exact.
+    pub fn enable_score_only(&mut self) {
+        if self.world.score_only {
+            return;
+        }
+        let mut non_player: FxHashSet<&str> = FxHashSet::default();
+        for e in &self.world.entities {
+            if e.is_enemy || e.is_countdown {
+                non_player.insert(e.name.as_str());
+            }
+        }
+        for name in &self.world.removed_non_player_names {
+            non_player.insert(name.as_str());
+        }
+        let mut total_dmg = 0.0_f64;
+        let mut total_hits = 0usize;
+        let mut player_dmg = 0.0_f64;
+        let mut player_hits = 0usize;
+        let mut by_actor: FxHashMap<String, f64> = FxHashMap::default();
+        for rec in &self.world.damage_log {
+            let d = rec.breakdown.final_damage;
+            total_dmg += d;
+            total_hits += 1;
+            if !non_player.contains(rec.attacker_id.as_str()) {
+                player_dmg += d;
+                player_hits += 1;
+                *by_actor.entry(rec.attacker_id.clone()).or_insert(0.0) += d;
+            }
+        }
+        let mut ult_count = 0usize;
+        let mut wave_clear_avs: Vec<f64> = Vec::new();
+        let mut prev_wave: Option<i32> = None;
+        let mut prev_av = 0.0_f64;
+        let mut ally_casts: FxHashMap<String, usize> = FxHashMap::default();
+        for ev in &self.turn_log {
+            if ev.action_kind == "Ultimate" {
+                ult_count += 1;
+            }
+            if let Some(pw) = prev_wave {
+                if ev.wave > pw {
+                    wave_clear_avs.push(prev_av);
+                }
+            }
+            prev_wave = Some(ev.wave);
+            prev_av = ev.av;
+            if matches!(ev.action_kind.as_str(), "Skill" | "Ultimate" | "Servant")
+                && ev.targets.first().is_some_and(|t| {
+                    self.world
+                        .get_entity(t)
+                        .is_some_and(|te| !te.is_enemy && !te.is_battle_event)
+                })
+            {
+                *ally_casts.entry(ev.actor_name.clone()).or_insert(0) += 1;
+            }
+        }
+        self.world.score_total_damage = total_dmg;
+        self.world.score_total_hits = total_hits;
+        self.world.score_player_damage = player_dmg;
+        self.world.score_player_hits = player_hits;
+        self.world.score_by_actor_damage = by_actor;
+        self.world.score_ult_count = ult_count;
+        self.world.score_wave_clear_avs = wave_clear_avs;
+        self.world.score_prev_wave = prev_wave;
+        self.world.score_prev_av = prev_av;
+        self.world.score_turn_count = self.turn_log.len();
+        self.world.score_ally_cast_counts = ally_casts;
+        self.world.score_only = true;
+    }
+
+    #[inline]
+    pub(crate) fn record_turn_score(&mut self, actor_name: &str, action_kind: &str, first_target: Option<&str>) {
+        let wave = self.world.current_wave;
+        let av = self.world.current_av;
+        self.world.score_turn_count += 1;
+        if action_kind == "Ultimate" {
+            self.world.score_ult_count += 1;
+        }
+        if let Some(pw) = self.world.score_prev_wave {
+            if wave > pw {
+                self.world.score_wave_clear_avs.push(self.world.score_prev_av);
+            }
+        }
+        self.world.score_prev_wave = Some(wave);
+        self.world.score_prev_av = av;
+        if matches!(action_kind, "Skill" | "Ultimate" | "Servant") {
+            if let Some(t) = first_target {
+                if self
+                    .world
+                    .get_entity(t)
+                    .is_some_and(|te| !te.is_enemy && !te.is_battle_event)
+                {
+                    if let Some(c) = self.world.score_ally_cast_counts.get_mut(actor_name) {
+                        *c += 1;
+                    } else {
+                        self.world
+                            .score_ally_cast_counts
+                            .insert(actor_name.to_string(), 1);
+                    }
+                }
+            }
         }
     }
 
@@ -960,19 +1064,29 @@ impl TurnSimulator {
                     }
                 });
                 if let Some(seq) = seq_opt {
-                    let prev_ally_casts = self
-                        .turn_log
-                        .iter()
-                        .filter(|ev| {
-                            ev.actor_name == actor_name
-                                && matches!(ev.action_kind.as_str(), "Skill" | "Ultimate" | "Servant")
-                                && ev.targets.first().is_some_and(|t| {
-                                    self.world
-                                        .get_entity(t)
-                                        .is_some_and(|te| !te.is_enemy && !te.is_battle_event)
-                                })
-                        })
-                        .count();
+                    let prev_ally_casts = if self.world.score_only {
+                        self.world
+                            .score_ally_cast_counts
+                            .get(actor_name)
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        self.turn_log
+                            .iter()
+                            .filter(|ev| {
+                                ev.actor_name == actor_name
+                                    && matches!(
+                                        ev.action_kind.as_str(),
+                                        "Skill" | "Ultimate" | "Servant"
+                                    )
+                                    && ev.targets.first().is_some_and(|t| {
+                                        self.world
+                                            .get_entity(t)
+                                            .is_some_and(|te| !te.is_enemy && !te.is_battle_event)
+                                    })
+                            })
+                            .count()
+                    };
                     let desired = &seq[prev_ally_casts.min(seq.len() - 1)];
                     if picked.iter().any(|n| n == desired) {
                         return vec![desired.clone()];
@@ -1895,29 +2009,33 @@ impl TurnSimulator {
                             settle_ctx.param_flags.push("CallBack_SettleSkillOrInsertAbility".to_string());
                             self.world.dispatch_event("CheckParamFlagCallBack", None, &mut settle_ctx)?;
                             self.complete_deathrattle_action(&actor_name, intent.priority_key.as_deref())?;
-                            let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                                .iter()
-                                .map(|r| r.breakdown.final_damage)
-                                .sum();
-                            let mut logged_targets: Vec<String> = Vec::new();
-                            for r in &self.world.damage_log[dmg_before..] {
-                                if !logged_targets.contains(&r.target_id) {
-                                    logged_targets.push(r.target_id.clone());
+                            if self.world.score_only {
+                                self.record_turn_score(&actor_name, &skill_type, None);
+                            } else {
+                                let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
+                                    .iter()
+                                    .map(|r| r.breakdown.final_damage)
+                                    .sum();
+                                let mut logged_targets: Vec<String> = Vec::new();
+                                for r in &self.world.damage_log[dmg_before..] {
+                                    if !logged_targets.contains(&r.target_id) {
+                                        logged_targets.push(r.target_id.clone());
+                                    }
                                 }
+                                self.turn_log.push(TurnEventRecord {
+                                    turn_id: self.world.current_turn_id,
+                                    action_seq: self.action_seq,
+                                    wave: self.world.current_wave,
+                                    av: self.world.current_av,
+                                    cycle: self.current_cycle(),
+                                    actor_name,
+                                    action_kind: skill_type,
+                                    ability_name,
+                                    sp_after: self.world.sp.current_sp,
+                                    damage_dealt: dmg_dealt,
+                                    targets: logged_targets,
+                                });
                             }
-                            self.turn_log.push(TurnEventRecord {
-                                turn_id: self.world.current_turn_id,
-                                action_seq: self.action_seq,
-                                wave: self.world.current_wave,
-                                av: self.world.current_av,
-                                cycle: self.current_cycle(),
-                                actor_name,
-                                action_kind: skill_type,
-                                ability_name,
-                                sp_after: self.world.sp.current_sp,
-                                damage_dealt: dmg_dealt,
-                                targets: logged_targets,
-                            });
                             executed += 1;
                         }
                         ScheduledPayload::ElationUnit { unit } => {
@@ -1990,29 +2108,33 @@ impl TurnSimulator {
                                         self.world.active_skill_sp_base = prev_sp_base;
                                     }
                                     res?;
-                                    let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                                        .iter()
-                                        .map(|r| r.breakdown.final_damage)
-                                        .sum();
-                                    let mut logged_targets: Vec<String> = Vec::new();
-                                    for r in &self.world.damage_log[dmg_before..] {
-                                        if !logged_targets.contains(&r.target_id) {
-                                            logged_targets.push(r.target_id.clone());
+                                    if self.world.score_only {
+                                        self.record_turn_score(&unit.tid, "Elation", None);
+                                    } else {
+                                        let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
+                                            .iter()
+                                            .map(|r| r.breakdown.final_damage)
+                                            .sum();
+                                        let mut logged_targets: Vec<String> = Vec::new();
+                                        for r in &self.world.damage_log[dmg_before..] {
+                                            if !logged_targets.contains(&r.target_id) {
+                                                logged_targets.push(r.target_id.clone());
+                                            }
                                         }
+                                        self.turn_log.push(TurnEventRecord {
+                                            turn_id: self.world.current_turn_id,
+                                            action_seq: self.action_seq,
+                                            wave: self.world.current_wave,
+                                            av: self.world.current_av,
+                                            cycle: self.current_cycle(),
+                                            actor_name: unit.tid,
+                                            action_kind: "Elation".to_string(),
+                                            ability_name: unit.entry_ab,
+                                            sp_after: self.world.sp.current_sp,
+                                            damage_dealt: dmg_dealt,
+                                            targets: logged_targets,
+                                        });
                                     }
-                                    self.turn_log.push(TurnEventRecord {
-                                        turn_id: self.world.current_turn_id,
-                                        action_seq: self.action_seq,
-                                        wave: self.world.current_wave,
-                                        av: self.world.current_av,
-                                        cycle: self.current_cycle(),
-                                        actor_name: unit.tid,
-                                        action_kind: "Elation".to_string(),
-                                        ability_name: unit.entry_ab,
-                                        sp_after: self.world.sp.current_sp,
-                                        damage_dealt: dmg_dealt,
-                                        targets: logged_targets,
-                                    });
                                     executed += 1;
                                 }
                             }
@@ -2902,5 +3024,82 @@ mod tests {
                 .modifier_engine
                 .has_behavior_flag(&actor, "DisableBPSkill", None);
         assert!(skill_disabled);
+    }
+
+    #[test]
+    fn test_score_only_parity_from_start_and_mid_battle_and_shared_skill_sets() {
+        let base = sample_battle();
+        let cloned = base.clone();
+        assert!(std::sync::Arc::ptr_eq(&base.skill_sets.0, &cloned.skill_sets.0));
+
+        // Full-log reference run across wave transition (Wave 1 enemy deals damage then despawns)
+        let mut full = sample_battle();
+        let sum_full = full.run_until_av(250.0, 50).unwrap();
+        let mut non_player: FxHashSet<&str> = FxHashSet::default();
+        for e in &full.world.entities {
+            if e.is_enemy || e.is_countdown {
+                non_player.insert(e.name.as_str());
+            }
+        }
+        for name in &full.world.removed_non_player_names {
+            non_player.insert(name.as_str());
+        }
+        let mut ref_pdmg = 0.0_f64;
+        let mut ref_phits = 0usize;
+        let mut ref_by_actor: FxHashMap<String, f64> = FxHashMap::default();
+        for r in &full.world.damage_log {
+            if non_player.contains(r.attacker_id.as_str()) {
+                continue;
+            }
+            ref_pdmg += r.breakdown.final_damage;
+            ref_phits += 1;
+            *ref_by_actor.entry(r.attacker_id.clone()).or_insert(0.0) += r.breakdown.final_damage;
+        }
+        let ref_ults = full.turn_log.iter().filter(|t| t.action_kind == "Ultimate").count();
+        let mut ref_wave_avs: Vec<f64> = Vec::new();
+        let mut prev_w: Option<i32> = None;
+        let mut prev_av = 0.0_f64;
+        for ev in &full.turn_log {
+            if let Some(pw) = prev_w {
+                if ev.wave > pw {
+                    ref_wave_avs.push(prev_av);
+                }
+            }
+            prev_w = Some(ev.wave);
+            prev_av = ev.av;
+        }
+
+        // score_only from t=0
+        let mut fast = sample_battle();
+        fast.enable_score_only();
+        let sum_fast = fast.run_until_av(250.0, 50).unwrap();
+        assert_eq!(sum_fast.total_turns, sum_full.total_turns);
+        assert_eq!(sum_fast.total_hits, sum_full.total_hits);
+        assert_eq!(sum_fast.final_wave, sum_full.final_wave);
+        assert!((sum_fast.final_av - sum_full.final_av).abs() < 1e-9);
+        assert!((sum_fast.total_damage - sum_full.total_damage).abs() < 1e-6);
+        assert!(fast.world.damage_log.is_empty());
+        assert!(fast.turn_log.is_empty());
+        assert!((fast.world.score_player_damage - ref_pdmg).abs() < 1e-6);
+        assert_eq!(fast.world.score_player_hits, ref_phits);
+        assert_eq!(fast.world.score_ult_count, ref_ults);
+        assert_eq!(fast.world.score_wave_clear_avs, ref_wave_avs);
+        assert_eq!(fast.world.score_by_actor_damage.len(), ref_by_actor.len());
+        for (k, v) in &ref_by_actor {
+            assert!((fast.world.score_by_actor_damage[k] - v).abs() < 1e-6);
+        }
+
+        // score_only enabled mid-battle
+        let mut mid = sample_battle();
+        mid.run_until_av(80.0, 50).unwrap();
+        assert!(!mid.world.damage_log.is_empty());
+        mid.enable_score_only();
+        let sum_mid = mid.run_until_av(250.0, 50).unwrap();
+        assert_eq!(sum_mid.total_hits, sum_full.total_hits);
+        assert!((sum_mid.total_damage - sum_full.total_damage).abs() < 1e-6);
+        assert!((mid.world.score_player_damage - ref_pdmg).abs() < 1e-6);
+        assert_eq!(mid.world.score_player_hits, ref_phits);
+        assert_eq!(mid.world.score_ult_count, ref_ults);
+        assert_eq!(mid.world.score_wave_clear_avs, ref_wave_avs);
     }
 }

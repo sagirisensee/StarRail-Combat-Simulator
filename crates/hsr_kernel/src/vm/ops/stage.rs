@@ -249,7 +249,7 @@ impl BattleWorld {
                 let after_uids = self.modifier_engine.get_owner_modifier_uids(tid, None);
                 for uid in after_uids {
                     if !before_uids.contains(&uid) {
-                        if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                        if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                             if m.ability_name == *ab_name {
                                 for (pidx, &val) in params.iter().enumerate() {
                                     if pidx < MAZE_BUFF_PARAM_HASHES.len() {

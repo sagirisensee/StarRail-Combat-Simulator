@@ -879,9 +879,13 @@ fn complete_rollout(
     av_budget: f64,
     max_turns: usize,
     profile: &CompositeProfile,
+    score_only: bool,
 ) -> Result<(RolloutMetrics, BattleSummary, TurnSimulator), String> {
     let t0 = Instant::now();
     let mut sim = node.sim.clone();
+    if score_only {
+        sim.enable_score_only();
+    }
     let mut turns_taken = node.turns_taken;
     let mut held_rules = node.held_rules.clone();
     let mut pending_ult_targets = node.pending_ult_targets.clone();
@@ -959,7 +963,7 @@ fn evaluate_frontier_parallel(
     if n_jobs <= 1 || candidates.len() <= 1 {
         let mut out = Vec::with_capacity(candidates.len());
         for (idx, node) in candidates.iter().enumerate() {
-            let (m, s, sim) = complete_rollout(node, policies, av_budget, max_turns, profile)?;
+            let (m, s, sim) = complete_rollout(node, policies, av_budget, max_turns, profile, true)?;
             out.push((idx, m, s, sim));
         }
         return Ok(out);
@@ -995,7 +999,7 @@ fn evaluate_frontier_parallel(
                     let Some((idx, node)) = item else {
                         break;
                     };
-                    match complete_rollout(&node, policies, av_budget, max_turns, profile) {
+                    match complete_rollout(&node, policies, av_budget, max_turns, profile, true) {
                         Ok((m, sum, sim)) => {
                             results.lock().unwrap().push((idx, m, sum, sim));
                         }
@@ -1074,11 +1078,13 @@ pub fn beam_search_ult_timing_with_progress(
 
     // Baseline = standard auto_ult = true rollout from t = 0.
     let (baseline_metrics, mut best_summary, mut best_sim) =
-        complete_rollout(&root_node, &policies, cfg.av_budget, cfg.max_turns, profile)?;
+        complete_rollout(&root_node, &policies, cfg.av_budget, cfg.max_turns, profile, false)?;
     let mut best_metrics = baseline_metrics.clone();
     let mut best_decisions: Vec<UltDecision> = Vec::new();
     let mut best_turn_flips: Vec<ActionFlip> = Vec::new();
+    let mut best_replay: Option<(BeamNode, f64)> = None;
     let mut runner_up: Option<BeamCandidate> = None;
+    let mut runner_up_replay: Option<(BeamNode, f64)> = None;
     let mut evaluations = 1usize;
 
     let mut frontier: Vec<BeamNode> = vec![root_node];
@@ -1605,6 +1611,7 @@ pub fn beam_search_ult_timing_with_progress(
                             decisions: best_decisions.clone(),
                             turn_flips: best_turn_flips.clone(),
                         });
+                        runner_up_replay = best_replay.clone();
                     }
                 } else if runner_up.as_ref().is_some_and(|ru| {
                     !is_distinct_beam_path(
@@ -1617,12 +1624,14 @@ pub fn beam_search_ult_timing_with_progress(
                     )
                 }) {
                     runner_up = None;
+                    runner_up_replay = None;
                 }
                 best_metrics = m.clone();
                 best_summary = sum.clone();
                 best_sim = sim.clone();
                 best_decisions = cand_dec.clone();
                 best_turn_flips = cand_flips.clone();
+                best_replay = Some((next_candidates[*cand_idx].clone(), eff_av_budget));
             } else if is_distinct_beam_path(
                 cand_dec,
                 cand_flips,
@@ -1646,6 +1655,7 @@ pub fn beam_search_ult_timing_with_progress(
                         decisions: cand_dec.clone(),
                         turn_flips: cand_flips.clone(),
                     });
+                    runner_up_replay = Some((next_candidates[*cand_idx].clone(), eff_av_budget));
                 }
             }
         }
@@ -1779,6 +1789,25 @@ pub fn beam_search_ult_timing_with_progress(
             break;
         }
         frontier = pruned;
+    }
+
+    if best_sim.world.score_only {
+        if let Some((bnode, b_av)) = best_replay {
+            let (bm, bs, bsim) =
+                complete_rollout(&bnode, &policies, b_av, cfg.max_turns, profile, false)?;
+            best_metrics = bm;
+            best_summary = bs;
+            best_sim = bsim;
+        }
+    }
+    if let (Some(ref mut ru), Some((rnode, r_av))) = (&mut runner_up, runner_up_replay) {
+        if ru.sim.world.score_only {
+            let (rm, rs, rsim) =
+                complete_rollout(&rnode, &policies, r_av, cfg.max_turns, profile, false)?;
+            ru.metrics = rm;
+            ru.summary = rs;
+            ru.sim = rsim;
+        }
     }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -3691,6 +3720,7 @@ pub fn sweep_joint_ally_targets(
                     }
                     csim.auto_ult = true;
                     csim.world.auto_ult = true;
+                    csim.enable_score_only();
                     let dyn_budget = if has_infinite_enemy {
                         cfg.av_budget
                     } else {
@@ -3917,6 +3947,7 @@ pub fn sweep_enemy_target_policy(
                         apply_fn(&mut csim);
                         csim.auto_ult = true;
                         csim.world.auto_ult = true;
+                        csim.enable_score_only();
                         let dyn_budget = if has_infinite_enemy {
                             cfg.av_budget
                         } else {

@@ -210,7 +210,12 @@ impl TurnSimulator {
             Some(exp) => exp,
             None => self.resolve_skill_targets(actor_id, &cur_sk_key, &ability_name, is_enemy, false),
         };
-        let logged_targets = targets.clone();
+        let first_target = targets.first().cloned();
+        let logged_targets = if self.world.score_only {
+            Vec::new()
+        } else {
+            targets.clone()
+        };
         let dmg_before = self.world.damage_log.len();
         let eff_attack_type = be_attack_type_override.as_deref().unwrap_or(&skill_type_str);
         self.execute_skill_frame(
@@ -328,23 +333,27 @@ impl TurnSimulator {
             self.world.merged_attack_scope_active = false;
             self.world.settle_attack_boundary()?;
         }
-        let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-            .iter()
-            .map(|rec| rec.breakdown.final_damage)
-            .sum();
-        self.turn_log.push(TurnEventRecord {
-            turn_id: self.world.current_turn_id,
-            action_seq: self.action_seq,
-            wave: self.world.current_wave,
-            av: self.world.current_av,
-            cycle: self.current_cycle(),
-            actor_name: actor_id.to_string(),
-            action_kind: action_kind_str,
-            ability_name,
-            sp_after: self.world.sp.current_sp,
-            damage_dealt: dmg_dealt,
-            targets: logged_targets,
-        });
+        if self.world.score_only {
+            self.record_turn_score(actor_id, &action_kind_str, first_target.as_deref());
+        } else {
+            let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
+                .iter()
+                .map(|rec| rec.breakdown.final_damage)
+                .sum();
+            self.turn_log.push(TurnEventRecord {
+                turn_id: self.world.current_turn_id,
+                action_seq: self.action_seq,
+                wave: self.world.current_wave,
+                av: self.world.current_av,
+                cycle: self.current_cycle(),
+                actor_name: actor_id.to_string(),
+                action_kind: action_kind_str,
+                ability_name,
+                sp_after: self.world.sp.current_sp,
+                damage_dealt: dmg_dealt,
+                targets: logged_targets,
+            });
+        }
         Ok(true)
     }
 
@@ -533,26 +542,35 @@ impl TurnSimulator {
         let targets = target_ids.unwrap_or_else(|| {
             self.resolve_skill_targets(actor_name, &ult_sk_key, &ult_ab, false, false)
         });
-        let logged_targets = targets.clone();
+        let first_target = targets.first().cloned();
+        let logged_targets = if self.world.score_only {
+            Vec::new()
+        } else {
+            targets.clone()
+        };
         let dmg_before = self.world.damage_log.len();
         self.execute_skill_frame(actor_name, &ult_ab, &ult_sk_key, targets, "Ultra", "Ultra", true)?;
-        let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-            .iter()
-            .map(|r| r.breakdown.final_damage)
-            .sum();
-        self.turn_log.push(TurnEventRecord {
-            turn_id: self.world.current_turn_id,
-            action_seq: self.action_seq,
-            wave: self.world.current_wave,
-            av: self.world.current_av,
-            cycle: self.current_cycle(),
-            actor_name: actor_name.to_string(),
-            action_kind: "Ultimate".to_string(),
-            ability_name: ult_ab,
-            sp_after: self.world.sp.current_sp,
-            damage_dealt: dmg_dealt,
-            targets: logged_targets,
-        });
+        if self.world.score_only {
+            self.record_turn_score(actor_name, "Ultimate", first_target.as_deref());
+        } else {
+            let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
+                .iter()
+                .map(|r| r.breakdown.final_damage)
+                .sum();
+            self.turn_log.push(TurnEventRecord {
+                turn_id: self.world.current_turn_id,
+                action_seq: self.action_seq,
+                wave: self.world.current_wave,
+                av: self.world.current_av,
+                cycle: self.current_cycle(),
+                actor_name: actor_name.to_string(),
+                action_kind: "Ultimate".to_string(),
+                ability_name: ult_ab,
+                sp_after: self.world.sp.current_sp,
+                damage_dealt: dmg_dealt,
+                targets: logged_targets,
+            });
+        }
         Ok(true)
     }
 
@@ -1021,7 +1039,12 @@ impl TurnSimulator {
                 )
             });
             let attack_type_str = attack_type_override.as_deref().unwrap_or(&skill_type_str);
-            let logged_targets = targets.clone();
+            let first_target = targets.first().cloned();
+            let logged_targets = if self.world.score_only {
+                Vec::new()
+            } else {
+                targets.clone()
+            };
             let dmg_before = self.world.damage_log.len();
             self.execute_skill_frame(
                 &actor_name,
@@ -1199,23 +1222,27 @@ impl TurnSimulator {
                 self.world.merged_attack_scope_active = false;
                 self.world.settle_attack_boundary()?;
             }
-            let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
-                .iter()
-                .map(|r| r.breakdown.final_damage)
-                .sum();
-            self.turn_log.push(TurnEventRecord {
-                turn_id: self.world.current_turn_id,
-                action_seq: self.action_seq,
-                wave: self.world.current_wave,
-                av: self.world.current_av,
-                cycle: self.current_cycle(),
-                actor_name: actor_name.clone(),
-                action_kind: action_kind_str,
-                ability_name,
-                sp_after: self.world.sp.current_sp,
-                damage_dealt: dmg_dealt,
-                targets: logged_targets,
-            });
+            if self.world.score_only {
+                self.record_turn_score(&actor_name, &action_kind_str, first_target.as_deref());
+            } else {
+                let dmg_dealt: f64 = self.world.damage_log[dmg_before..]
+                    .iter()
+                    .map(|r| r.breakdown.final_damage)
+                    .sum();
+                self.turn_log.push(TurnEventRecord {
+                    turn_id: self.world.current_turn_id,
+                    action_seq: self.action_seq,
+                    wave: self.world.current_wave,
+                    av: self.world.current_av,
+                    cycle: self.current_cycle(),
+                    actor_name: actor_name.clone(),
+                    action_kind: action_kind_str,
+                    ability_name,
+                    sp_after: self.world.sp.current_sp,
+                    damage_dealt: dmg_dealt,
+                    targets: logged_targets,
+                });
+            }
             }
         }
         self.turn_primary_action_done = true;
@@ -1587,12 +1614,18 @@ impl TurnSimulator {
             }
             turns += 1;
         }
-        let total_damage: f64 = self
-            .world
-            .damage_log
-            .iter()
-            .map(|r| r.breakdown.final_damage)
-            .sum();
+        let (total_damage, total_hits) = if self.world.score_only {
+            (self.world.score_total_damage, self.world.score_total_hits)
+        } else {
+            (
+                self.world
+                    .damage_log
+                    .iter()
+                    .map(|r| r.breakdown.final_damage)
+                    .sum(),
+                self.world.damage_log.len(),
+            )
+        };
         Ok(BattleSummary {
             total_turns: self.world.current_turn_id,
             total_actions: self.action_seq,
@@ -1600,7 +1633,7 @@ impl TurnSimulator {
             final_cycle: self.current_cycle(),
             final_wave: self.world.current_wave,
             total_damage,
-            total_hits: self.world.damage_log.len(),
+            total_hits,
             victory: !self.has_living_side(true) && self.pending_waves.is_empty(),
             defeat: !self.has_living_side(false),
         })

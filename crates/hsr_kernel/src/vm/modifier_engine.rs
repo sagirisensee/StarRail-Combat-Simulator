@@ -118,6 +118,282 @@ fn canonical_stat_bucket(stat_type: StatType) -> StatType {
     }
 }
 
+/// Returns `true` if `prop_name` participates in `compute_stat_table_into`.
+#[inline]
+fn is_stat_affecting_prop(prop_name: &str) -> bool {
+    property_to_stat(prop_name).is_some() || prop_name == "DefenceAddedRatio"
+}
+
+/// Bitmask for common behavior flags, enabling single-instruction bit tests in `has_behavior_flag`.
+/// Any flag returning `0` falls back seamlessly to `owner_flag_counts`.
+#[inline]
+pub fn behavior_flag_bit(flag: &str) -> u32 {
+    match flag {
+        "MuteSpeed" => 1 << 0,
+        "DisableAction" => 1 << 1,
+        "STAT_CTRL" => 1 << 2,
+        "STAT_DEBUFF" => 1 << 3,
+        "Deathrattle" => 1 << 4,
+        "BlockDamage" => 1 << 5,
+        "BlockDamageExcludeDot" => 1 << 6,
+        "Endurance" => 1 << 7,
+        "EnduranceLogicOnly" => 1 << 8,
+        "ImmuneDebuff" => 1 << 9,
+        "DisableHealHP" => 1 << 10,
+        "DisableBPSkill" => 1 << 11,
+        "ForceStanceDamage" => 1 << 12,
+        "KeepAllModifierOnDeathRattle" => 1 << 13,
+        "KeepOnDeathrattle" => 1 << 14,
+        "RedStance" => 1 << 15,
+        "MuteBreak" => 1 << 16,
+        "SingleBlock" => 1 << 17,
+        "Stun" => 1 << 18,
+        "Freeze" => 1 << 19,
+        "Entanglement" => 1 << 20,
+        "Imprisonment" => 1 << 21,
+        "Control" => 1 << 22,
+        "CannotAction" => 1 << 23,
+        "Dead" => 1 << 24,
+        "Limbo" => 1 << 25,
+        "RemoveWhenCasterDead" => 1 << 26,
+        "STAT_CONFINE" => 1 << 27,
+        "STAT_CTRL_FROZEN" => 1 << 28,
+        "STAT_CTRL_ENTANGLE" => 1 << 29,
+        "STAT_CTRL_IMPRISON" => 1 << 30,
+        "STAT_ENTANGLE" => 1 << 31,
+        _ => 0,
+    }
+}
+
+const STAT_TYPE_COUNT: usize = 25;
+const STAT_CACHE_SLOTS: usize = 16;
+
+#[inline]
+fn stat_cache_slot(
+    exclude_transfers: bool,
+    category: Option<StatusCategory>,
+    is_enemy: bool,
+) -> usize {
+    let cat = match category {
+        None => 0,
+        Some(StatusCategory::Buff) => 1,
+        Some(StatusCategory::Debuff) => 2,
+        Some(StatusCategory::Other) => 3,
+    };
+    (exclude_transfers as usize) | ((is_enemy as usize) << 1) | (cat << 2)
+}
+
+#[derive(Debug, Clone)]
+struct OwnerStatCache {
+    valid_mask: u16,
+    slot_idx: [u8; STAT_CACHE_SLOTS],
+    tables: Vec<[(f64, f64); STAT_TYPE_COUNT]>,
+}
+
+impl Default for OwnerStatCache {
+    fn default() -> Self {
+        Self {
+            valid_mask: 0,
+            slot_idx: [u8::MAX; STAT_CACHE_SLOTS],
+            tables: Vec::new(),
+        }
+    }
+}
+
+#[inline]
+fn accumulate_stat_entry(
+    out: &mut [(f64, f64); STAT_TYPE_COUNT],
+    mod_stat: StatType,
+    mod_op: ModifierOp,
+    mod_val: f64,
+) {
+    let bucket = canonical_stat_bucket(mod_stat);
+    let entry = &mut out[bucket as usize];
+    if bucket == StatType::Atk {
+        match mod_op {
+            ModifierOp::Add => {
+                if mod_stat == StatType::AtkBase {
+                    entry.0 += mod_val;
+                } else {
+                    entry.1 += mod_val;
+                }
+            }
+            ModifierOp::Percent => entry.1 += mod_val,
+        }
+    } else if bucket == StatType::MaxHpPercent {
+        match mod_op {
+            ModifierOp::Percent => entry.1 += mod_val,
+            ModifierOp::Add => {
+                if mod_val > 1.0 {
+                    entry.0 += mod_val;
+                } else {
+                    entry.1 += mod_val;
+                }
+            }
+        }
+    } else {
+        match mod_op {
+            ModifierOp::Add => entry.0 += mod_val,
+            ModifierOp::Percent => entry.1 += mod_val,
+        }
+    }
+}
+
+fn compute_stat_table_into(
+    out: &mut [(f64, f64); STAT_TYPE_COUNT],
+    by_owner: &FxHashMap<String, Vec<u64>>,
+    by_uid: &FxHashMap<u64, VmModifierInstance>,
+    deferred_prev_props_by_uid: &FxHashMap<u64, FxHashMap<String, f64>>,
+    reinit_zero_props_by_owner: &FxHashMap<String, FxHashSet<String>>,
+    entity_name: &str,
+    exclude_transfers: bool,
+    category: Option<StatusCategory>,
+    is_enemy: bool,
+) {
+    *out = [(0.0, 0.0); STAT_TYPE_COUNT];
+    let Some(uids) = by_owner.get(entity_name) else {
+        return;
+    };
+    if uids.is_empty() {
+        return;
+    }
+    let zero_props = if reinit_zero_props_by_owner.is_empty() {
+        None
+    } else {
+        reinit_zero_props_by_owner.get(entity_name)
+    };
+    let check_deferred = !deferred_prev_props_by_uid.is_empty();
+    let needs_filter = exclude_transfers || category.is_some();
+
+    if !needs_filter {
+        for &uid in uids {
+            let Some(m) = by_uid.get(&uid) else {
+                continue;
+            };
+            if m.stats_detached || m.destroyed {
+                continue;
+            }
+            let props = if check_deferred {
+                deferred_prev_props_by_uid
+                    .get(&uid)
+                    .unwrap_or(&m.properties)
+            } else {
+                &m.properties
+            };
+            if props.is_empty() {
+                continue;
+            }
+            for (prop_name, &fval) in props {
+                if fval.abs() < 1e-12 {
+                    continue;
+                }
+                if zero_props.is_some_and(|zp| zp.contains(prop_name)) {
+                    continue;
+                }
+                if is_enemy && prop_name == "DefenceAddedRatio" {
+                    accumulate_stat_entry(out, StatType::DefShred, ModifierOp::Add, -fval);
+                    continue;
+                }
+                let Some((st, op, _is_conv)) = property_to_stat(prop_name) else {
+                    continue;
+                };
+                accumulate_stat_entry(out, st, op, fval);
+            }
+        }
+        return;
+    }
+
+    let mut overflow: Vec<(StatType, ModifierOp, f64)> = Vec::new();
+    for &uid in uids {
+        let Some(m) = by_uid.get(&uid) else {
+            continue;
+        };
+        if m.stats_detached || m.destroyed {
+            continue;
+        }
+        let props = if check_deferred {
+            deferred_prev_props_by_uid
+                .get(&uid)
+                .unwrap_or(&m.properties)
+        } else {
+            &m.properties
+        };
+        if props.is_empty() {
+            continue;
+        }
+
+        let mut stack_buf = [(StatType::Speed, ModifierOp::Add, 0.0f64); 8];
+        let mut stack_len = 0usize;
+        overflow.clear();
+        let mut has_convert = false;
+        let mut has_vuln = false;
+        let mut has_def_debuff = false;
+
+        for (prop_name, &fval) in props {
+            if fval.abs() < 1e-12 {
+                continue;
+            }
+            if zero_props.is_some_and(|zp| zp.contains(prop_name)) {
+                continue;
+            }
+            let mapped_item = if is_enemy && prop_name == "DefenceAddedRatio" {
+                if category == Some(StatusCategory::Buff) {
+                    continue;
+                }
+                if fval < 0.0 {
+                    has_def_debuff = true;
+                }
+                (StatType::DefShred, ModifierOp::Add, -fval)
+            } else {
+                let Some((st, op, is_conv)) = property_to_stat(prop_name) else {
+                    continue;
+                };
+                if is_conv {
+                    has_convert = true;
+                }
+                if st == StatType::Vulnerability && fval > 0.0 {
+                    has_vuln = true;
+                }
+                (st, op, fval)
+            };
+            if stack_len < stack_buf.len() {
+                stack_buf[stack_len] = mapped_item;
+                stack_len += 1;
+            } else {
+                overflow.push(mapped_item);
+            }
+        }
+
+        if stack_len == 0 {
+            continue;
+        }
+        if has_convert && exclude_transfers {
+            continue;
+        }
+        if let Some(req_cat) = category {
+            let mod_cat = if m.status_type == "Debuff"
+                || (!m.behavior_flags.is_empty() && m.behavior_flags.contains("STAT_DEBUFF"))
+                || has_vuln
+                || has_def_debuff
+            {
+                StatusCategory::Debuff
+            } else {
+                StatusCategory::Buff
+            };
+            if mod_cat != req_cat {
+                continue;
+            }
+        }
+
+        for &(mod_stat, mod_op, mod_val) in &stack_buf[..stack_len] {
+            accumulate_stat_entry(out, mod_stat, mod_op, mod_val);
+        }
+        for &(mod_stat, mod_op, mod_val) in &overflow {
+            accumulate_stat_entry(out, mod_stat, mod_op, mod_val);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CasterSnapshot {
     pub caster_id: String,
@@ -198,7 +474,7 @@ pub struct VmModifierInstance {
     pub sub_modifier_links: Vec<(String, String, u64)>,
     pub is_halo: bool,
     pub halo_parent_uid: Option<u64>,
-    pub range_states: FxHashMap<(String, usize, usize), bool>,
+    pub range_states: FxHashMap<(u8, usize, usize), bool>,
     pub shield_value: f64,
     pub shield_max: f64,
     pub team_block_rate: f64,
@@ -301,8 +577,6 @@ pub struct DispatchedCallbackRef {
     pub ability_name: String,
 }
 
-type StatCacheKey = (bool, Option<StatusCategory>, bool);
-
 #[derive(Debug, Default, Clone)]
 pub struct ModifierEngine {
     next_uid: u64,
@@ -312,7 +586,7 @@ pub struct ModifierEngine {
     by_owner_name: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
     by_event: FxHashMap<String, FxHashSet<u64>>,
     by_event_owner: FxHashMap<String, FxHashMap<String, FxHashSet<u64>>>,
-    stat_cache_by_owner: FxHashMap<String, FxHashMap<StatCacheKey, FxHashMap<StatType, (f64, f64)>>>,
+    stat_cache_by_owner: FxHashMap<String, OwnerStatCache>,
     pub stat_epoch: u64,
     reinit_zero_props_by_owner: FxHashMap<String, FxHashSet<String>>,
     deferred_prev_props_by_uid: FxHashMap<u64, FxHashMap<String, f64>>,
@@ -321,8 +595,15 @@ pub struct ModifierEngine {
     pub one_more_per_turn_owners: FxHashSet<String>,
     pub active_hit_order_cutoff: Option<u64>,
     apc_watcher_uids: Vec<u64>,
+    apc_watcher_by_owner: FxHashMap<String, Vec<u64>>,
     dvc_watcher_uids: Vec<u64>,
+    dvc_watcher_by_key: FxHashMap<i32, Vec<u64>>,
     epc_watcher_uids: Vec<u64>,
+    owner_flag_bits: FxHashMap<String, u32>,
+    owner_flag_counts: FxHashMap<String, FxHashMap<String, u32>>,
+    owner_flags_dirty: FxHashSet<String>,
+    pub team_block_count: usize,
+    pub team_block_uids: Vec<u64>,
 }
 
 impl ModifierEngine {
@@ -331,6 +612,22 @@ impl ModifierEngine {
             next_uid: 1,
             next_order: 1,
             ..Default::default()
+        }
+    }
+
+    #[inline]
+    pub fn record_team_block_uid(&mut self, uid: u64) {
+        if !self.team_block_uids.contains(&uid) {
+            self.team_block_uids.push(uid);
+            self.team_block_count = self.team_block_uids.len();
+        }
+    }
+
+    #[inline]
+    pub fn remove_team_block_uid(&mut self, uid: u64) {
+        if let Some(pos) = self.team_block_uids.iter().position(|&u| u == uid) {
+            self.team_block_uids.swap_remove(pos);
+            self.team_block_count = self.team_block_uids.len();
         }
     }
 
@@ -344,9 +641,129 @@ impl ModifierEngine {
         self.next_order
     }
 
+    #[inline]
+    fn flush_owner_flags_if_dirty(&mut self, owner_id: &str) {
+        if !self.owner_flags_dirty.is_empty() && self.owner_flags_dirty.remove(owner_id) {
+            self.rebuild_owner_flag_counts(owner_id);
+        }
+    }
+
     pub fn invalidate_stat_cache(&mut self, owner_id: &str) {
-        self.stat_cache_by_owner.remove(owner_id);
+        if let Some(cache) = self.stat_cache_by_owner.get_mut(owner_id) {
+            cache.valid_mask = 0;
+        }
         self.stat_epoch = self.stat_epoch.wrapping_add(1);
+        self.flush_owner_flags_if_dirty(owner_id);
+    }
+
+    fn rebuild_owner_flag_counts(&mut self, owner_id: &str) {
+        let mut counts: FxHashMap<String, u32> = FxHashMap::default();
+        let mut bits: u32 = 0;
+        if let Some(uids) = self.by_owner.get(owner_id) {
+            for &uid in uids {
+                if let Some(m) = self.by_uid.get(&uid) {
+                    if m.destroyed || m.behavior_flags.is_empty() {
+                        continue;
+                    }
+                    for fl in &m.behavior_flags {
+                        bits |= behavior_flag_bit(fl);
+                        if let Some(c) = counts.get_mut(fl.as_str()) {
+                            *c += 1;
+                        } else {
+                            counts.insert(fl.clone(), 1);
+                        }
+                    }
+                }
+            }
+        }
+        if counts.is_empty() {
+            self.owner_flag_counts.remove(owner_id);
+            self.owner_flag_bits.remove(owner_id);
+        } else {
+            if bits == 0 {
+                self.owner_flag_bits.remove(owner_id);
+            } else if let Some(b) = self.owner_flag_bits.get_mut(owner_id) {
+                *b = bits;
+            } else {
+                self.owner_flag_bits.insert(owner_id.to_string(), bits);
+            }
+            if let Some(c) = self.owner_flag_counts.get_mut(owner_id) {
+                *c = counts;
+            } else {
+                self.owner_flag_counts.insert(owner_id.to_string(), counts);
+            }
+        }
+    }
+
+    fn add_owner_flags(&mut self, owner_id: &str, flags: &FxHashSet<String>) {
+        if !self.owner_flags_dirty.is_empty() && self.owner_flags_dirty.remove(owner_id) {
+            self.rebuild_owner_flag_counts(owner_id);
+            return;
+        }
+        if flags.is_empty() {
+            return;
+        }
+        let mut add_bits: u32 = 0;
+        if let Some(counts) = self.owner_flag_counts.get_mut(owner_id) {
+            for fl in flags {
+                add_bits |= behavior_flag_bit(fl);
+                if let Some(c) = counts.get_mut(fl.as_str()) {
+                    *c += 1;
+                } else {
+                    counts.insert(fl.clone(), 1);
+                }
+            }
+        } else {
+            let mut counts: FxHashMap<String, u32> = FxHashMap::with_capacity_and_hasher(flags.len(), Default::default());
+            for fl in flags {
+                add_bits |= behavior_flag_bit(fl);
+                counts.insert(fl.clone(), 1);
+            }
+            self.owner_flag_counts.insert(owner_id.to_string(), counts);
+        }
+        if add_bits != 0 {
+            if let Some(b) = self.owner_flag_bits.get_mut(owner_id) {
+                *b |= add_bits;
+            } else {
+                self.owner_flag_bits.insert(owner_id.to_string(), add_bits);
+            }
+        }
+    }
+
+    fn remove_owner_flags(&mut self, owner_id: &str, flags: &FxHashSet<String>) {
+        if !self.owner_flags_dirty.is_empty() && self.owner_flags_dirty.remove(owner_id) {
+            self.rebuild_owner_flag_counts(owner_id);
+            return;
+        }
+        if flags.is_empty() {
+            return;
+        }
+        let mut clear_bits: u32 = 0;
+        let mut became_empty = false;
+        if let Some(counts) = self.owner_flag_counts.get_mut(owner_id) {
+            for fl in flags {
+                if let Some(c) = counts.get_mut(fl.as_str()) {
+                    if *c <= 1 {
+                        counts.remove(fl.as_str());
+                        clear_bits |= behavior_flag_bit(fl);
+                    } else {
+                        *c -= 1;
+                    }
+                }
+            }
+            became_empty = counts.is_empty();
+        }
+        if became_empty {
+            self.owner_flag_counts.remove(owner_id);
+            self.owner_flag_bits.remove(owner_id);
+        } else if clear_bits != 0 {
+            if let Some(b) = self.owner_flag_bits.get_mut(owner_id) {
+                *b &= !clear_bits;
+                if *b == 0 {
+                    self.owner_flag_bits.remove(owner_id);
+                }
+            }
+        }
     }
 
     pub fn set_reinit_zero_props(&mut self, owner_id: &str, props: FxHashSet<String>) {
@@ -409,6 +826,25 @@ impl ModifierEngine {
     }
 
     pub fn get_modifier_mut(&mut self, uid: u64) -> Option<&mut VmModifierInstance> {
+        let m = self.by_uid.get_mut(&uid)?;
+        if m.destroyed {
+            return None;
+        }
+        if self.owner_flags_dirty.is_empty() || !self.owner_flags_dirty.contains(&m.owner_id) {
+            self.owner_flag_counts.remove(&m.owner_id);
+            self.owner_flag_bits.remove(&m.owner_id);
+            self.owner_flags_dirty.insert(m.owner_id.clone());
+        }
+        Some(m)
+    }
+
+    /// Internal fast mutable accessor for callers that are guaranteed NOT to mutate `behavior_flags`
+    /// (e.g. `range_states`, `stats_detached`, `dynamic_values`, `shield_value`, `team_block_cur`, etc.).
+    #[inline]
+    pub(crate) fn get_modifier_mut_preserving_flags(
+        &mut self,
+        uid: u64,
+    ) -> Option<&mut VmModifierInstance> {
         self.by_uid.get_mut(&uid).filter(|m| !m.destroyed)
     }
 
@@ -437,18 +873,78 @@ impl ModifierEngine {
         })
     }
 
+    pub(crate) fn has_other_active_modifier(
+        &self,
+        owner_id: &str,
+        name: &str,
+        exclude_uid: u64,
+        exclude_stats_detached: bool,
+    ) -> bool {
+        let Some(uids) = self.by_owner_name.get(owner_id).and_then(|m| m.get(name)) else {
+            return false;
+        };
+        uids.iter().any(|&u| {
+            u != exclude_uid
+                && self
+                    .by_uid
+                    .get(&u)
+                    .is_some_and(|m| !m.destroyed && (!exclude_stats_detached || !m.stats_detached))
+        })
+    }
+
+    pub(crate) fn collect_dependency_on_remove_uids(
+        &self,
+        owner_id: &str,
+        dep_name: &str,
+        exclude_uid: u64,
+        exclude_stats_detached: bool,
+    ) -> Vec<u64> {
+        let Some(uids) = self.by_owner.get(owner_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &u in uids {
+            if u == exclude_uid {
+                continue;
+            }
+            if self.by_uid.get(&u).is_some_and(|dm| {
+                !dm.destroyed
+                    && (!exclude_stats_detached || !dm.stats_detached)
+                    && dm.dependency_on_remove.as_deref() == Some(dep_name)
+            }) {
+                out.push(u);
+            }
+        }
+        out
+    }
+
     pub fn has_behavior_flag(
         &self,
         owner_id: &str,
         flag: &str,
         caster_filter: Option<&FxHashSet<String>>,
     ) -> bool {
+        if caster_filter.is_none()
+            && (self.owner_flags_dirty.is_empty() || !self.owner_flags_dirty.contains(owner_id))
+        {
+            let bit = behavior_flag_bit(flag);
+            if bit != 0 {
+                return self
+                    .owner_flag_bits
+                    .get(owner_id)
+                    .is_some_and(|&bits| (bits & bit) != 0);
+            }
+            return self
+                .owner_flag_counts
+                .get(owner_id)
+                .is_some_and(|counts| counts.get(flag).is_some_and(|&c| c > 0));
+        }
         let Some(uids) = self.by_owner.get(owner_id) else {
             return false;
         };
         for &uid in uids {
             if let Some(m) = self.by_uid.get(&uid) {
-                if m.destroyed {
+                if m.destroyed || m.behavior_flags.is_empty() {
                     continue;
                 }
                 if let Some(cf) = caster_filter {
@@ -472,7 +968,7 @@ impl ModifierEngine {
         if let Some(uids) = self.by_owner.get(entity_id) {
             for &uid in uids {
                 if let Some(m) = self.by_uid.get(&uid) {
-                    if !m.destroyed {
+                    if !m.destroyed && !m.properties.is_empty() {
                         if let Some(&v) = m.properties.get("BaseDamageMultiRatio") {
                             if v > 0.0 {
                                 mult *= v;
@@ -496,7 +992,7 @@ impl ModifierEngine {
         if let Some(uids) = self.by_owner.get(entity_id) {
             for &uid in uids {
                 if let Some(m) = self.by_uid.get(&uid) {
-                    if !m.destroyed {
+                    if !m.destroyed && !m.properties.is_empty() {
                         if let Some(&v) = m.properties.get(prop) {
                             total += v;
                         }
@@ -515,7 +1011,7 @@ impl ModifierEngine {
         if let Some(uids) = self.by_owner.get(entity_id) {
             for &uid in uids {
                 if let Some(m) = self.by_uid.get(&uid) {
-                    if !m.destroyed {
+                    if !m.destroyed && !m.properties.is_empty() {
                         if let Some(&v) = m.properties.get(prop) {
                             total += v;
                         }
@@ -534,7 +1030,7 @@ impl ModifierEngine {
         if let Some(uids) = self.by_owner.get(entity_id) {
             for &uid in uids {
                 if let Some(m) = self.by_uid.get(&uid) {
-                    if !m.destroyed {
+                    if !m.destroyed && !m.properties.is_empty() {
                         if let Some(&v) = m.properties.get(prop) {
                             best = Some(match best {
                                 Some(cur) => cur.max(v),
@@ -637,26 +1133,40 @@ impl ModifierEngine {
             eff_life = None;
         }
 
-        // Resolve Stacking collisions
-        let existing_uids = self.get_owner_modifier_uids(params.owner_id, Some(eff_mod_name));
+        // Resolve Stacking collisions without allocating temporary Vec<u64>
         let mut target_existing_uid: Option<u64> = None;
         let mut replaced_existing = false;
 
         match stacking {
             StackingType::ReplaceByCaster | StackingType::Stack => {
-                for uid in &existing_uids {
-                    if self
-                        .by_uid
-                        .get(uid)
-                        .is_some_and(|m| m.caster_id == params.caster_id)
-                    {
-                        target_existing_uid = Some(*uid);
-                        break;
+                if let Some(uids) = self
+                    .by_owner_name
+                    .get(params.owner_id)
+                    .and_then(|m| m.get(eff_mod_name))
+                {
+                    for &uid in uids {
+                        if self
+                            .by_uid
+                            .get(&uid)
+                            .is_some_and(|m| !m.destroyed && m.caster_id == params.caster_id)
+                        {
+                            target_existing_uid = Some(uid);
+                            break;
+                        }
                     }
                 }
             }
             StackingType::Unique | StackingType::EntityUnique => {
-                if let Some(&first_uid) = existing_uids.first() {
+                let first_uid = self
+                    .by_owner_name
+                    .get(params.owner_id)
+                    .and_then(|m| m.get(eff_mod_name))
+                    .and_then(|uids| {
+                        uids.iter()
+                            .copied()
+                            .find(|u| self.by_uid.get(u).is_some_and(|m| !m.destroyed))
+                    });
+                if let Some(first_uid) = first_uid {
                     if !def.sub_modifiers.is_empty() && !def.has_explicit_stacking {
                         self.destroy_modifier(bundle, first_uid);
                         replaced_existing = true;
@@ -683,8 +1193,15 @@ impl ModifierEngine {
                 for uid in to_destroy {
                     self.destroy_modifier(bundle, uid);
                 }
-                let refreshed = self.get_owner_modifier_uids(params.owner_id, Some(eff_mod_name));
-                target_existing_uid = refreshed.first().copied();
+                target_existing_uid = self
+                    .by_owner_name
+                    .get(params.owner_id)
+                    .and_then(|m| m.get(eff_mod_name))
+                    .and_then(|uids| {
+                        uids.iter()
+                            .copied()
+                            .find(|u| self.by_uid.get(u).is_some_and(|m| !m.destroyed))
+                    });
             }
             StackingType::RetainGlobalLatestUnique => {
                 let to_destroy: Vec<u64> = self
@@ -698,8 +1215,16 @@ impl ModifierEngine {
                 for uid in to_destroy {
                     self.destroy_modifier(bundle, uid);
                 }
-                let refreshed = self.get_owner_modifier_uids(params.owner_id, Some(eff_mod_name));
-                if let Some(&first_uid) = refreshed.first() {
+                if let Some(first_uid) = self
+                    .by_owner_name
+                    .get(params.owner_id)
+                    .and_then(|m| m.get(eff_mod_name))
+                    .and_then(|uids| {
+                        uids.iter()
+                            .copied()
+                            .find(|u| self.by_uid.get(u).is_some_and(|m| !m.destroyed))
+                    })
+                {
                     return Some(AddModifierOutcome {
                         uid: first_uid,
                         is_new: false,
@@ -714,7 +1239,15 @@ impl ModifierEngine {
             | StackingType::Merge
             | StackingType::ReplaceButKeepLifeTime
             | StackingType::Prolong => {
-                target_existing_uid = existing_uids.first().copied();
+                target_existing_uid = self
+                    .by_owner_name
+                    .get(params.owner_id)
+                    .and_then(|m| m.get(eff_mod_name))
+                    .and_then(|uids| {
+                        uids.iter()
+                            .copied()
+                            .find(|u| self.by_uid.get(u).is_some_and(|m| !m.destroyed))
+                    });
             }
             StackingType::Multiple | StackingType::Unknown(_) => {}
         }
@@ -822,8 +1355,15 @@ impl ModifierEngine {
             if !def.value_binds.is_empty() {
                 mod_inst.value_binds = def.value_binds.clone();
             }
-            if mod_inst.behavior_flags.is_empty() && !def.behavior_flags.is_empty() {
+            let filled_flags = mod_inst.behavior_flags.is_empty() && !def.behavior_flags.is_empty();
+            if filled_flags {
                 mod_inst.behavior_flags = def.behavior_flags.clone();
+            }
+            if filled_flags {
+                if def.behavior_flags.contains("TeamBlock") {
+                    self.record_team_block_uid(exist_uid);
+                }
+                self.add_owner_flags(params.owner_id, &def.behavior_flags);
             }
             exist_uid
         } else {
@@ -916,37 +1456,73 @@ impl ModifierEngine {
             };
 
             self.by_uid.insert(new_uid, inst);
-            self.by_owner
-                .entry(params.owner_id.to_string())
-                .or_default()
-                .push(new_uid);
-            self.by_owner_name
-                .entry(params.owner_id.to_string())
-                .or_default()
-                .entry(eff_mod_name.to_string())
-                .or_default()
-                .push(new_uid);
+            if let Some(list) = self.by_owner.get_mut(params.owner_id) {
+                list.push(new_uid);
+            } else {
+                self.by_owner
+                    .insert(params.owner_id.to_string(), vec![new_uid]);
+            }
+            if let Some(by_name) = self.by_owner_name.get_mut(params.owner_id) {
+                if let Some(list) = by_name.get_mut(eff_mod_name) {
+                    list.push(new_uid);
+                } else {
+                    by_name.insert(eff_mod_name.to_string(), vec![new_uid]);
+                }
+            } else {
+                let mut by_name = FxHashMap::default();
+                by_name.insert(eff_mod_name.to_string(), vec![new_uid]);
+                self.by_owner_name
+                    .insert(params.owner_id.to_string(), by_name);
+            }
             for ev_name in def.callbacks_by_event.keys() {
-                self.by_event
-                    .entry(ev_name.clone())
-                    .or_default()
-                    .insert(new_uid);
-                self.by_event_owner
-                    .entry(ev_name.clone())
-                    .or_default()
-                    .entry(params.owner_id.to_string())
-                    .or_default()
-                    .insert(new_uid);
+                if let Some(set) = self.by_event.get_mut(ev_name.as_str()) {
+                    set.insert(new_uid);
+                } else {
+                    let mut set = FxHashSet::default();
+                    set.insert(new_uid);
+                    self.by_event.insert(ev_name.clone(), set);
+                }
+                if let Some(by_own) = self.by_event_owner.get_mut(ev_name.as_str()) {
+                    if let Some(set) = by_own.get_mut(params.owner_id) {
+                        set.insert(new_uid);
+                    } else {
+                        let mut set = FxHashSet::default();
+                        set.insert(new_uid);
+                        by_own.insert(params.owner_id.to_string(), set);
+                    }
+                } else {
+                    let mut set = FxHashSet::default();
+                    set.insert(new_uid);
+                    let mut by_own = FxHashMap::default();
+                    by_own.insert(params.owner_id.to_string(), set);
+                    self.by_event_owner.insert(ev_name.clone(), by_own);
+                }
             }
             if !def.on_property_change.is_empty() {
                 self.apc_watcher_uids.push(new_uid);
+                if let Some(list) = self.apc_watcher_by_owner.get_mut(params.owner_id) {
+                    list.push(new_uid);
+                } else {
+                    self.apc_watcher_by_owner
+                        .insert(params.owner_id.to_string(), vec![new_uid]);
+                }
             }
             if !def.on_dynamic_value_change.is_empty() {
                 self.dvc_watcher_uids.push(new_uid);
+                for w in def.on_dynamic_value_change.iter() {
+                    let list = self.dvc_watcher_by_key.entry(w.key_hash).or_default();
+                    if !list.contains(&new_uid) {
+                        list.push(new_uid);
+                    }
+                }
             }
             if !def.on_elation_point_change.is_empty() {
                 self.epc_watcher_uids.push(new_uid);
             }
+            if def.behavior_flags.contains("TeamBlock") {
+                self.record_team_block_uid(new_uid);
+            }
+            self.add_owner_flags(params.owner_id, &def.behavior_flags);
             self.stat_epoch = self.stat_epoch.wrapping_add(1);
             new_uid
         };
@@ -970,7 +1546,8 @@ impl ModifierEngine {
 
         // Apply static Properties from ModifierDef
         if !def.static_properties.is_empty() {
-            let mut static_vals = Vec::with_capacity(def.static_properties.len());
+            let mut static_vals: Vec<(&str, f64)> = Vec::with_capacity(def.static_properties.len());
+            let mut wrote_stat_prop = false;
             if let Some(m) = self.by_uid.get(&uid) {
                 for (prop_name, spec) in &def.static_properties {
                     let val = spec.eval(
@@ -986,21 +1563,34 @@ impl ModifierEngine {
                         0.0,
                     );
                     if val != 0.0 {
-                        static_vals.push((prop_name.clone(), val));
+                        if is_stat_affecting_prop(prop_name) {
+                            wrote_stat_prop = true;
+                        }
+                        static_vals.push((prop_name.as_str(), val));
                     }
                 }
             }
             if !static_vals.is_empty() {
+                let mut cleared_stat_prop = false;
                 if let Some(m) = self.by_uid.get_mut(&uid) {
                     if !is_new {
+                        cleared_stat_prop = m.properties.keys().any(|p| is_stat_affecting_prop(p));
                         m.properties.clear();
                         m.convert_properties.clear();
                     }
                     for (pn, val) in static_vals {
-                        *m.properties.entry(pn).or_insert(0.0) += val;
+                        if let Some(v) = m.properties.get_mut(pn) {
+                            *v += val;
+                        } else {
+                            m.properties.insert(pn.to_string(), val);
+                        }
                     }
                 }
-                self.invalidate_stat_cache(params.owner_id);
+                if wrote_stat_prop || cleared_stat_prop {
+                    self.invalidate_stat_cache(params.owner_id);
+                } else {
+                    self.stat_epoch = self.stat_epoch.wrapping_add(1);
+                }
             }
         }
 
@@ -1015,8 +1605,12 @@ impl ModifierEngine {
                     ))
             {
                 if params.current_turn_entity == Some(params.owner_id)
-                    && self.turn_end_ticked_turn_key
-                        != Some((params.owner_id.to_string(), params.current_turn_id))
+                    && self
+                        .turn_end_ticked_turn_key
+                        .as_ref()
+                        .is_none_or(|(k_ent, k_tid)| {
+                            k_ent != params.owner_id || *k_tid != params.current_turn_id
+                        })
                 {
                     self.skip_turn_end_uids.insert(uid);
                 }
@@ -1078,59 +1672,60 @@ impl ModifierEngine {
     ) where
         F: FnMut(i32) -> f64,
     {
-        let (owner_id, mod_name, ref_name, ability_name, had_props) = {
-            let Some(m) = self.by_uid.get_mut(&uid) else {
-                return;
-            };
-            if m.destroyed {
-                return;
-            }
-            let hp = !m.properties.is_empty() || !m.convert_properties.is_empty();
+        let mut had_props = false;
+        let mut had_stat_props = false;
+        let mut wrote_static = false;
+        let mut wrote_stat_props = false;
+        let Some(m) = self.by_uid.get_mut(&uid) else {
+            return;
+        };
+        if m.destroyed {
+            return;
+        }
+        if !m.properties.is_empty() || !m.convert_properties.is_empty() {
+            had_props = true;
+            had_stat_props = m.properties.keys().any(|p| is_stat_affecting_prop(p));
             m.properties.clear();
             m.convert_properties.clear();
-            (
-                m.owner_id.clone(),
-                m.name.clone(),
-                m.reference_mod_name.clone(),
-                m.ability_name.clone(),
-                hp,
-            )
-        };
-        let mut wrote_static = false;
-        if let Some(def) = bundle.lookup_modifier_with_ref(&mod_name, &ref_name, &ability_name) {
+        }
+        if let Some(def) =
+            bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
+        {
             if !def.static_properties.is_empty() {
-                let mut static_vals = Vec::with_capacity(def.static_properties.len());
-                if let Some(m) = self.by_uid.get(&uid) {
-                    for (prop_name, spec) in &def.static_properties {
-                        let val = spec.eval(
-                            |h| {
-                                if let Some(bv) = m.resolve_bound_value(h) {
-                                    return bv;
-                                }
-                                if let Some(&dv) = m.dynamic_values.get(&h) {
-                                    return dv;
-                                }
-                                hash_resolver(h)
-                            },
-                            0.0,
-                        );
-                        if val != 0.0 {
-                            static_vals.push((prop_name.clone(), val));
+                for (prop_name, spec) in &def.static_properties {
+                    let val = spec.eval(
+                        |h| {
+                            if let Some(bv) = m.resolve_bound_value(h) {
+                                return bv;
+                            }
+                            if let Some(&dv) = m.dynamic_values.get(&h) {
+                                return dv;
+                            }
+                            hash_resolver(h)
+                        },
+                        0.0,
+                    );
+                    if val != 0.0 {
+                        if is_stat_affecting_prop(prop_name) {
+                            wrote_stat_props = true;
                         }
-                    }
-                }
-                if !static_vals.is_empty() {
-                    if let Some(m) = self.by_uid.get_mut(&uid) {
-                        for (pn, val) in static_vals {
-                            *m.properties.entry(pn).or_insert(0.0) += val;
+                        if let Some(v) = m.properties.get_mut(prop_name.as_str()) {
+                            *v += val;
+                        } else {
+                            m.properties.insert(prop_name.clone(), val);
                         }
                         wrote_static = true;
                     }
                 }
             }
         }
-        if had_props || wrote_static {
-            self.invalidate_stat_cache(&owner_id);
+        if had_stat_props || wrote_stat_props {
+            if let Some(cache) = self.stat_cache_by_owner.get_mut(&m.owner_id) {
+                cache.valid_mask = 0;
+            }
+            self.stat_epoch = self.stat_epoch.wrapping_add(1);
+        } else if had_props || wrote_static {
+            self.stat_epoch = self.stat_epoch.wrapping_add(1);
         }
     }
 
@@ -1143,41 +1738,61 @@ impl ModifierEngine {
         is_convert: bool,
         is_refresh: bool,
     ) {
-        let owner_id = {
-            let Some(m) = self.by_uid.get_mut(&uid) else {
-                return;
-            };
-            if m.destroyed {
-                return;
-            }
-            if let Some(base_prop) = convert_property_pair(prop_name) {
-                if is_refresh {
-                    m.convert_properties.insert(base_prop.to_string(), value);
-                    m.properties.insert(prop_name.to_string(), value);
-                } else {
-                    *m.convert_properties
-                        .entry(base_prop.to_string())
-                        .or_insert(0.0) += value;
-                    *m.properties.entry(prop_name.to_string()).or_insert(0.0) += value;
-                }
-            } else if is_convert {
-                if is_refresh {
-                    m.convert_properties.insert(prop_name.to_string(), value);
-                    m.properties.insert(prop_name.to_string(), value);
-                } else {
-                    *m.convert_properties
-                        .entry(prop_name.to_string())
-                        .or_insert(0.0) += value;
-                    *m.properties.entry(prop_name.to_string()).or_insert(0.0) += value;
-                }
-            } else if is_refresh {
-                m.properties.insert(prop_name.to_string(), value);
-            } else {
-                *m.properties.entry(prop_name.to_string()).or_insert(0.0) += value;
-            }
-            m.owner_id.clone()
+        let Some(m) = self.by_uid.get_mut(&uid) else {
+            return;
         };
-        self.invalidate_stat_cache(&owner_id);
+        if m.destroyed {
+            return;
+        }
+        let changed = if is_refresh {
+            if let Some(v) = m.properties.get_mut(prop_name) {
+                let diff = v.to_bits() != value.to_bits();
+                *v = value;
+                diff
+            } else {
+                m.properties.insert(prop_name.to_string(), value);
+                true
+            }
+        } else if let Some(v) = m.properties.get_mut(prop_name) {
+            *v += value;
+            value != 0.0
+        } else {
+            m.properties.insert(prop_name.to_string(), value);
+            value != 0.0
+        };
+        if let Some(base_prop) = convert_property_pair(prop_name) {
+            if is_refresh {
+                if let Some(v) = m.convert_properties.get_mut(base_prop) {
+                    *v = value;
+                } else {
+                    m.convert_properties.insert(base_prop.to_string(), value);
+                }
+            } else if let Some(v) = m.convert_properties.get_mut(base_prop) {
+                *v += value;
+            } else {
+                m.convert_properties.insert(base_prop.to_string(), value);
+            }
+        } else if is_convert {
+            if is_refresh {
+                if let Some(v) = m.convert_properties.get_mut(prop_name) {
+                    *v = value;
+                } else {
+                    m.convert_properties.insert(prop_name.to_string(), value);
+                }
+            } else if let Some(v) = m.convert_properties.get_mut(prop_name) {
+                *v += value;
+            } else {
+                m.convert_properties.insert(prop_name.to_string(), value);
+            }
+        }
+        if changed {
+            if is_stat_affecting_prop(prop_name) {
+                if let Some(cache) = self.stat_cache_by_owner.get_mut(&m.owner_id) {
+                    cache.valid_mask = 0;
+                }
+            }
+            self.stat_epoch = self.stat_epoch.wrapping_add(1);
+        }
     }
 
     pub fn sum_convert_property(
@@ -1213,24 +1828,60 @@ impl ModifierEngine {
         category: Option<StatusCategory>,
         is_enemy: bool,
     ) -> (f64, f64) {
-        let cache_key: StatCacheKey = (exclude_transfers, category, is_enemy);
+        let slot = stat_cache_slot(exclude_transfers, category, is_enemy);
+        let mask = 1u16 << slot;
+        let bucket = canonical_stat_bucket(stat_type) as usize;
         if let Some(owner_cache) = self.stat_cache_by_owner.get(entity_name) {
-            if let Some(table) = owner_cache.get(&cache_key) {
-                return table
-                    .get(&canonical_stat_bucket(stat_type))
-                    .copied()
-                    .unwrap_or((0.0, 0.0));
+            if (owner_cache.valid_mask & mask) != 0 {
+                let idx = owner_cache.slot_idx[slot] as usize;
+                return owner_cache.tables[idx][bucket];
             }
         }
-        let table = self.compute_stat_table(entity_name, exclude_transfers, category, is_enemy);
-        let res = table
-            .get(&canonical_stat_bucket(stat_type))
-            .copied()
-            .unwrap_or((0.0, 0.0));
+        let by_owner = &self.by_owner;
+        let by_uid = &self.by_uid;
+        let deferred = &self.deferred_prev_props_by_uid;
+        let zero_props = &self.reinit_zero_props_by_owner;
+        if let Some(owner_cache) = self.stat_cache_by_owner.get_mut(entity_name) {
+            let idx = if owner_cache.slot_idx[slot] != u8::MAX {
+                owner_cache.slot_idx[slot] as usize
+            } else {
+                let new_idx = owner_cache.tables.len();
+                owner_cache.tables.push([(0.0, 0.0); STAT_TYPE_COUNT]);
+                owner_cache.slot_idx[slot] = new_idx as u8;
+                new_idx
+            };
+            compute_stat_table_into(
+                &mut owner_cache.tables[idx],
+                by_owner,
+                by_uid,
+                deferred,
+                zero_props,
+                entity_name,
+                exclude_transfers,
+                category,
+                is_enemy,
+            );
+            owner_cache.valid_mask |= mask;
+            return owner_cache.tables[idx][bucket];
+        }
+        let mut owner_cache = OwnerStatCache::default();
+        owner_cache.tables.push([(0.0, 0.0); STAT_TYPE_COUNT]);
+        owner_cache.slot_idx[slot] = 0;
+        compute_stat_table_into(
+            &mut owner_cache.tables[0],
+            by_owner,
+            by_uid,
+            deferred,
+            zero_props,
+            entity_name,
+            exclude_transfers,
+            category,
+            is_enemy,
+        );
+        owner_cache.valid_mask = mask;
+        let res = owner_cache.tables[0][bucket];
         self.stat_cache_by_owner
-            .entry(entity_name.to_string())
-            .or_default()
-            .insert(cache_key, table);
+            .insert(entity_name.to_string(), owner_cache);
         res
     }
 
@@ -1242,138 +1893,28 @@ impl ModifierEngine {
         category: Option<StatusCategory>,
         is_enemy: bool,
     ) -> (f64, f64) {
-        let cache_key: StatCacheKey = (exclude_transfers, category, is_enemy);
+        let slot = stat_cache_slot(exclude_transfers, category, is_enemy);
+        let mask = 1u16 << slot;
+        let bucket = canonical_stat_bucket(stat_type) as usize;
         if let Some(owner_cache) = self.stat_cache_by_owner.get(entity_name) {
-            if let Some(table) = owner_cache.get(&cache_key) {
-                return table
-                    .get(&canonical_stat_bucket(stat_type))
-                    .copied()
-                    .unwrap_or((0.0, 0.0));
+            if (owner_cache.valid_mask & mask) != 0 {
+                let idx = owner_cache.slot_idx[slot] as usize;
+                return owner_cache.tables[idx][bucket];
             }
         }
-        let table = self.compute_stat_table(entity_name, exclude_transfers, category, is_enemy);
-        table
-            .get(&canonical_stat_bucket(stat_type))
-            .copied()
-            .unwrap_or((0.0, 0.0))
-    }
-
-    fn compute_stat_table(
-        &self,
-        entity_name: &str,
-        exclude_transfers: bool,
-        category: Option<StatusCategory>,
-        is_enemy: bool,
-    ) -> FxHashMap<StatType, (f64, f64)> {
-        let mut table: FxHashMap<StatType, (f64, f64)> = FxHashMap::default();
-        let zero_props = self.reinit_zero_props_by_owner.get(entity_name);
-        if let Some(uids) = self.by_owner.get(entity_name) {
-            for &uid in uids {
-                let Some(m) = self.by_uid.get(&uid) else {
-                    continue;
-                };
-                if m.stats_detached || m.destroyed {
-                    continue;
-                }
-                let props = self
-                    .deferred_prev_props_by_uid
-                    .get(&uid)
-                    .unwrap_or(&m.properties);
-                if props.is_empty() {
-                    continue;
-                }
-
-                let mut mapped: Vec<(StatType, ModifierOp, f64)> = Vec::new();
-                let mut has_convert = false;
-                let mut has_vuln = false;
-                let mut has_def_debuff = false;
-
-                for (prop_name, &fval) in props {
-                    if fval.abs() < 1e-12 {
-                        continue;
-                    }
-                    if zero_props.is_some_and(|zp| zp.contains(prop_name)) {
-                        continue;
-                    }
-                    if is_enemy && prop_name == "DefenceAddedRatio" {
-                        if category == Some(StatusCategory::Buff) {
-                            continue;
-                        }
-                        if fval < 0.0 {
-                            has_def_debuff = true;
-                        }
-                        mapped.push((StatType::DefShred, ModifierOp::Add, -fval));
-                        continue;
-                    }
-                    let Some((st, op, is_conv)) = property_to_stat(prop_name) else {
-                        continue;
-                    };
-                    if is_conv {
-                        has_convert = true;
-                    }
-                    if st == StatType::Vulnerability && fval > 0.0 {
-                        has_vuln = true;
-                    }
-                    mapped.push((st, op, fval));
-                }
-
-                if mapped.is_empty() {
-                    continue;
-                }
-                if has_convert && exclude_transfers {
-                    continue;
-                }
-                if let Some(req_cat) = category {
-                    let mod_cat = if m.status_type == "Debuff"
-                        || m.behavior_flags.contains("STAT_DEBUFF")
-                        || has_vuln
-                        || has_def_debuff
-                    {
-                        StatusCategory::Debuff
-                    } else {
-                        StatusCategory::Buff
-                    };
-                    if mod_cat != req_cat {
-                        continue;
-                    }
-                }
-
-                for (mod_stat, mod_op, mod_val) in mapped {
-                    let bucket = canonical_stat_bucket(mod_stat);
-                    let entry = table.entry(bucket).or_insert((0.0, 0.0));
-                    if bucket == StatType::Atk {
-                        match mod_op {
-                            ModifierOp::Add => {
-                                if mod_stat == StatType::AtkBase {
-                                    entry.0 += mod_val;
-                                } else {
-                                    entry.1 += mod_val;
-                                }
-                            }
-                            ModifierOp::Percent => entry.1 += mod_val,
-                        }
-                    } else if bucket == StatType::MaxHpPercent {
-                        match mod_op {
-                            ModifierOp::Percent => entry.1 += mod_val,
-                            ModifierOp::Add => {
-                                if mod_val > 1.0 {
-                                    entry.0 += mod_val;
-                                } else {
-                                    entry.1 += mod_val;
-                                }
-                            }
-                        }
-                    } else {
-                        match mod_op {
-                            ModifierOp::Add => entry.0 += mod_val,
-                            ModifierOp::Percent => entry.1 += mod_val,
-                        }
-                    }
-                }
-            }
-        }
-
-        table
+        let mut table = [(0.0, 0.0); STAT_TYPE_COUNT];
+        compute_stat_table_into(
+            &mut table,
+            &self.by_owner,
+            &self.by_uid,
+            &self.deferred_prev_props_by_uid,
+            &self.reinit_zero_props_by_owner,
+            entity_name,
+            exclude_transfers,
+            category,
+            is_enemy,
+        );
+        table[bucket]
     }
 
     /// Destroy a modifier and cascade-destroy its `sub_modifier_links` and `DependencyOnRemove` dependents.
@@ -1390,7 +1931,7 @@ impl ModifierEngine {
         uid: u64,
         destroyed_uids: &mut Vec<u64>,
     ) {
-        let (owner_id, mod_name, ref_name, ability_name, sub_links, had_props) = {
+        let (owner_id, mod_name, ref_name, ability_name, sub_links, had_props, had_stat_props, removed_flags) = {
             let Some(m) = self.by_uid.get_mut(&uid) else {
                 return;
             };
@@ -1399,16 +1940,36 @@ impl ModifierEngine {
             }
             m.destroyed = true;
             m.stats_detached = true;
+            let flags = if m.behavior_flags.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut m.behavior_flags))
+            };
+            let hp = !m.properties.is_empty();
+            let hsp = hp && m.properties.keys().any(|k| is_stat_affecting_prop(k));
             (
-                m.owner_id.clone(),
-                m.name.clone(),
-                m.reference_mod_name.clone(),
-                m.ability_name.clone(),
-                m.sub_modifier_links.clone(),
-                !m.properties.is_empty(),
+                std::mem::take(&mut m.owner_id),
+                std::mem::take(&mut m.name),
+                std::mem::take(&mut m.reference_mod_name),
+                std::mem::take(&mut m.ability_name),
+                std::mem::take(&mut m.sub_modifier_links),
+                hp,
+                hsp,
+                flags,
             )
         };
         destroyed_uids.push(uid);
+        if !self.owner_flags_dirty.is_empty() && self.owner_flags_dirty.remove(&owner_id) {
+            self.rebuild_owner_flag_counts(&owner_id);
+        } else if let Some(ref fls) = removed_flags {
+            self.remove_owner_flags(&owner_id, fls);
+        }
+        if removed_flags
+            .as_ref()
+            .is_some_and(|fls| fls.contains("TeamBlock"))
+        {
+            self.remove_team_block_uid(uid);
+        }
         if mod_name == "OneMorePerTurn" && !owner_id.is_empty() {
             self.one_more_per_turn_owners.insert(owner_id.clone());
         }
@@ -1437,6 +1998,53 @@ impl ModifierEngine {
                     }
                 }
             }
+            if !def.on_property_change.is_empty() {
+                if !self.apc_watcher_uids.is_empty() {
+                    self.apc_watcher_uids.retain(|&u| u != uid);
+                }
+                if let Some(list) = self.apc_watcher_by_owner.get_mut(&owner_id) {
+                    list.retain(|&u| u != uid);
+                    if list.is_empty() {
+                        self.apc_watcher_by_owner.remove(&owner_id);
+                    }
+                }
+            }
+            if !def.on_dynamic_value_change.is_empty() {
+                if !self.dvc_watcher_uids.is_empty() {
+                    self.dvc_watcher_uids.retain(|&u| u != uid);
+                }
+                for w in def.on_dynamic_value_change.iter() {
+                    if let Some(list) = self.dvc_watcher_by_key.get_mut(&w.key_hash) {
+                        list.retain(|&u| u != uid);
+                        if list.is_empty() {
+                            self.dvc_watcher_by_key.remove(&w.key_hash);
+                        }
+                    }
+                }
+            }
+            if !def.on_elation_point_change.is_empty() && !self.epc_watcher_uids.is_empty() {
+                self.epc_watcher_uids.retain(|&u| u != uid);
+            }
+        } else {
+            if !self.apc_watcher_uids.is_empty() {
+                self.apc_watcher_uids.retain(|&u| u != uid);
+            }
+            if let Some(list) = self.apc_watcher_by_owner.get_mut(&owner_id) {
+                list.retain(|&u| u != uid);
+                if list.is_empty() {
+                    self.apc_watcher_by_owner.remove(&owner_id);
+                }
+            }
+            if !self.dvc_watcher_uids.is_empty() {
+                self.dvc_watcher_uids.retain(|&u| u != uid);
+                self.dvc_watcher_by_key.retain(|_, list| {
+                    list.retain(|&u| u != uid);
+                    !list.is_empty()
+                });
+            }
+            if !self.epc_watcher_uids.is_empty() {
+                self.epc_watcher_uids.retain(|&u| u != uid);
+            }
         }
         if let Some(list) = self.by_owner.get_mut(&owner_id) {
             list.retain(|&u| u != uid);
@@ -1449,31 +2057,16 @@ impl ModifierEngine {
                 }
             }
         }
-        if !self.apc_watcher_uids.is_empty() {
-            self.apc_watcher_uids.retain(|&u| u != uid);
-        }
-        if !self.dvc_watcher_uids.is_empty() {
-            self.dvc_watcher_uids.retain(|&u| u != uid);
-        }
-        if !self.epc_watcher_uids.is_empty() {
-            self.epc_watcher_uids.retain(|&u| u != uid);
-        }
-        if had_props || had_def {
+        if had_stat_props || had_def {
             self.invalidate_stat_cache(&owner_id);
+        } else if had_props || removed_flags.is_some() {
+            self.stat_epoch = self.stat_epoch.wrapping_add(1);
         }
 
         // Cascade DependencyOnRemove if no other instance of mod_name remains on owner
         if !self.has_modifier(&owner_id, &mod_name, None) {
-            let dep_uids: Vec<u64> = self
-                .get_owner_modifier_uids(&owner_id, None)
-                .into_iter()
-                .filter(|&u| {
-                    self.by_uid.get(&u).is_some_and(|dm| {
-                        !dm.destroyed
-                            && dm.dependency_on_remove.as_deref() == Some(mod_name.as_str())
-                    })
-                })
-                .collect();
+            let dep_uids =
+                self.collect_dependency_on_remove_uids(&owner_id, &mod_name, uid, false);
             for du in dep_uids {
                 self.destroy_modifier_inner(bundle, du, destroyed_uids);
             }
@@ -1555,11 +2148,21 @@ impl ModifierEngine {
         current_turn_id: i64,
     ) -> Vec<u64> {
         if moment == "TurnEnd" {
-            self.turn_end_ticked_turn_key = Some((actor_id.to_string(), current_turn_id));
+            if let Some((ref mut ent, ref mut tid)) = self.turn_end_ticked_turn_key {
+                if ent.as_str() != actor_id {
+                    ent.clear();
+                    ent.push_str(actor_id);
+                }
+                *tid = current_turn_id;
+            } else {
+                self.turn_end_ticked_turn_key = Some((actor_id.to_string(), current_turn_id));
+            }
         }
-        let all_uids: Vec<u64> = self.by_uid.keys().copied().collect();
+        let Some(uids) = self.by_owner.get(actor_id) else {
+            return Vec::new();
+        };
         let mut expired = Vec::new();
-        for uid in all_uids {
+        for &uid in uids {
             let should_destroy = {
                 let Some(m) = self.by_uid.get_mut(&uid) else {
                     continue;
@@ -1653,8 +2256,12 @@ impl ModifierEngine {
         let Some(uids) = bucket else {
             return Vec::new();
         };
+        if uids.is_empty() {
+            return Vec::new();
+        }
 
-        struct SortEntry {
+        #[derive(Copy, Clone)]
+        struct RawEntry {
             extra_bucket: i32,
             priority: i32,
             hostile_caster: u8,
@@ -1662,10 +2269,16 @@ impl ModifierEngine {
             maze_order: i32,
             spawn_order: u64,
             cb_idx: usize,
-            item: DispatchedCallbackRef,
+            mod_uid: u64,
         }
 
-        let mut entries: Vec<SortEntry> = Vec::new();
+        let is_after_attack = event_name == "OnAfterAttack";
+        let is_enter_battle = event_name == "OnEnterBattle";
+        let is_before_hit_all = event_name == "OnBeforeHitAll";
+        let is_listen_create = event_name == "OnListenCharacterCreate";
+        let is_trigger_break = event_name == "OnTriggerBreak";
+
+        let mut raw: Vec<RawEntry> = Vec::new();
         for &uid in uids {
             let Some(m) = self.by_uid.get(&uid) else {
                 continue;
@@ -1673,19 +2286,17 @@ impl ModifierEngine {
             if m.destroyed || m.stats_detached || Some(uid) == exclude_modifier_uid {
                 continue;
             }
-            if event_name == "OnListenCharacterCreate"
-                && param_entity_id.is_some_and(|pe| m.owner_id == pe)
-            {
+            if is_listen_create && param_entity_id.is_some_and(|pe| m.owner_id == pe) {
                 continue;
             }
-            if event_name == "OnBeforeHitAll" {
+            if is_before_hit_all {
                 if let Some(cutoff) = self.active_hit_order_cutoff {
                     if m.spawn_order >= cutoff {
                         continue;
                     }
                 }
             }
-            if event_name == "OnTriggerBreak" && m.name == "TriggerStanceCountDown_Test" {
+            if is_trigger_break && m.name == "TriggerStanceCountDown_Test" {
                 continue;
             }
             if is_owner_scoped && Some(m.owner_id.as_str()) != owner_id {
@@ -1696,65 +2307,70 @@ impl ModifierEngine {
                     continue;
                 }
             }
-            let Some(def) = bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name) else {
+            let Some(def) =
+                bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
+            else {
                 continue;
             };
             let Some(cbs) = def.callbacks_by_event.get(event_name) else {
                 continue;
             };
-            for cb in cbs {
-                if already_done.is_some_and(|ad| ad.contains(&(uid, cb.cb_idx))) {
-                    continue;
-                }
-                let extra_bucket = if event_name == "OnAfterAttack"
-                    && m.ability_name.starts_with("Ability2")
-                    && !cb.has_attack_damage
-                {
+            if cbs.is_empty() {
+                continue;
+            }
+
+            let is_ability2 = is_after_attack && m.ability_name.starts_with("Ability2");
+            let (ent_pos, maze_order) = if is_enter_battle {
+                let pos = if m.owner_id == "__LEVEL__" {
+                    -1
+                } else {
+                    entity_positions
+                        .and_then(|ep| ep.get(&m.owner_id).copied())
+                        .map(|p| p as i64)
+                        .unwrap_or(9999)
+                };
+                let maze = if m.ability_name.contains("SkillMaze") {
                     1
                 } else {
                     0
                 };
-                let (ent_pos, maze_order) = if event_name == "OnEnterBattle" {
-                    let pos = if m.owner_id == "__LEVEL__" {
-                        -1
-                    } else {
-                        entity_positions
-                            .and_then(|ep| ep.get(&m.owner_id).copied())
-                            .map(|p| p as i64)
-                            .unwrap_or(9999)
-                    };
-                    let maze = if m.ability_name.contains("SkillMaze") {
-                        1
-                    } else {
-                        0
-                    };
-                    (pos, maze)
-                } else {
-                    (0, 0)
-                };
-                let hostile_caster = if event_name == "OnAfterAttack" {
-                    if let Some(ents) = entities {
-                        let cid = m.caster_id.as_str();
-                        let oid = m.owner_id.as_str();
-                        if !cid.is_empty()
-                            && cid != "__LEVEL__"
-                            && !oid.is_empty()
-                            && oid != "__LEVEL__"
-                            && oid != "__LIGHT_TEAM__"
-                        {
-                            let c_enemy = ents.iter().find(|e| e.name == cid).is_some_and(|e| e.is_enemy);
-                            let o_ally = ents.iter().find(|e| e.name == oid).is_some_and(|e| !e.is_enemy);
-                            if c_enemy && o_ally { 1 } else { 0 }
-                        } else {
-                            0
-                        }
+                (pos, maze)
+            } else {
+                (0, 0)
+            };
+            let hostile_caster = if is_after_attack {
+                if let Some(ents) = entities {
+                    let cid = m.caster_id.as_str();
+                    let oid = m.owner_id.as_str();
+                    if !cid.is_empty()
+                        && cid != "__LEVEL__"
+                        && !oid.is_empty()
+                        && oid != "__LEVEL__"
+                        && oid != "__LIGHT_TEAM__"
+                    {
+                        let c_enemy = ents.iter().find(|e| e.name == cid).is_some_and(|e| e.is_enemy);
+                        let o_ally = ents.iter().find(|e| e.name == oid).is_some_and(|e| !e.is_enemy);
+                        if c_enemy && o_ally { 1 } else { 0 }
                     } else {
                         0
                     }
                 } else {
                     0
+                }
+            } else {
+                0
+            };
+
+            for cb in cbs {
+                if already_done.is_some_and(|ad| ad.contains(&(uid, cb.cb_idx))) {
+                    continue;
+                }
+                let extra_bucket = if is_ability2 && !cb.has_attack_damage {
+                    1
+                } else {
+                    0
                 };
-                entries.push(SortEntry {
+                raw.push(RawEntry {
                     extra_bucket,
                     priority: cb.priority,
                     hostile_caster,
@@ -1762,30 +2378,49 @@ impl ModifierEngine {
                     maze_order,
                     spawn_order: m.spawn_order,
                     cb_idx: cb.cb_idx,
-                    item: DispatchedCallbackRef {
-                        priority: cb.priority,
-                        spawn_order: m.spawn_order,
-                        cb_idx: cb.cb_idx,
-                        mod_uid: uid,
-                        mod_name: m.name.clone(),
-                        owner_id: m.owner_id.clone(),
-                        ability_name: m.ability_name.clone(),
-                    },
+                    mod_uid: uid,
                 });
             }
         }
 
-        if entries.len() > 1 {
-            if event_name == "OnAfterAttack" {
-                entries.sort_by_key(|e| (e.extra_bucket, e.priority, e.hostile_caster, e.spawn_order, e.cb_idx));
-            } else if event_name == "OnEnterBattle" {
-                entries.sort_by_key(|e| (e.priority, e.ent_pos, e.maze_order, e.spawn_order, e.cb_idx));
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        if raw.len() > 1 {
+            if is_after_attack {
+                raw.sort_unstable_by_key(|e| {
+                    (
+                        e.extra_bucket,
+                        e.priority,
+                        e.hostile_caster,
+                        e.spawn_order,
+                        e.cb_idx,
+                    )
+                });
+            } else if is_enter_battle {
+                raw.sort_unstable_by_key(|e| {
+                    (e.priority, e.ent_pos, e.maze_order, e.spawn_order, e.cb_idx)
+                });
             } else {
-                entries.sort_by_key(|e| (e.priority, e.spawn_order, e.cb_idx));
+                raw.sort_unstable_by_key(|e| (e.priority, e.spawn_order, e.cb_idx));
             }
         }
 
-        entries.into_iter().map(|e| e.item).collect()
+        let mut out = Vec::with_capacity(raw.len());
+        for e in raw {
+            if let Some(m) = self.by_uid.get(&e.mod_uid) {
+                out.push(DispatchedCallbackRef {
+                    priority: e.priority,
+                    spawn_order: e.spawn_order,
+                    cb_idx: e.cb_idx,
+                    mod_uid: e.mod_uid,
+                    mod_name: m.name.clone(),
+                    owner_id: m.owner_id.clone(),
+                    ability_name: m.ability_name.clone(),
+                });
+            }
+        }
+        out
     }
 
     /// Directly restore a live `VmModifierInstance` snapshot (e.g. post-init / post-technique state
@@ -1812,6 +2447,9 @@ impl ModifierEngine {
             self.next_order = self.next_order.max(inst.spawn_order + 1);
         }
 
+        let mut watch_apc = false;
+        let mut watch_dvc_keys: Vec<i32> = Vec::new();
+        let mut watch_epc = false;
         if let Some(def) = bundle.lookup_modifier_with_ref(&inst.name, &inst.reference_mod_name, &inst.ability_name) {
             if inst.status_type.is_empty() {
                 inst.status_type = bundle
@@ -1836,23 +2474,35 @@ impl ModifierEngine {
                     .or_default()
                     .insert(uid);
             }
-            if !def.on_property_change.is_empty() {
-                self.apc_watcher_uids.push(uid);
-            }
+            watch_apc = !def.on_property_change.is_empty();
             if !def.on_dynamic_value_change.is_empty() {
-                self.dvc_watcher_uids.push(uid);
+                for w in def.on_dynamic_value_change.iter() {
+                    if !watch_dvc_keys.contains(&w.key_hash) {
+                        watch_dvc_keys.push(w.key_hash);
+                    }
+                }
             }
-            if !def.on_elation_point_change.is_empty() {
-                self.epc_watcher_uids.push(uid);
-            }
+            watch_epc = !def.on_elation_point_change.is_empty();
         }
 
+        let inst_order = inst.spawn_order;
         let owner_id = inst.owner_id.clone();
         let mod_name = inst.name.clone();
+        let inst_flags = if inst.behavior_flags.is_empty() {
+            None
+        } else {
+            Some(inst.behavior_flags.clone())
+        };
         if mod_name == "OneMorePerTurn" && !owner_id.is_empty() {
             self.one_more_per_turn_owners.insert(owner_id.clone());
         }
-        self.by_uid.insert(uid, inst);
+        let inst_has_team_block = !inst.destroyed && inst.behavior_flags.contains("TeamBlock");
+        let _ = self.by_uid.insert(uid, inst);
+        if inst_has_team_block {
+            self.record_team_block_uid(uid);
+        } else {
+            self.remove_team_block_uid(uid);
+        }
         self.by_owner.entry(owner_id.clone()).or_default().push(uid);
         self.by_owner_name
             .entry(owner_id.clone())
@@ -1860,6 +2510,26 @@ impl ModifierEngine {
             .entry(mod_name)
             .or_default()
             .push(uid);
+        if watch_apc {
+            Self::insert_watcher_sorted(&self.by_uid, &mut self.apc_watcher_uids, uid, inst_order);
+            let owner_list = self.apc_watcher_by_owner.entry(owner_id.clone()).or_default();
+            Self::insert_watcher_sorted(&self.by_uid, owner_list, uid, inst_order);
+        }
+        if !watch_dvc_keys.is_empty() {
+            Self::insert_watcher_sorted(&self.by_uid, &mut self.dvc_watcher_uids, uid, inst_order);
+            for kh in watch_dvc_keys {
+                let key_list = self.dvc_watcher_by_key.entry(kh).or_default();
+                Self::insert_watcher_sorted(&self.by_uid, key_list, uid, inst_order);
+            }
+        }
+        if watch_epc {
+            Self::insert_watcher_sorted(&self.by_uid, &mut self.epc_watcher_uids, uid, inst_order);
+        }
+        if let Some(ref fls) = inst_flags {
+            self.add_owner_flags(&owner_id, fls);
+        } else {
+            self.flush_owner_flags_if_dirty(&owner_id);
+        }
         self.invalidate_stat_cache(&owner_id);
         uid
     }
@@ -1883,9 +2553,33 @@ impl ModifierEngine {
         pairs.into_iter().map(|(_, uid)| uid).collect()
     }
 
+    fn insert_watcher_sorted(
+        by_uid: &FxHashMap<u64, VmModifierInstance>,
+        list: &mut Vec<u64>,
+        uid: u64,
+        spawn_order: u64,
+    ) {
+        if list.contains(&uid) {
+            return;
+        }
+        let pos = list.partition_point(|&u| {
+            by_uid
+                .get(&u)
+                .map_or(false, |m| (m.spawn_order, m.uid) <= (spawn_order, uid))
+        });
+        list.insert(pos, uid);
+    }
+
     #[inline]
     pub fn has_apc_watchers(&self) -> bool {
         !self.apc_watcher_uids.is_empty()
+    }
+
+    #[inline]
+    pub fn has_apc_watcher_for_owner(&self, owner_id: &str) -> bool {
+        self.apc_watcher_by_owner
+            .get(owner_id)
+            .is_some_and(|v| !v.is_empty())
     }
 
     #[inline]
@@ -1894,33 +2588,46 @@ impl ModifierEngine {
     }
 
     #[inline]
+    pub fn has_dvc_watcher_for_key(&self, key_hash: i32) -> bool {
+        self.dvc_watcher_by_key
+            .get(&key_hash)
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    #[inline]
     pub fn has_epc_watchers(&self) -> bool {
         !self.epc_watcher_uids.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn apc_watcher_slice(&self) -> &[u64] {
+        &self.apc_watcher_uids
+    }
+
+    #[inline]
+    pub(crate) fn apc_watcher_slice_for_owner(&self, owner_id: &str) -> &[u64] {
+        self.apc_watcher_by_owner
+            .get(owner_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn dvc_watcher_slice_for_key(&self, key_hash: i32) -> &[u64] {
+        self.dvc_watcher_by_key
+            .get(&key_hash)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn epc_watcher_slice(&self) -> &[u64] {
+        &self.epc_watcher_uids
+    }
+
     fn collect_sorted_watchers(&self, list: &[u64]) -> Vec<u64> {
-        if list.is_empty() {
-            return Vec::new();
-        }
-        if list.len() == 1 {
-            let u = list[0];
-            return if self.by_uid.get(&u).is_some_and(|m| !m.destroyed) {
-                vec![u]
-            } else {
-                Vec::new()
-            };
-        }
-        let mut pairs: Vec<(u64, u64)> = list
-            .iter()
-            .filter_map(|&u| {
-                self.by_uid
-                    .get(&u)
-                    .filter(|m| !m.destroyed)
-                    .map(|m| (m.spawn_order, u))
-            })
-            .collect();
-        pairs.sort_unstable_by_key(|&(ord, uid)| (ord, uid));
-        pairs.into_iter().map(|(_, uid)| uid).collect()
+        list.iter()
+            .copied()
+            .filter(|u| self.by_uid.get(u).is_some_and(|m| !m.destroyed))
+            .collect()
     }
 
     pub fn apc_watcher_uids(&self) -> Vec<u64> {
@@ -2201,5 +2908,654 @@ mod tests {
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].mod_name, "M_SuperBreak");
         assert_eq!(after[1].mod_name, "M_LC_Debuff");
+    }
+
+    #[test]
+    fn test_behavior_flag_cache_and_get_modifier_mut_soundness() {
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_Flags",
+                r#"{
+                    "Modifiers": {
+                        "M_Flagged": {
+                            "Stacking": "Multiple",
+                            "BehaviorFlagList": ["MuteSpeed", "BlockDamage"]
+                        },
+                        "M_Flagged2": {
+                            "Stacking": "Unique",
+                            "BehaviorFlagList": ["MuteSpeed"]
+                        },
+                        "M_Plain": {
+                            "Stacking": "Unique"
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+
+        let mut eng = ModifierEngine::new();
+        assert!(!eng.has_behavior_flag("A", "MuteSpeed", None));
+
+        let o1 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "A",
+                    caster_id: "C1",
+                    mod_name: "M_Flagged",
+                    ability_name: "Ab_Flags",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let o2 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "A",
+                    caster_id: "C2",
+                    mod_name: "M_Flagged2",
+                    ability_name: "Ab_Flags",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let o_plain = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "A",
+                    caster_id: "C1",
+                    mod_name: "M_Plain",
+                    ability_name: "Ab_Flags",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+
+        assert!(eng.has_behavior_flag("A", "MuteSpeed", None));
+        assert!(eng.has_behavior_flag("A", "BlockDamage", None));
+        assert!(!eng.has_behavior_flag("A", "Deathrattle", None));
+
+        let mut cf = FxHashSet::default();
+        cf.insert("C1".to_string());
+        assert!(eng.has_behavior_flag("A", "BlockDamage", Some(&cf)));
+        let mut cf2 = FxHashSet::default();
+        cf2.insert("C2".to_string());
+        assert!(!eng.has_behavior_flag("A", "BlockDamage", Some(&cf2)));
+
+        // Direct mutation via get_modifier_mut invalidates cache soundly
+        eng.get_modifier_mut(o_plain.uid)
+            .unwrap()
+            .behavior_flags
+            .insert("Deathrattle".to_string());
+        assert!(eng.has_behavior_flag("A", "Deathrattle", None));
+
+        // Same-owner sub_modifier_links cascade keeps counts exact
+        eng.record_sub_modifier_link(o1.uid, "A".to_string(), "M_Flagged2".to_string(), o2.uid);
+        eng.destroy_modifier(&bundle, o1.uid);
+        assert!(!eng.has_behavior_flag("A", "MuteSpeed", None));
+        assert!(!eng.has_behavior_flag("A", "BlockDamage", None));
+        assert!(eng.has_behavior_flag("A", "Deathrattle", None));
+
+        // Removing the directly mutated modifier clears Deathrattle
+        eng.destroy_modifier(&bundle, o_plain.uid);
+        assert!(!eng.has_behavior_flag("A", "Deathrattle", None));
+        assert!(eng.owner_flag_counts.get("A").is_none());
+        assert!(eng.owner_flag_bits.get("A").is_none());
+    }
+
+    #[test]
+    fn test_behavior_flag_bitmask_and_non_bitmask_fallback() {
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_Bitmask",
+                r#"{
+                    "Modifiers": {
+                        "M_CC1": {
+                            "Stacking": "Multiple",
+                            "BehaviorFlagList": ["Stun", "Freeze", "MuteSpeed", "CustomRareFlagX"]
+                        },
+                        "M_CC2": {
+                            "Stacking": "Unique",
+                            "BehaviorFlagList": ["Stun", "Entanglement", "Imprisonment", "Control", "CannotAction", "Dead", "Limbo"]
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+
+        let mut eng = ModifierEngine::new();
+        assert_ne!(behavior_flag_bit("MuteSpeed"), 0);
+        assert_ne!(behavior_flag_bit("Stun"), 0);
+        assert_ne!(behavior_flag_bit("Freeze"), 0);
+        assert_ne!(behavior_flag_bit("Entanglement"), 0);
+        assert_ne!(behavior_flag_bit("Imprisonment"), 0);
+        assert_ne!(behavior_flag_bit("Control"), 0);
+        assert_ne!(behavior_flag_bit("CannotAction"), 0);
+        assert_ne!(behavior_flag_bit("Dead"), 0);
+        assert_ne!(behavior_flag_bit("Limbo"), 0);
+        assert_eq!(behavior_flag_bit("CustomRareFlagX"), 0);
+
+        let o1 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "E1",
+                    caster_id: "C1",
+                    mod_name: "M_CC1",
+                    ability_name: "Ab_Bitmask",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let o2 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "E1",
+                    caster_id: "C1",
+                    mod_name: "M_CC2",
+                    ability_name: "Ab_Bitmask",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+
+        for fl in [
+            "Stun",
+            "Freeze",
+            "MuteSpeed",
+            "Entanglement",
+            "Imprisonment",
+            "Control",
+            "CannotAction",
+            "Dead",
+            "Limbo",
+            "CustomRareFlagX",
+        ] {
+            assert!(eng.has_behavior_flag("E1", fl, None), "expected flag {fl}");
+        }
+        assert!(!eng.has_behavior_flag("E1", "DisableAction", None));
+
+        // Destroying M_CC1 clears Freeze/MuteSpeed/CustomRareFlagX but keeps shared Stun and M_CC2 flags
+        eng.destroy_modifier(&bundle, o1.uid);
+        assert!(eng.has_behavior_flag("E1", "Stun", None));
+        assert!(eng.has_behavior_flag("E1", "Limbo", None));
+        assert!(!eng.has_behavior_flag("E1", "Freeze", None));
+        assert!(!eng.has_behavior_flag("E1", "MuteSpeed", None));
+        assert!(!eng.has_behavior_flag("E1", "CustomRareFlagX", None));
+
+        // Destroying M_CC2 clears all remaining bits and removes both map entries
+        eng.destroy_modifier(&bundle, o2.uid);
+        assert!(!eng.has_behavior_flag("E1", "Stun", None));
+        assert!(eng.owner_flag_bits.get("E1").is_none());
+        assert!(eng.owner_flag_counts.get("E1").is_none());
+    }
+
+    #[test]
+    fn test_get_modifier_mut_preserving_flags_soundness() {
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_Preserving",
+                r#"{
+                    "Modifiers": {
+                        "M_Flag": {
+                            "Stacking": "Multiple",
+                            "BehaviorFlagList": ["MuteSpeed", "Stun"]
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+
+        let mut eng = ModifierEngine::new();
+        let o = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "E1",
+                    caster_id: "C1",
+                    mod_name: "M_Flag",
+                    ability_name: "Ab_Preserving",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+
+        let bits_before = eng.owner_flag_bits.get("E1").copied();
+        assert_ne!(bits_before, None);
+        assert!(eng.owner_flags_dirty.is_empty());
+
+        // Non-flag mutation keeps owner_flags_dirty empty and bitmask intact
+        {
+            let m = eng.get_modifier_mut_preserving_flags(o.uid).unwrap();
+            m.dynamic_values.insert(12345, 9.0);
+            m.shield_value = 100.0;
+        }
+        assert!(eng.owner_flags_dirty.is_empty());
+        assert_eq!(eng.owner_flag_bits.get("E1").copied(), bits_before);
+        assert!(eng.has_behavior_flag("E1", "MuteSpeed", None));
+        assert!(eng.has_behavior_flag("E1", "Stun", None));
+        assert!(!eng.has_behavior_flag("E1", "Freeze", None));
+
+        // get_modifier_mut marks dirty and rebuilds cleanly when flags change
+        eng.get_modifier_mut(o.uid)
+            .unwrap()
+            .behavior_flags
+            .insert("Freeze".to_string());
+        assert!(eng.owner_flags_dirty.contains("E1"));
+        assert!(eng.has_behavior_flag("E1", "Freeze", None));
+        assert!(eng.has_behavior_flag("E1", "MuteSpeed", None));
+    }
+
+    #[test]
+    fn test_team_block_count_lifecycle() {
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_TB",
+                r#"{
+                    "Modifiers": {
+                        "M_TB": {
+                            "Stacking": "Multiple",
+                            "BehaviorFlagList": ["TeamBlock"]
+                        },
+                        "M_Normal": {
+                            "Stacking": "Multiple",
+                            "BehaviorFlagList": ["MuteSpeed"]
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+
+        let mut eng = ModifierEngine::new();
+        assert_eq!(eng.team_block_count, 0);
+
+        let n1 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "E1",
+                    caster_id: "C1",
+                    mod_name: "M_Normal",
+                    ability_name: "Ab_TB",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert_eq!(eng.team_block_count, 0);
+
+        let tb1 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "E1",
+                    caster_id: "C1",
+                    mod_name: "M_TB",
+                    ability_name: "Ab_TB",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert_eq!(eng.team_block_count, 1);
+
+        let tb2 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "E2",
+                    caster_id: "C1",
+                    mod_name: "M_TB",
+                    ability_name: "Ab_TB",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert_eq!(eng.team_block_count, 2);
+
+        // Cascade destroy decrements exact count
+        eng.record_sub_modifier_link(n1.uid, "E2".to_string(), "M_TB".to_string(), tb2.uid);
+        eng.destroy_modifier(&bundle, n1.uid);
+        assert_eq!(eng.team_block_count, 1);
+
+        // Destroying remaining TeamBlock hits 0
+        eng.destroy_modifier(&bundle, tb1.uid);
+        assert_eq!(eng.team_block_count, 0);
+
+        // restore_modifier_instance increments on new and keeps exact on overwrite
+        let mut snap = VmModifierInstance {
+            uid: 99,
+            spawn_order: 99,
+            name: "M_TB".to_string(),
+            caster_id: "C1".to_string(),
+            owner_id: "E1".to_string(),
+            ability_name: "Ab_TB".to_string(),
+            reference_mod_name: String::new(),
+            layer: 1,
+            max_layer: 1,
+            life_time: None,
+            life_step_moment: "TurnEnd".to_string(),
+            stacking: StackingType::Multiple,
+            status_type: "Buff".to_string(),
+            behavior_flags: ["TeamBlock".to_string()].into_iter().collect(),
+            dynamic_values: FxHashMap::default(),
+            properties: FxHashMap::default(),
+            convert_properties: FxHashMap::default(),
+            custom_strings: FxHashMap::default(),
+            value_binds: Vec::new(),
+            dependency_on_remove: None,
+            sub_modifier_links: Vec::new(),
+            is_halo: false,
+            halo_parent_uid: None,
+            range_states: FxHashMap::default(),
+            shield_value: 0.0,
+            shield_max: 0.0,
+            team_block_rate: 1.0,
+            team_block_max: 0.0,
+            team_block_cur: 0.0,
+            team_block_predicate: None,
+            single_block_max: 0.0,
+            single_block_cur: 0.0,
+            saved_toughness_dmg_reduction: None,
+            attached_departed: false,
+            attached_departed_targets: FxHashSet::default(),
+            attached_unselectable: false,
+            attached_unselectable_targets: FxHashSet::default(),
+            attached_unselectable_team_entries: Vec::new(),
+            enabled_negative_hp: false,
+            enabled_negative_hp_targets: FxHashSet::default(),
+            applied_lock_action_delay: false,
+            stacked_weaknesses: FxHashMap::default(),
+            weak_resistance_deltas: FxHashMap::default(),
+            stacked_status_resistance: FxHashMap::default(),
+            disabled_skill_types: FxHashSet::default(),
+            allowed_insert_custom_tags: FxHashSet::default(),
+            attached_crazy_ai_behaviors: FxHashMap::default(),
+            attached_blocked_commands: FxHashMap::default(),
+            stacked_red_stance: (0.0, 0),
+            destroyed: false,
+            stats_detached: false,
+            caster_snapshot: None,
+        };
+        let ruid = eng.restore_modifier_instance(&bundle, snap.clone());
+        assert_eq!(ruid, 99);
+        assert_eq!(eng.team_block_count, 1);
+
+        // Overwriting same uid keeps count at 1
+        eng.restore_modifier_instance(&bundle, snap.clone());
+        assert_eq!(eng.team_block_count, 1);
+
+        // Overwriting with non-TeamBlock decrements to 0
+        snap.behavior_flags.clear();
+        eng.restore_modifier_instance(&bundle, snap);
+        assert_eq!(eng.team_block_count, 0);
+    }
+
+    #[test]
+    fn test_per_owner_stat_cache_invalidation_and_non_stat_props() {
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_Cache",
+                r#"{
+                    "Modifiers": {
+                        "M_Atk": {
+                            "Stacking": "Multiple",
+                            "Properties": {
+                                "AttackAddedRatio": {"FixedValue": {"Value": 0.25}}
+                            }
+                        },
+                        "M_NonStat": {
+                            "Stacking": "Multiple",
+                            "Properties": {
+                                "DirtyHPRatio": {"FixedValue": {"Value": 0.1}}
+                            }
+                        },
+                        "M_Empty": {
+                            "Stacking": "Multiple"
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+
+        let mut eng = ModifierEngine::new();
+        let a_atk = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "A",
+                    caster_id: "A",
+                    mod_name: "M_Atk",
+                    ability_name: "Ab_Cache",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let b_atk = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "B",
+                    caster_id: "B",
+                    mod_name: "M_Atk",
+                    ability_name: "Ab_Cache",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+
+        // Populate caches for A and B
+        assert_eq!(eng.get_stat_sums("A", StatType::Atk, false, None, false), (0.0, 0.25));
+        assert_eq!(eng.get_stat_sums("B", StatType::Atk, false, None, false), (0.0, 0.25));
+        let mask_b_before = eng.stat_cache_by_owner.get("B").unwrap().valid_mask;
+        assert_ne!(mask_b_before, 0);
+
+        // Mutating A's stat property invalidates A ONLY; B's cache remains valid
+        eng.stack_property(a_atk.uid, "AttackDelta", 100.0, false, false);
+        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, 0);
+        assert_eq!(eng.stat_cache_by_owner.get("B").unwrap().valid_mask, mask_b_before);
+        assert_eq!(eng.get_stat_sums("A", StatType::Atk, false, None, false), (100.0, 0.25));
+        assert_eq!(eng.get_stat_sums_ref("A", StatType::Atk, false, None, false), (100.0, 0.25));
+
+        // Adding empty or non-stat-only modifier on A preserves A's valid stat cache
+        let mask_a_before = eng.stat_cache_by_owner.get("A").unwrap().valid_mask;
+        assert_ne!(mask_a_before, 0);
+        let a_empty = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "A",
+                    caster_id: "A",
+                    mod_name: "M_Empty",
+                    ability_name: "Ab_Cache",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let a_nonstat = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "A",
+                    caster_id: "A",
+                    mod_name: "M_NonStat",
+                    ability_name: "Ab_Cache",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, mask_a_before);
+
+        // Refreshing a stat property with the identical bit-pattern also keeps cache valid
+        eng.stack_property(a_atk.uid, "AttackDelta", 100.0, false, true);
+        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, mask_a_before);
+
+        // Destroying non-stat modifier preserves A's cache; destroying B's stat mod invalidates B only
+        eng.destroy_modifier(&bundle, a_empty.uid);
+        eng.destroy_modifier(&bundle, a_nonstat.uid);
+        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, mask_a_before);
+
+        eng.destroy_modifier(&bundle, b_atk.uid);
+        assert_eq!(eng.stat_cache_by_owner.get("B").unwrap().valid_mask, 0);
+        assert_eq!(eng.stat_cache_by_owner.get("A").unwrap().valid_mask, mask_a_before);
+        assert_eq!(eng.get_stat_sums("B", StatType::Atk, false, None, false), (0.0, 0.0));
+        assert_eq!(eng.get_stat_sums("A", StatType::Atk, false, None, false), (100.0, 0.25));
+    }
+
+    #[test]
+    fn test_watcher_indices_sorted_deduped_and_cleaned() {
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_Watch",
+                r#"{
+                    "Modifiers": {
+                        "M_APC": {
+                            "Stacking": "Multiple",
+                            "OnAbilityPropertyChange": [
+                                {"Property": "Speed", "Ranges": [{"Min": 100, "Max": 200}]}
+                            ]
+                        },
+                        "M_DVC": {
+                            "Stacking": "Multiple",
+                            "OnDynamicValueChange": [
+                                {"Key": {"Hash": 42}, "Ranges": [{"Min": 1, "Max": 5}]},
+                                {"Key": {"Hash": 42}, "Ranges": [{"Min": 6, "Max": 10}]},
+                                {"Key": {"Hash": 99}, "Ranges": [{"Min": 0, "Max": 2}]}
+                            ]
+                        },
+                        "M_EPC": {
+                            "Stacking": "Multiple",
+                            "OnElationPointChange": [
+                                {"Min": 1, "Max": 10}
+                            ]
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+
+        let mut eng = ModifierEngine::new();
+        let a1 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "E1",
+                    caster_id: "E1",
+                    mod_name: "M_APC",
+                    ability_name: "Ab_Watch",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let d1 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "E1",
+                    caster_id: "E1",
+                    mod_name: "M_DVC",
+                    ability_name: "Ab_Watch",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert!(eng.has_apc_watcher_for_owner("E1"));
+        assert!(!eng.has_apc_watcher_for_owner("E2"));
+        assert_eq!(eng.dvc_watcher_slice_for_key(42), &[d1.uid]);
+        assert_eq!(eng.dvc_watcher_slice_for_key(99), &[d1.uid]);
+        assert!(eng.dvc_watcher_slice_for_key(123).is_empty());
+
+        // Restore two out-of-order APC watchers (spawn_order 100 then 50) after a1 (spawn_order 1)
+        let make_inst = |uid: u64, spawn_order: u64| VmModifierInstance {
+            uid,
+            spawn_order,
+            name: "M_APC".to_string(),
+            caster_id: "E1".to_string(),
+            owner_id: "E1".to_string(),
+            ability_name: "Ab_Watch".to_string(),
+            reference_mod_name: String::new(),
+            layer: 1,
+            max_layer: 1,
+            life_time: None,
+            life_step_moment: "TurnEnd".to_string(),
+            stacking: StackingType::Multiple,
+            status_type: String::new(),
+            behavior_flags: FxHashSet::default(),
+            dynamic_values: FxHashMap::default(),
+            properties: FxHashMap::default(),
+            convert_properties: FxHashMap::default(),
+            custom_strings: FxHashMap::default(),
+            value_binds: Vec::new(),
+            dependency_on_remove: None,
+            sub_modifier_links: Vec::new(),
+            is_halo: false,
+            halo_parent_uid: None,
+            range_states: FxHashMap::default(),
+            shield_value: 0.0,
+            shield_max: 0.0,
+            team_block_rate: 1.0,
+            team_block_max: 0.0,
+            team_block_cur: 0.0,
+            team_block_predicate: None,
+            single_block_max: 0.0,
+            single_block_cur: 0.0,
+            saved_toughness_dmg_reduction: None,
+            attached_departed: false,
+            attached_departed_targets: FxHashSet::default(),
+            attached_unselectable: false,
+            attached_unselectable_targets: FxHashSet::default(),
+            attached_unselectable_team_entries: Vec::new(),
+            enabled_negative_hp: false,
+            enabled_negative_hp_targets: FxHashSet::default(),
+            applied_lock_action_delay: false,
+            stacked_weaknesses: FxHashMap::default(),
+            weak_resistance_deltas: FxHashMap::default(),
+            stacked_status_resistance: FxHashMap::default(),
+            disabled_skill_types: FxHashSet::default(),
+            allowed_insert_custom_tags: FxHashSet::default(),
+            attached_crazy_ai_behaviors: FxHashMap::default(),
+            attached_blocked_commands: FxHashMap::default(),
+            stacked_red_stance: (0.0, 0),
+            destroyed: false,
+            stats_detached: false,
+            caster_snapshot: None,
+        };
+        let late_uid = eng.restore_modifier_instance(&bundle, make_inst(501, 100));
+        let mid_uid = eng.restore_modifier_instance(&bundle, make_inst(500, 50));
+        assert_eq!(eng.apc_watcher_slice_for_owner("E1"), &[a1.uid, mid_uid, late_uid]);
+        assert_eq!(eng.apc_watcher_uids(), vec![a1.uid, mid_uid, late_uid]);
+
+        eng.destroy_modifier(&bundle, d1.uid);
+        assert!(!eng.has_dvc_watcher_for_key(42));
+        assert!(!eng.has_dvc_watcher_for_key(99));
+        assert!(!eng.has_dvc_watchers());
+
+        eng.destroy_modifier(&bundle, late_uid);
+        eng.destroy_modifier(&bundle, mid_uid);
+        eng.destroy_modifier(&bundle, a1.uid);
+        assert!(!eng.has_apc_watcher_for_owner("E1"));
+        assert!(!eng.has_apc_watchers());
     }
 }

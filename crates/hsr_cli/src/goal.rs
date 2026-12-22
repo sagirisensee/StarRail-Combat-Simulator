@@ -315,6 +315,7 @@ fn eval_candidate_fast(
         }
     }
     let t0 = Instant::now();
+    sim.enable_score_only();
     let summary = sim.run_until_av(max_av, max_turns)?;
     Ok(collect_metrics(
         &sim,
@@ -444,6 +445,7 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
         team_names.iter().map(|n| (n.clone(), "E".to_string())).collect();
     let t0_base = Instant::now();
     let mut sim0 = base_sim.clone();
+    sim0.enable_score_only();
     let sum0 = match sim0.run_until_av(max_av, args.max_turns) {
         Ok(s) => s,
         Err(e) => {
@@ -484,6 +486,7 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
                         }
                     }
                     let ts = Instant::now();
+                    csim.enable_score_only();
                     if let Ok(sum) = csim.run_until_av(max_av, args.max_turns) {
                         let m = collect_metrics(&csim, &sum, pols, ts.elapsed().as_secs_f64() * 1000.0);
                         grid_res.lock().unwrap().push(m);

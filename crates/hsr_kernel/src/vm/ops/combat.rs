@@ -76,7 +76,7 @@ impl BattleWorld {
                 let mut depleted_uids: Vec<u64> = Vec::new();
                 let mod_uids = self.modifier_engine.get_owner_modifier_uids(tid, None);
                 for uid in mod_uids {
-                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                    if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                         if !m.destroyed && m.shield_value > 0.0 {
                             let new_shd = (m.shield_value - absorbed).max(0.0);
                             m.shield_value = new_shd;
@@ -120,7 +120,7 @@ impl BattleWorld {
                     continue;
                 }
                 let new_shd = (cur_shd - t_abs).max(0.0);
-                if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                     m.shield_value = new_shd;
                 }
                 total_absorbed += t_abs;
@@ -130,7 +130,7 @@ impl BattleWorld {
                 ev_ctx.change_value = -t_abs;
                 self.dispatch_event("OnListenShieldChange", None, &mut ev_ctx)?;
                 if new_shd <= 1e-9 {
-                    if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                    if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                         m.shield_value = 0.0;
                     }
                     self.destroy_modifier_with_lifecycle(uid)?;
@@ -166,7 +166,7 @@ impl BattleWorld {
             };
             let absorbed = cur_shld.min(raw_dmg);
             let new_shld = (cur_shld - raw_dmg).max(0.0);
-            if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+            if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                 m.single_block_cur = new_shld;
                 m.dynamic_values.insert(-276442507, new_shld);
             }
@@ -215,18 +215,20 @@ impl BattleWorld {
     }
 
     pub fn intercept_team_block_damage(&mut self, target_id: &str, mut raw_dmg: f64) -> Result<f64, String> {
-        if raw_dmg <= 0.0 {
+        if raw_dmg <= 0.0 || self.modifier_engine.team_block_count == 0 {
             return Ok(raw_dmg);
         }
-        let mut uids: Vec<(u64, u64)> = self
-            .modifier_engine
-            .by_uid
-            .iter()
-            .filter(|(_, m)| {
-                !m.destroyed && m.behavior_flags.contains("TeamBlock") && m.team_block_cur > 0.0
-            })
-            .map(|(&uid, m)| (m.spawn_order, uid))
-            .collect();
+        let mut uids: Vec<(u64, u64)> = Vec::new();
+        for &uid in &self.modifier_engine.team_block_uids {
+            if let Some(m) = self.modifier_engine.by_uid.get(&uid) {
+                if m.team_block_cur > 0.0 && !m.destroyed && m.behavior_flags.contains("TeamBlock") {
+                    uids.push((m.spawn_order, uid));
+                }
+            }
+        }
+        if uids.is_empty() {
+            return Ok(raw_dmg);
+        }
         uids.sort_by_key(|&(so, uid)| (so, uid));
         let team_block_hash = dotnet_hash("MDF_TeamBlockValue");
         for (_, uid) in uids {
@@ -262,7 +264,7 @@ impl BattleWorld {
             let absorbed = cur.min(raw_dmg * eff_rate);
             if absorbed > 0.0 {
                 let new_val = (cur - absorbed).max(0.0);
-                if let Some(m) = self.modifier_engine.get_modifier_mut(uid) {
+                if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
                     m.team_block_cur = new_val;
                     m.dynamic_values.insert(team_block_hash, new_val);
                 }
@@ -291,7 +293,7 @@ impl BattleWorld {
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
-        self.sync_views();
+        self.sync_views_fast();
         let atk_prop = map.get("AttackProperty").and_then(Value::as_object);
         let formula_type = atk_prop
             .and_then(|p| p.get("FormulaType"))
@@ -410,9 +412,16 @@ impl BattleWorld {
             || self.in_after_attack
             || is_equip_sub;
         let is_primary_attack = !is_nested_sub && !is_additional_dmg && !is_indirect;
-        let mut prep_ctx = ctx.clone();
-        prep_ctx.attack_target_ids = targets.clone();
-        prep_ctx.current_attack_type = atk_type.clone();
+        let saved_atk_targets = std::mem::replace(&mut ctx.attack_target_ids, targets.clone());
+        let saved_atk_type = std::mem::replace(&mut ctx.current_attack_type, atk_type.clone());
+        let saved_ddata = ctx.damage_data.take();
+        let saved_dmeta = ctx.damage_meta.take();
+        let saved_dtags = std::mem::take(&mut ctx.damage_tags);
+        let saved_p1 = ctx.param_entity_id.clone();
+        let saved_p2 = ctx.param_entity2_id.clone();
+        let saved_pstack_len = ctx.param_entity_stack.len();
+
+        let body_res: Result<(), String> = (|| -> Result<(), String> {
         let mut first_hit_dmg_boost_offset = 0.0_f64;
         let mut first_hit_atk_offset = 0.0_f64;
         if is_primary_attack {
@@ -430,19 +439,22 @@ impl BattleWorld {
                     .prepare_attack_fired
                     .insert((self.attack_seq, attacker_id.clone()));
             if first_hit_in_scope {
-                self.dispatch_event("OnAttackerPrepareAttackData", Some(&attacker_id), &mut prep_ctx)?;
+                self.dispatch_event("OnAttackerPrepareAttackData", Some(&attacker_id), ctx)?;
                 let pre_ba_atk = self.calculate_entity_stat(&attacker_id, StatType::AtkBase, false, None);
-                self.dispatch_event("OnBeforeAttack", Some(&attacker_id), &mut prep_ctx)?;
+                self.dispatch_event("OnBeforeAttack", Some(&attacker_id), ctx)?;
                 let post_ba_atk = self.calculate_entity_stat(&attacker_id, StatType::AtkBase, false, None);
                 let ba_atk_delta = post_ba_atk - pre_ba_atk;
                 if ba_atk_delta.abs() > 1e-12 {
                     first_hit_atk_offset = -ba_atk_delta;
                 }
                 let pre_lba_dmg = self.calculate_entity_stat(&attacker_id, StatType::DmgBoost, false, None);
-                let mut lba_ctx = prep_ctx.clone();
-                lba_ctx.param_entity_id = Some(attacker_id.clone());
-                lba_ctx.param_entity2_id = targets.first().cloned();
-                self.dispatch_event("OnListenBeforeAttack", None, &mut lba_ctx)?;
+                self.dispatch_event_with_p12(
+                    "OnListenBeforeAttack",
+                    None,
+                    ctx,
+                    Some(attacker_id.clone()),
+                    targets.first().cloned(),
+                )?;
                 let post_lba_dmg = self.calculate_entity_stat(&attacker_id, StatType::DmgBoost, false, None);
                 let lba_dmg_delta = post_lba_dmg - pre_lba_dmg;
                 if lba_dmg_delta.abs() > 1e-12 {
@@ -477,19 +489,18 @@ impl BattleWorld {
             .unwrap_or_default();
 
         let mut base_ddata: FxHashMap<String, f64> = FxHashMap::default();
+        let mut shared_dmeta: FxHashMap<String, String> = FxHashMap::default();
+        shared_dmeta.insert("AttackerID".to_string(), attacker_id.clone());
+        shared_dmeta.insert("Element".to_string(), elem.clone());
+        if !custom_name.is_empty() {
+            shared_dmeta.insert("CustomName".to_string(), custom_name.clone());
+        }
+        ctx.damage_meta = Some(shared_dmeta);
+        ctx.damage_tags = damage_tags;
         if !is_true_dmg {
-            let mut pdd_ctx = prep_ctx.clone();
-            let mut pdd_meta: FxHashMap<String, String> = FxHashMap::default();
-            pdd_meta.insert("AttackerID".to_string(), attacker_id.clone());
-            pdd_meta.insert("Element".to_string(), elem.clone());
-            if !custom_name.is_empty() {
-                pdd_meta.insert("CustomName".to_string(), custom_name.clone());
-            }
-            pdd_ctx.damage_data = Some(base_ddata);
-            pdd_ctx.damage_meta = Some(pdd_meta);
-            pdd_ctx.damage_tags = damage_tags.clone();
-            self.dispatch_event("OnAttackerPrepareDamageData", Some(&attacker_id), &mut pdd_ctx)?;
-            base_ddata = pdd_ctx.damage_data.unwrap_or_default();
+            ctx.damage_data = Some(base_ddata);
+            self.dispatch_event("OnAttackerPrepareDamageData", Some(&attacker_id), ctx)?;
+            base_ddata = ctx.damage_data.take().unwrap_or_default();
         }
 
         let mut hit_split = self.eval_dynamic_value(
@@ -515,10 +526,30 @@ impl BattleWorld {
                 hit_split /= real_cnt as f64;
             }
         }
-        let raw_pct = if is_break_dmg && atk_prop.is_some_and(|p| p.contains_key("BreakDamagePercentage")) {
-            self.eval_dynamic_value(atk_prop.and_then(|p| p.get("BreakDamagePercentage")), ctx, 0.0)
-        } else if is_elation && atk_prop.is_some_and(|p| p.contains_key("ElationDamagePercentage")) {
-            self.eval_dynamic_value(atk_prop.and_then(|p| p.get("ElationDamagePercentage")), ctx, 0.0)
+        let raw_pct = if is_break_dmg {
+            if let Some(v) = atk_prop.and_then(|p| p.get("BreakDamagePercentage")) {
+                self.eval_dynamic_value(Some(v), ctx, 0.0)
+            } else {
+                self.eval_dynamic_value(
+                    atk_prop
+                        .and_then(|p| p.get("DamagePercentage"))
+                        .or_else(|| map.get("DamagePercentage")),
+                    ctx,
+                    0.0,
+                )
+            }
+        } else if is_elation {
+            if let Some(v) = atk_prop.and_then(|p| p.get("ElationDamagePercentage")) {
+                self.eval_dynamic_value(Some(v), ctx, 0.0)
+            } else {
+                self.eval_dynamic_value(
+                    atk_prop
+                        .and_then(|p| p.get("DamagePercentage"))
+                        .or_else(|| map.get("DamagePercentage")),
+                    ctx,
+                    0.0,
+                )
+            }
         } else {
             self.eval_dynamic_value(
                 atk_prop
@@ -539,14 +570,12 @@ impl BattleWorld {
             .and_then(|p| p.get("ExtraFormulaType"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let extra_pct = if !extra_formula_type.is_empty()
-            && atk_prop.is_some_and(|p| p.contains_key("ExtraDamagePercentage"))
-        {
-            self.eval_dynamic_value(
-                atk_prop.and_then(|p| p.get("ExtraDamagePercentage")),
-                ctx,
-                0.0,
-            )
+        let extra_pct = if !extra_formula_type.is_empty() {
+            if let Some(v) = atk_prop.and_then(|p| p.get("ExtraDamagePercentage")) {
+                self.eval_dynamic_value(Some(v), ctx, 0.0)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -833,41 +862,55 @@ impl BattleWorld {
                             elation_point_num: 0.0,
                             punchline_mult: 1.0,
                         };
-                        self.damage_log.push(DamageEventRecord {
-                            av: self.current_av,
-                            attacker_id: attacker_id.clone(),
-                            target_id: tid.clone(),
-                            ability_name: ctx.ability_name.clone(),
-                            element: elem.clone(),
-                            skill_type: ctx.current_skill_type.clone(),
-                            attack_type: atk_type.clone(),
-                            toughness_damage: 0.0,
-                            is_dot: false,
-                            breakdown: bd,
-                        });
+                        self.record_damage_event(
+                            &attacker_id,
+                            tid,
+                            &ctx.ability_name,
+                            &elem,
+                            &ctx.current_skill_type,
+                            &atk_type,
+                            0.0,
+                            false,
+                            bd,
+                        );
                     }
-                    let mut abha_ctx = ctx.clone_with_param(Some(attacker_id.clone()));
-                    abha_ctx.attack_target_ids = targets.clone();
-                    abha_ctx.current_attack_type = atk_type.clone();
                     let mut dmap = base_ddata.clone();
                     dmap.insert("FinalDamage".to_string(), raw_dmg);
                     dmap.insert("Result_FinalDamageBase".to_string(), raw_dmg);
-                    abha_ctx.damage_data = Some(dmap);
-                    self.dispatch_event("OnAfterBeingHitAll", Some(tid), &mut abha_ctx)?;
-                    let mut labha_ctx = abha_ctx;
-                    labha_ctx.param_entity_id = Some(tid.clone());
-                    labha_ctx.param_entity2_id = Some(attacker_id.clone());
-                    self.dispatch_event("OnListenAfterBeingHitAll", None, &mut labha_ctx)?;
+                    ctx.damage_data = Some(dmap);
+                    ctx.param_entity_stack.push(saved_p1.clone());
+                    let r1 = self.dispatch_event_with_p1(
+                        "OnAfterBeingHitAll",
+                        Some(tid),
+                        ctx,
+                        Some(attacker_id.clone()),
+                    );
+                    let r2 = if r1.is_ok() {
+                        self.dispatch_event_with_p12(
+                            "OnListenAfterBeingHitAll",
+                            None,
+                            ctx,
+                            Some(tid.clone()),
+                            Some(attacker_id.clone()),
+                        )
+                    } else {
+                        r1
+                    };
+                    ctx.param_entity_stack.pop();
+                    r2?;
                 }
             }
             if is_enemy_to_player_base_dmg && !is_true_dmg {
-                let mut laha_ctx = prep_ctx;
                 let mut final_dd = base_ddata;
                 final_dd.insert("FinalDamage".to_string(), total_captured);
                 final_dd.insert("Result_FinalDamageBase".to_string(), total_captured);
-                laha_ctx.damage_data = Some(final_dd);
-                laha_ctx.param_entity_id = Some(attacker_id.clone());
-                self.dispatch_event("OnListenAfterHitAll", None, &mut laha_ctx)?;
+                ctx.damage_data = Some(final_dd);
+                self.dispatch_event_with_p1(
+                    "OnListenAfterHitAll",
+                    None,
+                    ctx,
+                    Some(attacker_id.clone()),
+                )?;
             } else if is_enemy_self_base_dmg
                 && ctx.modifier_uid.is_none()
                 && atk_type != "Pursued"
@@ -923,6 +966,10 @@ impl BattleWorld {
         let mut last_attacker_is_enemy = attacker_is_enemy;
         let mut deferred_splits: Vec<(Vec<String>, f64, DamageInput)> = Vec::new();
 
+        if is_break_dmg && is_dot_dmg {
+            ctx.current_attack_type = "Dot".to_string();
+        }
+        ctx.param_entity_stack.push(saved_p1.clone());
         for (t_idx, tid) in targets.iter().enumerate() {
             let Some((tgt_level, tgt_is_enemy, tgt_is_broken, tgt_tdr, tgt_barrier, has_weak, target_was_alive, tgt_dr_bypass, tgt_vm_limbo_pending)) =
                 self.get_entity(tid).map(|e| {
@@ -950,7 +997,11 @@ impl BattleWorld {
                 any_alive_target_hit = true;
             }
 
-            let mut ddata = base_ddata.clone();
+            let mut ddata = if base_ddata.is_empty() {
+                FxHashMap::default()
+            } else {
+                base_ddata.clone()
+            };
             ddata.insert("DamagePercentage".to_string(), raw_pct * hit_split);
             ddata.insert("DamageValue".to_string(), raw_val * hit_split);
             ddata.insert("AttackData_RawDamagePercentage".to_string(), raw_pct);
@@ -960,23 +1011,8 @@ impl BattleWorld {
                 if is_true_dmg { 1.0 } else { 0.0 },
             );
 
-            let mut dmeta: FxHashMap<String, String> = FxHashMap::default();
-            dmeta.insert("AttackerID".to_string(), attacker_id.clone());
-            dmeta.insert("Element".to_string(), elem.clone());
-            if !custom_name.is_empty() {
-                dmeta.insert("CustomName".to_string(), custom_name.clone());
-            }
-
-            let mut hit_ctx = ctx.clone_with_param(Some(tid.clone()));
-            hit_ctx.attack_target_ids = targets.clone();
-            hit_ctx.current_attack_type = if is_break_dmg && is_dot_dmg {
-                "Dot".to_string()
-            } else {
-                atk_type.clone()
-            };
-            hit_ctx.damage_data = Some(ddata);
-            hit_ctx.damage_meta = Some(dmeta);
-            hit_ctx.damage_tags = damage_tags.clone();
+            ctx.param_entity_id = Some(tid.clone());
+            ctx.damage_data = Some(ddata);
 
             // Pre-hit callbacks so modifiers can inject damage bonuses via ModifyDamageData / HitDamageSplit
             let bh_lo = self.modifier_engine.next_order_snapshot();
@@ -997,57 +1033,57 @@ impl BattleWorld {
                 {
                     let bba_key = (self.attack_seq, attacker_id.clone(), tid.clone());
                     if self.before_being_attacked_fired.insert(bba_key) {
-                        let mut bba_ctx = hit_ctx.clone();
-                        bba_ctx.param_entity_id = Some(attacker_id.clone());
-                        self.dispatch_event("OnBeforeBeingAttacked", Some(tid), &mut bba_ctx)?;
-                        if bba_ctx.damage_data.is_some() {
-                            hit_ctx.damage_data = bba_ctx.damage_data;
-                        }
+                        self.dispatch_event_with_p1(
+                            "OnBeforeBeingAttacked",
+                            Some(tid),
+                            ctx,
+                            Some(attacker_id.clone()),
+                        )?;
                     }
                 }
                 if !is_true_dmg {
-                    self.dispatch_event("OnBeforeHitAll", Some(&attacker_id), &mut hit_ctx)?;
-                    let mut lbha_ctx = hit_ctx.clone();
-                    lbha_ctx.param_entity_id = Some(attacker_id.clone());
-                    lbha_ctx.param_entity2_id = Some(tid.clone());
-                    self.dispatch_event("OnListenBeforeHitAll", None, &mut lbha_ctx)?;
-                    if lbha_ctx.damage_data.is_some() {
-                        hit_ctx.damage_data = lbha_ctx.damage_data;
-                    }
-                    let mut bbha_ctx = hit_ctx.clone();
-                    bbha_ctx.param_entity_id = Some(attacker_id.clone());
-                    self.dispatch_event("OnBeforeBeingHitAll", Some(tid), &mut bbha_ctx)?;
-                    if bbha_ctx.damage_data.is_some() {
-                        hit_ctx.damage_data = bbha_ctx.damage_data;
-                    }
+                    self.dispatch_event("OnBeforeHitAll", Some(&attacker_id), ctx)?;
+                    self.dispatch_event_with_p12(
+                        "OnListenBeforeHitAll",
+                        None,
+                        ctx,
+                        Some(attacker_id.clone()),
+                        Some(tid.clone()),
+                    )?;
+                    self.dispatch_event_with_p1(
+                        "OnBeforeBeingHitAll",
+                        Some(tid),
+                        ctx,
+                        Some(attacker_id.clone()),
+                    )?;
                 }
                 self.apc_defer_depth += 1;
                 apc_deferred_this_hit = true;
                 self.modifier_engine.active_hit_order_cutoff =
                     Some(self.modifier_engine.next_order_snapshot());
                 if !is_true_dmg && !is_nested_sub {
-                    self.dispatch_event("OnBeforeHit", Some(&attacker_id), &mut hit_ctx)?;
-                    let mut lbh_ctx = hit_ctx.clone();
-                    lbh_ctx.param_entity_id = Some(attacker_id.clone());
-                    lbh_ctx.param_entity2_id = Some(tid.clone());
-                    self.dispatch_event("OnListenBeforeHit", None, &mut lbh_ctx)?;
-                    if lbh_ctx.damage_data.is_some() {
-                        hit_ctx.damage_data = lbh_ctx.damage_data;
-                    }
+                    self.dispatch_event("OnBeforeHit", Some(&attacker_id), ctx)?;
+                    self.dispatch_event_with_p12(
+                        "OnListenBeforeHit",
+                        None,
+                        ctx,
+                        Some(attacker_id.clone()),
+                        Some(tid.clone()),
+                    )?;
                     if !is_additional_dmg && !is_indirect {
-                        let mut bbh_ctx = hit_ctx.clone();
-                        bbh_ctx.param_entity_id = Some(attacker_id.clone());
-                        self.dispatch_event("OnBeforeBeingHit", Some(tid), &mut bbh_ctx)?;
-                        if bbh_ctx.damage_data.is_some() {
-                            hit_ctx.damage_data = bbh_ctx.damage_data;
-                        }
-                        let mut lbbh_ctx = hit_ctx.clone();
-                        lbbh_ctx.param_entity_id = Some(tid.clone());
-                        lbbh_ctx.param_entity2_id = Some(attacker_id.clone());
-                        self.dispatch_event("OnListenBeforeBeingHit", None, &mut lbbh_ctx)?;
-                        if lbbh_ctx.damage_data.is_some() {
-                            hit_ctx.damage_data = lbbh_ctx.damage_data;
-                        }
+                        self.dispatch_event_with_p1(
+                            "OnBeforeBeingHit",
+                            Some(tid),
+                            ctx,
+                            Some(attacker_id.clone()),
+                        )?;
+                        self.dispatch_event_with_p12(
+                            "OnListenBeforeBeingHit",
+                            None,
+                            ctx,
+                            Some(tid.clone()),
+                            Some(attacker_id.clone()),
+                        )?;
                     }
                 }
                 Ok(())
@@ -1190,7 +1226,7 @@ impl BattleWorld {
             };
             let perm_base_mult = self.modifier_engine.get_base_damage_multi_ratio(&attacker_id);
 
-            let dd = hit_ctx.damage_data.as_ref().unwrap();
+            let dd = ctx.damage_data.as_ref().unwrap();
             let dget = |k: &str| dd.get(k).copied().unwrap_or(0.0);
             let base_mult_ratio = dget("Attacker_BaseDamageMultiRatio");
             let (eff_mult, eff_flat) = if is_break_dmg {
@@ -1519,7 +1555,7 @@ impl BattleWorld {
                 && stance_val > 0.0
                 && tgt_can_stance
             {
-                let extra_stance_ratio = hit_ctx
+                let extra_stance_ratio = ctx
                     .damage_data
                     .as_ref()
                     .and_then(|d| d.get("Attacker_StanceBreakAddedRatio").copied())
@@ -1727,22 +1763,22 @@ impl BattleWorld {
             }
 
             if bd.final_damage > 0.0 || bd.base_dmg > 0.0 || !split_entries.is_empty() {
-                self.damage_log.push(DamageEventRecord {
-                    av: self.current_av,
-                    attacker_id: attacker_id.clone(),
-                    target_id: tid.clone(),
-                    ability_name: ctx.ability_name.clone(),
-                    element: elem.clone(),
-                    skill_type: ctx.current_skill_type.clone(),
-                    attack_type: if is_break_dmg && !is_dot_dmg {
-                        "Break".to_string()
-                    } else {
-                        atk_type.clone()
-                    },
-                    toughness_damage: eff_toughness_dmg,
-                    is_dot: is_dot_dmg,
-                    breakdown: bd,
-                });
+                let atk_t = if is_break_dmg && !is_dot_dmg {
+                    "Break"
+                } else {
+                    atk_type.as_str()
+                };
+                self.record_damage_event(
+                    &attacker_id,
+                    tid,
+                    &ctx.ability_name,
+                    &elem,
+                    &ctx.current_skill_type,
+                    atk_t,
+                    eff_toughness_dmg,
+                    is_dot_dmg,
+                    bd,
+                );
             }
 
             // Apply toughness reduction, Weakness Break, and Exo-Toughness (Red Stance) pipeline
@@ -1776,37 +1812,57 @@ impl BattleWorld {
                 }
             }
 
-            if let Some(dmap) = hit_ctx.damage_data.as_mut() {
+            if let Some(dmap) = ctx.damage_data.as_mut() {
                 dmap.insert("IsCrit".to_string(), if bd.is_crit { 1.0 } else { 0.0 });
                 dmap.insert("FinalDamage".to_string(), hit_cap);
                 dmap.insert("Result_FinalDamageBase".to_string(), hit_cap);
             }
             if !is_true_dmg && !is_nested_sub {
-                self.dispatch_event("OnAfterHit", Some(&attacker_id), &mut hit_ctx)?;
-                let mut lah_ctx = hit_ctx.clone();
-                lah_ctx.param_entity_id = Some(attacker_id.clone());
-                lah_ctx.param_entity2_id = Some(tid.clone());
-                self.dispatch_event("OnListenAfterHit", None, &mut lah_ctx)?;
+                self.dispatch_event("OnAfterHit", Some(&attacker_id), ctx)?;
+                self.dispatch_event_with_p12(
+                    "OnListenAfterHit",
+                    None,
+                    ctx,
+                    Some(attacker_id.clone()),
+                    Some(tid.clone()),
+                )?;
                 if !is_additional_dmg {
-                    let mut abh_ctx = hit_ctx.clone();
-                    abh_ctx.param_entity_id = Some(attacker_id.clone());
-                    self.dispatch_event("OnAfterBeingHit", Some(tid), &mut abh_ctx)?;
-                    let mut labh_ctx = hit_ctx.clone();
-                    labh_ctx.param_entity_id = Some(tid.clone());
-                    labh_ctx.param_entity2_id = Some(attacker_id.clone());
-                    self.dispatch_event("OnListenAfterBeingHit", None, &mut labh_ctx)?;
+                    self.dispatch_event_with_p1(
+                        "OnAfterBeingHit",
+                        Some(tid),
+                        ctx,
+                        Some(attacker_id.clone()),
+                    )?;
+                    self.dispatch_event_with_p12(
+                        "OnListenAfterBeingHit",
+                        None,
+                        ctx,
+                        Some(tid.clone()),
+                        Some(attacker_id.clone()),
+                    )?;
                 }
             }
-            let mut abha_ctx = hit_ctx.clone();
-            abha_ctx.param_entity_id = Some(attacker_id.clone());
-            self.dispatch_event("OnAfterBeingHitAll", Some(tid), &mut abha_ctx)?;
-            let mut labha_ctx = abha_ctx;
-            labha_ctx.param_entity_id = Some(tid.clone());
-            labha_ctx.param_entity2_id = Some(attacker_id.clone());
-            self.dispatch_event("OnListenAfterBeingHitAll", None, &mut labha_ctx)?;
+            self.dispatch_event_with_p1(
+                "OnAfterBeingHitAll",
+                Some(tid),
+                ctx,
+                Some(attacker_id.clone()),
+            )?;
+            self.dispatch_event_with_p12(
+                "OnListenAfterBeingHitAll",
+                None,
+                ctx,
+                Some(tid.clone()),
+                Some(attacker_id.clone()),
+            )?;
             if !is_true_dmg {
-                self.dispatch_event("OnAfterHitAll", Some(&attacker_id), &mut hit_ctx)?;
+                self.dispatch_event("OnAfterHitAll", Some(&attacker_id), ctx)?;
             }
+        }
+        ctx.param_entity_stack.pop();
+        ctx.param_entity_id = saved_p1.clone();
+        if is_break_dmg && is_dot_dmg {
+            ctx.current_attack_type = atk_type.clone();
         }
 
         // Resolve deferred HitDamageSplit secondary targets
@@ -1842,7 +1898,7 @@ impl BattleWorld {
                     st_ctx.param_entity_id = Some(attacker_id.clone());
                     st_ctx.current_attack_type = atk_type.clone();
                     st_ctx.damage_data = Some(FxHashMap::default());
-                    st_ctx.damage_tags = damage_tags.clone();
+                    st_ctx.damage_tags = ctx.damage_tags.clone();
                     self.dispatch_event("OnBeforeBeingHitAll", Some(&st_id), &mut st_ctx)?;
                     if let Some(sdd) = st_ctx.damage_data.as_ref() {
                         let sg = |k: &str| sdd.get(k).copied().unwrap_or(0.0);
@@ -2058,22 +2114,22 @@ impl BattleWorld {
                     }
                 }
                 if sp_bd.final_damage > 0.0 {
-                    self.damage_log.push(DamageEventRecord {
-                        av: self.current_av,
-                        attacker_id: attacker_id.clone(),
-                        target_id: st_id.clone(),
-                        ability_name: ctx.ability_name.clone(),
-                        element: elem.clone(),
-                        skill_type: ctx.current_skill_type.clone(),
-                        attack_type: if is_break_dmg && !is_dot_dmg {
-                            "Break".to_string()
-                        } else {
-                            atk_type.clone()
-                        },
-                        toughness_damage: 0.0,
-                        is_dot: is_dot_dmg,
-                        breakdown: sp_bd,
-                    });
+                    let atk_t = if is_break_dmg && !is_dot_dmg {
+                        "Break"
+                    } else {
+                        atk_type.as_str()
+                    };
+                    self.record_damage_event(
+                        &attacker_id,
+                        &st_id,
+                        &ctx.ability_name,
+                        &elem,
+                        &ctx.current_skill_type,
+                        atk_t,
+                        0.0,
+                        is_dot_dmg,
+                        sp_bd,
+                    );
                 }
             }
         }
@@ -2116,15 +2172,17 @@ impl BattleWorld {
             }
         }
 
-        let mut after_ctx = prep_ctx;
         let mut final_dd = base_ddata.clone();
         final_dd.insert("FinalDamage".to_string(), total_captured);
         final_dd.insert("Result_FinalDamageBase".to_string(), total_captured);
-        after_ctx.damage_data = Some(final_dd);
+        ctx.damage_data = Some(final_dd);
         if !is_true_dmg {
-            let mut laha_ctx = after_ctx.clone();
-            laha_ctx.param_entity_id = Some(attacker_id.clone());
-            self.dispatch_event("OnListenAfterHitAll", None, &mut laha_ctx)?;
+            self.dispatch_event_with_p1(
+                "OnListenAfterHitAll",
+                None,
+                ctx,
+                Some(attacker_id.clone()),
+            )?;
         }
         if is_primary_attack {
             let merged_targets = self
@@ -2164,6 +2222,16 @@ impl BattleWorld {
             }
         }
         Ok(())
+        })();
+        ctx.attack_target_ids = saved_atk_targets;
+        ctx.current_attack_type = saved_atk_type;
+        ctx.damage_data = saved_ddata;
+        ctx.damage_meta = saved_dmeta;
+        ctx.damage_tags = saved_dtags;
+        ctx.param_entity_id = saved_p1;
+        ctx.param_entity2_id = saved_p2;
+        ctx.param_entity_stack.truncate(saved_pstack_len);
+        body_res
     }
 
     pub(crate) fn apply_toughness_reduction(
@@ -2371,14 +2439,14 @@ impl BattleWorld {
                 brk_hit_ctx.damage_data = Some(FxHashMap::default());
                 brk_hit_ctx.damage_meta = Some(brk_dmeta.clone());
                 self.dispatch_event("OnBeforeHitAll", Some(attacker_id), &mut brk_hit_ctx)?;
-                let mut lbha_ctx = brk_hit_ctx.clone();
-                lbha_ctx.param_entity_id = Some(attacker_id.to_string());
-                lbha_ctx.param_entity2_id = Some(tid.to_string());
-                self.dispatch_event("OnListenBeforeHitAll", None, &mut lbha_ctx)?;
-                let dd = lbha_ctx
-                    .damage_data
-                    .as_ref()
-                    .or(brk_hit_ctx.damage_data.as_ref());
+                self.dispatch_event_with_p12(
+                    "OnListenBeforeHitAll",
+                    None,
+                    &mut brk_hit_ctx,
+                    Some(attacker_id.to_string()),
+                    Some(tid.to_string()),
+                )?;
+                let dd = brk_hit_ctx.damage_data.as_ref();
                 if let Some(dd) = dd {
                     let dget = |k: &str| dd.get(k).copied().unwrap_or(0.0);
                     def_ignore += -dget("Defender_DefenceAddedRatio");
@@ -2533,18 +2601,17 @@ impl BattleWorld {
                     elation_point_num: 0.0,
                     punchline_mult: 1.0,
                 };
-                self.damage_log.push(DamageEventRecord {
-                    av: self.current_av,
-                    attacker_id: attacker_id.to_string(),
-                    target_id: tid.to_string(),
-                    ability_name: "WeaknessBreak".to_string(),
-                    element: elem.to_string(),
-                    skill_type: "Break".to_string(),
-                    attack_type: "Break".to_string(),
-                    toughness_damage: 0.0,
-                    is_dot: false,
-                    breakdown: bd,
-                });
+                self.record_damage_event(
+                    attacker_id,
+                    tid,
+                    "WeaknessBreak",
+                    elem,
+                    "Break",
+                    "Break",
+                    0.0,
+                    false,
+                    bd,
+                );
             }
 
             // Apply break HP loss (matching effects.py:670-704)
@@ -2789,7 +2856,7 @@ impl BattleWorld {
         map: &serde_json::Map<String, Value>,
         ctx: &mut ExecutionContext,
     ) -> Result<(), String> {
-        self.sync_views();
+        self.sync_views_fast();
         let targets = resolve_target_type(self, map.get("TargetType"), ctx);
         if targets.is_empty() {
             return Ok(());

@@ -1897,8 +1897,8 @@ where
             }
         }
     }
-    sim.world.maze_buff_abilities = mb_abilities;
-    sim.world.maze_buff_params = mb_params;
+    *sim.world.maze_buff_abilities = mb_abilities;
+    *sim.world.maze_buff_params = mb_params;
 
     // Compile stage
     let stage: CompiledStageSpec = {
@@ -1928,7 +1928,7 @@ where
         .map_err(|e| e.to_string())?;
     let invasion_info = resolve_stage_invasion(&mut loader.tables, spec.stage_id);
     let invasion_buff_abilities = if let Some(ref inv) = invasion_info {
-        sim.world.invasion_monster_params = inv.monster_params.clone();
+        *sim.world.invasion_monster_params = inv.monster_params.clone();
         sim.world.invasion_monster_rules = inv
             .monster_rules
             .iter()
