@@ -1400,4 +1400,70 @@ impl BattleWorld {
         self.write_dynamic_scoped(map, ctx, kh, total)
     }
 
+    /// Obfuscated `SetDynamicValueByModifierValue` used by `AddElationEchoPoint`.
+    pub(crate) fn exec_arm_idneffcgffl(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let kh = map
+            .get("FHLJGDGMMHK")
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        if kh == 0 {
+            return Ok(());
+        }
+        let mod_name = match map.get("IFNAGLOMHBK") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(Value::Object(o)) => o.get("Value").and_then(Value::as_str).unwrap_or(""),
+            _ => "",
+        };
+        let value_type = map
+            .get("ACBKMOPHPLE")
+            .and_then(Value::as_str)
+            .unwrap_or("Layer");
+        let scope = map.get("AMEKHLANFKP").and_then(Value::as_str).unwrap_or("");
+        let targets = resolve_target_type(self, map.get("HILNFHCPEAD"), ctx);
+        let val = targets
+            .first()
+            .map(|tid| self.modifier_value_for_entity(tid, mod_name, value_type))
+            .unwrap_or(0.0);
+        if scope == "ContextTaskTemplate" {
+            if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
+                td.insert(kh, val);
+            } else {
+                ctx.local_dynamics.insert(kh, val);
+            }
+            return Ok(());
+        }
+        self.write_dynamic_scoped(map, ctx, kh, val)
+    }
+
+    /// Obfuscated `ModifyElationEchoPoint` used by `AddElationEchoPoint`.
+    pub(crate) fn exec_arm_bddpliaeain(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let kh = map
+            .get("FHLJGDGMMHK")
+            .and_then(parse_hash_from_value)
+            .unwrap_or_else(|| dotnet_hash("ElationEchoPoint"));
+        let op = map
+            .get("FKCKKFALPBK")
+            .and_then(Value::as_str)
+            .unwrap_or("Add");
+        let delta = self.eval_dynamic_value(map.get("KHBBNDBJAFK"), ctx, 0.0);
+        let cur = self
+            .entity_dynamics
+            .get_str("__LEVEL__", kh)
+            .unwrap_or(0.0);
+        let new_val = match op {
+            "Set" => delta,
+            "Sub" => cur - delta,
+            _ => cur + delta,
+        };
+        self.set_entity_dynamic_and_notify("__LEVEL__", kh, new_val)
+    }
+
 }

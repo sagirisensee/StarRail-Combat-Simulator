@@ -2121,3 +2121,128 @@ fn test_batch3_missing_operators_semantics() {
     );
     assert_eq!(unstaged, vec!["E1".to_string(), "E2".to_string()]);
 }
+
+#[test]
+fn test_batch4_obfuscated_operators_semantics() {
+    let mut world = BattleWorld::new();
+    let a1 = Entity::new(EntityId(1), "A1", 100.0, 1000.0, false);
+    world.add_entity(a1);
+    world.sync_views();
+
+    // Add a modifier with life_time = 2 on A1 for IDNEFFCGFFL test
+    std::sync::Arc::make_mut(&mut world.bundle)
+        .load_ability_json(
+            "AddElationEchoPoint",
+            r#"{"Modifiers":{"MBattleEvent_Elation_ElationEchoPointBuff":{"Stacking":"Replace"}}}"#,
+        )
+        .unwrap();
+    world.modifier_engine.add_modifier(
+        &world.bundle,
+        crate::vm::modifier_engine::AddModifierParams {
+            owner_id: "A1",
+            caster_id: "A1",
+            mod_name: "MBattleEvent_Elation_ElationEchoPointBuff",
+            ability_name: "AddElationEchoPoint",
+            life_time: Some(2.0),
+            ..Default::default()
+        },
+        |_| 0.0,
+    );
+
+    let mut ctx = ExecutionContext::new("A1", "AddElationEchoPoint");
+    ctx.param_entity_id = Some("A1".to_string());
+    ctx.damage_tags = vec!["DirtyHPDamage".to_string()];
+    ctx.change_reason = "PierceCost".to_string();
+
+    // EPJLDNFONEE
+    assert!(eval_predicate(
+        &world,
+        Some(&serde_json::json!({
+            "$type": "EPJLDNFONEE",
+            "LJKFAPCKIHF": ["DirtyHPDamage"]
+        })),
+        &ctx
+    )
+    .unwrap());
+    assert!(!eval_predicate(
+        &world,
+        Some(&serde_json::json!({
+            "$type": "EPJLDNFONEE",
+            "LJKFAPCKIHF": ["OtherTag"]
+        })),
+        &ctx
+    )
+    .unwrap());
+
+    // IMNNDJAAKBC
+    assert!(!eval_predicate(
+        &world,
+        Some(&serde_json::json!({"$type": "IMNNDJAAKBC"})),
+        &ctx
+    )
+    .unwrap());
+    world.in_elation_time = true;
+    assert!(eval_predicate(
+        &world,
+        Some(&serde_json::json!({"$type": "IMNNDJAAKBC"})),
+        &ctx
+    )
+    .unwrap());
+
+    // KKGGBIEDPKJ
+    assert!(eval_predicate(
+        &world,
+        Some(&serde_json::json!({
+            "$type": "KKGGBIEDPKJ",
+            "GMPGDEINODK": "PierceCost"
+        })),
+        &ctx
+    )
+    .unwrap());
+
+    // JCBAIKOADID
+    assert!(!eval_predicate(
+        &world,
+        Some(&serde_json::json!({"$type": "JCBAIKOADID"})),
+        &ctx
+    )
+    .unwrap());
+
+    // IDNEFFCGFFL (reads LifeTime of modifier into ContextTaskTemplate local_dynamics)
+    world
+        .execute_task(
+            &serde_json::json!({
+                "$type": "IDNEFFCGFFL",
+                "ACBKMOPHPLE": "LifeTime",
+                "AMEKHLANFKP": "ContextTaskTemplate",
+                "FHLJGDGMMHK": "_FinalLifeTime",
+                "HILNFHCPEAD": {"$type": "RPG.GameCore.TargetAlias", "Alias": "ParamEntity"},
+                "IFNAGLOMHBK": {"Value": "MBattleEvent_Elation_ElationEchoPointBuff"}
+            }),
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.local_dynamics.get(&dotnet_hash("_FinalLifeTime")).copied(),
+        Some(2.0)
+    );
+
+    // BDDPLIAEAIN (ModifyElationEchoPoint on __LEVEL__)
+    world
+        .execute_task(
+            &serde_json::json!({
+                "$type": "BDDPLIAEAIN",
+                "FHLJGDGMMHK": {"Value": "ElationEchoPoint"},
+                "FKCKKFALPBK": "Add",
+                "KHBBNDBJAFK": {"FixedValue": {"Value": 3.0}}
+            }),
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        world
+            .entity_dynamics
+            .get_str("__LEVEL__", dotnet_hash("ElationEchoPoint")),
+        Some(3.0)
+    );
+}

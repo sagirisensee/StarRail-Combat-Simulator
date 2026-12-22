@@ -3374,7 +3374,31 @@ fn eval_predicate_rare(
         | "ByCompareSkillBPChangePreview"
         | "ByHasStanceWeakPreview"
         | "ByIsBodyPartOwner"
-        | "ByAnimStateLogicType" => Ok(false),
+        | "ByAnimStateLogicType"
+        | "JCBAIKOADID" => Ok(false),
+
+        "EPJLDNFONEE" => {
+            let Some(Value::Array(arr)) = pred.get("LJKFAPCKIHF") else {
+                return Ok(false);
+            };
+            let matched = arr.iter().filter_map(Value::as_str).any(|tag| {
+                ctx.damage_tags.iter().any(|d| d == tag) || ctx.change_reason == tag
+            });
+            Ok(matched)
+        }
+
+        "IMNNDJAAKBC" => Ok(world.in_elation_time()),
+
+        "KKGGBIEDPKJ" => {
+            let want = pred
+                .get("GMPGDEINODK")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Ok(!want.is_empty()
+                && (ctx.change_reason == want
+                    || ctx.param_strings.iter().any(|s| s == want)
+                    || ctx.damage_tags.iter().any(|s| s == want)))
+        }
 
         "ByCompareWaveCount" => {
             compare_values(world.current_wave() as f64, eval_num("CompareValue", 1.0), cmp_type())

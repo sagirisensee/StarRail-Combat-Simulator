@@ -3069,6 +3069,8 @@ impl BattleWorld {
             "ChangeMechanismBarValue" => self.exec_arm_change_mechanism_bar_value(map, ctx)?,
             "CharacterLeaveStage" => self.exec_arm_character_leave_stage(map, ctx)?,
             "SetDynamicValueByTotalHPFromMonsterID" => self.exec_arm_set_dynamic_value_by_total_hp_from_monster_id(map, ctx)?,
+            "IDNEFFCGFFL" => self.exec_arm_idneffcgffl(map, ctx)?,
+            "BDDPLIAEAIN" => self.exec_arm_bddpliaeain(map, ctx)?,
             "GoNextTargetInList" => {}
             "LockTargetActionDelay" => self.exec_arm_lock_target_action_delay(map, ctx)?,
             "TriggerBreak" => self.exec_arm_trigger_break(map, ctx)?,
