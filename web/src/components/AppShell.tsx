@@ -18,14 +18,13 @@ import { useWorkspace } from '../state/workspace';
 import type { RoutePage } from '../types';
 
 const NAV_ITEMS: Array<{ id: RoutePage; label: string; icon: React.ReactNode }> = [
-  { id: 'upload', label: '队伍', icon: <Users size={18} /> },
+  { id: 'sandbox', label: '木桩测试', icon: <Target size={18} /> },
   { id: 'timeline', label: '行动轴', icon: <Activity size={18} /> },
   { id: 'battle', label: '手动排轴', icon: <Swords size={18} /> },
-  { id: 'sandbox', label: '木桩测试', icon: <Target size={18} /> },
 ];
 
 const ROUTE_TITLES: Record<RoutePage, string> = {
-  upload: '编队 · 队伍列表与角色导入',
+  upload: '木桩沙盒 · 伤害对比',
   timeline: '行动轴排轴工坊',
   battle: '手动战斗排轴',
   sandbox: '木桩沙盒 · 伤害对比',
@@ -143,7 +142,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                     className="ax-btn is-sm is-ghost"
                     onClick={() => {
                       setTeamMenuOpen(false);
-                      navigate('upload');
+                      navigate('sandbox');
                     }}
                   >
                     管理 / 导入

@@ -4622,9 +4622,8 @@ pub fn refine_ally_targets(
 mod tests {
     use super::*;
     use hsr_data::{AbilityIndex, GameDataLoader};
-    use hsr_kernel::builder::build_battle;
+    use hsr_kernel::builder::{build_battle, BattleSetupSpec};
     use hsr_kernel::damage::CritMode;
-    use hsr_reconcile::{build_freerun_spec_from_v2_log, find_golden_case, resolve_case_path};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -4640,15 +4639,15 @@ mod tests {
                     .unwrap()
                     .to_path_buf();
                 let data_root = repo_root.join("data").join("TurnBasedGameData");
-                let Some(gc) = find_golden_case("貊泽遐蝶风堇星期日异相仲裁") else {
+                let cfg_path = repo_root.join("examples").join("break_moc12.json");
+                if !data_root.join("ExcelOutput").is_dir() || !cfg_path.is_file() {
                     return;
-                };
-                let log_path = resolve_case_path(&repo_root, gc);
+                }
+                let raw = std::fs::read_to_string(&cfg_path).expect("read example config");
+                let mut spec: BattleSetupSpec =
+                    serde_json::from_str(&raw).expect("parse example config");
                 let idx = Arc::new(AbilityIndex::load_from_root(&data_root).expect("load index"));
                 let mut loader = GameDataLoader::with_ability_index(&data_root, idx);
-                let (mut spec, _log_av) =
-                    build_freerun_spec_from_v2_log(&mut loader, &log_path)
-                        .expect("build freerun spec");
                 spec.crit_mode = Some(CritMode::Expected);
                 spec.auto_ult = true;
                 let policies: Vec<(String, String)> = spec

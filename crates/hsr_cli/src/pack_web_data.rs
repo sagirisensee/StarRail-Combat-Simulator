@@ -14,7 +14,6 @@ use hsr_data::stage::resolve_monster_json_config_path;
 use hsr_data::{AbilityIndex, GameDataLoader};
 use hsr_kernel::builder::{build_battle, BattleSetupSpec, TeamMemberSetup};
 use hsr_kernel::damage::CritMode;
-use hsr_reconcile::{parse_v2_log, resolve_case_path, GOLDEN_CASES};
 use rustc_hash::FxHashSet;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -100,9 +99,6 @@ pub fn parse_pack_web_data_args(raw: &[String]) -> Result<PackWebDataArgs, Strin
                 i += 1;
                 let v = raw.get(i).ok_or("missing value for --stages")?;
                 stages = Some(parse_id_list(v, "--stages")?);
-            }
-            "--golden-stages" => {
-                stages = None;
             }
             "--verify" => verify = true,
             other => return Err(format!("unknown argument for pack-web-data: {other}")),
@@ -1559,13 +1555,19 @@ fn collect_default_avatar_ids(tbgd_root: &Path) -> Result<Vec<i64>, String> {
     Ok(ids)
 }
 
-fn collect_golden_stage_ids(repo_root: &Path) -> Vec<i64> {
+fn collect_default_stage_ids(repo_root: &Path) -> Vec<i64> {
     let mut set: BTreeMap<i64, ()> = BTreeMap::new();
-    for c in GOLDEN_CASES {
-        let p = resolve_case_path(repo_root, c);
-        if let Ok(log) = parse_v2_log(&p) {
-            if log.meta.stage_id > 0 {
-                set.insert(log.meta.stage_id, ());
+    if let Ok(rd) = fs::read_dir(repo_root.join("examples")) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(spec) = serde_json::from_str::<BattleSetupSpec>(&raw) {
+                        if spec.stage_id > 0 {
+                            set.insert(spec.stage_id, ());
+                        }
+                    }
+                }
             }
         }
     }
@@ -1593,7 +1595,7 @@ pub fn run_pack_web_data(repo_root: &Path, args: &PackWebDataArgs) -> i32 {
     };
     let stage_ids = match &args.stages {
         Some(ids) => ids.clone(),
-        None => collect_golden_stage_ids(repo_root),
+        None => collect_default_stage_ids(repo_root),
     };
 
     println!(

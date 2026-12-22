@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/hsr_kernel",
     "crates/hsr_data",
-    "crates/hsr_reconcile",
     "crates/hsr_cli",
     "crates/hsr_wasm",
 ]

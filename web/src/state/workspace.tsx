@@ -18,11 +18,9 @@ import type {
   WorkspaceSession,
 } from '../types';
 import {
-  analyzeLogOnServer,
   fetchSamples,
   getStoredApiUrl,
   probeBackendHealth,
-  reconcileLogOnServer,
   sensitivityOnServer,
   setStoredApiUrl,
   simulateOnServer,
@@ -76,8 +74,8 @@ interface SavedManualProgress {
 
 function parseHashRoute(): RoutePage {
   const h = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].toLowerCase();
-  if (h === 'timeline' || h === 'battle' || h === 'upload' || h === 'sandbox') return h;
-  return 'upload';
+  if (h === 'timeline' || h === 'battle' || h === 'sandbox') return h;
+  return 'sandbox';
 }
 
 function clonePlan(plan: RotationPlan): RotationPlan {
@@ -358,60 +356,27 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setLoadingSession(true);
       setErrorBanner(null);
       try {
-        let sess: WorkspaceSession;
-        if (backendOk) {
-          try {
-            sess = await analyzeLogOnServer(apiBaseUrl, {
-              log_text: text,
-              filename,
-              char_db_json: charDbJson,
-            });
-          } catch {
-            sess = parseV2LogOffline(text, filename, charDbJson);
-          }
-        } else {
-          sess = parseV2LogOffline(text, filename, charDbJson);
-        }
+        const sess = parseV2LogOffline(text, filename, charDbJson);
         applyNewSession(sess, text, null);
       } catch (err) {
-        setErrorBanner((err as Error).message || '解析日志失败');
+        setErrorBanner((err as Error).message || '解析配置失败');
       } finally {
         setLoadingSession(false);
       }
     },
-    [apiBaseUrl, applyNewSession, backendOk, charDbJson],
+    [applyNewSession, charDbJson],
   );
 
   const loadSampleLog = useCallback(
-    async (sampleFile: string) => {
-      if (!backendOk) {
-        setErrorBanner('当前未连接本地 Python VM 引擎，无法加载仓库样本；请直接拖入本地 .jsonl 或体验离线演示轴。');
-        return;
-      }
-      setLoadingSession(true);
-      setErrorBanner(null);
-      try {
-        const sess = await analyzeLogOnServer(apiBaseUrl, {
-          sample_file: sampleFile,
-          char_db_json: charDbJson,
-        });
-        applyNewSession(sess, null, sampleFile);
-      } catch (err) {
-        setErrorBanner((err as Error).message || '加载样本日志失败');
-      } finally {
-        setLoadingSession(false);
-      }
+    async (_sampleFile: string) => {
+      applyNewSession(DEMO_SESSION, null, null);
     },
-    [apiBaseUrl, applyNewSession, backendOk, charDbJson],
+    [applyNewSession],
   );
 
   const loadDemoSession = useCallback(() => {
-    if (backendOk) {
-      void loadSampleLog('风堇知更鸟•晴歌缇宝长夜月混沌回忆.jsonl');
-      return;
-    }
     applyNewSession(DEMO_SESSION, null, null);
-  }, [applyNewSession, backendOk, loadSampleLog]);
+  }, [applyNewSession]);
 
   const setCharDbFile = useCallback(
     (filename: string, rawJson: Record<string, unknown>) => {
@@ -425,31 +390,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const runReconcile = useCallback(async () => {
-    if (!session) return;
-    if (!backendOk) {
-      setErrorBanner('请先启动本地 Python VM 引擎（scripts/run_web_server.py）再执行官方对账复核。');
-      return;
-    }
-    if (!rawLogText && !activeSampleFile) {
-      setErrorBanner('内置演示样板不包含原始 Veritas 事件流，请导入真实 V2 .jsonl 或选择仓库样本进行对账。');
-      return;
-    }
-    setReconciling(true);
-    setErrorBanner(null);
-    try {
-      const rep = await reconcileLogOnServer(
-        apiBaseUrl,
-        activeSampleFile
-          ? { sample_file: activeSampleFile }
-          : { log_text: rawLogText || '', filename: session.meta.filename || 'uploaded.jsonl' },
-      );
-      setReconcileReport(rep);
-    } catch (err) {
-      setErrorBanner((err as Error).message || '官方对账失败');
-    } finally {
-      setReconciling(false);
-    }
-  }, [activeSampleFile, apiBaseUrl, backendOk, rawLogText, session]);
+    setReconciling(false);
+    setReconcileReport(null);
+  }, []);
 
   const simulateWithPlan = useCallback(
     async (nextPlan: RotationPlan) => {

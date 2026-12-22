@@ -16,7 +16,6 @@ use crate::freerun::{collect_metrics, compare_rollouts_desc, RolloutMetrics};
 use hsr_data::{AbilityIndex, GameDataLoader};
 use hsr_kernel::builder::{build_battle, BattleSetupSpec, PreBattlePanelStats, TeamMemberSetup};
 use hsr_kernel::damage::CritMode;
-use hsr_reconcile::{build_freerun_spec_from_v2_log, find_golden_case, resolve_case_path};
 use rustc_hash::FxHashMap;
 use serde_json::json;
 use std::cmp::Ordering;
@@ -26,7 +25,6 @@ use std::time::Instant;
 
 #[derive(Debug)]
 pub struct GoalArgs {
-    pub from_log: Option<String>,
     pub config: Option<PathBuf>,
     pub target_av: f64,
     pub max_av: f64,
@@ -43,7 +41,6 @@ pub fn parse_goal_args(raw: &[String]) -> Result<GoalArgs, String> {
         .unwrap_or(4)
         .clamp(1, 8);
     let mut out = GoalArgs {
-        from_log: None,
         config: None,
         target_av: 150.0,
         max_av: 0.0,
@@ -57,10 +54,6 @@ pub fn parse_goal_args(raw: &[String]) -> Result<GoalArgs, String> {
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
-            "--from-log" | "--log" => {
-                i += 1;
-                out.from_log = Some(raw.get(i).ok_or("missing value for --from-log")?.clone());
-            }
             "--config" => {
                 i += 1;
                 out.config = Some(PathBuf::from(
@@ -117,16 +110,16 @@ pub fn parse_goal_args(raw: &[String]) -> Result<GoalArgs, String> {
                 ));
             }
             "-h" | "--help" => return Err(String::new()),
-            arg if !arg.starts_with('-') && out.from_log.is_none() && out.config.is_none() => {
-                out.from_log = Some(arg.to_string());
+            arg if !arg.starts_with('-') && out.config.is_none() => {
+                out.config = Some(PathBuf::from(arg));
             }
             other => return Err(format!("unknown goal argument: {other}")),
         }
         i += 1;
     }
 
-    if out.from_log.is_none() && out.config.is_none() {
-        return Err("hsr goal requires --from-log <case> or --config <path.json>".to_string());
+    if out.config.is_none() {
+        return Err("hsr goal requires --config <path.json>".to_string());
     }
     Ok(out)
 }
@@ -155,17 +148,6 @@ struct EvaluatedProposal {
     player_damage: f64,
     dmg_delta: f64,
     polished: bool,
-}
-
-fn resolve_log_target(repo_root: &Path, query: &str) -> PathBuf {
-    if let Some(c) = find_golden_case(query) {
-        return resolve_case_path(repo_root, c);
-    }
-    let direct = Path::new(query);
-    if direct.is_file() {
-        return direct.to_path_buf();
-    }
-    repo_root.join("battle_logs").join(query)
 }
 
 fn ensure_panel(m: &mut TeamMemberSetup) -> &mut PreBattlePanelStats {
@@ -410,24 +392,10 @@ pub fn run_goal_planner(repo_root: &Path, args: &GoalArgs) -> i32 {
             .and_then(|s| s.to_str())
             .unwrap_or("config")
             .to_string();
-        (sp, lbl, 0.0)
+        (sp, lbl, 0.0_f64)
     } else {
-        let q = args.from_log.as_deref().unwrap_or("");
-        let log_path = resolve_log_target(repo_root, q);
-        match build_freerun_spec_from_v2_log(&mut loader, &log_path) {
-            Ok((sp, lav)) => {
-                let lbl = log_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("log")
-                    .to_string();
-                (sp, lbl, lav)
-            }
-            Err(e) => {
-                eprintln!("Failed to build spec from log: {e}");
-                return 1;
-            }
-        }
+        eprintln!("hsr goal requires --config <path.json>");
+        return 1;
     };
     spec.crit_mode = Some(CritMode::Expected);
     spec.auto_ult = true;

@@ -1,10 +1,9 @@
 //! Pure-Rust offline-compilable HTTP server (`hsr serve`) using `std::net::TcpListener`.
 //!
 //! Zero external HTTP crate dependencies — compiles 100% offline with only `std`,
-//! `serde_json`, `rustc_hash`, `hsr_data`, `hsr_kernel`, and `hsr_reconcile`.
+//! `serde_json`, `rustc_hash`, `hsr_data`, and `hsr_kernel`.
 
 use crate::freerun::{compare_rollouts_desc, generate_policy_grid, RolloutMetrics};
-use hsr_data::character::get_avatar_base_stats;
 use hsr_data::AbilityIndex;
 use hsr_data::GameDataLoader;
 use hsr_kernel::builder::{
@@ -14,9 +13,6 @@ use hsr_kernel::damage::CritMode;
 use hsr_kernel::priority_table::ActionKind;
 use hsr_kernel::simulator::{BattleSummary, TurnSimulator};
 use hsr_kernel::status::StatType;
-use hsr_reconcile::{
-    find_golden_case, parse_v2_log, reconcile_case_with_loader, ReconcileOptions, GOLDEN_CASES,
-};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -25,7 +21,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -235,62 +231,13 @@ fn handle_health(ability_index: &AbilityIndex) -> Value {
     })
 }
 
-fn peek_sample_metadata(path: &Path) -> (i64, Vec<String>) {
-    let mut stage_id = 0i64;
-    let mut team_names: Vec<String> = Vec::new();
-    let Ok(file) = fs::File::open(path) else {
-        return (stage_id, team_names);
-    };
-    let reader = BufReader::new(file);
-    for line in reader.lines().take(64).map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if stage_id == 0 {
-            if let Some(sid) = v.get("stage_id").and_then(Value::as_i64) {
-                if sid > 0 {
-                    stage_id = sid;
-                }
-            }
-        }
-        if team_names.is_empty() {
-            for key in ["team_pre_battle", "pre_battle_team", "lineup", "team"] {
-                if let Some(arr) = v.get(key).and_then(Value::as_array) {
-                    let names: Vec<String> = arr
-                        .iter()
-                        .filter_map(|m| {
-                            m.get("name")
-                                .or_else(|| m.get("avatar_name"))
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                        })
-                        .collect();
-                    if !names.is_empty() {
-                        team_names = names;
-                        break;
-                    }
-                }
-            }
-        }
-        if stage_id > 0 && !team_names.is_empty() {
-            break;
-        }
-    }
-    (stage_id, team_names)
-}
-
 fn handle_samples(repo_root: &Path) -> Value {
-    let logs_dir = repo_root.join("battle_logs");
+    let examples_dir = repo_root.join("examples");
     let mut samples = Vec::new();
-    if let Ok(entries) = fs::read_dir(&logs_dir) {
+    if let Ok(entries) = fs::read_dir(&examples_dir) {
         let mut files: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
             .collect();
         files.sort();
         for p in files {
@@ -301,125 +248,36 @@ fn handle_samples(repo_root: &Path) -> Value {
                 .to_string();
             let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
             let size_kb = ((size_bytes as f64) / 1024.0).round() as u64;
-            let golden = GOLDEN_CASES.iter().find(|c| c.log_file == fname);
-            let (peek_sid, team_names) = peek_sample_metadata(&p);
-            let stage_id = golden.map(|g| g.stage_id).unwrap_or(peek_sid);
-            let stage_name = match golden {
-                Some(g) => format!("关卡 {} ({})", g.stage_id, g.suite),
-                None if stage_id > 0 => format!("关卡 {stage_id}"),
-                None => fname.clone(),
-            };
+            let (stage_id, team_names) = fs::read_to_string(&p)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .map(|v| {
+                    let sid = v.get("stage_id").and_then(Value::as_i64).unwrap_or(0);
+                    let names = v
+                        .get("team")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("name").and_then(Value::as_str).map(str::to_string))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    (sid, names)
+                })
+                .unwrap_or((0, Vec::new()));
             samples.push(json!({
                 "filename": fname,
                 "size_bytes": size_bytes,
                 "size_kb": size_kb,
-                "is_golden": golden.is_some(),
+                "is_golden": false,
                 "stage_id": stage_id,
-                "stage_name": stage_name,
+                "stage_name": if stage_id > 0 { format!("Stage {stage_id}") } else { fname.clone() },
                 "team_names": team_names,
-                "label": golden.map(|g| g.suite).unwrap_or(fname.as_str()),
+                "label": fname,
             }));
         }
     }
     json!({ "samples": samples })
-}
-
-fn handle_reconcile(
-    repo_root: &Path,
-    ability_index: &Arc<AbilityIndex>,
-    body: &Value,
-) -> Result<Value, (u16, String)> {
-    let data_root = repo_root.join("data").join("TurnBasedGameData");
-    let mut temp_path: Option<PathBuf> = None;
-
-    let log_path = if let Some(sf) = body.get("sample_file").and_then(Value::as_str) {
-        let safe_name = Path::new(sf)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| (400, "未提供有效的样本文件名。".to_string()))?;
-        let candidate = repo_root.join("battle_logs").join(safe_name);
-        if candidate.is_file() {
-            candidate
-        } else if let Some(gc) = find_golden_case(safe_name) {
-            repo_root.join("battle_logs").join(gc.log_file)
-        } else {
-            return Err((404, format!("未找到样本日志: {safe_name}")));
-        }
-    } else if let Some(log_text) = body.get("log_text").and_then(Value::as_str) {
-        if log_text.trim().is_empty() {
-            return Err((400, "请先提供 V2 日志内容或样本文件名。".to_string()));
-        }
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp = std::env::temp_dir().join(format!(
-            "hsr_reconcile_upload_{}_{}.jsonl",
-            std::process::id(),
-            ts
-        ));
-        fs::write(&tmp, log_text)
-            .map_err(|e| (500, format!("写入临时日志失败: {e}")))?;
-        temp_path = Some(tmp.clone());
-        tmp
-    } else {
-        return Err((400, "请先提供 V2 日志内容或样本文件名。".to_string()));
-    };
-
-    let mut loader = GameDataLoader::with_ability_index(&data_root, Arc::clone(ability_index));
-    let opts = ReconcileOptions::default();
-    let res = reconcile_case_with_loader(&mut loader, &log_path, &opts);
-    if let Some(tp) = temp_path {
-        let _ = fs::remove_file(tp);
-    }
-    let out = res.map_err(|e| (400, format!("对账失败: {e}")))?;
-
-    let diff_rows: Vec<Value> = out
-        .diff_rows
-        .iter()
-        .map(|&(av, gt, sim, err)| {
-            json!({
-                "av": av,
-                "gt_damage": gt,
-                "sim_damage": sim,
-                "rel_err": err,
-            })
-        })
-        .collect();
-
-    Ok(json!({
-        "passed": out.is_pass(),
-        "log_name": out.log_name,
-        "stage_id": out.stage_id,
-        "gt_total": out.gt_total,
-        "sim_total": out.sim_total,
-        "av_budget": out.av_budget,
-        "rs_final_av": out.rs_final_av,
-        "sim_ms": out.sim_ms,
-        "total_s": out.total_s,
-        "total_err": out.report.total_err,
-        "max_turn_err": out.report.max_turn_err,
-        "turns_matched": out.report.turns_matched,
-        "turns_total": out.report.turns_total,
-        "ults_matched": out.report.ults_matched,
-        "ults_total": out.report.ults_total,
-        "turn_matched": out.report.turns_matched,
-        "turn_total": out.report.turns_total,
-        "ult_matched": out.report.ults_matched,
-        "ult_total": out.report.ults_total,
-        "enemy_hit_mismatches_count": 0,
-        "sp_granted": 0,
-        "ult_energy_granted": 0.0,
-        "golden_total_damage": out.gt_total,
-        "sim_total_damage": out.sim_total,
-        "av_drift": out.av_drift,
-        "triage": {
-            "category": format!("{:?}", out.triage.category),
-            "hint": out.triage.hint,
-            "ratio_gt_over_sim": out.triage.ratio_gt_over_sim,
-        },
-        "diff_rows": diff_rows,
-    }))
 }
 
 fn parse_pre_battle_team_from_json(body: &Value, plan: Option<&Value>) -> Result<Vec<TeamMemberSetup>, String> {
@@ -1734,475 +1592,6 @@ fn build_simulate_response(
             "notices": audit.notice_count,
         },
     })
-}
-
-fn resolve_log_input_path(
-    repo_root: &Path,
-    body: &Value,
-    prefix: &str,
-) -> Result<(PathBuf, Option<PathBuf>, String), (u16, String)> {
-    if let Some(sf) = body.get("sample_file").and_then(Value::as_str) {
-        let safe_name = Path::new(sf)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| (400, "未提供有效的样本文件名。".to_string()))?;
-        let candidate = repo_root.join("battle_logs").join(safe_name);
-        if candidate.is_file() {
-            return Ok((candidate, None, safe_name.to_string()));
-        }
-        if let Some(gc) = find_golden_case(safe_name) {
-            return Ok((
-                repo_root.join("battle_logs").join(gc.log_file),
-                None,
-                gc.log_file.to_string(),
-            ));
-        }
-        return Err((404, format!("未找到样本日志: {safe_name}")));
-    }
-    if let Some(log_text) = body.get("log_text").and_then(Value::as_str) {
-        if log_text.trim().is_empty() {
-            return Err((400, "请先提供 V2 日志内容或样本文件名。".to_string()));
-        }
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp = std::env::temp_dir().join(format!("{prefix}_{}_{}.jsonl", std::process::id(), ts));
-        fs::write(&tmp, log_text).map_err(|e| (500, format!("写入临时日志失败: {e}")))?;
-        let fname = body
-            .get("filename")
-            .and_then(Value::as_str)
-            .unwrap_or("uploaded.jsonl")
-            .to_string();
-        return Ok((tmp.clone(), Some(tmp), fname));
-    }
-    Err((400, "请先提供 V2 日志内容或样本文件名。".to_string()))
-}
-
-fn handle_logs_analyze(
-    repo_root: &Path,
-    ability_index: &Arc<AbilityIndex>,
-    body: &Value,
-) -> Result<Value, (u16, String)> {
-    let (log_path, temp_path, filename) =
-        resolve_log_input_path(repo_root, body, "hsr_analyze_upload")?;
-    let parsed = parse_v2_log(&log_path);
-    if let Some(tp) = temp_path {
-        let _ = fs::remove_file(tp);
-    }
-    let log = parsed.map_err(|e| (400, format!("解析 V2 日志失败: {e}")))?;
-
-    let data_root = repo_root.join("data").join("TurnBasedGameData");
-    let mut loader = GameDataLoader::with_ability_index(&data_root, Arc::clone(ability_index));
-    let oracles_opt = hsr_reconcile::extract_full_oracles(&mut loader, &log).ok();
-
-    let mut uid_to_name: FxHashMap<i64, String> = FxHashMap::default();
-    for av in &log.pre_battle_team {
-        uid_to_name.insert(av.uid, av.name.clone());
-    }
-    for (uid, name) in &log.meta.lineup_avatar_names {
-        uid_to_name.entry(*uid).or_insert_with(|| name.clone());
-    }
-
-    let mut pre_battle_team_json = Vec::with_capacity(log.pre_battle_team.len());
-    let mut characters_json = Vec::with_capacity(log.pre_battle_team.len());
-
-    for av in &log.pre_battle_team {
-        let base_stats = get_avatar_base_stats(
-            &mut loader.tables,
-            av.uid,
-            av.level as i64,
-            Some(av.promotion as i64),
-        );
-        let (base_hp, base_atk, base_def, base_spd, element, path, max_energy, aggro) =
-            if let Ok(Some(bs)) = base_stats {
-                (
-                    bs.base_hp,
-                    bs.base_atk,
-                    bs.base_def,
-                    bs.base_spd,
-                    bs.element,
-                    bs.path,
-                    bs.max_energy,
-                    bs.base_aggro,
-                )
-            } else {
-                (
-                    av.max_hp,
-                    av.attack,
-                    av.defence,
-                    av.speed,
-                    "Unknown".to_string(),
-                    "Unknown".to_string(),
-                    120.0,
-                    100.0,
-                )
-            };
-
-        let total_hp = if av.max_hp > 0.0 {
-            av.max_hp
-        } else {
-            *av.panel_stats.get("MaxHP").unwrap_or(&base_hp)
-        };
-        let total_atk = if av.attack > 0.0 {
-            av.attack
-        } else {
-            *av.panel_stats.get("Attack").unwrap_or(&base_atk)
-        };
-        let total_def = if av.defence > 0.0 {
-            av.defence
-        } else {
-            *av.panel_stats.get("Defence").unwrap_or(&base_def)
-        };
-        let total_spd = if av.speed > 0.0 {
-            av.speed
-        } else {
-            *av.panel_stats.get("Speed").unwrap_or(&base_spd)
-        };
-
-        let relic_sets_pre: Vec<Value> = av
-            .relic_sets_raw
-            .iter()
-            .map(|&(sid, req)| json!({ "set_id": sid, "require_num": req }))
-            .collect();
-        let relic_sets_card: Vec<Value> = av
-            .relic_sets_raw
-            .iter()
-            .map(|&(sid, req)| {
-                let sname = loader.tables.get_relic_set_name(sid);
-                json!({ "id": sid, "name": sname, "count": req })
-            })
-            .collect();
-
-        let resolved_initial_sp = av.initial_sp.or_else(|| {
-            oracles_opt
-                .as_ref()
-                .and_then(|o| o.initial_energies.get(&av.name).copied())
-        });
-
-        pre_battle_team_json.push(json!({
-            "uid": av.uid,
-            "name": av.name,
-            "slot": av.slot,
-            "level": av.level,
-            "promotion": av.promotion,
-            "rank": av.rank,
-            "enhanced_id": av.enhanced_id,
-            "light_cone_id": av.light_cone_id,
-            "light_cone_level": av.light_cone_level,
-            "light_cone_promotion": av.light_cone_promotion,
-            "light_cone_rank": av.light_cone_rank,
-            "initial_sp": resolved_initial_sp,
-            "max_hp": total_hp,
-            "attack": total_atk,
-            "defence": total_def,
-            "speed": total_spd,
-            "crit_rate": av.crit_rate,
-            "crit_dmg": av.crit_dmg,
-            "break_effect": av.break_effect,
-            "energy_regen_rate": av.energy_regen_rate,
-            "effect_hit_rate": av.effect_hit_rate,
-            "effect_res": av.effect_res,
-            "outgoing_healing": av.outgoing_healing,
-            "elation": av.elation,
-            "panel_stats": av.panel_stats,
-            "skill_tree": av.skill_tree,
-            "relic_sets": relic_sets_pre,
-        }));
-
-        characters_json.push(json!({
-            "uid": av.uid,
-            "slot": av.slot,
-            "name": av.name,
-            "element": element,
-            "element_cn": hsr_data::excel::element_cn(&element),
-            "path": path,
-            "path_cn": hsr_data::excel::path_cn(&path),
-            "rarity": 5,
-            "level": av.level,
-            "promotion": av.promotion,
-            "eidolon": av.rank,
-            "enhanced": av.enhanced_id > 0,
-            "max_energy": max_energy,
-            "initial_energy": resolved_initial_sp.unwrap_or(max_energy * 0.5),
-            "aggro": aggro,
-            "light_cone": if av.light_cone_id > 0 {
-                let lc_name = loader.tables.get_equipment_name(av.light_cone_id);
-                Some(json!({
-                    "id": av.light_cone_id,
-                    "name": lc_name,
-                    "rank": av.light_cone_rank,
-                    "level": av.light_cone_level,
-                    "path": path,
-                    "rarity": 5,
-                }))
-            } else {
-                None
-            },
-            "relic_sets": relic_sets_card,
-            "stats": {
-                "hp": { "total": total_hp, "base": base_hp, "bonus": (total_hp - base_hp).max(0.0) },
-                "atk": { "total": total_atk, "base": base_atk, "bonus": (total_atk - base_atk).max(0.0) },
-                "def": { "total": total_def, "base": base_def, "bonus": (total_def - base_def).max(0.0) },
-                "spd": { "total": total_spd, "base": base_spd, "bonus": (total_spd - base_spd).max(0.0) },
-                "crit_rate": av.crit_rate,
-                "crit_dmg": av.crit_dmg,
-                "break_effect": av.break_effect,
-                "err": av.energy_regen_rate,
-                "ehr": av.effect_hit_rate,
-                "res": av.effect_res,
-                "outgoing_healing": av.outgoing_healing,
-                "elation": av.elation,
-                "dmg_boost": 0.0,
-                "elem_dmg_boost": 0.0,
-            },
-            "db_match": null,
-        }));
-    }
-
-    let mut dmg_by_action: FxHashMap<i64, f64> = FxHashMap::default();
-    let mut dmg_by_owner: BTreeMap<String, f64> = BTreeMap::new();
-    let mut dmg_by_type: BTreeMap<String, f64> = BTreeMap::new();
-    for d in &log.damages {
-        if !d.battle_started || d.attacker_team == "Enemy" {
-            continue;
-        }
-        *dmg_by_action.entry(d.action_id).or_insert(0.0) += d.damage;
-        let owner_uid = if d.attacker_is_servant && d.attacker_summoner_uid > 0 {
-            d.attacker_summoner_uid
-        } else {
-            d.attacker_uid
-        };
-        let owner_name = uid_to_name
-            .get(&owner_uid)
-            .cloned()
-            .unwrap_or_else(|| format!("UID_{owner_uid}"));
-        *dmg_by_owner.entry(owner_name).or_insert(0.0) += d.damage;
-        let dtype = if d.dmg_type.is_empty() {
-            "Normal".to_string()
-        } else {
-            d.dmg_type.clone()
-        };
-        *dmg_by_type.entry(dtype).or_insert(0.0) += d.damage;
-    }
-
-    let mut turn_cnt: BTreeMap<String, usize> = BTreeMap::new();
-    let mut ult_cnt: BTreeMap<String, usize> = BTreeMap::new();
-    let mut basic_cnt: BTreeMap<String, usize> = BTreeMap::new();
-    let mut skill_cnt: BTreeMap<String, usize> = BTreeMap::new();
-    let mut ally_tgt_cnt: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-    let ally_name_set: FxHashSet<String> =
-        log.pre_battle_team.iter().map(|a| a.name.clone()).collect();
-    let mut timeline = Vec::new();
-
-    for (idx, su) in log
-        .skill_uses
-        .iter()
-        .filter(|s| s.battle_started)
-        .enumerate()
-    {
-        let is_enemy = su.actor_team == "Enemy" || su.caster_team == "Enemy";
-        let is_ult = su.skill_type == "Ultra";
-        let is_system = su.caster_entity_type == "BattleEvent";
-        let side = if is_system {
-            "system"
-        } else if is_enemy {
-            "enemy"
-        } else {
-            "ally"
-        };
-        let actor_name = if !su.caster_name.is_empty() {
-            su.caster_name.clone()
-        } else if let Some(n) = uid_to_name.get(&su.actor_uid) {
-            n.clone()
-        } else {
-            format!("UID_{}", su.actor_uid)
-        };
-
-        let mut t_idx = None;
-        let mut u_idx = None;
-        if side == "ally" && !su.actor_is_servant {
-            if is_ult {
-                let c = ult_cnt.entry(actor_name.clone()).or_insert(0);
-                *c += 1;
-                u_idx = Some(*c);
-            } else if matches!(su.skill_type.as_str(), "Normal" | "BPSkill") {
-                let c = turn_cnt.entry(actor_name.clone()).or_insert(0);
-                *c += 1;
-                t_idx = Some(*c);
-                if su.skill_type == "Normal" {
-                    *basic_cnt.entry(actor_name.clone()).or_insert(0) += 1;
-                } else {
-                    *skill_cnt.entry(actor_name.clone()).or_insert(0) += 1;
-                }
-            }
-        }
-        let operable = side == "ally" && (t_idx.is_some() || u_idx.is_some());
-        let cycle = if su.av <= 150.0 {
-            0
-        } else {
-            ((su.av - 150.0) / 100.0).floor() as i32 + 1
-        };
-        let dmg = dmg_by_action.get(&su.action_id).copied().unwrap_or(0.0);
-        let targets: Vec<String> = su.targets.iter().map(|t| t.name.clone()).collect();
-        if side == "ally"
-            && !su.actor_is_servant
-            && matches!(su.skill_type.as_str(), "BPSkill" | "Ultra")
-            && targets.len() == 1
-        {
-            let tgt = &targets[0];
-            if ally_name_set.contains(tgt) && tgt != &actor_name {
-                *ally_tgt_cnt
-                    .entry(actor_name.clone())
-                    .or_default()
-                    .entry(tgt.clone())
-                    .or_insert(0) += 1;
-            }
-        }
-
-        timeline.push(json!({
-            "seq": idx + 1,
-            "av": (su.av * 100.0).round() / 100.0,
-            "cycle": cycle,
-            "wave": 1,
-            "side": side,
-            "actor": actor_name,
-            "actor_uid": su.actor_uid,
-            "is_enemy": is_enemy,
-            "is_ult": is_ult,
-            "is_aha": false,
-            "is_extra": false,
-            "is_followup": side == "ally" && !operable,
-            "operable": operable,
-            "action_type": su.skill_type,
-            "skill_id": su.skill_config_id,
-            "skill_name": su.skill_name,
-            "targets": targets,
-            "target_scope": "",
-            "damage": (dmg * 100.0).round() / 100.0,
-            "damage_by_type": {},
-            "damage_by_target": {},
-            "turn_index_for_actor": t_idx,
-            "ult_index_for_actor": u_idx,
-            "sp_after": null,
-            "sp_delta": 0,
-            "energy_changes": [],
-            "heal_total": 0.0,
-            "shield_total": 0.0,
-            "state_after": null,
-            "note": "",
-        }));
-    }
-
-    let member_plans: Vec<Value> = log
-        .pre_battle_team
-        .iter()
-        .map(|av| {
-            let sk = *skill_cnt.get(&av.name).unwrap_or(&0);
-            let ba = *basic_cnt.get(&av.name).unwrap_or(&0);
-            let rotation = if sk == 0 && ba > 0 {
-                "basic"
-            } else if ba == 0 {
-                "skill"
-            } else if ba >= sk * 2 {
-                "skill-every-3"
-            } else {
-                "skill-every-2"
-            };
-            let default_target = ally_tgt_cnt.get(&av.name).and_then(|m| {
-                m.iter()
-                    .max_by_key(|(_, c)| *c)
-                    .map(|(k, _)| k.clone())
-            });
-            json!({
-                "member": av.name,
-                "rotation": rotation,
-                "default_target": default_target,
-                "actions": {},
-                "targets": {},
-                "auto_ult": true,
-            })
-        })
-        .collect();
-
-    let total_dmg: f64 = dmg_by_owner.values().sum();
-    let challenge_mode = loader.tables.detect_challenge_mode(log.meta.stage_id);
-    let final_av = log.meta.final_av;
-    let final_cycle = cycle_for_mode(final_av, &challenge_mode);
-    let dpav = if final_av > 1e-6 {
-        total_dmg / final_av
-    } else {
-        total_dmg
-    };
-
-    let team_names: Vec<String> = log.pre_battle_team.iter().map(|a| a.name.clone()).collect();
-    let technique_users = if let Some(ref o) = oracles_opt {
-        o.technique_users.clone()
-    } else if log.meta.has_explicit_technique_users {
-        log.meta.technique_users.clone()
-    } else {
-        team_names.clone()
-    };
-    let extra_maze_buff_ids = if let Some(ref o) = oracles_opt {
-        o.auto_extra_maze_buff_ids.clone()
-    } else {
-        log.meta.maze_buff_ids.clone()
-    };
-    let team_leader = oracles_opt.as_ref().and_then(|o| o.team_leader.clone());
-    let entry_element = oracles_opt
-        .as_ref()
-        .and_then(|o| o.entry_element.clone())
-        .or_else(|| log.meta.entry_element.clone());
-    let entry_toughness = oracles_opt
-        .as_ref()
-        .and_then(|o| o.entry_toughness)
-        .or(log.meta.entry_toughness)
-        .unwrap_or(20.0);
-
-    Ok(json!({
-        "meta": {
-            "filename": filename,
-            "stage_id": log.meta.stage_id,
-            "stage_name": format!("关卡 {}", log.meta.stage_id),
-            "challenge_mode": challenge_mode,
-            "challenge_mode_label": challenge_mode_label(&challenge_mode),
-            "scoring_mode": "anomaly_av",
-            "scoring_mode_label": "总伤 / AV",
-            "maze_buff_ids": log.meta.maze_buff_ids,
-            "extra_maze_buff_ids": extra_maze_buff_ids,
-            "team_leader": team_leader,
-            "entry_element": entry_element,
-            "entry_toughness": entry_toughness,
-            "wave_count": log.meta.max_waves,
-            "max_cycles": log.meta.max_cycles,
-            "final_av": (final_av * 100.0).round() / 100.0,
-            "final_cycle": final_cycle,
-            "moc_cycles": final_cycle,
-            "global_cycle": final_cycle,
-            "final_wave_av": (final_av * 100.0).round() / 100.0,
-            "wave_avs": [],
-            "final_wave": log.meta.max_waves.max(1),
-            "cleared": true,
-            "team_wiped": false,
-            "total_damage": (total_dmg * 100.0).round() / 100.0,
-            "dpav": (dpav * 100.0).round() / 100.0,
-            "turn_count": turn_cnt.values().sum::<usize>(),
-            "ult_count": ult_cnt.values().sum::<usize>(),
-            "operable_count": turn_cnt.values().sum::<usize>() + ult_cnt.values().sum::<usize>(),
-            "technique_users": technique_users,
-        },
-        "pre_battle_team": pre_battle_team_json,
-        "characters": characters_json,
-        "timeline": timeline,
-        "damage_by_owner": dmg_by_owner,
-        "damage_by_type": dmg_by_type,
-        "inferred_plan": {
-            "aim": "clear",
-            "members": member_plans,
-        },
-        "diagnostics": [],
-        "source_kind": "log",
-    }))
 }
 
 fn send_sse_event(stream: &mut TcpStream, event: &str, data: &Value) -> std::io::Result<()> {
@@ -4666,16 +4055,6 @@ fn dispatch_request(
                 Err((code, msg)) => send_error(stream, code, &msg),
             }
         }
-        ("POST", "/api/logs/reconcile") => {
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return send_error(stream, 400, &format!("请求体必须为合法 JSON: {e}")),
-            };
-            match handle_reconcile(repo_root, ability_index, &body) {
-                Ok(v) => send_json(stream, 200, &v),
-                Err((code, msg)) => send_error(stream, code, &msg),
-            }
-        }
         ("POST", "/api/simulate") => {
             let body: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -4692,16 +4071,6 @@ fn dispatch_request(
                 Err(e) => return send_error(stream, 400, &format!("导出请求格式无效: {e}")),
             };
             match handle_export(&body) {
-                Ok(v) => send_json(stream, 200, &v),
-                Err((code, msg)) => send_error(stream, code, &msg),
-            }
-        }
-        ("POST", "/api/logs/analyze") => {
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => return send_error(stream, 400, &format!("请求体必须为合法 JSON: {e}")),
-            };
-            match handle_logs_analyze(repo_root, ability_index, &body) {
                 Ok(v) => send_json(stream, 200, &v),
                 Err((code, msg)) => send_error(stream, code, &msg),
             }

@@ -4,9 +4,6 @@ use hsr_data::{AbilityIndex, GameDataLoader};
 use hsr_kernel::builder::{build_battle, BattleSetupSpec};
 use hsr_kernel::damage::CritMode;
 use hsr_kernel::simulator::TurnSimulator;
-use hsr_reconcile::{
-    build_freerun_spec_from_v2_log, find_golden_case, resolve_case_path, GOLDEN_CASES,
-};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
@@ -53,17 +50,6 @@ fn parse_crit_mode(raw: &str) -> Result<CritMode, String> {
             "invalid --crit '{other}': expected expected, always, or never"
         )),
     }
-}
-
-fn resolve_log_target(repo_root: &Path, query: &str) -> PathBuf {
-    if let Some(c) = find_golden_case(query) {
-        return resolve_case_path(repo_root, c);
-    }
-    let direct = Path::new(query);
-    if direct.is_file() {
-        return direct.to_path_buf();
-    }
-    repo_root.join("battle_logs").join(query)
 }
 
 /// Match a user-supplied `--policy Name=X` key against a team member list.
@@ -476,7 +462,6 @@ pub(crate) fn evaluate_cloned_rollout(
 
 #[derive(Debug)]
 pub struct FreerunArgs {
-    pub from_log: Option<String>,
     pub config: Option<PathBuf>,
     pub dump_config: Option<PathBuf>,
     pub av: Option<f64>,
@@ -505,7 +490,6 @@ pub struct FreerunArgs {
 
 pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
     let mut out = FreerunArgs {
-        from_log: None,
         config: None,
         dump_config: None,
         av: None,
@@ -540,11 +524,6 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
-            "--from-log" | "--log" => {
-                i += 1;
-                let v = raw.get(i).ok_or("missing value for --from-log")?;
-                out.from_log = Some(v.clone());
-            }
             "--config" => {
                 i += 1;
                 let v = raw.get(i).ok_or("missing value for --config")?;
@@ -670,8 +649,8 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
                 out.jobs = Some(v.parse().map_err(|_| format!("invalid --jobs: {v}"))?);
             }
             "-h" | "--help" => return Err(String::new()),
-            arg if !arg.starts_with('-') && out.from_log.is_none() && out.config.is_none() => {
-                out.from_log = Some(arg.to_string());
+            arg if !arg.starts_with('-') && out.config.is_none() => {
+                out.config = Some(PathBuf::from(arg));
             }
             other => return Err(format!("unknown freerun argument: {other}")),
         }
@@ -681,41 +660,27 @@ pub fn parse_freerun_args(raw: &[String]) -> Result<FreerunArgs, String> {
 }
 
 fn load_spec_for_freerun(
-    repo_root: &Path,
-    loader: &mut GameDataLoader,
+    _repo_root: &Path,
+    _loader: &mut GameDataLoader,
     args: &FreerunArgs,
 ) -> Result<(BattleSetupSpec, String, Option<f64>), String> {
-    if let Some(ref cfg_path) = args.config {
-        let raw = std::fs::read_to_string(cfg_path)
-            .map_err(|e| format!("failed to read config {}: {e}", cfg_path.display()))?;
-        let mut spec: BattleSetupSpec = serde_json::from_str(&raw)
-            .map_err(|e| format!("failed to parse BattleSetupSpec JSON {}: {e}", cfg_path.display()))?;
-        spec.auto_ult = args.auto_ult;
-        spec.crit_mode = Some(args.crit);
-        spec.defer_opening_drain = false;
-        let label = cfg_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("config.json")
-            .to_string();
-        return Ok((spec, label, None));
-    }
-
-    let query = args
-        .from_log
-        .as_deref()
-        .unwrap_or(GOLDEN_CASES[0].log_file);
-    let log_path = resolve_log_target(repo_root, query);
-    let (mut spec, log_final_av) = build_freerun_spec_from_v2_log(loader, &log_path)?;
+    let cfg_path = args
+        .config
+        .as_ref()
+        .ok_or("hsr freerun requires --config <path.json> (see examples/*.json)")?;
+    let raw = std::fs::read_to_string(cfg_path)
+        .map_err(|e| format!("failed to read config {}: {e}", cfg_path.display()))?;
+    let mut spec: BattleSetupSpec = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse BattleSetupSpec JSON {}: {e}", cfg_path.display()))?;
     spec.auto_ult = args.auto_ult;
     spec.crit_mode = Some(args.crit);
     spec.defer_opening_drain = false;
-    let label = log_path
-        .file_stem()
+    let label = cfg_path
+        .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(query)
+        .unwrap_or("config.json")
         .to_string();
-    Ok((spec, label, Some(log_final_av)))
+    Ok((spec, label, None))
 }
 
 fn metrics_to_json(m: &RolloutMetrics) -> Value {
@@ -3618,8 +3583,7 @@ pub fn run_freerun(repo_root: &Path, args: &FreerunArgs) -> i32 {
 
 #[derive(Debug)]
 pub struct BenchArgs {
-    pub from_log: Option<String>,
-    pub all: bool,
+    pub config: Option<PathBuf>,
     pub iters: usize,
     pub av: f64,
     pub max_turns: usize,
@@ -3628,8 +3592,7 @@ pub struct BenchArgs {
 
 pub fn parse_bench_args(raw: &[String]) -> Result<BenchArgs, String> {
     let mut out = BenchArgs {
-        from_log: None,
-        all: false,
+        config: None,
         iters: 32,
         av: 150.0,
         max_turns: 400,
@@ -3638,11 +3601,10 @@ pub fn parse_bench_args(raw: &[String]) -> Result<BenchArgs, String> {
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
-            "--all" => out.all = true,
-            "--from-log" | "--log" => {
+            "--config" => {
                 i += 1;
-                let v = raw.get(i).ok_or("missing value for --from-log")?;
-                out.from_log = Some(v.clone());
+                let v = raw.get(i).ok_or("missing value for --config")?;
+                out.config = Some(PathBuf::from(v));
             }
             "--iters" | "-n" => {
                 i += 1;
@@ -3665,8 +3627,8 @@ pub fn parse_bench_args(raw: &[String]) -> Result<BenchArgs, String> {
                 out.jobs = Some(v.parse().map_err(|_| format!("invalid --jobs: {v}"))?);
             }
             "-h" | "--help" => return Err(String::new()),
-            arg if !arg.starts_with('-') && out.from_log.is_none() => {
-                out.from_log = Some(arg.to_string());
+            arg if !arg.starts_with('-') && out.config.is_none() => {
+                out.config = Some(PathBuf::from(arg));
             }
             other => return Err(format!("unknown bench argument: {other}")),
         }
@@ -3690,15 +3652,24 @@ pub fn run_bench(repo_root: &Path, args: &BenchArgs) -> i32 {
     };
     let idx_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
 
-    let targets: Vec<PathBuf> = if args.all {
-        GOLDEN_CASES
-            .iter()
-            .map(|c| resolve_case_path(repo_root, c))
-            .collect()
-    } else if let Some(ref q) = args.from_log {
-        vec![resolve_log_target(repo_root, q)]
+    let targets: Vec<PathBuf> = if let Some(ref cfg) = args.config {
+        vec![cfg.clone()]
     } else {
-        vec![resolve_case_path(repo_root, &GOLDEN_CASES[0])]
+        let mut found = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(repo_root.join("examples")) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    found.push(p);
+                }
+            }
+        }
+        found.sort();
+        if found.is_empty() {
+            eprintln!("hsr bench requires --config <path.json> or examples/*.json");
+            return 2;
+        }
+        found
     };
 
     let n_jobs = args
@@ -3723,15 +3694,22 @@ pub fn run_bench(repo_root: &Path, args: &BenchArgs) -> i32 {
     let mut total_sims = 0usize;
     let mut total_rollout_ms = 0.0_f64;
 
-    for (ci, log_path) in targets.iter().enumerate() {
-        let short = log_path
+    for (ci, cfg_path) in targets.iter().enumerate() {
+        let short = cfg_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
-        let (spec, _) = match build_freerun_spec_from_v2_log(&mut loader, log_path) {
+        let raw = match std::fs::read_to_string(cfg_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[{:02}/{:02}] ERR  {short:<26} failed to read config: {e}", ci + 1, targets.len());
+                return 1;
+            }
+        };
+        let spec: BattleSetupSpec = match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("[{:02}/{:02}] ERR  {short:<26} {e}", ci + 1, targets.len());
+                eprintln!("[{:02}/{:02}] ERR  {short:<26} invalid config JSON: {e}", ci + 1, targets.len());
                 return 1;
             }
         };
