@@ -4,7 +4,6 @@
 > - [项目总览与纯 Rust 架构 (README.md)](README.md)
 > - [微内核统一执行管线架构蓝图 (docs/KERNEL_EXECUTION_PIPELINE.md)](docs/KERNEL_EXECUTION_PIPELINE.md)
 > - [纯 Rust 独立战斗引擎架构与路线图 (docs/RUST_STANDALONE_ARCHITECTURE.md)](docs/RUST_STANDALONE_ARCHITECTURE.md)
-> - [研发工程规范、五大铁律与对账 SOP 总纲 (AGENTS.md)](AGENTS.md)
 
 本文档用于在研发、VM 算子扩展、官方日志对账排障与 WASM 静态化构建时**秒级定位**核心模块与测试入口。
 
@@ -13,6 +12,8 @@
 ## 📌 当前基线状态
 
 - **纯 Rust Workspace 全面收敛**：根目录 [Cargo.toml](Cargo.toml) 统一管理 `crates/{hsr_data,hsr_kernel,hsr_cli,hsr_wasm}`，旧 Python 脚本与桥接层已彻底退役。
+- **核心战斗算子覆盖率（`hsr audit-coverage`，排除活动/模拟宇宙/货币战争等 9,698 符号）**：Task **`99.56%`**（`100,492 / 100,935`）、Predicate **`99.96%`**（仅剩 17 个单实例长尾，0 混淆）、TargetType **`100.00%`**（0 缺失）；`LightCone` 三项全 100%，`Monster` Predicate & TargetType 双 100%。
+- **内核性能优化（Waves 1–15）与模块化拆分**：`ModifierEngine` `OwnerId(u16)` 密集槽位、`ModifierDefId` O(1) 索引、`view_stat_epoch` 视图脏过滤、单修饰器事件预编译与零分配 `TargetAlias`；VM 执行器已拆分为 `vm/world.rs`、`vm/executor.rs`（~4.4k 行）、`vm/executor_tests.rs`、`vm/coverage.rs` 与 `vm/ops/{combat,modifier,turn,stage,dynamic}.rs`。
 - **全数据驱动 + 官方全序调度**：面板直读官方 `ExcelOutput`，战斗逻辑 100% 由 `ConfigAbility` + `ConfigAI` 驱动；`priority_table`、`ActionScheduler` 与 `StageDirector` 联合执行亡语栅栏、无限波切波栅栏与单一排空入口。
 - **M5 纯静态 WASM 就绪**：`hsr_data` 支持 `MemoryDataStore` 零文件系统加载，`hsr pack-web-data` 支持离线裁剪分包与 `--verify` 逐 bit 校验，`hsr_wasm` 通过 `wasm32-unknown-unknown` release 构建并接入 `web/` Web Worker + `IndexedDB` 缓存。
 
@@ -46,13 +47,14 @@
 | [`expr.rs`](crates/hsr_kernel/src/expr.rs) | `dotnet_hash`, `CompiledPostfixExpr` | `.NET` 哈希与逆波兰字节码零分配求值器 |
 | [`sp.rs`](crates/hsr_kernel/src/sp.rs) / [`diag.rs`](crates/hsr_kernel/src/diag.rs) / [`replay.rs`](crates/hsr_kernel/src/replay.rs) / [`snapshot.rs`](crates/hsr_kernel/src/snapshot.rs) | `SkillPointManager`, `BattleDiagState`, 回放与快照 | 战技点池、逐动乘区诊断钩子、确定性回放计划与快照导出 |
 | [`stage/`](crates/hsr_kernel/src/stage/) | `director.rs`, `enemy_ai.rs`, `runner.rs` | 波次换波/轮次边界导演、官方 `ConfigAI` 决策执行器与实体/召唤实例化 |
-| [`vm/`](crates/hsr_kernel/src/vm/) | `ir.rs`, `prunable.rs`, `modifier_engine.rs`, `target_alias.rs`, `predicates.rs`, `death.rs`, `replay_oracle.rs`, `executor.rs`, `ops/{combat,modifier,turn,stage,dynamic}.rs` | 预编译 IR、Modifier 宿主引擎、目标集合代数、谓词求值、死亡收口管线与严格模式 AST 执行器 |
+| [`vm/`](crates/hsr_kernel/src/vm/) | `world.rs`, `ir.rs`, `prunable.rs`, `coverage.rs`, `modifier_engine.rs`, `target_alias.rs`, `predicates.rs`, `death.rs`, `replay_oracle.rs`, `executor.rs`, `executor_tests.rs`, `ops/{combat,modifier,turn,stage,dynamic}.rs` | `BattleWorld` 状态与视图同步、预编译 IR、算子覆盖率注册表、Modifier 宿主引擎、目标集合代数、谓词求值、死亡收口管线与严格模式 AST 执行器 |
 
 ### 3. CLI 工具、搜轴与 Web 服务 (`crates/hsr_cli/src/`)
 
 | 文件 | 核心职责 |
 | :--- | :--- |
-| [`main.rs`](crates/hsr_cli/src/main.rs) | `hsr` 统一入口（`query` / `freerun` / `goal` / `bench` / `serve` / `pack-web-data`） |
+| [`main.rs`](crates/hsr_cli/src/main.rs) | `hsr` 统一入口（`query` / `audit-coverage` / `freerun` / `goal` / `bench` / `serve` / `pack-web-data`） |
+| [`audit_coverage.rs`](crates/hsr_cli/src/audit_coverage.rs) | 核心战斗 Task / Predicate / TargetType 覆盖率审计与缺失长尾报告 |
 | [`query.rs`](crates/hsr_cli/src/query.rs) | 官方 Ability / Modifier / Template / `.NET` Hash / Excel 秒查 |
 | [`freerun.rs`](crates/hsr_cli/src/freerun.rs) & [`beam.rs`](crates/hsr_cli/src/beam.rs) | 自由模拟、多核轮转网格搜索、防死锁终结技时机 Beam Search 与吞吐基准 |
 | [`server.rs`](crates/hsr_cli/src/server.rs) | 纯 Rust HTTP 服务（托管 `web/dist` + `/api/*` 端点与 SSE 搜轴流） |

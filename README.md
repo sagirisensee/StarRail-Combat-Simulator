@@ -11,11 +11,21 @@ Cargo.toml                  # Rust workspace (4 crates)
 ├── crates/hsr_data         # Game data loader, AbilityIndex binary cache, Excel/ConfigAbility parser
 ├── crates/hsr_kernel       # Pure data-driven combat micro-kernel & ConfigAbility VM
 ├── crates/hsr_wasm         # WebAssembly bindings for browser-side simulation
-├── crates/hsr_cli          # CLI & offline HTTP server (freerun, goal, bench, query, serve, pack-web-data)
+├── crates/hsr_cli          # CLI & offline HTTP server (freerun, goal, bench, query, audit-coverage, serve, pack-web-data)
 │   └── src/solver/         # Mechanics-driven ArchetypeProfile system (Break / Elation / Remembrance / DoT)
 ├── examples/               # Anonymized pure-JSON BattleSetupSpec team presets
 └── web/                    # React + Vite sandbox / timeline / manual rotation workbench
 ```
+
+## Current Status
+
+- **Core-Combat VM Coverage** (`./target/release/hsr audit-coverage`, 15,572 symbols excluding Activity / SU / GridFight / Story / Trial):
+  - **Tasks**: **`99.56%`** (`100,492 / 100,935`)
+  - **Predicates**: **`99.96%`** (17 single-instance tail predicates remaining, **0** obfuscated)
+  - **TargetTypes**: **`100.00%`** (**0** missing)
+  - **By domain**: `LightCone` **`100.0%` / `100.0%` / `100.0%`**, `Monster` `99.7%` / **`100.0%`** / **`100.0%`**, `Avatar & Servant` `99.5%` / `99.9%` / **`100.0%`**, `BattleEvent & Level` `99.5%` / `99.95%` / **`100.0%`**, `GlobalMod & Template` `99.4%` / `99.94%` / **`100.0%`**
+- **Kernel Performance (Waves 1–15)**: `OwnerId(u16)` dense slot interning in `ModifierEngine`, O(1) `ModifierDefId` lookup, `view_stat_epoch` filtering, compiled single-modifier events, and zero-alloc `TargetAlias` fast paths.
+- **Modular VM Layout**: `vm/world.rs`, `vm/executor.rs`, `vm/executor_tests.rs`, `vm/coverage.rs`, and `vm/ops/{combat,dynamic,modifier,stage,turn}.rs`.
 
 ## Quick Start
 
@@ -48,7 +58,7 @@ Run with any JSON `BattleSetupSpec` config (see `examples/`):
 ./target/release/hsr bench --iters 16 --av 200
 ```
 
-### 3. Official Data Lookup (`hsr query`)
+### 3. Official Data Lookup & Coverage Audit (`hsr query` / `hsr audit-coverage`)
 ```bash
 ./target/release/hsr query <SymbolOrSubstr> [--list] [--limit 20]
 ./target/release/hsr query --hash <int> [<int> ...]
@@ -56,6 +66,7 @@ Run with any JSON `BattleSetupSpec` config (see `examples/`):
 ./target/release/hsr query --equip <id>
 ./target/release/hsr query --monster <id>
 ./target/release/hsr query --battle-event <id>
+./target/release/hsr audit-coverage [--all] [--top 20]
 ```
 
 ### 4. Local Web Sandbox (`hsr serve`)
