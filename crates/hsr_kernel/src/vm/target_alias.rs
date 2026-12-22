@@ -2369,12 +2369,42 @@ pub fn resolve_target_type(
                                 }
                             }
                             "RPG.GameCore.TargetFetchUnstageTarget" => {
-                                cur.retain(|tid| {
-                                    world
-                                        .get_entity(tid)
-                                        .map(|e| e.is_departed)
-                                        .unwrap_or(false)
-                                });
+                                let mut found: Vec<String> = cur
+                                    .iter()
+                                    .filter(|tid| {
+                                        world
+                                            .get_entity(tid)
+                                            .map(|e| e.is_departed)
+                                            .unwrap_or(false)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if found.is_empty() {
+                                    let alias0 = steps[0]
+                                        .get("Alias")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let want_enemy = if alias0.contains("LightTeam")
+                                        || alias0.contains("AllTeamMember")
+                                    {
+                                        Some(false)
+                                    } else if alias0.contains("DarkTeam")
+                                        || alias0.contains("AllEnemy")
+                                    {
+                                        Some(true)
+                                    } else {
+                                        None
+                                    };
+                                    for e in world.entities() {
+                                        if e.is_departed
+                                            && !e.is_battle_event_entity()
+                                            && want_enemy.is_none_or(|we| e.is_enemy == we)
+                                        {
+                                            found.push(e.name.clone());
+                                        }
+                                    }
+                                }
+                                cur = dedup_preserve(found);
                             }
                             "RPG.GameCore.TargetMapSkillTarget" => {
                                 let primary = if !ctx.skill_target_ids.is_empty() {

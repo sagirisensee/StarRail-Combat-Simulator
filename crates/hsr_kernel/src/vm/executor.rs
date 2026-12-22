@@ -3062,6 +3062,14 @@ impl BattleWorld {
             "SetDynamicValueByWeaknessCount" => self.exec_arm_set_dynamic_value_by_weakness_count(map, ctx)?,
             "SetDynamicValueByBattleTargetID" => self.exec_arm_set_dynamic_value_by_battle_target_id(map, ctx)?,
             "SetDynamicValueByBattleTargetParam" => self.exec_arm_set_dynamic_value_by_battle_target_param(map, ctx)?,
+            "SetVersusBar" => self.exec_arm_set_versus_bar(map, ctx)?,
+            "LockVersusBar" => self.exec_arm_lock_versus_bar(map, ctx)?,
+            "ModifyVersusBarProperty" => self.exec_arm_modify_versus_bar_property(map, ctx)?,
+            "SetDynamicValueByVersusBar" => self.exec_arm_set_dynamic_value_by_versus_bar(map, ctx)?,
+            "ChangeMechanismBarValue" => self.exec_arm_change_mechanism_bar_value(map, ctx)?,
+            "CharacterLeaveStage" => self.exec_arm_character_leave_stage(map, ctx)?,
+            "SetDynamicValueByTotalHPFromMonsterID" => self.exec_arm_set_dynamic_value_by_total_hp_from_monster_id(map, ctx)?,
+            "GoNextTargetInList" => {}
             "LockTargetActionDelay" => self.exec_arm_lock_target_action_delay(map, ctx)?,
             "TriggerBreak" => self.exec_arm_trigger_break(map, ctx)?,
             "SetDynamicValueByStatusCount" => {

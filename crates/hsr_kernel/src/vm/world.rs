@@ -535,6 +535,8 @@ pub struct BattleWorld {
     pub(crate) scheduled_payloads: FxHashMap<u64, ScheduledPayload>,
     pub in_insert_action: bool,
     pub pending_deathrattle_together: i32,
+    pub versus_bar: VersusBarState,
+    pub mechanism_bars: FxHashMap<i32, f64>,
 
     pub attack_scope_depth: u32,
     pub attack_seq: u64,
@@ -624,6 +626,27 @@ pub struct BattleWorld {
     /// free-run simulation (`None` keeps deterministic argmax for strict replay parity).
     pub free_run_rng_seed: Option<u64>,
     pub free_run_rng_state: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VersusBarState {
+    pub active: bool,
+    pub locked: bool,
+    pub light_progress: f64,
+    pub dark_progress: f64,
+    pub max_value: f64,
+}
+
+impl Default for VersusBarState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            locked: false,
+            light_progress: 50.0,
+            dark_progress: 50.0,
+            max_value: 100.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -755,6 +778,8 @@ impl BattleWorld {
             scheduled_payloads: FxHashMap::default(),
             in_insert_action: false,
             pending_deathrattle_together: 0,
+            versus_bar: VersusBarState::default(),
+            mechanism_bars: FxHashMap::default(),
             attack_scope_depth: 0,
             attack_seq: 0,
             in_after_attack: false,

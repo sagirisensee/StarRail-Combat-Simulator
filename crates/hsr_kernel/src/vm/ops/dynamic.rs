@@ -1338,4 +1338,66 @@ impl BattleWorld {
         Ok(())
     }
 
+    pub(crate) fn exec_arm_set_dynamic_value_by_versus_bar(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let kh = map
+            .get("DynamicKey")
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        if kh == 0 {
+            return Ok(());
+        }
+        let team = map
+            .get("Team")
+            .and_then(Value::as_str)
+            .unwrap_or("TeamLight");
+        let vtype = map
+            .get("ValueType")
+            .and_then(Value::as_str)
+            .unwrap_or("Progress");
+        let raw = if team == "TeamDark" {
+            self.versus_bar.dark_progress
+        } else {
+            self.versus_bar.light_progress
+        };
+        let val = if matches!(vtype, "ExRatio" | "Ratio") {
+            raw / self.versus_bar.max_value.max(1.0)
+        } else {
+            raw
+        };
+        self.write_dynamic_scoped(map, ctx, kh, val)
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_total_hp_from_monster_id(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let kh = map
+            .get("DynamicKey")
+            .and_then(parse_hash_from_value)
+            .unwrap_or(0);
+        if kh == 0 {
+            return Ok(());
+        }
+        let mid = self.eval_dynamic_value(map.get("MonsterID"), ctx, 0.0).round() as i32;
+        let matching_names: Vec<String> = self
+            .entities
+            .iter()
+            .filter(|e| {
+                (e.current_hp > 0.0 || e.is_infinite_hp)
+                    && (e.monster_id == mid || e.monster_template_id == mid)
+            })
+            .map(|e| e.name.clone())
+            .collect();
+        let mut total = 0.0;
+        for name in matching_names {
+            total += self.calculate_entity_stat_ref(&name, StatType::MaxHpPercent, false, None);
+        }
+        self.write_dynamic_scoped(map, ctx, kh, total)
+    }
+
 }

@@ -711,6 +711,20 @@ impl PredicateWorld for BattleWorld {
         is_insert && matches_filters(&ctx.caster_id, &ctx.param_strings, is_insert)
     }
 
+    fn turn_owner_has_pending_one_more(&self) -> bool {
+        let Some(owner) = self.current_turn_entity.as_deref() else {
+            return false;
+        };
+        self.scheduler.all_pending_intents().any(|it| {
+            it.actor_id == owner
+                && matches!(
+                    it.category,
+                    ActionScheduleCategory::ReservedExtraTurn
+                        | ActionScheduleCategory::VoyageExtraTurn
+                )
+        })
+    }
+
     fn has_infinite_monster_wave_left(&self) -> bool {
         if !self.is_infinite_wave {
             return false;

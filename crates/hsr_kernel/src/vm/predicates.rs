@@ -791,6 +791,9 @@ pub trait PredicateWorld: TargetWorld {
     ) -> bool {
         false
     }
+    fn turn_owner_has_pending_one_more(&self) -> bool {
+        false
+    }
 }
 
 #[inline]
@@ -3259,6 +3262,119 @@ fn eval_predicate_rare(
 
         // Body-part / gender headless-simulation deterministic predicates
         "ByIsBodyPart" | "ByIsBodyPartClientOnly" | "ByHeroGender" => Ok(false),
+
+        "ByIsEnemy" => {
+            let ta = resolve_target_type(world, pred.get("TargetTypeA"), ctx);
+            let tb = resolve_target_type(world, pred.get("TargetTypeB"), ctx);
+            let (Some(a), Some(b)) = (
+                ta.first().and_then(|id| world.get_entity(id)),
+                tb.first().and_then(|id| world.get_entity(id)),
+            ) else {
+                return Ok(false);
+            };
+            Ok(a.is_enemy != b.is_enemy)
+        }
+
+        "ByTargetIsStanceWeakForCurrentHit" => {
+            let t_spec = pred.get("TargetType").unwrap_or_else(|| default_caster_alias());
+            let a_spec = pred.get("AttackerType").unwrap_or_else(|| default_caster_alias());
+            let targets = resolve_target_type(world, Some(t_spec), ctx);
+            let attackers = resolve_target_type(world, Some(a_spec), ctx);
+            let elem = ctx
+                .damage_meta
+                .as_ref()
+                .and_then(|m| m.get("DamageElement"))
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    attackers
+                        .first()
+                        .and_then(|aid| world.get_entity(aid))
+                        .map(|e| e.element.as_str())
+                })
+                .unwrap_or("");
+            if elem.is_empty() {
+                return Ok(false);
+            }
+            let norm = normalize_element(elem);
+            Ok(targets.iter().any(|tid| {
+                world.get_entity(tid).is_some_and(|e| {
+                    e.weaknesses
+                        .iter()
+                        .any(|w| normalize_element(w) == norm)
+                })
+            }))
+        }
+
+        "ByTurnOwnerHasPendingOneMore" => Ok(world.turn_owner_has_pending_one_more()),
+
+        "ByCurrentSkillTargetType" => {
+            let is_dyn = match pred.get("IsDynamic") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+                _ => false,
+            };
+            if is_dyn {
+                return Ok(!ctx.skill_target_ids.is_empty());
+            }
+            let want = pred.get("TargetType").and_then(Value::as_str).unwrap_or("");
+            Ok(!want.is_empty() && ctx.current_skill_type == want)
+        }
+
+        "ByIsEntityActionState" => {
+            let t_spec = pred.get("TargetType");
+            let targets = resolve_target_type(world, t_spec, ctx);
+            let cur_turn = world.current_turn_entity();
+            Ok(targets.iter().any(|tid| {
+                cur_turn == Some(tid.as_str())
+                    || world
+                        .get_entity(tid)
+                        .is_some_and(|e| e.is_alive() && !e.is_departed)
+            }))
+        }
+
+        "ByCheckModifierDeathSource" => {
+            let want = pred
+                .get("DeathSource")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Ok(!want.is_empty() && ctx.change_reason == want)
+        }
+
+        "ByCheckIsLimboRevivable" => {
+            let t_spec = pred.get("TargetType").unwrap_or_else(|| default_mod_owner_alias());
+            let targets = resolve_target_type(world, Some(t_spec), ctx);
+            Ok(targets.iter().any(|tid| {
+                world
+                    .get_entity(tid)
+                    .is_some_and(|e| e.in_deathrattle_limbo && !e.vm_limbo_pending)
+            }))
+        }
+
+        "ByCompareTeamFormationRowIndex" => {
+            let t_spec = pred.get("TargetType").unwrap_or_else(|| default_mod_owner_alias());
+            let targets = resolve_target_type(world, Some(t_spec), ctx);
+            let row_idx = targets
+                .first()
+                .and_then(|tid| world.get_entity(tid))
+                .and_then(|e| e.formation_index)
+                .unwrap_or(0.0);
+            compare_values(row_idx, eval_num("CompareValue", 0.0), cmp_type())
+        }
+
+        "ByIsIndirectDamage" => Ok(ctx
+            .damage_tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "AdditionalDamage" | "DOT" | "Indirect"))),
+
+        "ByIsInCharmAction"
+        | "ByLocalWin"
+        | "ByCompareSpecialAvatarType"
+        | "ByCheckCharacterFly"
+        | "ByCompareSkillBPChangePreview"
+        | "ByHasStanceWeakPreview"
+        | "ByIsBodyPartOwner"
+        | "ByAnimStateLogicType" => Ok(false),
 
         "ByCompareWaveCount" => {
             compare_values(world.current_wave() as f64, eval_num("CompareValue", 1.0), cmp_type())

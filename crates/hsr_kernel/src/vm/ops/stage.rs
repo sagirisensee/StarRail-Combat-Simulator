@@ -1810,4 +1810,98 @@ impl BattleWorld {
         Ok(())
     }
 
+    pub(crate) fn exec_arm_set_versus_bar(
+        &mut self,
+        _map: &serde_json::Map<String, Value>,
+        _ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.versus_bar = crate::vm::world::VersusBarState {
+            active: true,
+            locked: false,
+            light_progress: 50.0,
+            dark_progress: 50.0,
+            max_value: 100.0,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_lock_versus_bar(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        _ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let is_unlock = map
+            .get("IsUnlock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.versus_bar.locked = !is_unlock;
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_modify_versus_bar_property(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        if self.versus_bar.locked {
+            return Ok(());
+        }
+        let team = map
+            .get("Team")
+            .and_then(Value::as_str)
+            .unwrap_or("TeamLight");
+        let op = map.get("ModifyOp").and_then(Value::as_str).unwrap_or("Add");
+        let val = self.eval_dynamic_value(map.get("ModifyValue"), ctx, 0.0);
+        let max_v = self.versus_bar.max_value.max(1.0);
+        let slot = if team == "TeamDark" {
+            &mut self.versus_bar.dark_progress
+        } else {
+            &mut self.versus_bar.light_progress
+        };
+        match op {
+            "Set" => *slot = val.clamp(0.0, max_v),
+            "Sub" => *slot = (*slot - val).clamp(0.0, max_v),
+            _ => *slot = (*slot + val).clamp(0.0, max_v),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_change_mechanism_bar_value(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let id = map.get("ID").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let delta = self.eval_dynamic_value(map.get("DeltaValue"), ctx, 0.0);
+        *self.mechanism_bars.entry(id).or_insert(0.0) += delta;
+        Ok(())
+    }
+
+    pub(crate) fn exec_arm_character_leave_stage(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let alive_only = map
+            .get("AliveOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+        let mut changed = false;
+        for tid in targets {
+            if let Some(e) = self.get_entity_mut(&tid) {
+                if alive_only && e.current_hp <= 0.0 && !e.is_infinite_hp {
+                    continue;
+                }
+                e.is_departed = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_entities_dirty();
+            self.sync_views();
+        }
+        Ok(())
+    }
+
 }

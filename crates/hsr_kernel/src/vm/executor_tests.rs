@@ -1948,3 +1948,176 @@ fn test_batch2_missing_operators_semantics() {
         Some(0.0)
     );
 }
+
+#[test]
+fn test_batch3_missing_operators_semantics() {
+    let mut world = BattleWorld::new();
+    let mut a1 = Entity::new(EntityId(1), "A1", 100.0, 1000.0, false);
+    a1.element = "Fire".to_string();
+    let mut e1 = Entity::new(EntityId(2), "E1", 100.0, 2000.0, true);
+    e1.monster_id = 1005013;
+    e1.weaknesses = vec!["Fire".to_string()];
+    let mut e2 = Entity::new(EntityId(3), "E2", 100.0, 1500.0, true);
+    e2.monster_id = 1005013;
+    world.add_entity(a1);
+    world.add_entity(e1);
+    world.add_entity(e2);
+    world.sync_views();
+
+    let mut ctx = ExecutionContext::new("A1", "StageAbility");
+    ctx.change_reason = "CasterDead".to_string();
+    ctx.damage_tags = vec!["AdditionalDamage".to_string()];
+
+    // VersusBar lifecycle
+    world
+        .execute_task(&serde_json::json!({"$type": "RPG.GameCore.SetVersusBar"}), &mut ctx)
+        .unwrap();
+    world
+        .execute_task(
+            &serde_json::json!({
+                "$type": "RPG.GameCore.ModifyVersusBarProperty",
+                "Team": "TeamLight",
+                "ModifyOp": "Add",
+                "ModifyValue": {"FixedValue": {"Value": 25}}
+            }),
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(world.versus_bar.light_progress, 75.0);
+    // Lock blocks edits until IsUnlock=true
+    world
+        .execute_task(&serde_json::json!({"$type": "RPG.GameCore.LockVersusBar"}), &mut ctx)
+        .unwrap();
+    world
+        .execute_task(
+            &serde_json::json!({
+                "$type": "RPG.GameCore.ModifyVersusBarProperty",
+                "Team": "TeamLight",
+                "ModifyOp": "Set",
+                "ModifyValue": {"FixedValue": {"Value": 10}}
+            }),
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(world.versus_bar.light_progress, 75.0);
+    world
+        .execute_task(
+            &serde_json::json!({"$type": "RPG.GameCore.LockVersusBar", "IsUnlock": true}),
+            &mut ctx,
+        )
+        .unwrap();
+    world
+        .execute_task(
+            &serde_json::json!({
+                "$type": "RPG.GameCore.SetDynamicValueByVersusBar",
+                "DynamicKey": "LightProgress",
+                "Team": "TeamLight"
+            }),
+            &mut ctx,
+        )
+        .unwrap();
+    world
+        .execute_task(
+            &serde_json::json!({
+                "$type": "RPG.GameCore.SetDynamicValueByVersusBar",
+                "DynamicKey": "LightRatio",
+                "Team": "TeamLight",
+                "ValueType": "ExRatio"
+            }),
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        world.entity_dynamics.get_str("A1", dotnet_hash("LightProgress")),
+        Some(75.0)
+    );
+    assert_eq!(
+        world.entity_dynamics.get_str("A1", dotnet_hash("LightRatio")),
+        Some(0.75)
+    );
+
+    // MechanismBar
+    world
+        .execute_task(
+            &serde_json::json!({"$type": "RPG.GameCore.ChangeMechanismBarValue", "ID": 4, "DeltaValue": 2}),
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(world.mechanism_bars.get(&4).copied(), Some(2.0));
+
+    // SetDynamicValueByTotalHPFromMonsterID
+    world
+        .execute_task(
+            &serde_json::json!({
+                "$type": "RPG.GameCore.SetDynamicValueByTotalHPFromMonsterID",
+                "DynamicKey": "SumHP",
+                "MonsterID": {"FixedValue": {"Value": 1005013}}
+            }),
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(
+        world.entity_dynamics.get_str("A1", dotnet_hash("SumHP")),
+        Some(3500.0)
+    );
+
+    // Predicates (run before enemies leave the stage)
+    assert!(eval_predicate(
+        &world,
+        Some(&serde_json::json!({
+            "$type": "RPG.GameCore.ByIsEnemy",
+            "TargetTypeA": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "TargetTypeB": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"}
+        })),
+        &ctx
+    )
+    .unwrap());
+    assert!(eval_predicate(
+        &world,
+        Some(&serde_json::json!({
+            "$type": "RPG.GameCore.ByTargetIsStanceWeakForCurrentHit",
+            "AttackerType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+            "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"}
+        })),
+        &ctx
+    )
+    .unwrap());
+    assert!(eval_predicate(
+        &world,
+        Some(&serde_json::json!({
+            "$type": "RPG.GameCore.ByCheckModifierDeathSource",
+            "DeathSource": "CasterDead"
+        })),
+        &ctx
+    )
+    .unwrap());
+    assert!(eval_predicate(
+        &world,
+        Some(&serde_json::json!({"$type": "RPG.GameCore.ByIsIndirectDamage"})),
+        &ctx
+    )
+    .unwrap());
+
+    // CharacterLeaveStage + TargetFetchUnstageTarget
+    world
+        .execute_task(
+            &serde_json::json!({
+                "$type": "RPG.GameCore.CharacterLeaveStage",
+                "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"}
+            }),
+            &mut ctx,
+        )
+        .unwrap();
+    let unstaged = resolve_target_type(
+        &world,
+        Some(&serde_json::json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllEnemy"},
+                {"$type": "RPG.GameCore.TargetFetchUnstageTarget", "ReasonKey": "Vanish"}
+            ]
+        })),
+        &ctx,
+    );
+    assert_eq!(unstaged, vec!["E1".to_string(), "E2".to_string()]);
+}
