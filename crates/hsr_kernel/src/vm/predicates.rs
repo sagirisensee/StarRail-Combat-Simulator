@@ -759,8 +759,236 @@ pub trait PredicateWorld: TargetWorld {
     fn unused_insert_ability_count(&self) -> usize {
         0
     }
+    fn pred_cache(
+        &self,
+    ) -> Option<&rustc_hash::FxHashMap<usize, crate::vm::ir::CompiledPred>> {
+        None
+    }
     fn next_unused_insert_action(&self) -> Option<(String, String, Vec<String>)> {
         None
+    }
+}
+
+#[inline]
+fn resolve_compiled_alias<'a>(
+    world: &'a dyn PredicateWorld,
+    alias: crate::vm::ir::CompiledTargetAlias,
+    ctx: &'a ExecutionContext,
+    param_override: Option<&'a str>,
+) -> SimpleTarget<'a> {
+    if world.resolve_global_target_alias(alias.as_str()).is_some() {
+        return SimpleTarget::Fallback;
+    }
+    use crate::vm::ir::CompiledTargetAlias as A;
+    match alias {
+        A::Caster | A::DamageAttackerEntity => {
+            if ctx.caster_id.is_empty() {
+                SimpleTarget::None
+            } else {
+                SimpleTarget::One(ctx.caster_id.as_str())
+            }
+        }
+        A::ModifierOwnerEntity => {
+            let eid = ctx
+                .modifier_owner_id
+                .as_deref()
+                .unwrap_or(ctx.caster_id.as_str());
+            if eid.is_empty() {
+                SimpleTarget::None
+            } else {
+                SimpleTarget::One(eid)
+            }
+        }
+        A::ParamEntity => match param_override.or(ctx.param_entity_id.as_deref()) {
+            Some(eid) => SimpleTarget::One(eid),
+            None => SimpleTarget::None,
+        },
+        A::ParamEntity2 => match ctx.param_entity2_id.as_deref() {
+            Some(eid) => SimpleTarget::One(eid),
+            None => SimpleTarget::None,
+        },
+        A::AbilityTargetEntity | A::InherentTargetEntity => {
+            match ctx.ability_target_ids.as_slice() {
+                [one] => SimpleTarget::One(one.as_str()),
+                [] if !ctx.caster_id.is_empty() => SimpleTarget::One(ctx.caster_id.as_str()),
+                [] => SimpleTarget::None,
+                _ => SimpleTarget::Fallback,
+            }
+        }
+        A::CurrentTurnOwnerEntity => match world.current_turn_entity() {
+            Some(eid) => SimpleTarget::One(eid),
+            None => SimpleTarget::None,
+        },
+        A::CurrentTurnActionEntity => match world
+            .current_turn_entity()
+            .or_else(|| world.override_turn_action_entity())
+        {
+            Some(eid) => SimpleTarget::One(eid),
+            None => SimpleTarget::None,
+        },
+        A::DamageDefenderEntity => {
+            if let Some(pid) = param_override.or(ctx.param_entity_id.as_deref()) {
+                SimpleTarget::One(pid)
+            } else if let Some(a) = ctx.attack_target_ids.first() {
+                SimpleTarget::One(a.as_str())
+            } else if let Some(a) = ctx.ability_target_ids.first() {
+                SimpleTarget::One(a.as_str())
+            } else {
+                SimpleTarget::None
+            }
+        }
+    }
+}
+
+#[inline]
+fn eval_compiled_pred(
+    world: &dyn PredicateWorld,
+    cp: &crate::vm::ir::CompiledPred,
+    ctx: &ExecutionContext,
+    param_override: Option<&str>,
+) -> Option<bool> {
+    use crate::vm::ir::{CompiledPred as CP, TeamMatchKind as TK};
+    match cp {
+        CP::TargetAliveState {
+            target,
+            want_dead,
+            allow_limbo,
+            inverse,
+        } => {
+            let res = match resolve_compiled_alias(world, *target, ctx, param_override) {
+                SimpleTarget::None => false,
+                SimpleTarget::One(tid) => world.get_entity(tid).is_some_and(|e| {
+                    let alive = e.is_alive()
+                        || (*allow_limbo && (e.in_deathrattle_limbo || e.vm_limbo_pending));
+                    *want_dead != alive
+                }),
+                SimpleTarget::Fallback => return None,
+            };
+            Some(if *inverse { !res } else { res })
+        }
+        CP::TargetTeam {
+            target,
+            team,
+            inverse,
+        } => {
+            let res = match resolve_compiled_alias(world, *target, ctx, param_override) {
+                SimpleTarget::None => false,
+                SimpleTarget::One(tid) => {
+                    if tid.is_empty() || tid == "__LEVEL__" {
+                        false
+                    } else {
+                        world.get_entity(tid).is_some_and(|e| {
+                            if e.is_battle_event_entity() {
+                                matches!(team, TK::Neutral)
+                            } else {
+                                match team {
+                                    TK::Light => !e.is_enemy,
+                                    TK::Dark => e.is_enemy,
+                                    TK::Neutral | TK::None => false,
+                                }
+                            }
+                        })
+                    }
+                }
+                SimpleTarget::Fallback => return None,
+            };
+            Some(if *inverse { !res } else { res })
+        }
+        CP::TargetEntityType {
+            target,
+            bits,
+            inverse,
+        } => {
+            if *bits == 0 {
+                return Some(*inverse);
+            }
+            let res = match resolve_compiled_alias(world, *target, ctx, param_override) {
+                SimpleTarget::None => false,
+                SimpleTarget::One(tid) => world
+                    .get_entity(tid)
+                    .is_some_and(|e| matches_entity_type(e, *bits)),
+                SimpleTarget::Fallback => return None,
+            };
+            Some(if *inverse { !res } else { res })
+        }
+        CP::ContainBehaviorFlag {
+            target,
+            flag,
+            inverse,
+        } => {
+            let res = match resolve_compiled_alias(world, *target, ctx, param_override) {
+                SimpleTarget::None => false,
+                SimpleTarget::One(tid) => world.has_behavior_flag(tid, flag.as_str(), None),
+                SimpleTarget::Fallback => return None,
+            };
+            Some(if *inverse { !res } else { res })
+        }
+        CP::IsContainModifier {
+            target,
+            mod_name,
+            only_caster_added,
+            inverse,
+        } => {
+            let c_filter = if *only_caster_added {
+                Some(ctx.caster_id.as_str())
+            } else {
+                None
+            };
+            let res = match resolve_compiled_alias(world, *target, ctx, param_override) {
+                SimpleTarget::None => false,
+                SimpleTarget::One(tid) => world.has_modifier(tid, mod_name.as_str(), c_filter),
+                SimpleTarget::Fallback => return None,
+            };
+            Some(if *inverse { !res } else { res })
+        }
+        CP::IsDamageType { mask, inverse } => {
+            let res = if *mask == 0 {
+                false
+            } else if let Some(elem) = ctx.damage_meta.as_ref().and_then(|m| m.get("Element")) {
+                (*mask & elem_bit(elem)) != 0
+            } else {
+                false
+            };
+            Some(if *inverse { !res } else { res })
+        }
+        CP::CompareDynamicValue {
+            target,
+            has_target_type,
+            key_hash,
+            ctx_is_template,
+            rhs,
+            cmp,
+            inverse,
+        } => {
+            if param_override.is_some() {
+                return None;
+            }
+            let lhs = if *ctx_is_template {
+                if let Some(val) = ctx.template_dynamics.as_ref().and_then(|m| m.get(key_hash)) {
+                    *val
+                } else {
+                    match resolve_compiled_alias(world, *target, ctx, None) {
+                        SimpleTarget::One(tid) => world.get_dynamic_value(tid, *key_hash, ctx),
+                        SimpleTarget::None => {
+                            world.get_dynamic_value(ctx.caster_id.as_str(), *key_hash, ctx)
+                        }
+                        SimpleTarget::Fallback => return None,
+                    }
+                }
+            } else if *has_target_type {
+                match resolve_compiled_alias(world, *target, ctx, None) {
+                    SimpleTarget::One(tid) => world.get_dynamic_value(tid, *key_hash, ctx),
+                    SimpleTarget::None => {
+                        world.get_dynamic_value(ctx.caster_id.as_str(), *key_hash, ctx)
+                    }
+                    SimpleTarget::Fallback => return None,
+                }
+            } else {
+                world.get_dynamic_value(ctx.caster_id.as_str(), *key_hash, ctx)
+            };
+            let res = cmp.eval(lhs, *rhs);
+            Some(if *inverse { !res } else { res })
+        }
     }
 }
 
@@ -773,6 +1001,13 @@ pub fn eval_predicate(
     let Some(val) = pred else {
         return Ok(true);
     };
+    if let Some(cache) = world.pred_cache() {
+        if let Some(cp) = cache.get(&(val as *const Value as usize)) {
+            if let Some(res) = eval_compiled_pred(world, cp, ctx, None) {
+                return Ok(res);
+            }
+        }
+    }
     let Some(map) = val.as_object() else {
         return Ok(true);
     };
@@ -793,6 +1028,13 @@ fn eval_predicate_inner(
     let Some(val) = pred else {
         return Ok(true);
     };
+    if let Some(cache) = world.pred_cache() {
+        if let Some(cp) = cache.get(&(val as *const Value as usize)) {
+            if let Some(res) = eval_compiled_pred(world, cp, ctx, param_override) {
+                return Ok(res);
+            }
+        }
+    }
     let Some(map) = val.as_object() else {
         return Ok(true);
     };

@@ -820,8 +820,474 @@ impl AbilityDef {
     }
 }
 
+/// Pre-compiled compact opcode tag for ultra-hot `ConfigAbility` tasks.
+/// Keyed by `&Value as *const Value as usize` inside immutable `Arc<[Value]>` slices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TaskOpTag {
+    PredicateTaskList = 1,
+    SetDynamicValue = 2,
+    SetDynamicValueByAddValue = 3,
+    SequenceConfig = 4,
+    ApplyOperation = 5,
+    IncludeTaskListTemplate = 6,
+    IncludeGlobalTaskListTemplate = 7,
+    DamageByAttackProperty = 8,
+}
+
+impl TaskOpTag {
+    #[inline]
+    pub fn from_type_str(t: &str) -> Option<Self> {
+        let short = t.strip_prefix("RPG.GameCore.").unwrap_or(t);
+        let b = short.as_bytes();
+        match (b.len(), b.first().copied()) {
+            (17, Some(b'P')) if b == b"PredicateTaskList" => Some(Self::PredicateTaskList),
+            (15, Some(b'S')) if b == b"SetDynamicValue" => Some(Self::SetDynamicValue),
+            (25, Some(b'S')) if b == b"SetDynamicValueByAddValue" => {
+                Some(Self::SetDynamicValueByAddValue)
+            }
+            (14, Some(b'S')) if b == b"SequenceConfig" => Some(Self::SequenceConfig),
+            (14, Some(b'A')) if b == b"ApplyOperation" => Some(Self::ApplyOperation),
+            (23, Some(b'I')) if b == b"IncludeTaskListTemplate" => {
+                Some(Self::IncludeTaskListTemplate)
+            }
+            (29, Some(b'I')) if b == b"IncludeGlobalTaskListTemplate" => {
+                Some(Self::IncludeGlobalTaskListTemplate)
+            }
+            (22, Some(b'D')) if b == b"DamageByAttackProperty" => Some(Self::DamageByAttackProperty),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CompareOp {
+    Equal,
+    NotEqual,
+    Greater,
+    GreaterEqual,
+    Less,
+    LessEqual,
+}
+
+impl CompareOp {
+    #[inline]
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        match (b.len(), b.first().copied()) {
+            (5, Some(b'E')) if b == b"Equal" => Some(Self::Equal),
+            (8, Some(b'N')) if b == b"NotEqual" => Some(Self::NotEqual),
+            (7, Some(b'G')) if b == b"Greater" => Some(Self::Greater),
+            (12, Some(b'G')) if b == b"GreaterEqual" => Some(Self::GreaterEqual),
+            (4, Some(b'L')) if b == b"Less" => Some(Self::Less),
+            (9, Some(b'L')) if b == b"LessEqual" => Some(Self::LessEqual),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn eval(self, lhs: f64, rhs: f64) -> bool {
+        const EPS: f64 = 1e-6;
+        match self {
+            Self::Equal => (lhs - rhs).abs() <= EPS,
+            Self::NotEqual => (lhs - rhs).abs() > EPS,
+            Self::Greater => lhs > rhs + EPS,
+            Self::GreaterEqual => lhs >= rhs - EPS,
+            Self::Less => lhs < rhs - EPS,
+            Self::LessEqual => lhs <= rhs + EPS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TeamMatchKind {
+    Light,
+    Dark,
+    Neutral,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CompiledTargetAlias {
+    Caster,
+    ModifierOwnerEntity,
+    ParamEntity,
+    ParamEntity2,
+    AbilityTargetEntity,
+    InherentTargetEntity,
+    CurrentTurnOwnerEntity,
+    CurrentTurnActionEntity,
+    DamageDefenderEntity,
+    DamageAttackerEntity,
+}
+
+impl CompiledTargetAlias {
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Caster => "Caster",
+            Self::ModifierOwnerEntity => "ModifierOwnerEntity",
+            Self::ParamEntity => "ParamEntity",
+            Self::ParamEntity2 => "ParamEntity2",
+            Self::AbilityTargetEntity => "AbilityTargetEntity",
+            Self::InherentTargetEntity => "InherentTargetEntity",
+            Self::CurrentTurnOwnerEntity => "CurrentTurnOwnerEntity",
+            Self::CurrentTurnActionEntity => "CurrentTurnActionEntity",
+            Self::DamageDefenderEntity => "DamageDefenderEntity",
+            Self::DamageAttackerEntity => "DamageAttackerEntity",
+        }
+    }
+
+    #[inline]
+    fn from_alias_str(s: &str) -> Option<Self> {
+        let a = s.trim();
+        let b = a.as_bytes();
+        match (b.len(), b.first().copied()) {
+            (6, Some(b'C')) if b == b"Caster" => Some(Self::Caster),
+            (19, Some(b'M')) if b == b"ModifierOwnerEntity" => Some(Self::ModifierOwnerEntity),
+            (11, Some(b'P')) if b == b"ParamEntity" => Some(Self::ParamEntity),
+            (12, Some(b'P')) if b == b"ParamEntity2" => Some(Self::ParamEntity2),
+            (19, Some(b'A')) if b == b"AbilityTargetEntity" => Some(Self::AbilityTargetEntity),
+            (20, Some(b'I')) if b == b"InherentTargetEntity" => Some(Self::InherentTargetEntity),
+            (22, Some(b'C')) if b == b"CurrentTurnOwnerEntity" => {
+                Some(Self::CurrentTurnOwnerEntity)
+            }
+            (23, Some(b'C')) if b == b"CurrentTurnActionEntity" => {
+                Some(Self::CurrentTurnActionEntity)
+            }
+            (20, Some(b'D')) if b == b"DamageDefenderEntity" => Some(Self::DamageDefenderEntity),
+            (20, Some(b'D')) if b == b"DamageAttackerEntity" => Some(Self::DamageAttackerEntity),
+            _ => None,
+        }
+    }
+
+    fn from_spec(spec: Option<&Value>) -> Option<Self> {
+        match spec {
+            None | Some(Value::Null) => Some(Self::Caster),
+            Some(Value::String(s)) => Self::from_alias_str(s),
+            Some(Value::Object(map)) => {
+                let mut t = "";
+                let mut alias: Option<&str> = None;
+                for (k, v) in map {
+                    let kb = k.as_bytes();
+                    match (kb.len(), kb.first().copied()) {
+                        (5, Some(b'$')) if kb == b"$type" => t = v.as_str().unwrap_or(""),
+                        (5, Some(b'A')) if kb == b"Alias" => alias = v.as_str(),
+                        _ => {}
+                    }
+                }
+                let is_alias = t == "RPG.GameCore.TargetAlias" || (t.is_empty() && alias.is_some());
+                if is_alias {
+                    Self::from_alias_str(alias.unwrap_or(""))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Pre-compiled representation of hot leaf `ConfigAbility` predicates.
+#[derive(Debug, Clone)]
+pub enum CompiledPred {
+    TargetAliveState {
+        target: CompiledTargetAlias,
+        want_dead: bool,
+        allow_limbo: bool,
+        inverse: bool,
+    },
+    TargetTeam {
+        target: CompiledTargetAlias,
+        team: TeamMatchKind,
+        inverse: bool,
+    },
+    TargetEntityType {
+        target: CompiledTargetAlias,
+        bits: u8,
+        inverse: bool,
+    },
+    ContainBehaviorFlag {
+        target: CompiledTargetAlias,
+        flag: String,
+        inverse: bool,
+    },
+    IsContainModifier {
+        target: CompiledTargetAlias,
+        mod_name: String,
+        only_caster_added: bool,
+        inverse: bool,
+    },
+    IsDamageType {
+        mask: u8,
+        inverse: bool,
+    },
+    CompareDynamicValue {
+        target: CompiledTargetAlias,
+        has_target_type: bool,
+        key_hash: i32,
+        ctx_is_template: bool,
+        rhs: f64,
+        cmp: CompareOp,
+        inverse: bool,
+    },
+}
+
+fn compile_elem_bit(raw: &str) -> u8 {
+    match raw.trim() {
+        "Physical" => 1 << 0,
+        "Fire" => 1 << 1,
+        "Ice" => 1 << 2,
+        "Lightning" | "Thunder" => 1 << 3,
+        "Wind" => 1 << 4,
+        "Quantum" => 1 << 5,
+        "Imaginary" => 1 << 6,
+        _ => 0,
+    }
+}
+
+fn compile_entity_type_bits(want: &str) -> u8 {
+    let mut m = 0u8;
+    if want.contains("BattleEvent") {
+        m |= 1 << 0;
+    }
+    if want.contains("Servant") {
+        m |= 1 << 1;
+    }
+    if want.contains("Avatar") {
+        m |= 1 << 2;
+    }
+    if want.contains("Monster") {
+        m |= 1 << 3;
+    }
+    m
+}
+
+fn compile_alive_mask(mask: &str, alive_state: Option<&str>) -> (bool, bool) {
+    let alive_is_dead = alive_state.is_some_and(|s| s == "Dead");
+    match mask {
+        "" | "Alive" => (alive_is_dead, false),
+        "Dead" => (true, false),
+        _ => (
+            mask.contains("Dead") || alive_is_dead,
+            mask.contains("Limbo")
+                || mask.contains("Revivable")
+                || mask.contains("Deathrattle")
+                || mask.contains("Dying"),
+        ),
+    }
+}
+
+fn compile_fixed_float_opt(v: Option<&Value>, default: f64) -> Option<f64> {
+    match v {
+        None | Some(Value::Null) => Some(default),
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        Some(Value::String(s)) => s.parse::<f64>().ok(),
+        Some(Value::Object(map)) => {
+            if map.get("IsDynamic").and_then(Value::as_bool).unwrap_or(false) {
+                return None;
+            }
+            if let Some(fv) = map.get("FixedValue") {
+                return Some(extract_fixed_number(fv, default));
+            }
+            if let Some(val) = map.get("Value") {
+                return Some(extract_fixed_number(val, default));
+            }
+            if map.contains_key("PostfixExpr") || map.contains_key("DynamicKey") {
+                return None;
+            }
+            Some(default)
+        }
+        _ => None,
+    }
+}
+
+fn compile_simple_mod_name(
+    mod_name_val: Option<&Value>,
+    ref_mod_val: Option<&Value>,
+) -> Option<String> {
+    match mod_name_val {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Object(m)) => {
+            if m.get("Custom").and_then(Value::as_bool).unwrap_or(false) {
+                return None;
+            }
+            let s = m
+                .get("Value")
+                .or_else(|| m.get("RawString"))
+                .and_then(Value::as_str)?;
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+        None | Some(Value::Null) => match ref_mod_val {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::Object(m)) => {
+                let s = m
+                    .get("Value")
+                    .or_else(|| m.get("RawString"))
+                    .and_then(Value::as_str)?;
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn try_compile_predicate(map: &serde_json::Map<String, Value>) -> Option<CompiledPred> {
+    let t = map.get("$type").and_then(Value::as_str)?;
+    let short = t.strip_prefix("RPG.GameCore.").unwrap_or(t);
+    let sb = short.as_bytes();
+    let inverse = map.get("Inverse").and_then(Value::as_bool).unwrap_or(false);
+    match (sb.len(), sb.first().copied()) {
+        (18, Some(b'B')) if sb == b"ByTargetAliveState" => {
+            let target = CompiledTargetAlias::from_spec(map.get("TargetType"))?;
+            let mask = map.get("AliveStateMask").and_then(Value::as_str).unwrap_or("");
+            let alive_state = map.get("AliveState").and_then(Value::as_str);
+            let (want_dead, allow_limbo) = compile_alive_mask(mask, alive_state);
+            Some(CompiledPred::TargetAliveState {
+                target,
+                want_dead,
+                allow_limbo,
+                inverse,
+            })
+        }
+        (12, Some(b'B')) if sb == b"ByTargetTeam" => {
+            let target = CompiledTargetAlias::from_spec(map.get("TargetType"))?;
+            let want = map.get("Team").and_then(Value::as_str).unwrap_or("");
+            let team = match want {
+                "TeamLight" | "Light" => TeamMatchKind::Light,
+                "TeamDark" | "Dark" => TeamMatchKind::Dark,
+                "TeamNeutral" | "Neutral" => TeamMatchKind::Neutral,
+                _ => TeamMatchKind::None,
+            };
+            Some(CompiledPred::TargetTeam {
+                target,
+                team,
+                inverse,
+            })
+        }
+        (18, Some(b'B')) if sb == b"ByTargetEntityType" => {
+            let target = CompiledTargetAlias::from_spec(map.get("TargetType"))?;
+            let et = map
+                .get("EntityType")
+                .or_else(|| map.get("EntityTypeMask"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some(CompiledPred::TargetEntityType {
+                target,
+                bits: compile_entity_type_bits(et),
+                inverse,
+            })
+        }
+        (21, Some(b'B')) if sb == b"ByContainBehaviorFlag" => {
+            if map.get("CasterFilter").is_some() {
+                return None;
+            }
+            let target = CompiledTargetAlias::from_spec(map.get("TargetType"))?;
+            let flag = map
+                .get("BehaviorFlag")
+                .or_else(|| map.get("Flag"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some(CompiledPred::ContainBehaviorFlag {
+                target,
+                flag: flag.to_string(),
+                inverse,
+            })
+        }
+        (19, Some(b'B')) if sb == b"ByIsContainModifier" => {
+            if map.get("CasterFilter").is_some() {
+                return None;
+            }
+            let target = CompiledTargetAlias::from_spec(map.get("TargetType"))?;
+            let mod_name = compile_simple_mod_name(
+                map.get("ModifierName"),
+                map.get("ReferenceModifierName"),
+            )?;
+            let only_caster_added = map
+                .get("OnlyCheckCasterAdded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(CompiledPred::IsContainModifier {
+                target,
+                mod_name,
+                only_caster_added,
+                inverse,
+            })
+        }
+        (14, Some(b'B')) if sb == b"ByIsDamageType" => {
+            if map.get("TargetType").is_some() {
+                return None;
+            }
+            let mut mask = 0u8;
+            if let Some(arr) = map.get("DamageTypeList").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        mask |= compile_elem_bit(s);
+                    }
+                }
+            }
+            if mask == 0 {
+                if let Some(dt) = map.get("DamageType") {
+                    let s = dt
+                        .as_str()
+                        .or_else(|| {
+                            dt.as_object()
+                                .and_then(|om| om.get("DamageType"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("");
+                    mask = compile_elem_bit(s);
+                }
+            }
+            Some(CompiledPred::IsDamageType { mask, inverse })
+        }
+        (21, Some(b'B')) if sb == b"ByCompareDynamicValue" => {
+            if map.get("DynamicValue").is_some() {
+                return None;
+            }
+            let rhs = compile_fixed_float_opt(map.get("CompareValue"), 0.0)?;
+            let cmp = CompareOp::from_str_name(
+                map.get("CompareType").and_then(Value::as_str).unwrap_or("Equal"),
+            )?;
+            let key_hash = map
+                .get("DynamicKey")
+                .and_then(parse_hash_from_value)
+                .unwrap_or_else(|| dotnet_hash(""));
+            let has_target_type = map.get("TargetType").is_some();
+            let target = CompiledTargetAlias::from_spec(map.get("TargetType"))?;
+            let ctx_is_template = map
+                .get("ContextScope")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s == "ContextTaskTemplate");
+            Some(CompiledPred::CompareDynamicValue {
+                target,
+                has_target_type,
+                key_hash,
+                ctx_is_template,
+                rhs,
+                cmp,
+                inverse,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Registry of all compiled abilities, global modifiers, and global templates for a battle simulation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct CompiledAbilityBundle {
     pub abilities: FxHashMap<String, AbilityDef>,
     pub global_modifiers: FxHashMap<String, ModifierDef>,
@@ -835,27 +1301,67 @@ pub struct CompiledAbilityBundle {
     flat_global_count: usize,
     template_index: FxHashMap<String, String>,
     pub postfix_cache: FxHashMap<usize, CompiledPostfixExpr>,
+    pub task_tag_cache: FxHashMap<usize, TaskOpTag>,
+    pub pred_cache: FxHashMap<usize, CompiledPred>,
 }
 
-fn index_postfix_exprs_in_value(v: &Value, cache: &mut FxHashMap<usize, CompiledPostfixExpr>) {
+impl Clone for CompiledAbilityBundle {
+    fn clone(&self) -> Self {
+        let mut cloned = Self {
+            abilities: self.abilities.clone(),
+            global_modifiers: self.global_modifiers.clone(),
+            global_templates: self.global_templates.clone(),
+            global_target_aliases: self.global_target_aliases.clone(),
+            modifier_status_types: self.modifier_status_types.clone(),
+            modifier_can_dispel: self.modifier_can_dispel.clone(),
+            modifier_index: self.modifier_index.clone(),
+            modifier_flat: self.modifier_flat.clone(),
+            flat_ability_count: self.flat_ability_count,
+            flat_global_count: self.flat_global_count,
+            template_index: self.template_index.clone(),
+            postfix_cache: FxHashMap::default(),
+            task_tag_cache: FxHashMap::default(),
+            pred_cache: FxHashMap::default(),
+        };
+        cloned.rebuild_ptr_caches();
+        cloned
+    }
+}
+
+fn index_value_caches(
+    v: &Value,
+    postfix_cache: &mut FxHashMap<usize, CompiledPostfixExpr>,
+    task_tag_cache: &mut FxHashMap<usize, TaskOpTag>,
+    pred_cache: &mut FxHashMap<usize, CompiledPred>,
+) {
     match v {
         Value::Array(arr) => {
             for item in arr {
-                index_postfix_exprs_in_value(item, cache);
+                index_value_caches(item, postfix_cache, task_tag_cache, pred_cache);
             }
         }
         Value::Object(map) => {
+            let ptr = v as *const Value as usize;
+            if let Some(t) = map.get("$type").and_then(Value::as_str) {
+                if let Some(tag) = TaskOpTag::from_type_str(t) {
+                    task_tag_cache.entry(ptr).or_insert(tag);
+                } else if t.contains(".By") || t.starts_with("By") {
+                    if let Some(cp) = try_compile_predicate(map) {
+                        pred_cache.entry(ptr).or_insert(cp);
+                    }
+                }
+            }
             if let Some(pe_val) = map.get("PostfixExpr") {
-                let ptr = pe_val as *const Value as usize;
-                if !cache.contains_key(&ptr) {
+                let pe_ptr = pe_val as *const Value as usize;
+                if !postfix_cache.contains_key(&pe_ptr) {
                     if let Ok(pe) = parse_postfix_expr(pe_val) {
-                        cache.insert(ptr, pe);
+                        postfix_cache.insert(pe_ptr, pe);
                     }
                 }
             }
             for (k, val) in map {
                 if k != "PostfixExpr" {
-                    index_postfix_exprs_in_value(val, cache);
+                    index_value_caches(val, postfix_cache, task_tag_cache, pred_cache);
                 }
             }
         }
@@ -863,53 +1369,132 @@ fn index_postfix_exprs_in_value(v: &Value, cache: &mut FxHashMap<usize, Compiled
     }
 }
 
-fn index_postfix_exprs_in_slice(tasks: &[Value], cache: &mut FxHashMap<usize, CompiledPostfixExpr>) {
+fn index_slice_caches(
+    tasks: &[Value],
+    postfix_cache: &mut FxHashMap<usize, CompiledPostfixExpr>,
+    task_tag_cache: &mut FxHashMap<usize, TaskOpTag>,
+    pred_cache: &mut FxHashMap<usize, CompiledPred>,
+) {
     for t in tasks {
-        index_postfix_exprs_in_value(t, cache);
+        index_value_caches(t, postfix_cache, task_tag_cache, pred_cache);
     }
 }
 
-fn index_modifier_postfix_exprs(def: &ModifierDef, cache: &mut FxHashMap<usize, CompiledPostfixExpr>) {
+fn index_modifier_caches(
+    def: &ModifierDef,
+    postfix_cache: &mut FxHashMap<usize, CompiledPostfixExpr>,
+    task_tag_cache: &mut FxHashMap<usize, TaskOpTag>,
+    pred_cache: &mut FxHashMap<usize, CompiledPred>,
+) {
     for cbs in def.callbacks_by_event.values() {
         for cb in cbs {
-            index_postfix_exprs_in_slice(&cb.tasks, cache);
+            index_slice_caches(&cb.tasks, postfix_cache, task_tag_cache, pred_cache);
         }
     }
     for w in def.on_property_change.iter() {
         for r in &w.ranges {
-            index_postfix_exprs_in_slice(&r.on_enter, cache);
-            index_postfix_exprs_in_slice(&r.on_change, cache);
-            index_postfix_exprs_in_slice(&r.on_exit, cache);
+            index_slice_caches(&r.on_enter, postfix_cache, task_tag_cache, pred_cache);
+            index_slice_caches(&r.on_change, postfix_cache, task_tag_cache, pred_cache);
+            index_slice_caches(&r.on_exit, postfix_cache, task_tag_cache, pred_cache);
         }
     }
     for w in def.on_dynamic_value_change.iter() {
         for r in &w.ranges {
-            index_postfix_exprs_in_slice(&r.on_enter, cache);
-            index_postfix_exprs_in_slice(&r.on_change, cache);
-            index_postfix_exprs_in_slice(&r.on_exit, cache);
+            index_slice_caches(&r.on_enter, postfix_cache, task_tag_cache, pred_cache);
+            index_slice_caches(&r.on_change, postfix_cache, task_tag_cache, pred_cache);
+            index_slice_caches(&r.on_exit, postfix_cache, task_tag_cache, pred_cache);
         }
     }
     for r in def.on_elation_point_change.iter() {
-        index_postfix_exprs_in_slice(&r.on_enter, cache);
-        index_postfix_exprs_in_slice(&r.on_change, cache);
-        index_postfix_exprs_in_slice(&r.on_exit, cache);
+        index_slice_caches(&r.on_enter, postfix_cache, task_tag_cache, pred_cache);
+        index_slice_caches(&r.on_change, postfix_cache, task_tag_cache, pred_cache);
+        index_slice_caches(&r.on_exit, postfix_cache, task_tag_cache, pred_cache);
     }
     for sub in &def.sub_modifiers {
         if let Some(pred) = &sub.predicate {
-            index_postfix_exprs_in_value(pred, cache);
+            index_value_caches(pred, postfix_cache, task_tag_cache, pred_cache);
         }
         if let Some(tt) = &sub.target_type {
-            index_postfix_exprs_in_value(tt, cache);
+            index_value_caches(tt, postfix_cache, task_tag_cache, pred_cache);
         }
     }
     for t in def.task_list_templates.values() {
-        index_postfix_exprs_in_slice(t, cache);
+        index_slice_caches(t, postfix_cache, task_tag_cache, pred_cache);
     }
 }
 
 impl CompiledAbilityBundle {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Rebuild all pointer-keyed caches from live `Arc<[Value]>` / `Box<ModifierDef>` storage.
+    pub fn rebuild_ptr_caches(&mut self) {
+        self.postfix_cache.clear();
+        self.task_tag_cache.clear();
+        self.pred_cache.clear();
+        for ab in self.abilities.values() {
+            index_slice_caches(
+                &ab.on_start,
+                &mut self.postfix_cache,
+                &mut self.task_tag_cache,
+                &mut self.pred_cache,
+            );
+            index_slice_caches(
+                &ab.on_add,
+                &mut self.postfix_cache,
+                &mut self.task_tag_cache,
+                &mut self.pred_cache,
+            );
+            index_slice_caches(
+                &ab.on_insert_abort,
+                &mut self.postfix_cache,
+                &mut self.task_tag_cache,
+                &mut self.pred_cache,
+            );
+            for t in ab.task_list_templates.values() {
+                index_slice_caches(
+                    t,
+                    &mut self.postfix_cache,
+                    &mut self.task_tag_cache,
+                    &mut self.pred_cache,
+                );
+            }
+            for mdef in ab.modifiers.values() {
+                index_modifier_caches(
+                    mdef,
+                    &mut self.postfix_cache,
+                    &mut self.task_tag_cache,
+                    &mut self.pred_cache,
+                );
+            }
+        }
+        for mdef in self.global_modifiers.values() {
+            index_modifier_caches(
+                mdef,
+                &mut self.postfix_cache,
+                &mut self.task_tag_cache,
+                &mut self.pred_cache,
+            );
+        }
+        for slot in self.modifier_flat.values() {
+            if let Some(flat) = slot {
+                index_modifier_caches(
+                    flat,
+                    &mut self.postfix_cache,
+                    &mut self.task_tag_cache,
+                    &mut self.pred_cache,
+                );
+            }
+        }
+        for tasks in self.global_templates.values() {
+            index_slice_caches(
+                tasks,
+                &mut self.postfix_cache,
+                &mut self.task_tag_cache,
+                &mut self.pred_cache,
+            );
+        }
     }
 
     pub fn load_ability_json(&mut self, name: &str, json_str: &str) -> Result<(), String> {
@@ -921,14 +1506,39 @@ impl CompiledAbilityBundle {
 
     pub fn load_ability_value(&mut self, name: &str, val: &Value) {
         let def = AbilityDef::from_json(name, val);
-        index_postfix_exprs_in_slice(&def.on_start, &mut self.postfix_cache);
-        index_postfix_exprs_in_slice(&def.on_add, &mut self.postfix_cache);
-        index_postfix_exprs_in_slice(&def.on_insert_abort, &mut self.postfix_cache);
+        index_slice_caches(
+            &def.on_start,
+            &mut self.postfix_cache,
+            &mut self.task_tag_cache,
+            &mut self.pred_cache,
+        );
+        index_slice_caches(
+            &def.on_add,
+            &mut self.postfix_cache,
+            &mut self.task_tag_cache,
+            &mut self.pred_cache,
+        );
+        index_slice_caches(
+            &def.on_insert_abort,
+            &mut self.postfix_cache,
+            &mut self.task_tag_cache,
+            &mut self.pred_cache,
+        );
         for t in def.task_list_templates.values() {
-            index_postfix_exprs_in_slice(t, &mut self.postfix_cache);
+            index_slice_caches(
+                t,
+                &mut self.postfix_cache,
+                &mut self.task_tag_cache,
+                &mut self.pred_cache,
+            );
         }
         for mdef in def.modifiers.values() {
-            index_modifier_postfix_exprs(mdef, &mut self.postfix_cache);
+            index_modifier_caches(
+                mdef,
+                &mut self.postfix_cache,
+                &mut self.task_tag_cache,
+                &mut self.pred_cache,
+            );
         }
         let is_new_ability = !self.abilities.contains_key(name);
         if let Some(prev_ab) = self.abilities.get(name) {
@@ -946,7 +1556,12 @@ impl CompiledAbilityBundle {
                 None => {
                     // Ability modifier shadows any global modifier with the same name.
                     let flat_copy = Box::new(mdef.clone());
-                    index_modifier_postfix_exprs(&flat_copy, &mut self.postfix_cache);
+                    index_modifier_caches(
+                        &flat_copy,
+                        &mut self.postfix_cache,
+                        &mut self.task_tag_cache,
+                        &mut self.pred_cache,
+                    );
                     self.modifier_index.insert(mname.clone(), name.to_string());
                     self.modifier_flat.insert(mname.clone(), Some(flat_copy));
                 }
@@ -955,12 +1570,22 @@ impl CompiledAbilityBundle {
                     if let Some(slot) = self.modifier_flat.get_mut(mname) {
                         if slot.is_some() {
                             let flat_copy = Box::new(mdef.clone());
-                            index_modifier_postfix_exprs(&flat_copy, &mut self.postfix_cache);
+                            index_modifier_caches(
+                                &flat_copy,
+                                &mut self.postfix_cache,
+                                &mut self.task_tag_cache,
+                                &mut self.pred_cache,
+                            );
                             *slot = Some(flat_copy);
                         }
                     } else {
                         let flat_copy = Box::new(mdef.clone());
-                        index_modifier_postfix_exprs(&flat_copy, &mut self.postfix_cache);
+                        index_modifier_caches(
+                            &flat_copy,
+                            &mut self.postfix_cache,
+                            &mut self.task_tag_cache,
+                            &mut self.pred_cache,
+                        );
                         self.modifier_flat.insert(mname.clone(), Some(flat_copy));
                     }
                 }
@@ -990,11 +1615,21 @@ impl CompiledAbilityBundle {
 
     pub fn load_global_modifier_value(&mut self, name: &str, val: &Value) {
         let def = ModifierDef::from_json(name, val);
-        index_modifier_postfix_exprs(&def, &mut self.postfix_cache);
+        index_modifier_caches(
+            &def,
+            &mut self.postfix_cache,
+            &mut self.task_tag_cache,
+            &mut self.pred_cache,
+        );
         let is_new_global = !self.global_modifiers.contains_key(name);
         if !self.modifier_index.contains_key(name) {
             let flat_copy = Box::new(def.clone());
-            index_modifier_postfix_exprs(&flat_copy, &mut self.postfix_cache);
+            index_modifier_caches(
+                &flat_copy,
+                &mut self.postfix_cache,
+                &mut self.task_tag_cache,
+                &mut self.pred_cache,
+            );
             self.modifier_flat.insert(name.to_string(), Some(flat_copy));
         }
         self.global_modifiers.insert(name.to_string(), def);
@@ -1020,7 +1655,12 @@ impl CompiledAbilityBundle {
                 .unwrap_or_else(|| Arc::from([])),
             _ => Arc::from([]),
         };
-        index_postfix_exprs_in_slice(&tasks, &mut self.postfix_cache);
+        index_slice_caches(
+            &tasks,
+            &mut self.postfix_cache,
+            &mut self.task_tag_cache,
+            &mut self.pred_cache,
+        );
         self.global_templates.insert(name.to_string(), tasks);
     }
 
@@ -1204,6 +1844,54 @@ mod tests {
         let after_cbs = mdef.callbacks_by_event.get("OnAfterAttack").unwrap();
         assert_eq!(after_cbs[0].priority, 100);
         assert!(after_cbs[0].has_attack_damage);
+    }
+
+    #[test]
+    fn test_ptr_caches_populated_and_rebuilt_on_clone() {
+        let raw = r#"{
+            "OnStart": [
+                {
+                    "$type": "RPG.GameCore.PredicateTaskList",
+                    "Predicate": {
+                        "$type": "RPG.GameCore.ByTargetAliveState",
+                        "TargetType": {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                        "AliveStateMask": "Alive"
+                    },
+                    "SuccessTaskList": [
+                        {"$type": "RPG.GameCore.SetDynamicValue", "DynamicKey": "X", "Value": 1}
+                    ]
+                }
+            ]
+        }"#;
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle.load_ability_json("Ab_Ptr", raw).unwrap();
+        let ab = bundle.abilities.get("Ab_Ptr").unwrap();
+        let p0 = &ab.on_start[0];
+        assert_eq!(
+            bundle.task_tag_cache.get(&(p0 as *const Value as usize)),
+            Some(&TaskOpTag::PredicateTaskList)
+        );
+        let pred_v = p0.get("Predicate").unwrap();
+        assert!(matches!(
+            bundle.pred_cache.get(&(pred_v as *const Value as usize)),
+            Some(CompiledPred::TargetAliveState {
+                target: CompiledTargetAlias::Caster,
+                want_dead: false,
+                allow_limbo: false,
+                inverse: false
+            })
+        ));
+        let cloned = bundle.clone();
+        let cab = cloned.abilities.get("Ab_Ptr").unwrap();
+        let cp0 = &cab.on_start[0];
+        let cpred_v = cp0.get("Predicate").unwrap();
+        assert_eq!(
+            cloned.task_tag_cache.get(&(cp0 as *const Value as usize)),
+            Some(&TaskOpTag::PredicateTaskList)
+        );
+        assert!(cloned
+            .pred_cache
+            .contains_key(&(cpred_v as *const Value as usize)));
     }
 
     #[test]

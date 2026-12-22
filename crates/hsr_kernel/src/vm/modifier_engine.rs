@@ -564,6 +564,16 @@ pub struct AddModifierOutcome {
     pub is_transient_replace_dip: bool,
 }
 
+/// Zero-allocation callback entry returned by `collect_event_callbacks_compact`,
+/// already sorted in official execution order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactCallbackRef {
+    pub priority: i32,
+    pub spawn_order: u64,
+    pub cb_idx: usize,
+    pub mod_uid: u64,
+}
+
 /// A single scheduled callback entry returned by `collect_event_callbacks`, already sorted
 /// in official execution order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2307,7 +2317,8 @@ impl ModifierEngine {
         }
     }
 
-    pub fn collect_event_callbacks(
+    /// Zero-String-allocation callback collector used on the hot `dispatch_event_ex` path.
+    pub fn collect_event_callbacks_compact(
         &self,
         bundle: &CompiledAbilityBundle,
         event_name: &str,
@@ -2318,7 +2329,7 @@ impl ModifierEngine {
         already_done: Option<&FxHashSet<(u64, usize)>>,
         entity_positions: Option<&FxHashMap<String, usize>>,
         entities: Option<&[crate::entity::Entity]>,
-    ) -> Vec<DispatchedCallbackRef> {
+    ) -> Vec<CompactCallbackRef> {
         let is_listen = event_name.starts_with("OnListen");
         let is_owner_scoped = owner_id.is_some() && !is_listen;
         let bucket = if is_owner_scoped {
@@ -2353,7 +2364,7 @@ impl ModifierEngine {
         let is_listen_create = event_name == "OnListenCharacterCreate";
         let is_trigger_break = event_name == "OnTriggerBreak";
 
-        let mut raw: Vec<RawEntry> = Vec::new();
+        let mut raw: Vec<RawEntry> = Vec::with_capacity(uids.len());
         for &uid in uids {
             let Some(m) = self.by_uid.get(&uid) else {
                 continue;
@@ -2481,8 +2492,41 @@ impl ModifierEngine {
             }
         }
 
-        let mut out = Vec::with_capacity(raw.len());
-        for e in raw {
+        raw.into_iter()
+            .map(|e| CompactCallbackRef {
+                priority: e.priority,
+                spawn_order: e.spawn_order,
+                cb_idx: e.cb_idx,
+                mod_uid: e.mod_uid,
+            })
+            .collect()
+    }
+
+    pub fn collect_event_callbacks(
+        &self,
+        bundle: &CompiledAbilityBundle,
+        event_name: &str,
+        owner_id: Option<&str>,
+        owner_ids: Option<&FxHashSet<String>>,
+        param_entity_id: Option<&str>,
+        exclude_modifier_uid: Option<u64>,
+        already_done: Option<&FxHashSet<(u64, usize)>>,
+        entity_positions: Option<&FxHashMap<String, usize>>,
+        entities: Option<&[crate::entity::Entity]>,
+    ) -> Vec<DispatchedCallbackRef> {
+        let compact = self.collect_event_callbacks_compact(
+            bundle,
+            event_name,
+            owner_id,
+            owner_ids,
+            param_entity_id,
+            exclude_modifier_uid,
+            already_done,
+            entity_positions,
+            entities,
+        );
+        let mut out = Vec::with_capacity(compact.len());
+        for e in compact {
             if let Some(m) = self.by_uid.get(&e.mod_uid) {
                 out.push(DispatchedCallbackRef {
                     priority: e.priority,
@@ -2989,6 +3033,21 @@ mod tests {
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].mod_name, "M_SuperBreak");
         assert_eq!(after[1].mod_name, "M_LC_Debuff");
+        let after_compact = eng.collect_event_callbacks_compact(
+            &bundle,
+            "OnAfterAttack",
+            Some("DPS"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            after_compact.iter().map(|c| (c.mod_uid, c.cb_idx, c.priority)).collect::<Vec<_>>(),
+            after.iter().map(|c| (c.mod_uid, c.cb_idx, c.priority)).collect::<Vec<_>>()
+        );
     }
 
     #[test]

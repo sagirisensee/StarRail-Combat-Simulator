@@ -166,6 +166,13 @@ impl TargetWorld for BattleWorld {
 }
 
 impl PredicateWorld for BattleWorld {
+    #[inline]
+    fn pred_cache(
+        &self,
+    ) -> Option<&rustc_hash::FxHashMap<usize, crate::vm::ir::CompiledPred>> {
+        Some(&self.bundle.pred_cache)
+    }
+
     fn get_dynamic_value(&self, entity_id: &str, key_hash: i32, ctx: &ExecutionContext) -> f64 {
         if let Some(td) = &ctx.template_dynamics {
             if let Some(&v) = td.get(&key_hash) {
