@@ -28,7 +28,7 @@ pub struct ExecutionContext {
     pub template_param_targets: Vec<String>,
     pub template_param_target_spec: Option<Arc<Value>>,
     pub local_dynamics: FxHashMap<i32, f64>,
-    pub template_dynamics: Option<FxHashMap<i32, f64>>,
+    pub template_dynamics: Option<Arc<FxHashMap<i32, f64>>>,
     pub damage_data: Option<FxHashMap<String, f64>>,
     pub damage_meta: Option<FxHashMap<String, String>>,
     pub damage_tags: Vec<String>,
@@ -627,15 +627,40 @@ fn caster_is_enemy(world: &dyn TargetWorld, ctx: &ExecutionContext) -> bool {
             .is_some_and(|e| e.is_enemy)
 }
 
+#[inline]
+pub(crate) fn fast_trim(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return s;
+    }
+    let first = b[0];
+    let last = b[b.len() - 1];
+    if first > b' ' && first < 0x80 && last > b' ' && last < 0x80 {
+        s
+    } else {
+        s.trim()
+    }
+}
+
 fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionContext) -> Vec<String> {
-    let parts: Vec<&str> = token
-        .split('.')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
+    let trimmed = fast_trim(token);
+    if trimmed.is_empty() {
         return Vec::new();
     }
+    let parts_buf: Vec<&str>;
+    let parts: &[&str] = if !trimmed.as_bytes().contains(&b'.') {
+        std::slice::from_ref(&trimmed)
+    } else {
+        parts_buf = trimmed
+            .split('.')
+            .map(fast_trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts_buf.is_empty() {
+            return Vec::new();
+        }
+        parts_buf.as_slice()
+    };
     let base = parts[0];
     let has_limbo_suffix = parts[1..].contains(&"GetAliveOrLimbo");
     let vie = viewer_is_enemy(world, ctx);
@@ -1390,7 +1415,7 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
 
 /// Evaluate a compound `TargetAlias` expression supporting `+`, `-`, and `|`.
 pub fn resolve_target_alias(world: &dyn TargetWorld, alias: &str, ctx: &ExecutionContext) -> Vec<String> {
-    let s = alias.trim();
+    let s = fast_trim(alias);
     if s.is_empty() {
         return Vec::new();
     }
@@ -1468,15 +1493,16 @@ pub fn resolve_target_type(
             }
         }
         Value::String(s) => {
-            if let Some(g_spec) = world.resolve_global_target_alias(s.trim()) {
+            let trimmed = fast_trim(s);
+            if let Some(g_spec) = world.resolve_global_target_alias(trimmed) {
                 return resolve_target_type(world, Some(g_spec), ctx);
             }
-            resolve_target_alias(world, s, ctx)
+            resolve_target_alias(world, trimmed, ctx)
         }
         Value::Object(map) => {
             let t = map.get("$type").and_then(Value::as_str).unwrap_or("");
             if t == "RPG.GameCore.TargetAlias" || (t.is_empty() && map.contains_key("Alias")) {
-                let alias = map.get("Alias").and_then(Value::as_str).unwrap_or("").trim();
+                let alias = fast_trim(map.get("Alias").and_then(Value::as_str).unwrap_or(""));
                 if let Some(g_spec) = world.resolve_global_target_alias(alias) {
                     return resolve_target_type(world, Some(g_spec), ctx);
                 }

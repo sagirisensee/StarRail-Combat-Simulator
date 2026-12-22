@@ -687,7 +687,7 @@ impl BattleWorld {
                     .as_ref()
                     .is_some_and(|td| td.contains_key(&kh)))
         {
-            if let Some(td) = ctx.template_dynamics.as_mut() {
+            if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
                 td.insert(kh, val);
             } else {
                 ctx.local_dynamics.insert(kh, val);

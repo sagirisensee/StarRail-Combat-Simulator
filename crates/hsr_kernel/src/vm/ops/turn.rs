@@ -305,7 +305,10 @@ impl BattleWorld {
         let is_super_break = tpl_name.contains("SuperBreak");
         let dyn_map = map.get("DynamicValues").and_then(Value::as_object);
         if is_super_break || dyn_map.is_some() {
-            let td = sub.template_dynamics.get_or_insert_with(Default::default);
+            let td = std::sync::Arc::make_mut(
+                sub.template_dynamics
+                    .get_or_insert_with(|| std::sync::Arc::new(FxHashMap::default())),
+            );
             if is_super_break {
                 td.entry(-949434255).or_insert(-1.0);
             }
@@ -430,7 +433,10 @@ impl BattleWorld {
         };
 
         if is_super_break || !eval_dyns.is_empty() {
-            let td = ctx.template_dynamics.get_or_insert_with(Default::default);
+            let td = std::sync::Arc::make_mut(
+                ctx.template_dynamics
+                    .get_or_insert_with(|| std::sync::Arc::new(FxHashMap::default())),
+            );
             if is_super_break {
                 td.entry(-949434255).or_insert(-1.0);
             }
@@ -536,7 +542,10 @@ impl BattleWorld {
                 for (i, (dk_h, spec)) in tpl.dyn_values.iter().enumerate() {
                     stack_buf[i] = (*dk_h, spec.eval(|h| self.resolve_hash_value(h, ctx), 0.0));
                 }
-                let td = ctx.template_dynamics.get_or_insert_with(Default::default);
+                let td = std::sync::Arc::make_mut(
+                ctx.template_dynamics
+                    .get_or_insert_with(|| std::sync::Arc::new(FxHashMap::default())),
+            );
                 if tpl.is_super_break {
                     td.entry(-949434255).or_insert(-1.0);
                 }
@@ -552,7 +561,10 @@ impl BattleWorld {
                         (*dk_h, spec.eval(|h| self.resolve_hash_value(h, ctx), 0.0))
                     })
                     .collect();
-                let td = ctx.template_dynamics.get_or_insert_with(Default::default);
+                let td = std::sync::Arc::make_mut(
+                ctx.template_dynamics
+                    .get_or_insert_with(|| std::sync::Arc::new(FxHashMap::default())),
+            );
                 if tpl.is_super_break {
                     td.entry(-949434255).or_insert(-1.0);
                 }
@@ -2590,7 +2602,7 @@ impl BattleWorld {
                         .unwrap_or("");
                     let val = 1.0f64;
                     if scope == "ContextTaskTemplate" {
-                        if let Some(td) = ctx.template_dynamics.as_mut() {
+                        if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
                             td.insert(kh, val);
                         } else {
                             ctx.local_dynamics.insert(kh, val);

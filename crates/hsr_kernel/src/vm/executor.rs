@@ -1240,7 +1240,7 @@ impl BattleWorld {
     #[inline]
     fn sync_views_inner(&mut self, check_links: bool) {
         let count = self.entities.len();
-        let cur_epoch = (self.modifier_engine.entity_stat_epoch, self.status_mgr.stat_epoch);
+        let cur_epoch = (self.modifier_engine.view_stat_epoch, self.status_mgr.stat_epoch);
         let cur_mod_sig = (cur_epoch.0, 0usize, 0u64);
         let cur_meta_epoch = self.views_meta_epoch;
         let cur_ent_epoch = self.views_entity_epoch;
@@ -1407,7 +1407,7 @@ impl BattleWorld {
         self.view_base_snaps.truncate(count);
         self.view_owner_stat_epochs.truncate(count);
         self.view_dist_snaps.truncate(count);
-        let cur_epoch = (self.modifier_engine.entity_stat_epoch, self.status_mgr.stat_epoch);
+        let cur_epoch = (self.modifier_engine.view_stat_epoch, self.status_mgr.stat_epoch);
         let cur_mod_sig = (cur_epoch.0, 0usize, 0u64);
         let cur_meta_epoch = self.views_meta_epoch;
         let cur_ent_epoch = self.views_entity_epoch;
@@ -2405,7 +2405,7 @@ impl BattleWorld {
                     if let Some(mv) = hi {
                         nxt = nxt.min(mv);
                     }
-                    if let Some(td) = ctx.template_dynamics.as_mut() {
+                    if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
                         td.insert(kh, nxt);
                     } else {
                         ctx.local_dynamics.insert(kh, nxt);
@@ -2817,7 +2817,7 @@ impl BattleWorld {
             if let Some(mv) = hi {
                 nxt = nxt.min(mv);
             }
-            if let Some(td) = ctx.template_dynamics.as_mut() {
+            if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
                 td.insert(kh, nxt);
             } else {
                 ctx.local_dynamics.insert(kh, nxt);
@@ -3198,7 +3198,7 @@ impl BattleWorld {
                     if let Some(mv) = hi {
                         nxt = nxt.min(mv);
                     }
-                    if let Some(td) = ctx.template_dynamics.as_mut() {
+                    if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
                         td.insert(kh, nxt);
                     } else {
                         ctx.local_dynamics.insert(kh, nxt);
@@ -4158,7 +4158,7 @@ impl BattleWorld {
                     if let Some(max_v) = hi {
                         nxt = nxt.min(max_v);
                     }
-                    if let Some(td) = ctx.template_dynamics.as_mut() {
+                    if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
                         td.insert(kh, nxt);
                     } else {
                         ctx.local_dynamics.insert(kh, nxt);
@@ -6532,7 +6532,7 @@ impl BattleWorld {
                             .as_ref()
                             .is_some_and(|td| td.contains_key(&to_kh)))
                 {
-                    if let Some(td) = ctx.template_dynamics.as_mut() {
+                    if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
                         td.insert(to_kh, val);
                     }
                     ctx.local_dynamics.insert(to_kh, val);
@@ -8645,7 +8645,7 @@ impl BattleWorld {
                     .get("FHLJGDGMMHK")
                     .and_then(parse_hash_from_value)
                     .unwrap_or_else(|| dotnet_hash("_FinalAddValue"));
-                if let Some(td) = ctx.template_dynamics.as_mut() {
+                if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
                     td.insert(kh, final_val);
                 } else {
                     ctx.local_dynamics.insert(kh, final_val);
@@ -8762,7 +8762,7 @@ impl BattleWorld {
                 let scope = map.get("AMEKHLANFKP").and_then(Value::as_str).unwrap_or("");
                 let val = self.elation_points;
                 if scope == "ContextAbility" || scope == "ContextTaskTemplate" {
-                    if let Some(td) = ctx.template_dynamics.as_mut() {
+                    if let Some(td) = ctx.template_dynamics.as_mut().map(std::sync::Arc::make_mut) {
                         td.insert(kh, val);
                     } else {
                         ctx.local_dynamics.insert(kh, val);

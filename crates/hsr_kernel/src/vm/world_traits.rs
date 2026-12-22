@@ -91,6 +91,26 @@ impl TargetWorld for BattleWorld {
     }
 
     fn resolve_global_target_alias(&self, name: &str) -> Option<&Value> {
+        if self.bundle.global_target_aliases.is_empty() {
+            return None;
+        }
+        if !self.bundle.global_alias_shadows_atomic
+            && matches!(
+                name,
+                "Caster"
+                    | "ParamEntity"
+                    | "ModifierOwnerEntity"
+                    | "ParamEntity2"
+                    | "AllEnemy"
+                    | "AllTeamMember"
+                    | "AllLightTeam"
+                    | "SkillTarget"
+                    | "AbilityTargetEntity"
+                    | "AttackTarget"
+            )
+        {
+            return None;
+        }
         self.bundle.global_target_aliases.get(name)
     }
 

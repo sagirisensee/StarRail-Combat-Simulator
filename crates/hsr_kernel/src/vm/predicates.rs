@@ -196,7 +196,7 @@ pub fn format_dynamic_raw_string(
 
 #[inline]
 pub fn normalize_element(raw: &str) -> &'static str {
-    let s = raw.trim();
+    let s = crate::vm::target_alias::fast_trim(raw);
     match s.len() {
         3 => {
             if s.eq_ignore_ascii_case("ice") || s == "冰" {
@@ -410,8 +410,21 @@ fn parse_alive_state_mask(mask: &str, alive_state: Option<&str>) -> (bool, bool)
     let mb = mask.as_bytes();
     match (mb.len(), mb.first().copied()) {
         (0, _) => (alive_is_dead, false),
+        (3, Some(b'A')) if mb == b"All" => (alive_is_dead, false),
         (5, Some(b'A')) if mb == b"Alive" => (alive_is_dead, false),
         (4, Some(b'D')) if mb == b"Dead" => (true, false),
+        (5, Some(b'L')) if mb == b"Limbo" => (alive_is_dead, true),
+        (5, Some(b'D')) if mb == b"Dying" => (alive_is_dead, true),
+        (9, Some(b'R')) if mb == b"Revivable" => (alive_is_dead, true),
+        (10, Some(b'D')) if mb == b"Dead|Limbo" || mb == b"Dead,Limbo" => (true, true),
+        (11, Some(b'D')) if mb == b"Dead, Limbo" => (true, true),
+        (11, Some(b'A'))
+            if mb == b"Alive|Limbo" || mb == b"Alive,Limbo" || mb == b"Alive|Dying" || mb == b"Alive,Dying" =>
+        {
+            (alive_is_dead, true)
+        }
+        (12, Some(b'A')) if mb == b"Alive, Limbo" || mb == b"Alive, Dying" => (alive_is_dead, true),
+        (13, Some(b'A')) if mb == b"Alive | Limbo" => (alive_is_dead, true),
         _ => (
             mask.contains("Dead") || alive_is_dead,
             mask.contains("Limbo")
@@ -435,7 +448,7 @@ fn resolve_simple_alias<'a>(
     ctx: &'a ExecutionContext,
     param_override: Option<&'a str>,
 ) -> SimpleTarget<'a> {
-    let a = alias.trim();
+    let a = crate::vm::target_alias::fast_trim(alias);
     if a.is_empty() {
         return SimpleTarget::None;
     }

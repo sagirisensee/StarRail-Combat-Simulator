@@ -2020,6 +2020,7 @@ pub struct CompiledAbilityBundle {
     pub global_templates: FxHashMap<String, Arc<[Value]>>,
     pub compiled_global_templates: FxHashMap<String, Arc<[CompiledTask]>>,
     pub global_target_aliases: FxHashMap<String, Value>,
+    pub global_alias_shadows_atomic: bool,
     pub modifier_status_types: FxHashMap<String, String>,
     pub modifier_can_dispel: FxHashMap<String, bool>,
     modifier_index: FxHashMap<String, String>,
@@ -2041,6 +2042,7 @@ impl Clone for CompiledAbilityBundle {
             global_templates: self.global_templates.clone(),
             compiled_global_templates: self.compiled_global_templates.clone(),
             global_target_aliases: self.global_target_aliases.clone(),
+            global_alias_shadows_atomic: self.global_alias_shadows_atomic,
             modifier_status_types: self.modifier_status_types.clone(),
             modifier_can_dispel: self.modifier_can_dispel.clone(),
             modifier_index: self.modifier_index.clone(),
@@ -2400,6 +2402,21 @@ impl CompiledAbilityBundle {
     }
 
     pub fn load_global_target_alias_value(&mut self, name: &str, val: &Value) {
+        if matches!(
+            name,
+            "Caster"
+                | "ParamEntity"
+                | "ModifierOwnerEntity"
+                | "ParamEntity2"
+                | "AllEnemy"
+                | "AllTeamMember"
+                | "AllLightTeam"
+                | "SkillTarget"
+                | "AbilityTargetEntity"
+                | "AttackTarget"
+        ) {
+            self.global_alias_shadows_atomic = true;
+        }
         self.global_target_aliases.insert(name.to_string(), val.clone());
     }
 

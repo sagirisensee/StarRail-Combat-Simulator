@@ -124,6 +124,24 @@ fn is_stat_affecting_prop(prop_name: &str) -> bool {
     property_to_stat(prop_name).is_some() || prop_name == "DefenceAddedRatio"
 }
 
+/// Returns `true` if `prop_name` can affect `TargetEntityView` fields (`speed` or `max_hp`).
+#[inline]
+pub fn is_view_stat_prop(prop_name: &str) -> bool {
+    matches!(
+        prop_name,
+        "MaxHP"
+            | "HPDelta"
+            | "HPAddedRatio"
+            | "HPConvert"
+            | "Speed"
+            | "SpeedDelta"
+            | "SpeedAddedRatio"
+            | "SpeedConvert"
+            | "BaseSpeed"
+            | "BaseHP"
+    )
+}
+
 /// Bitmask for common behavior flags, enabling single-instruction bit tests in `has_behavior_flag`.
 /// Any flag returning `0` falls back seamlessly to `owner_flag_counts`.
 #[inline]
@@ -783,6 +801,7 @@ pub struct ModifierEngine {
     stat_cache_by_owner: FxHashMap<String, OwnerStatCache>,
     pub stat_epoch: u64,
     pub entity_stat_epoch: u64,
+    pub view_stat_epoch: u64,
     owner_stat_epochs: FxHashMap<String, u64>,
     global_stat_epoch: u64,
     reinit_zero_props_by_owner: FxHashMap<String, FxHashSet<String>>,
@@ -1007,15 +1026,30 @@ impl ModifierEngine {
             .max(self.global_stat_epoch)
     }
 
+    #[inline]
+    fn bump_view_stat_epoch(&mut self, owner_id: &str) {
+        if owner_id.is_empty() || !owner_id.starts_with("__") {
+            self.view_stat_epoch = self.view_stat_epoch.wrapping_add(1);
+        }
+    }
+
     pub fn invalidate_stat_cache(&mut self, owner_id: &str) {
+        self.invalidate_stat_cache_ex(owner_id, true);
+    }
+
+    fn invalidate_stat_cache_ex(&mut self, owner_id: &str, affects_view: bool) {
         if let Some(cache) = self.stat_cache_by_owner.get_mut(owner_id) {
             cache.valid_mask = 0;
         }
         self.bump_stat_epoch_for_owner(owner_id);
         self.flush_owner_flags_if_dirty(owner_id);
+        if affects_view {
+            self.bump_view_stat_epoch(owner_id);
+        }
     }
 
     fn rebuild_owner_flag_counts(&mut self, owner_id: &str) {
+        self.bump_view_stat_epoch(owner_id);
         let mut counts: FxHashMap<String, u32> = FxHashMap::default();
         let mut bits: u32 = 0;
         if let Some(uids) = self.by_owner.get(owner_id) {
@@ -1081,6 +1115,9 @@ impl ModifierEngine {
             self.owner_flag_counts.insert(owner_id.to_string(), counts);
         }
         if add_bits != 0 {
+            if (add_bits & 1) != 0 {
+                self.bump_view_stat_epoch(owner_id);
+            }
             if let Some(b) = self.owner_flag_bits.get_mut(owner_id) {
                 *b |= add_bits;
             } else {
@@ -1113,9 +1150,18 @@ impl ModifierEngine {
             became_empty = counts.is_empty();
         }
         if became_empty {
+            if self
+                .owner_flag_bits
+                .remove(owner_id)
+                .is_some_and(|b| (b & 1) != 0)
+            {
+                self.bump_view_stat_epoch(owner_id);
+            }
             self.owner_flag_counts.remove(owner_id);
-            self.owner_flag_bits.remove(owner_id);
         } else if clear_bits != 0 {
+            if (clear_bits & 1) != 0 {
+                self.bump_view_stat_epoch(owner_id);
+            }
             if let Some(b) = self.owner_flag_bits.get_mut(owner_id) {
                 *b &= !clear_bits;
                 if *b == 0 {
@@ -1903,6 +1949,7 @@ impl ModifierEngine {
         if !def.static_properties.is_empty() {
             let mut static_vals: Vec<(&str, f64)> = Vec::with_capacity(def.static_properties.len());
             let mut wrote_stat_prop = false;
+            let mut wrote_view_prop = false;
             if let Some(m) = self.by_uid.get(&uid) {
                 for (prop_name, spec) in &def.static_properties {
                     let val = spec.eval(
@@ -1920,6 +1967,9 @@ impl ModifierEngine {
                     if val != 0.0 {
                         if is_stat_affecting_prop(prop_name) {
                             wrote_stat_prop = true;
+                            if is_view_stat_prop(prop_name) {
+                                wrote_view_prop = true;
+                            }
                         }
                         static_vals.push((prop_name.as_str(), val));
                     }
@@ -1927,9 +1977,11 @@ impl ModifierEngine {
             }
             if !static_vals.is_empty() {
                 let mut cleared_stat_prop = false;
+                let mut cleared_view_prop = false;
                 if let Some(m) = self.by_uid.get_mut(&uid) {
                     if !is_new {
                         cleared_stat_prop = m.properties.keys().any(|p| is_stat_affecting_prop(p));
+                        cleared_view_prop = m.properties.keys().any(|p| is_view_stat_prop(p));
                         m.properties.clear();
                         m.convert_properties.clear();
                     }
@@ -1943,9 +1995,15 @@ impl ModifierEngine {
                 }
                 self.mark_uid_has_props(params.owner_id, uid);
                 if wrote_stat_prop || cleared_stat_prop {
-                    self.invalidate_stat_cache(params.owner_id);
+                    self.invalidate_stat_cache_ex(
+                        params.owner_id,
+                        replaced_existing || wrote_view_prop || cleared_view_prop,
+                    );
                 } else {
                     self.bump_stat_epoch_for_owner(params.owner_id);
+                    if replaced_existing {
+                        self.bump_view_stat_epoch(params.owner_id);
+                    }
                 }
             }
         }
@@ -2039,8 +2097,10 @@ impl ModifierEngine {
     {
         let mut had_props = false;
         let mut had_stat_props = false;
+        let mut had_view_props = false;
         let mut wrote_static = false;
         let mut wrote_stat_props = false;
+        let mut wrote_view_props = false;
         let owner_id = {
             let Some(m) = self.by_uid.get_mut(&uid) else {
                 return;
@@ -2051,6 +2111,7 @@ impl ModifierEngine {
             if !m.properties.is_empty() || !m.convert_properties.is_empty() {
                 had_props = true;
                 had_stat_props = m.properties.keys().any(|p| is_stat_affecting_prop(p));
+                had_view_props = m.properties.keys().any(|p| is_view_stat_prop(p));
                 m.properties.clear();
                 m.convert_properties.clear();
             }
@@ -2077,6 +2138,9 @@ impl ModifierEngine {
                         if val != 0.0 {
                             if is_stat_affecting_prop(prop_name) {
                                 wrote_stat_props = true;
+                                if is_view_stat_prop(prop_name) {
+                                    wrote_view_props = true;
+                                }
                             }
                             if let Some(v) = m.properties.get_mut(prop_name.as_str()) {
                                 *v += val;
@@ -2093,6 +2157,11 @@ impl ModifierEngine {
                     cache.valid_mask = 0;
                 }
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
+                if (had_view_props || wrote_view_props)
+                    && (m.owner_id.is_empty() || !m.owner_id.starts_with("__"))
+                {
+                    self.view_stat_epoch = self.view_stat_epoch.wrapping_add(1);
+                }
                 if m.owner_id.is_empty() {
                     self.global_stat_epoch = self.stat_epoch;
                     self.entity_stat_epoch = self.stat_epoch;
@@ -2216,6 +2285,11 @@ impl ModifierEngine {
                     }
                 }
                 self.stat_epoch = self.stat_epoch.wrapping_add(1);
+                if is_view_stat_prop(prop_name)
+                    && (m.owner_id.is_empty() || !m.owner_id.starts_with("__"))
+                {
+                    self.view_stat_epoch = self.view_stat_epoch.wrapping_add(1);
+                }
                 if m.owner_id.is_empty() {
                     self.global_stat_epoch = self.stat_epoch;
                     self.entity_stat_epoch = self.stat_epoch;
@@ -2383,7 +2457,7 @@ impl ModifierEngine {
         uid: u64,
         destroyed_uids: &mut Vec<u64>,
     ) {
-        let (def_id, owner_id, mod_name, ref_name, ability_name, sub_links, had_props, had_stat_props, removed_flags) = {
+        let (def_id, owner_id, mod_name, ref_name, ability_name, sub_links, had_props, had_stat_props, had_view_props, removed_flags) = {
             let Some(m) = self.by_uid.get_mut(&uid) else {
                 return;
             };
@@ -2399,6 +2473,7 @@ impl ModifierEngine {
             };
             let hp = !m.properties.is_empty();
             let hsp = hp && m.properties.keys().any(|k| is_stat_affecting_prop(k));
+            let hvp = hsp && m.properties.keys().any(|k| is_view_stat_prop(k));
             (
                 m.def_id,
                 std::mem::take(&mut m.owner_id),
@@ -2408,6 +2483,7 @@ impl ModifierEngine {
                 std::mem::take(&mut m.sub_modifier_links),
                 hp,
                 hsp,
+                hvp,
                 flags,
             )
         };
@@ -2504,7 +2580,10 @@ impl ModifierEngine {
             }
         }
         if had_stat_props || had_def {
-            self.invalidate_stat_cache(&owner_id);
+            let had_mute_speed = removed_flags
+                .as_ref()
+                .is_some_and(|fls| fls.contains("MuteSpeed"));
+            self.invalidate_stat_cache_ex(&owner_id, had_view_props || had_mute_speed || had_def);
         } else if had_props || removed_flags.is_some() {
             self.bump_stat_epoch_for_owner(&owner_id);
         }
@@ -4317,6 +4396,99 @@ mod tests {
         eng.invalidate_stat_cache("");
         assert!(eng.entity_stat_epoch > e1);
         assert!(eng.owner_stat_epoch("AllyB") > b0);
+    }
+
+    #[test]
+    fn test_view_stat_epoch_ignores_non_view_props_and_tracks_speed_hp_mute_speed() {
+        let mut eng = ModifierEngine::default();
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_View",
+                r#"{"Modifiers":{
+                    "M_Dmg":{"Properties":{"AllDamageTypeAddedRatio":0.5,"CriticalDamageBase":0.2}},
+                    "M_Spd":{"Properties":{"SpeedDelta":10}},
+                    "M_HP":{"Properties":{"HPAddedRatio":0.2}},
+                    "M_Mute":{"BehaviorFlagList":["MuteSpeed"]}
+                }}"#,
+            )
+            .unwrap();
+        let v0 = eng.view_stat_epoch;
+        let dmg_out = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "Hero",
+                    caster_id: "Hero",
+                    mod_name: "M_Dmg",
+                    ability_name: "Ab_View",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert_eq!(eng.view_stat_epoch, v0);
+        eng.stack_property(dmg_out.uid, "AllDamageTypeAddedRatio", 0.1, false, false);
+        assert_eq!(eng.view_stat_epoch, v0);
+        eng.destroy_modifier(&bundle, dmg_out.uid);
+        assert_eq!(eng.view_stat_epoch, v0);
+
+        let spd_out = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "Hero",
+                    caster_id: "Hero",
+                    mod_name: "M_Spd",
+                    ability_name: "Ab_View",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert!(eng.view_stat_epoch > v0);
+        let v1 = eng.view_stat_epoch;
+
+        eng.add_modifier(
+            &bundle,
+            AddModifierParams {
+                owner_id: "Hero",
+                caster_id: "Hero",
+                mod_name: "M_HP",
+                ability_name: "Ab_View",
+                ..Default::default()
+            },
+            |_| 0.0,
+        );
+        assert!(eng.view_stat_epoch > v1);
+        let v2 = eng.view_stat_epoch;
+
+        let mute_out = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "Hero",
+                    caster_id: "Hero",
+                    mod_name: "M_Mute",
+                    ability_name: "Ab_View",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert!(eng.view_stat_epoch > v2);
+        let v3 = eng.view_stat_epoch;
+
+        eng.destroy_modifier(&bundle, mute_out.uid);
+        assert!(eng.view_stat_epoch > v3);
+        let v4 = eng.view_stat_epoch;
+
+        eng.destroy_modifier(&bundle, spd_out.uid);
+        assert!(eng.view_stat_epoch > v4);
+        let v5 = eng.view_stat_epoch;
+
+        eng.invalidate_stat_cache("");
+        assert!(eng.view_stat_epoch > v5);
     }
 
     #[test]
