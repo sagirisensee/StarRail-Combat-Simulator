@@ -759,11 +759,6 @@ pub trait PredicateWorld: TargetWorld {
     fn unused_insert_ability_count(&self) -> usize {
         0
     }
-    fn pred_cache(
-        &self,
-    ) -> Option<&rustc_hash::FxHashMap<usize, crate::vm::ir::CompiledPred>> {
-        None
-    }
     fn next_unused_insert_action(&self) -> Option<(String, String, Vec<String>)> {
         None
     }
@@ -992,6 +987,66 @@ fn eval_compiled_pred(
     }
 }
 
+/// Evaluate a pre-compiled `CompiledPredNode` directly with zero pointer-hash lookup.
+#[inline]
+pub fn eval_compiled_pred_node(
+    world: &dyn PredicateWorld,
+    node: &crate::vm::ir::CompiledPredNode,
+    ctx: &ExecutionContext,
+) -> Result<bool, String> {
+    let mut cache = None;
+    eval_compiled_pred_node_inner(world, node, ctx, None, &mut cache)
+}
+
+#[inline]
+fn eval_compiled_pred_node_inner(
+    world: &dyn PredicateWorld,
+    node: &crate::vm::ir::CompiledPredNode,
+    ctx: &ExecutionContext,
+    param_override: Option<&str>,
+    sub_ctx_cache: &mut Option<ExecutionContext>,
+) -> Result<bool, String> {
+    use crate::vm::ir::CompiledPredNode as N;
+    match node {
+        N::AlwaysTrue => Ok(true),
+        N::And { items, inverse } => {
+            let mut res = true;
+            for item in items.iter() {
+                if !eval_compiled_pred_node_inner(world, item, ctx, param_override, sub_ctx_cache)? {
+                    res = false;
+                    break;
+                }
+            }
+            Ok(if *inverse { !res } else { res })
+        }
+        N::Any { items, inverse } => {
+            let mut res = false;
+            for item in items.iter() {
+                if eval_compiled_pred_node_inner(world, item, ctx, param_override, sub_ctx_cache)? {
+                    res = true;
+                    break;
+                }
+            }
+            Ok(if *inverse { !res } else { res })
+        }
+        N::Not { inner, inverse } => {
+            let res =
+                !eval_compiled_pred_node_inner(world, inner, ctx, param_override, sub_ctx_cache)?;
+            Ok(if *inverse { !res } else { res })
+        }
+        N::Leaf { pred, raw } => {
+            if let Some(res) = eval_compiled_pred(world, pred, ctx, param_override) {
+                Ok(res)
+            } else if let Some(map) = raw.as_object() {
+                eval_predicate_map_inner(world, map, ctx, param_override, sub_ctx_cache)
+            } else {
+                Ok(true)
+            }
+        }
+        N::Raw(v) => eval_predicate_inner(world, Some(v), ctx, param_override, sub_ctx_cache),
+    }
+}
+
 /// Evaluate a ConfigAbility Predicate JSON node with `Inverse` support.
 pub fn eval_predicate(
     world: &dyn PredicateWorld,
@@ -1001,13 +1056,6 @@ pub fn eval_predicate(
     let Some(val) = pred else {
         return Ok(true);
     };
-    if let Some(cache) = world.pred_cache() {
-        if let Some(cp) = cache.get(&(val as *const Value as usize)) {
-            if let Some(res) = eval_compiled_pred(world, cp, ctx, None) {
-                return Ok(res);
-            }
-        }
-    }
     let Some(map) = val.as_object() else {
         return Ok(true);
     };
@@ -1028,13 +1076,6 @@ fn eval_predicate_inner(
     let Some(val) = pred else {
         return Ok(true);
     };
-    if let Some(cache) = world.pred_cache() {
-        if let Some(cp) = cache.get(&(val as *const Value as usize)) {
-            if let Some(res) = eval_compiled_pred(world, cp, ctx, param_override) {
-                return Ok(res);
-            }
-        }
-    }
     let Some(map) = val.as_object() else {
         return Ok(true);
     };

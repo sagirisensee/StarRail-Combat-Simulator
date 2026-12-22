@@ -1091,6 +1091,7 @@ mod tests {
                     "$type": "RPG.GameCore.ByContainBehaviorFlag",
                     "Flag": "STAT_DOT_Electric"
                 })]),
+                compiled_tasks: Arc::from([]),
             }],
         );
         ab.modifiers.insert("MTest".to_string(), mdef);

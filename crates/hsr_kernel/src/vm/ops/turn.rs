@@ -372,9 +372,9 @@ impl BattleWorld {
             .modifier_uid
             .and_then(|u| self.modifier_engine.get_modifier(u))
             .map(|m| m.name.as_str());
-        let Some(tasks) = self
+        let Some((tasks, ctasks)) = self
             .bundle
-            .find_template(tpl_name, &ctx.ability_name, mod_name_opt)
+            .find_compiled_template(tpl_name, &ctx.ability_name, mod_name_opt)
         else {
             return Ok(());
         };
@@ -465,7 +465,11 @@ impl BattleWorld {
         }
 
         // Note: damage_data & heal_data mutations intentionally stay on `ctx`.
-        let r = self.execute_tasks(&tasks, ctx);
+        let r = if self.oracle.v2_modifier_oracle_enabled && tasks.len() >= 2 {
+            self.execute_tasks(&tasks, ctx)
+        } else {
+            self.execute_compiled_tasks(&ctasks, ctx)
+        };
 
         ctx.template_dynamics = saved_td;
         if let Some(p) = saved_ld {

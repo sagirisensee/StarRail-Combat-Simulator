@@ -1367,8 +1367,8 @@ impl BattleWorld {
                     m.range_states
                         .insert((RANGE_KEY_DVC, w_idx, r_idx), in_range);
                 }
-                if in_range && !rng.on_enter.is_empty() {
-                    self.execute_tasks(&rng.on_enter, &mut cb_ctx)?;
+                if in_range && !rng.compiled_on_enter.is_empty() {
+                    self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx)?;
                 }
             }
         }
@@ -1795,12 +1795,12 @@ impl BattleWorld {
                         cb_ctx.change_raw_delta = delta;
                         cb_ctx.change_clamped_add = delta;
                         if fire_enter {
-                            res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                            res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
                         } else if fire_exit {
-                            res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                            res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
                         }
                         if res.is_ok() && fire_change {
-                            res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                            res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
                         }
                     } else {
                         let (caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
@@ -1824,13 +1824,13 @@ impl BattleWorld {
                             .get_modifier_mut_preserving_flags(uid)
                             .and_then(|m| m.range_states.insert(key, in_range))
                             .unwrap_or(false);
-                        if !was_in && in_range && !rng.on_enter.is_empty() {
-                            res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
-                        } else if was_in && !in_range && !rng.on_exit.is_empty() {
-                            res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                        if !was_in && in_range && !rng.compiled_on_enter.is_empty() {
+                            res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
+                        } else if was_in && !in_range && !rng.compiled_on_exit.is_empty() {
+                            res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
                         }
-                        if res.is_ok() && (in_range || rng.trigger_clamped_change) && !rng.on_change.is_empty() {
-                            res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                        if res.is_ok() && (in_range || rng.trigger_clamped_change) && !rng.compiled_on_change.is_empty() {
+                            res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
                         }
                     }
                 }
@@ -1976,12 +1976,12 @@ impl BattleWorld {
                         cb_ctx.change_raw_delta = delta;
                         cb_ctx.change_clamped_add = delta;
                         if fire_enter {
-                            res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                            res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
                         } else if fire_exit {
-                            res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                            res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
                         }
                         if res.is_ok() && fire_change {
-                            res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                            res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
                         }
                     } else {
                         let (owner_id, caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
@@ -2005,13 +2005,13 @@ impl BattleWorld {
                             .get_modifier_mut_preserving_flags(uid)
                             .and_then(|m| m.range_states.insert(key, in_range))
                             .unwrap_or(false);
-                        if !was_in && in_range && !rng.on_enter.is_empty() {
-                            res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
-                        } else if was_in && !in_range && !rng.on_exit.is_empty() {
-                            res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                        if !was_in && in_range && !rng.compiled_on_enter.is_empty() {
+                            res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
+                        } else if was_in && !in_range && !rng.compiled_on_exit.is_empty() {
+                            res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
                         }
-                        if res.is_ok() && (in_range || rng.trigger_clamped_change) && !rng.on_change.is_empty() {
-                            res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                        if res.is_ok() && (in_range || rng.trigger_clamped_change) && !rng.compiled_on_change.is_empty() {
+                            res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
                         }
                     }
                 }
@@ -2112,13 +2112,13 @@ impl BattleWorld {
                     cb_ctx.change_raw_delta = delta;
                     cb_ctx.change_clamped_add = delta;
                     if fire_enter {
-                        res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                        res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
                     }
                     if res.is_ok() && fire_change {
-                        res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                        res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
                     }
                     if res.is_ok() && fire_exit {
-                        res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                        res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
                     }
                 } else {
                     let (owner_id, caster_id, ability_name) = cached_meta.get_or_insert_with(|| {
@@ -2143,14 +2143,14 @@ impl BattleWorld {
                         .get_modifier_mut_preserving_flags(uid)
                         .and_then(|m| m.range_states.insert(key, now_in))
                         .unwrap_or(default_was_in);
-                    if now_in && !was_in && !rng.on_enter.is_empty() {
-                        res = self.execute_tasks(&rng.on_enter, &mut cb_ctx);
+                    if now_in && !was_in && !rng.compiled_on_enter.is_empty() {
+                        res = self.execute_compiled_tasks(&rng.compiled_on_enter, &mut cb_ctx);
                     }
-                    if res.is_ok() && now_in && !rng.on_change.is_empty() {
-                        res = self.execute_tasks(&rng.on_change, &mut cb_ctx);
+                    if res.is_ok() && now_in && !rng.compiled_on_change.is_empty() {
+                        res = self.execute_compiled_tasks(&rng.compiled_on_change, &mut cb_ctx);
                     }
-                    if res.is_ok() && !now_in && was_in && !rng.on_exit.is_empty() {
-                        res = self.execute_tasks(&rng.on_exit, &mut cb_ctx);
+                    if res.is_ok() && !now_in && was_in && !rng.compiled_on_exit.is_empty() {
+                        res = self.execute_compiled_tasks(&rng.compiled_on_exit, &mut cb_ctx);
                     }
                 }
             }

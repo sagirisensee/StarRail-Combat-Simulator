@@ -2495,9 +2495,7 @@ where
             }
         }
         for (tname, tval) in &ab_idx.global_templates {
-            bundle
-                .global_templates
-                .insert(tname.clone(), std::sync::Arc::from(tval.as_slice()));
+            bundle.load_global_template_slice(tname, tval);
         }
         for (aname, aval) in &ab_idx.global_target_aliases {
             bundle.load_global_target_alias_value(aname, aval);

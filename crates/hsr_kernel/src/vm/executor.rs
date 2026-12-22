@@ -1807,7 +1807,16 @@ impl BattleWorld {
         phase: &str,
     ) -> Result<(), String> {
         ctx.ability_name = ability_name.to_string();
-        let (on_add_tasks, on_start_tasks, on_insert_abort_tasks, use_skill_targets, def_dyns) = {
+        let (
+            on_add_tasks,
+            on_start_tasks,
+            on_insert_abort_tasks,
+            c_on_add,
+            c_on_start,
+            c_on_insert_abort,
+            use_skill_targets,
+            def_dyns,
+        ) = {
             let Some(ab) = self.bundle.abilities.get(ability_name) else {
                 return Ok(());
             };
@@ -1815,6 +1824,9 @@ impl BattleWorld {
                 ab.on_add.clone(),
                 ab.on_start.clone(),
                 ab.on_insert_abort.clone(),
+                ab.compiled_on_add.clone(),
+                ab.compiled_on_start.clone(),
+                ab.compiled_on_insert_abort.clone(),
                 ab.target_info_type == "SkillTargetEntityList",
                 ab.default_dynamic_floats.clone(),
             )
@@ -1835,27 +1847,44 @@ impl BattleWorld {
             self.attack_targets_by_attacker.clear();
             self.pending_after_attack = None;
         }
+        let use_raw = self.oracle.v2_modifier_oracle_enabled;
         let add_key = (ctx.caster_id.clone(), ability_name.to_string());
         let res = if phase == "OnAdd" {
-            if !on_add_tasks.is_empty() && self.added_abilities.insert(add_key) {
-                self.execute_tasks(&on_add_tasks, &mut ctx)
+            if !c_on_add.is_empty() && self.added_abilities.insert(add_key) {
+                if use_raw && on_add_tasks.len() >= 2 {
+                    self.execute_tasks(&on_add_tasks, &mut ctx)
+                } else {
+                    self.execute_compiled_tasks(&c_on_add, &mut ctx)
+                }
             } else {
                 Ok(())
             }
         } else if phase == "OnInsertAbort" {
-            if !on_insert_abort_tasks.is_empty() {
-                self.execute_tasks(&on_insert_abort_tasks, &mut ctx)
+            if !c_on_insert_abort.is_empty() {
+                if use_raw && on_insert_abort_tasks.len() >= 2 {
+                    self.execute_tasks(&on_insert_abort_tasks, &mut ctx)
+                } else {
+                    self.execute_compiled_tasks(&c_on_insert_abort, &mut ctx)
+                }
             } else {
                 Ok(())
             }
         } else {
-            let r1 = if !on_add_tasks.is_empty() && self.added_abilities.insert(add_key) {
-                self.execute_tasks(&on_add_tasks, &mut ctx)
+            let r1 = if !c_on_add.is_empty() && self.added_abilities.insert(add_key) {
+                if use_raw && on_add_tasks.len() >= 2 {
+                    self.execute_tasks(&on_add_tasks, &mut ctx)
+                } else {
+                    self.execute_compiled_tasks(&c_on_add, &mut ctx)
+                }
             } else {
                 Ok(())
             };
-            if r1.is_ok() && !on_start_tasks.is_empty() {
-                self.execute_tasks(&on_start_tasks, &mut ctx)
+            if r1.is_ok() && !c_on_start.is_empty() {
+                if use_raw && on_start_tasks.len() >= 2 {
+                    self.execute_tasks(&on_start_tasks, &mut ctx)
+                } else {
+                    self.execute_compiled_tasks(&c_on_start, &mut ctx)
+                }
             } else {
                 r1
             }
@@ -2134,7 +2163,7 @@ impl BattleWorld {
                 let Some(m_inst) = self.modifier_engine.get_modifier(cb_ref.mod_uid) else {
                     continue;
                 };
-                let (tasks, m_caster, m_owner, m_ability) = {
+                let (tasks, ctasks, m_caster, m_owner, m_ability) = {
                     let Some(def) = self.bundle.lookup_modifier_with_ref(
                         &m_inst.name,
                         &m_inst.reference_mod_name,
@@ -2148,8 +2177,14 @@ impl BattleWorld {
                     let Some(cb) = list.iter().find(|c| c.cb_idx == cb_ref.cb_idx) else {
                         continue;
                     };
+                    let raw_opt = if self.oracle.v2_modifier_oracle_enabled && cb.tasks.len() >= 2 {
+                        Some(cb.tasks.clone())
+                    } else {
+                        None
+                    };
                     (
-                        cb.tasks.clone(),
+                        raw_opt,
+                        cb.compiled_tasks.clone(),
                         m_inst.caster_id.clone(),
                         m_inst.owner_id.clone(),
                         m_inst.ability_name.clone(),
@@ -2190,7 +2225,11 @@ impl BattleWorld {
                     self.attack_scope_depth += 1;
                 }
                 // Note: damage_data & heal_data mutations intentionally stay on `ctx`.
-                let mut exec_res = self.execute_tasks(&tasks, ctx);
+                let mut exec_res = if let Some(raw_tasks) = tasks.as_deref() {
+                    self.execute_tasks(raw_tasks, ctx)
+                } else {
+                    self.execute_compiled_tasks(&ctasks, ctx)
+                };
                 if is_on_phase1 {
                     self.attack_scope_depth = self.attack_scope_depth.saturating_sub(1);
                     if phase1_top_level && exec_res.is_ok() && !self.merged_attack_scope_active {
@@ -2245,6 +2284,86 @@ impl BattleWorld {
             }
         }
         Ok(())
+    }
+
+    pub fn execute_compiled_tasks(
+        &mut self,
+        tasks: &[crate::vm::ir::CompiledTask],
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        if self.task_depth >= 120 {
+            let trace = self.task_trace.join(" -> ");
+            return Err(format!(
+                "max task_depth exceeded (ab={}, muid={:?}): {}",
+                ctx.ability_name, ctx.modifier_uid, trace
+            ));
+        }
+        self.task_depth += 1;
+        if self.task_depth >= 100 {
+            let mname = ctx
+                .modifier_uid
+                .and_then(|u| self.modifier_engine.get_modifier(u))
+                .map(|m| m.name.as_str())
+                .unwrap_or("");
+            self.task_trace
+                .push(format!("compiled[{}|{}]", ctx.ability_name, mname));
+        }
+        let mut res = Ok(());
+        for task in tasks {
+            if let Err(e) = self.execute_compiled_task(task, ctx) {
+                res = Err(e);
+                break;
+            }
+        }
+        if self.task_depth >= 100 {
+            self.task_trace.pop();
+        }
+        self.task_depth = self.task_depth.saturating_sub(1);
+        res
+    }
+
+    #[inline]
+    fn execute_compiled_task(
+        &mut self,
+        task: &crate::vm::ir::CompiledTask,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        use crate::vm::ir::CompiledTask as CT;
+        match task {
+            CT::Sequence(list) => {
+                self.task_count += 1;
+                self.execute_compiled_tasks(list, ctx)
+            }
+            CT::PredicateTaskList {
+                pred,
+                success,
+                failed,
+            } => {
+                self.task_count += 1;
+                self.sync_views_fast();
+                let passed = crate::vm::predicates::eval_compiled_pred_node(self, pred, ctx)?;
+                let branch = if passed { success } else { failed };
+                if !branch.is_empty() {
+                    self.execute_compiled_tasks(branch, ctx)?;
+                }
+                Ok(())
+            }
+            CT::DamageByAttackProperty(v) => {
+                self.task_count += 1;
+                if let Some(m) = v.as_object() {
+                    self.exec_damage_by_attack_property(m, ctx)?;
+                }
+                Ok(())
+            }
+            CT::IncludeTemplate(v) => {
+                self.task_count += 1;
+                if let Some(m) = v.as_object() {
+                    self.exec_include_template(m, ctx)?;
+                }
+                Ok(())
+            }
+            CT::Raw(v) => self.execute_task(v, ctx),
+        }
     }
 
     pub fn execute_tasks(&mut self, tasks: &[Value], ctx: &mut ExecutionContext) -> Result<(), String> {
