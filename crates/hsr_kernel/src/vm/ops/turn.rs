@@ -493,6 +493,105 @@ impl BattleWorld {
         r
     }
 
+    pub(crate) fn exec_compiled_include_template(
+        &mut self,
+        tpl: &crate::vm::ir::CompiledIncludeTemplate,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        let mod_name_opt = ctx
+            .modifier_uid
+            .and_then(|u| self.modifier_engine.get_modifier(u))
+            .map(|m| m.name.as_str());
+        let Some((tasks, ctasks)) = self
+            .bundle
+            .find_compiled_template(&tpl.name, &ctx.ability_name, mod_name_opt)
+        else {
+            return Ok(());
+        };
+        let saved_td = ctx.template_dynamics.clone();
+        let saved_ld = if ctx.local_dynamics.is_empty() {
+            None
+        } else {
+            Some(ctx.local_dynamics.clone())
+        };
+        let saved_cs = if ctx.custom_strings.is_empty() {
+            None
+        } else {
+            Some(ctx.custom_strings.clone())
+        };
+        let saved_tps = ctx.template_param_sequences.clone();
+        let saved_p1 = ctx.param_entity_id.clone();
+        let saved_tpt = if ctx.template_param_targets.is_empty() {
+            None
+        } else {
+            Some(ctx.template_param_targets.clone())
+        };
+        let saved_tpts = ctx.template_param_target_spec.clone();
+
+        // Evaluate all RHS expressions BEFORE mutating `ctx` so semantics match `build_template_sub_ctx`.
+        let n_dyns = tpl.dyn_values.len();
+        if tpl.is_super_break || n_dyns > 0 {
+            if n_dyns <= 8 {
+                let mut stack_buf = [(0i32, 0.0f64); 8];
+                for (i, (dk_h, spec)) in tpl.dyn_values.iter().enumerate() {
+                    stack_buf[i] = (*dk_h, spec.eval(|h| self.resolve_hash_value(h, ctx), 0.0));
+                }
+                let td = ctx.template_dynamics.get_or_insert_with(Default::default);
+                if tpl.is_super_break {
+                    td.entry(-949434255).or_insert(-1.0);
+                }
+                for &(h, v) in &stack_buf[..n_dyns] {
+                    ctx.local_dynamics.insert(h, v);
+                    td.insert(h, v);
+                }
+            } else {
+                let eval_dyns: Vec<(i32, f64)> = tpl
+                    .dyn_values
+                    .iter()
+                    .map(|(dk_h, spec)| {
+                        (*dk_h, spec.eval(|h| self.resolve_hash_value(h, ctx), 0.0))
+                    })
+                    .collect();
+                let td = ctx.template_dynamics.get_or_insert_with(Default::default);
+                if tpl.is_super_break {
+                    td.entry(-949434255).or_insert(-1.0);
+                }
+                for (h, v) in eval_dyns {
+                    ctx.local_dynamics.insert(h, v);
+                    td.insert(h, v);
+                }
+            }
+        }
+
+        // Note: damage_data & heal_data mutations intentionally stay on `ctx`.
+        let r = if self.oracle.v2_modifier_oracle_enabled && tasks.len() >= 2 {
+            self.execute_tasks(&tasks, ctx)
+        } else {
+            self.execute_compiled_tasks(&ctasks, ctx)
+        };
+
+        ctx.template_dynamics = saved_td;
+        if let Some(p) = saved_ld {
+            ctx.local_dynamics = p;
+        } else if !ctx.local_dynamics.is_empty() {
+            ctx.local_dynamics.clear();
+        }
+        if let Some(p) = saved_cs {
+            ctx.custom_strings = p;
+        } else if !ctx.custom_strings.is_empty() {
+            ctx.custom_strings.clear();
+        }
+        ctx.template_param_sequences = saved_tps;
+        ctx.param_entity_id = saved_p1;
+        if let Some(p) = saved_tpt {
+            ctx.template_param_targets = p;
+        } else if !ctx.template_param_targets.is_empty() {
+            ctx.template_param_targets.clear();
+        }
+        ctx.template_param_target_spec = saved_tpts;
+        r
+    }
+
     pub(crate) fn resolve_targets_or_owner_fallback(
         &self,
         tgt_spec: Option<&Value>,

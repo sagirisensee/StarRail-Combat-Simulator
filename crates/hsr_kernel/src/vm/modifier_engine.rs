@@ -565,13 +565,93 @@ pub struct AddModifierOutcome {
 }
 
 /// Zero-allocation callback entry returned by `collect_event_callbacks_compact`,
-/// already sorted in official execution order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// already sorted in official execution order. Carries pre-cloned `Arc` task slices
+/// so `dispatch_event_ex` skips redundant modifier-definition & callback-list lookups.
+#[derive(Debug, Clone)]
 pub struct CompactCallbackRef {
     pub priority: i32,
     pub spawn_order: u64,
     pub cb_idx: usize,
     pub mod_uid: u64,
+    pub compiled_tasks: std::sync::Arc<[crate::vm::ir::CompiledTask]>,
+    pub raw_tasks: Option<std::sync::Arc<[serde_json::Value]>>,
+}
+
+/// Zero-heap-allocation container for the common 0- and 1-listener cases.
+#[derive(Debug, Clone)]
+pub enum CompactCallbackList {
+    Empty,
+    One(CompactCallbackRef),
+    Many(Vec<CompactCallbackRef>),
+}
+
+impl CompactCallbackList {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, CompactCallbackRef> {
+        match self {
+            Self::Empty => [].iter(),
+            Self::One(item) => std::slice::from_ref(item).iter(),
+            Self::Many(v) => v.iter(),
+        }
+    }
+}
+
+pub enum CompactCallbackIntoIter {
+    Empty,
+    One(Option<CompactCallbackRef>),
+    Many(std::vec::IntoIter<CompactCallbackRef>),
+}
+
+impl Iterator for CompactCallbackIntoIter {
+    type Item = CompactCallbackRef;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(slot) => slot.take(),
+            Self::Many(it) => it.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = match self {
+            Self::Empty => 0,
+            Self::One(Some(_)) => 1,
+            Self::One(None) => 0,
+            Self::Many(it) => it.len(),
+        };
+        (len, Some(len))
+    }
+}
+
+impl IntoIterator for CompactCallbackList {
+    type Item = CompactCallbackRef;
+    type IntoIter = CompactCallbackIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => CompactCallbackIntoIter::Empty,
+            Self::One(item) => CompactCallbackIntoIter::One(Some(item)),
+            Self::Many(v) => CompactCallbackIntoIter::Many(v.into_iter()),
+        }
+    }
 }
 
 /// A single scheduled callback entry returned by `collect_event_callbacks`, already sorted
@@ -2340,7 +2420,8 @@ impl ModifierEngine {
         already_done: Option<&FxHashSet<(u64, usize)>>,
         entity_positions: Option<&FxHashMap<String, usize>>,
         entities: Option<&[crate::entity::Entity]>,
-    ) -> Vec<CompactCallbackRef> {
+        need_raw_multi: bool,
+    ) -> CompactCallbackList {
         let is_listen = event_name.starts_with("OnListen");
         let is_owner_scoped = owner_id.is_some() && !is_listen;
         let bucket = if is_owner_scoped {
@@ -2351,13 +2432,12 @@ impl ModifierEngine {
             self.by_event.get(event_name)
         };
         let Some(uids) = bucket else {
-            return Vec::new();
+            return CompactCallbackList::Empty;
         };
         if uids.is_empty() {
-            return Vec::new();
+            return CompactCallbackList::Empty;
         }
 
-        #[derive(Copy, Clone)]
         struct RawEntry {
             extra_bucket: i32,
             priority: i32,
@@ -2367,6 +2447,8 @@ impl ModifierEngine {
             spawn_order: u64,
             cb_idx: usize,
             mod_uid: u64,
+            compiled_tasks: std::sync::Arc<[crate::vm::ir::CompiledTask]>,
+            raw_tasks: Option<std::sync::Arc<[serde_json::Value]>>,
         }
 
         let is_after_attack = event_name == "OnAfterAttack";
@@ -2375,60 +2457,67 @@ impl ModifierEngine {
         let is_listen_create = event_name == "OnListenCharacterCreate";
         let is_trigger_break = event_name == "OnTriggerBreak";
 
-        // Fast path for the common single-listener case: zero RawEntry Vec allocation and no sort.
+        // Fast path for the common single-listener case: zero heap allocation and no sort.
         if uids.len() == 1 {
             let Some(&uid) = uids.iter().next() else {
-                return Vec::new();
+                return CompactCallbackList::Empty;
             };
             let Some(m) = self.by_uid.get(&uid) else {
-                return Vec::new();
+                return CompactCallbackList::Empty;
             };
             if m.destroyed || m.stats_detached || Some(uid) == exclude_modifier_uid {
-                return Vec::new();
+                return CompactCallbackList::Empty;
             }
             if is_listen_create && param_entity_id.is_some_and(|pe| m.owner_id == pe) {
-                return Vec::new();
+                return CompactCallbackList::Empty;
             }
             if is_before_hit_all {
                 if let Some(cutoff) = self.active_hit_order_cutoff {
                     if m.spawn_order >= cutoff {
-                        return Vec::new();
+                        return CompactCallbackList::Empty;
                     }
                 }
             }
             if is_trigger_break && m.name == "TriggerStanceCountDown_Test" {
-                return Vec::new();
+                return CompactCallbackList::Empty;
             }
             if is_owner_scoped && Some(m.owner_id.as_str()) != owner_id {
-                return Vec::new();
+                return CompactCallbackList::Empty;
             }
             if let Some(oset) = owner_ids {
                 if !is_listen && !oset.contains(&m.owner_id) {
-                    return Vec::new();
+                    return CompactCallbackList::Empty;
                 }
             }
             let Some(def) =
                 bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
             else {
-                return Vec::new();
+                return CompactCallbackList::Empty;
             };
             let Some(cbs) = def.callbacks_by_event.get(event_name) else {
-                return Vec::new();
+                return CompactCallbackList::Empty;
             };
             if cbs.is_empty() {
-                return Vec::new();
+                return CompactCallbackList::Empty;
             }
             if cbs.len() == 1 {
                 let cb = &cbs[0];
                 if already_done.is_some_and(|ad| ad.contains(&(uid, cb.cb_idx))) {
-                    return Vec::new();
+                    return CompactCallbackList::Empty;
                 }
-                return vec![CompactCallbackRef {
+                let raw_tasks = if need_raw_multi && cb.tasks.len() >= 2 {
+                    Some(std::sync::Arc::clone(&cb.tasks))
+                } else {
+                    None
+                };
+                return CompactCallbackList::One(CompactCallbackRef {
                     priority: cb.priority,
                     spawn_order: m.spawn_order,
                     cb_idx: cb.cb_idx,
                     mod_uid: uid,
-                }];
+                    compiled_tasks: std::sync::Arc::clone(&cb.compiled_tasks),
+                    raw_tasks,
+                });
             }
         }
 
@@ -2524,6 +2613,11 @@ impl ModifierEngine {
                 } else {
                     0
                 };
+                let raw_tasks = if need_raw_multi && cb.tasks.len() >= 2 {
+                    Some(std::sync::Arc::clone(&cb.tasks))
+                } else {
+                    None
+                };
                 raw.push(RawEntry {
                     extra_bucket,
                     priority: cb.priority,
@@ -2533,41 +2627,56 @@ impl ModifierEngine {
                     spawn_order: m.spawn_order,
                     cb_idx: cb.cb_idx,
                     mod_uid: uid,
+                    compiled_tasks: std::sync::Arc::clone(&cb.compiled_tasks),
+                    raw_tasks,
                 });
             }
         }
 
         if raw.is_empty() {
-            return Vec::new();
+            return CompactCallbackList::Empty;
         }
-        if raw.len() > 1 {
-            if is_after_attack {
-                raw.sort_unstable_by_key(|e| {
-                    (
-                        e.extra_bucket,
-                        e.priority,
-                        e.hostile_caster,
-                        e.spawn_order,
-                        e.cb_idx,
-                    )
-                });
-            } else if is_enter_battle {
-                raw.sort_unstable_by_key(|e| {
-                    (e.priority, e.ent_pos, e.maze_order, e.spawn_order, e.cb_idx)
-                });
-            } else {
-                raw.sort_unstable_by_key(|e| (e.priority, e.spawn_order, e.cb_idx));
-            }
-        }
-
-        raw.into_iter()
-            .map(|e| CompactCallbackRef {
+        if raw.len() == 1 {
+            let e = raw.pop().unwrap();
+            return CompactCallbackList::One(CompactCallbackRef {
                 priority: e.priority,
                 spawn_order: e.spawn_order,
                 cb_idx: e.cb_idx,
                 mod_uid: e.mod_uid,
-            })
-            .collect()
+                compiled_tasks: e.compiled_tasks,
+                raw_tasks: e.raw_tasks,
+            });
+        }
+        if is_after_attack {
+            raw.sort_unstable_by_key(|e| {
+                (
+                    e.extra_bucket,
+                    e.priority,
+                    e.hostile_caster,
+                    e.spawn_order,
+                    e.cb_idx,
+                )
+            });
+        } else if is_enter_battle {
+            raw.sort_unstable_by_key(|e| {
+                (e.priority, e.ent_pos, e.maze_order, e.spawn_order, e.cb_idx)
+            });
+        } else {
+            raw.sort_unstable_by_key(|e| (e.priority, e.spawn_order, e.cb_idx));
+        }
+
+        CompactCallbackList::Many(
+            raw.into_iter()
+                .map(|e| CompactCallbackRef {
+                    priority: e.priority,
+                    spawn_order: e.spawn_order,
+                    cb_idx: e.cb_idx,
+                    mod_uid: e.mod_uid,
+                    compiled_tasks: e.compiled_tasks,
+                    raw_tasks: e.raw_tasks,
+                })
+                .collect(),
+        )
     }
 
     pub fn collect_event_callbacks(
@@ -2592,6 +2701,7 @@ impl ModifierEngine {
             already_done,
             entity_positions,
             entities,
+            false,
         );
         let mut out = Vec::with_capacity(compact.len());
         for e in compact {
@@ -3127,6 +3237,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         assert_eq!(
             after_compact.iter().map(|c| (c.mod_uid, c.cb_idx, c.priority)).collect::<Vec<_>>(),

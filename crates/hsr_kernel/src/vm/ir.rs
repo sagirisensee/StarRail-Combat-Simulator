@@ -1400,6 +1400,30 @@ impl CompiledPredNode {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CompiledIncludeTemplate {
+    pub name: Box<str>,
+    pub is_super_break: bool,
+    pub dyn_values: Box<[(i32, DynamicFloatSpec)]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledSetDynamicValue {
+    pub key_hash: i32,
+    pub value: DynamicFloatSpec,
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledSetDynamicValueByAddValue {
+    pub key_hash: i32,
+    pub delta: DynamicFloatSpec,
+    pub min: Option<DynamicFloatSpec>,
+    pub max: Option<DynamicFloatSpec>,
+    pub scope: Box<str>,
+    pub raw: Value,
+}
+
 /// Direct pre-compiled task IR node for the hottest `ConfigAbility` control-flow and leaf tasks.
 #[derive(Debug, Clone)]
 pub enum CompiledTask {
@@ -1410,7 +1434,9 @@ pub enum CompiledTask {
         failed: Arc<[CompiledTask]>,
     },
     DamageByAttackProperty(Value),
-    IncludeTemplate(Value),
+    IncludeTemplate(Box<CompiledIncludeTemplate>),
+    SetDynamicValue(Box<CompiledSetDynamicValue>),
+    SetDynamicValueByAddValue(Box<CompiledSetDynamicValueByAddValue>),
     Raw(Value),
 }
 
@@ -1514,7 +1540,91 @@ pub fn compile_task_list(tasks: &[Value]) -> Arc<[CompiledTask]> {
                 }
                 "DamageByAttackProperty" => CompiledTask::DamageByAttackProperty(task.clone()),
                 "IncludeTaskListTemplate" | "IncludeGlobalTaskListTemplate" => {
-                    CompiledTask::IncludeTemplate(task.clone())
+                    let static_name = map
+                        .get("Name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let has_strs = map
+                        .get("DynamicStrings")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty());
+                    let has_seqs = map
+                        .get("TemplateParamSequences")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty());
+                    let has_pt = map.get("ParamTarget").is_some();
+                    if let (Some(name), false, false, false) =
+                        (static_name, has_strs, has_seqs, has_pt)
+                    {
+                        let dyn_values: Vec<(i32, DynamicFloatSpec)> = map
+                            .get("DynamicValues")
+                            .and_then(Value::as_object)
+                            .map(|dmap| {
+                                dmap.iter()
+                                    .map(|(dk, dv)| {
+                                        (dotnet_hash(dk), DynamicFloatSpec::from_json(dv, 0.0))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        CompiledTask::IncludeTemplate(Box::new(CompiledIncludeTemplate {
+                            name: name.into(),
+                            is_super_break: name.contains("SuperBreak"),
+                            dyn_values: dyn_values.into_boxed_slice(),
+                        }))
+                    } else {
+                        CompiledTask::Raw(task.clone())
+                    }
+                }
+                "SetDynamicValue" => {
+                    let key_hash = map
+                        .get("DynamicKey")
+                        .or_else(|| map.get("Key"))
+                        .and_then(parse_hash_from_value)
+                        .unwrap_or(0);
+                    let value = map
+                        .get("Value")
+                        .or_else(|| map.get("ResetValue"))
+                        .map(|v| DynamicFloatSpec::from_json(v, 0.0))
+                        .unwrap_or(DynamicFloatSpec::Fixed(0.0));
+                    CompiledTask::SetDynamicValue(Box::new(CompiledSetDynamicValue {
+                        key_hash,
+                        value,
+                        raw: task.clone(),
+                    }))
+                }
+                "SetDynamicValueByAddValue" => {
+                    let key_hash = map
+                        .get("DynamicKey")
+                        .or_else(|| map.get("Key"))
+                        .and_then(parse_hash_from_value)
+                        .unwrap_or(0);
+                    let delta = map
+                        .get("AddValue")
+                        .or_else(|| map.get("Value"))
+                        .map(|v| DynamicFloatSpec::from_json(v, 0.0))
+                        .unwrap_or(DynamicFloatSpec::Fixed(0.0));
+                    let min = map
+                        .get("Min")
+                        .map(|v| DynamicFloatSpec::from_json(v, -1e18));
+                    let max = map
+                        .get("Max")
+                        .map(|v| DynamicFloatSpec::from_json(v, 1e18));
+                    let scope = map
+                        .get("ContextScope")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into();
+                    CompiledTask::SetDynamicValueByAddValue(Box::new(
+                        CompiledSetDynamicValueByAddValue {
+                            key_hash,
+                            delta,
+                            min,
+                            max,
+                            scope,
+                            raw: task.clone(),
+                        },
+                    ))
                 }
                 _ => CompiledTask::Raw(task.clone()),
             }
@@ -1622,9 +1732,14 @@ fn index_compiled_slice_postfix(
                 index_compiled_slice_postfix(success, postfix_cache);
                 index_compiled_slice_postfix(failed, postfix_cache);
             }
-            CompiledTask::DamageByAttackProperty(v)
-            | CompiledTask::IncludeTemplate(v)
-            | CompiledTask::Raw(v) => index_value_postfix(v, postfix_cache),
+            CompiledTask::IncludeTemplate(_) => {}
+            CompiledTask::SetDynamicValue(s) => index_value_postfix(&s.raw, postfix_cache),
+            CompiledTask::SetDynamicValueByAddValue(s) => {
+                index_value_postfix(&s.raw, postfix_cache)
+            }
+            CompiledTask::DamageByAttackProperty(v) | CompiledTask::Raw(v) => {
+                index_value_postfix(v, postfix_cache)
+            }
         }
     }
 }

@@ -2114,8 +2114,9 @@ impl BattleWorld {
             _ => None,
         };
         let mut initial_next_uid = self.modifier_engine.next_uid_snapshot();
-        let mut dispatched_cbs: FxHashSet<(u64, usize)> = FxHashSet::default();
+        let mut dispatched_cbs: Vec<(u64, usize)> = Vec::new();
         let max_passes = if propagate_newly_added { 5 } else { 1 };
+        let need_raw_multi = self.oracle.v2_modifier_oracle_enabled;
 
         for pass in 0..max_passes {
             if pass > 0 {
@@ -2135,20 +2136,19 @@ impl BattleWorld {
                 None,
                 entity_positions.as_ref(),
                 Some(&self.entities),
+                need_raw_multi,
             );
-            let batch: Vec<_> = if pass == 0 {
-                cbs
-            } else {
-                cbs.into_iter()
-                    .filter(|c| !dispatched_cbs.contains(&(c.mod_uid, c.cb_idx)))
-                    .collect()
-            };
-            if batch.is_empty() {
+            if cbs.is_empty() {
                 break;
             }
-            for cb_ref in batch {
+            let mut ran_any = false;
+            for cb_ref in cbs {
+                if pass > 0 && dispatched_cbs.contains(&(cb_ref.mod_uid, cb_ref.cb_idx)) {
+                    continue;
+                }
+                ran_any = true;
                 if propagate_newly_added {
-                    dispatched_cbs.insert((cb_ref.mod_uid, cb_ref.cb_idx));
+                    dispatched_cbs.push((cb_ref.mod_uid, cb_ref.cb_idx));
                 }
                 let guard_key = if let Some(ev_tag) = mod_lifecycle_event_tag {
                     let gk = (cb_ref.mod_uid, ev_tag);
@@ -2159,32 +2159,12 @@ impl BattleWorld {
                 } else {
                     None
                 };
-                // Re-check liveness before executing each callback
-                let Some(m_inst) = self.modifier_engine.get_modifier(cb_ref.mod_uid) else {
-                    continue;
-                };
-                let (tasks, ctasks, m_caster, m_owner, m_ability) = {
-                    let Some(def) = self.bundle.lookup_modifier_with_ref(
-                        &m_inst.name,
-                        &m_inst.reference_mod_name,
-                        &m_inst.ability_name,
-                    ) else {
+                // Re-check liveness before executing each callback (no redundant modifier def lookup!)
+                let (m_caster, m_owner, m_ability) = {
+                    let Some(m_inst) = self.modifier_engine.get_modifier(cb_ref.mod_uid) else {
                         continue;
-                    };
-                    let Some(list) = def.callbacks_by_event.get(event_name) else {
-                        continue;
-                    };
-                    let Some(cb) = list.iter().find(|c| c.cb_idx == cb_ref.cb_idx) else {
-                        continue;
-                    };
-                    let raw_opt = if self.oracle.v2_modifier_oracle_enabled && cb.tasks.len() >= 2 {
-                        Some(cb.tasks.clone())
-                    } else {
-                        None
                     };
                     (
-                        raw_opt,
-                        cb.compiled_tasks.clone(),
                         m_inst.caster_id.clone(),
                         m_inst.owner_id.clone(),
                         m_inst.ability_name.clone(),
@@ -2225,10 +2205,10 @@ impl BattleWorld {
                     self.attack_scope_depth += 1;
                 }
                 // Note: damage_data & heal_data mutations intentionally stay on `ctx`.
-                let mut exec_res = if let Some(raw_tasks) = tasks.as_deref() {
+                let mut exec_res = if let Some(raw_tasks) = cb_ref.raw_tasks.as_deref() {
                     self.execute_tasks(raw_tasks, ctx)
                 } else {
-                    self.execute_compiled_tasks(&ctasks, ctx)
+                    self.execute_compiled_tasks(&cb_ref.compiled_tasks, ctx)
                 };
                 if is_on_phase1 {
                     self.attack_scope_depth = self.attack_scope_depth.saturating_sub(1);
@@ -2266,6 +2246,9 @@ impl BattleWorld {
                     ctx.set_delay_zero_prev_av.clear();
                 }
                 exec_res?;
+            }
+            if !ran_any {
+                break;
             }
         }
         if event_name == "OnEndBreak" {
@@ -2355,10 +2338,110 @@ impl BattleWorld {
                 }
                 Ok(())
             }
-            CT::IncludeTemplate(v) => {
+            CT::IncludeTemplate(tpl) => {
                 self.task_count += 1;
-                if let Some(m) = v.as_object() {
-                    self.exec_include_template(m, ctx)?;
+                self.exec_compiled_include_template(tpl, ctx)
+            }
+            CT::SetDynamicValue(sdv) => {
+                self.task_count += 1;
+                self.sync_views_fast();
+                let mut val = sdv.value.eval(|h| self.resolve_hash_value(h, ctx), 0.0);
+                if let Some(map) = sdv.raw.as_object() {
+                    if val < 0.0 && !self.non_negative_dynamics.is_empty() {
+                        if let Some(tid) = self.dyn_scope_entities(map, ctx).into_iter().next() {
+                            if self.non_negative_dynamics.contains(&(tid, sdv.key_hash)) {
+                                val = 0.0;
+                            }
+                        }
+                    }
+                    self.write_dynamic_scoped(map, ctx, sdv.key_hash, val)?;
+                }
+                Ok(())
+            }
+            CT::SetDynamicValueByAddValue(sdv) => {
+                self.task_count += 1;
+                self.sync_views_fast();
+                let Some(map) = sdv.raw.as_object() else {
+                    return Ok(());
+                };
+                let kh = sdv.key_hash;
+                let scope = sdv.scope.as_ref();
+                let delta = sdv.delta.eval(|h| self.resolve_hash_value(h, ctx), 0.0);
+                let lo = sdv
+                    .min
+                    .as_ref()
+                    .map(|s| s.eval(|h| self.resolve_hash_value(h, ctx), -1e18));
+                let hi = sdv
+                    .max
+                    .as_ref()
+                    .map(|s| s.eval(|h| self.resolve_hash_value(h, ctx), 1e18));
+                if scope == "ContextTaskTemplate"
+                    || (scope.is_empty()
+                        && ctx
+                            .template_dynamics
+                            .as_ref()
+                            .is_some_and(|td| td.contains_key(&kh)))
+                {
+                    let cur = self.resolve_hash_value(kh, ctx);
+                    let mut nxt = cur + delta;
+                    if let Some(mv) = lo {
+                        nxt = nxt.max(mv);
+                    }
+                    if let Some(mv) = hi {
+                        nxt = nxt.min(mv);
+                    }
+                    if let Some(td) = ctx.template_dynamics.as_mut() {
+                        td.insert(kh, nxt);
+                    } else {
+                        ctx.local_dynamics.insert(kh, nxt);
+                    }
+                } else {
+                    let targets = self.dyn_scope_entities(map, ctx);
+                    for tid in targets {
+                        let mod_cur = if let Some(uid) = ctx.modifier_uid {
+                            if scope == "Modifier" || scope == "ContextModifier" {
+                                self.modifier_engine
+                                    .get_modifier(uid)
+                                    .and_then(|m| m.dynamic_values.get(&kh).copied())
+                            } else if !matches!(
+                                scope,
+                                "ContextCaster" | "SummonerEntity" | "TargetEntity"
+                            ) {
+                                self.modifier_engine.get_modifier(uid).and_then(|m| {
+                                    let owner_ok =
+                                        !map.contains_key("TargetType") || tid == m.owner_id;
+                                    let belongs = owner_ok
+                                        && (m.dynamic_values.contains_key(&kh)
+                                            || self
+                                                .bundle
+                                                .lookup_modifier(&m.name, &m.ability_name)
+                                                .is_some_and(|def| {
+                                                    def.dynamic_float_keys.contains(&kh)
+                                                }));
+                                    if belongs {
+                                        m.dynamic_values.get(&kh).copied()
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let cur = mod_cur
+                            .or_else(|| self.entity_dynamics.get_str(&tid, kh))
+                            .unwrap_or_else(|| self.resolve_hash_value(kh, ctx));
+                        let mut nxt = cur + delta;
+                        if let Some(mv) = lo {
+                            nxt = nxt.max(mv);
+                        }
+                        if let Some(mv) = hi {
+                            nxt = nxt.min(mv);
+                        }
+                        self.write_dynamic_to_target(map, ctx, &tid, kh, nxt)?;
+                    }
                 }
                 Ok(())
             }
