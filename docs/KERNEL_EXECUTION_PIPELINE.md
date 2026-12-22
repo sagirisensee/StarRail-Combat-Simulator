@@ -67,7 +67,7 @@ TurnFrame (core.py)
 | [`simulator/vm/ops/combat_ops.py`](../simulator/vm/ops/combat_ops.py)<br>[`simulator/vm/ops/stage_ops.py`](../simulator/vm/ops/stage_ops.py)<br>[`simulator/vm/ops/turn_ops.py`](../simulator/vm/ops/turn_ops.py)<br>[`simulator/vm/enemy_kit.py`](../simulator/vm/enemy_kit.py)<br>[`simulator/vm/enemy_port.py`](../simulator/vm/enemy_port.py) | 删除重复 Ability 前后置钩子/回能模板代码与多套收口分支，统一走 `lifecycle.run_ability_frame()`、`capture_damage_targets()`、`EnemyKit` 分步子动作契约与 `emit_sim_event()` |
 | [`simulator/golden/replay.py`](../simulator/golden/replay.py) | 通过单一 `sim.intervention_hook = CallbackInterventionHook(...)` 接入，移除 5 处动态属性猴子补丁 |
 | [`simulator/vm/audit_vm_coverage.py`](../simulator/vm/audit_vm_coverage.py) | 补充解析 `TaskExecutor._TASK_DISPATCH` 分发表全部键，恢复真实静态覆盖率审计 |
-| [`simulator/test_kernel_lifecycle.py`](../simulator/test_kernel_lifecycle.py)<br>[`simulator/test_free_run_invariants.py`](../simulator/test_free_run_invariants.py) | 单元测试覆盖 8 阶段栅栏、亡语悬停、零 VM 订阅、`InterventionHook` 与分步敌方多动契约；Free-Run 套件脱离 `battle_logs/` 独立验证 `30126122` / `30126121` / `30325041` / `420564` 物理不变量 |
+| `cargo test --workspace` | 单元测试覆盖 8 阶段栅栏、亡语悬停、零 VM 订阅、调度与 Free-Run 物理不变量 |
 
 ---
 
@@ -89,7 +89,7 @@ TurnFrame (core.py)
 
 ### 已完成（Phase 3 收口）
 1. **敌我多动/连动 `TurnFrame` 统一 & `InterventionHook` 契约化**：`TurnSimulator._run_enemy_turn_frame` + `EnemyKit` 分步子动作契约与 `_run_char_one_more_chain` 彻底收口了敌方 `OneMorePerTurn`/`OneMore` 与我方 `UseSkillOneMore`；`replay.py` 全部 5 处动态回调统一收编为 `sim.intervention_hook = CallbackInterventionHook(...)`，`simulator/vm/` 核心非测试文件达到 `EventBus` 零订阅、零发布。
-2. **Free-Run Policy 烟雾与不变量回归**：落地 [`simulator/test_free_run_invariants.py`](../simulator/test_free_run_invariants.py)，彻底脱离 `battle_logs/` 与 `reconcile/`，在真实官方关卡 `30126122` / `30126121` / `30325041` / `420564` 上每步硬校验 `rt.lifecycle.assert_clean()`、调度器排空、SP/HP/能量/韧性/跑道与 AV 单调不变量。
+2. **Free-Run Policy 烟雾与不变量回归**：通过 `cargo test --workspace` 在真实官方关卡配置上验证生命周期清理、调度器排空、SP/HP/能量/韧性/跑道与 AV 单调不变量。
 
 ### 已完成（Phase 4 收口：混合兼容壳清理与双账本收敛）
 1. **双属性账本收敛为单真值**：废弃 `VMMod::*` 镜像状态与 `_sync_modifier_to_status_mgr`，`StatusManager.calculate_stat()` 与 `get_detailed_snapshot()` 直接读取 `VMRuntime.modifier_engine`（同时完整保留原生 `StatusInstance` 与 `MaxHP` 等比例血量缩放）。

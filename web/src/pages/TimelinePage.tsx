@@ -1106,7 +1106,7 @@ export const TimelinePage: React.FC = () => {
         </div>
       </section>
 
-      {/* feifeifox 风格 4 人队伍速览条（星魂 / 光锥叠影 / 局内速度 / 动·大·额外） */}
+      {/* 4 人队伍速览条（星魂 / 光锥叠影 / 局内速度 / 动·大·额外） */}
       <section className="ax-ff-team-strip">
         {session.characters.map((ch, idx) => {
           const ms = activeMemberSummaries.find((m) => m.name === ch.name);
@@ -1165,7 +1165,7 @@ export const TimelinePage: React.FC = () => {
         })}
       </section>
 
-      {/* feifeifox 风格伤害总览与堆叠占比卡（总伤 / 每100AV / 150AV内 / 最高爆发窗口 / 未打完剩余血量） */}
+      {/* 伤害总览与堆叠占比卡（总伤 / 每100AV / 150AV内 / 最高爆发窗口 / 未打完剩余血量） */}
       <DamageOverviewCard
         totalDamage={(displayedMeta ?? activeMeta).total_damage}
         finalAv={(displayedMeta ?? activeMeta).final_av}

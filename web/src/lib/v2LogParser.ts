@@ -1459,7 +1459,7 @@ export function parseV2LogOffline(
   finalizeOpenAction();
 
   if (!preBattleTeam.length || !preBattleTeam.some((pb) => hasCompletePreBattlePanel(pb))) {
-    throw new Error('该日志不是完整的 Veritas V2 格式（缺少 team_pre_battle 战前面板）。');
+    throw new Error('该日志不是完整的 V2 格式（缺少 team_pre_battle 战前面板）。');
   }
 
   const enrichedPbTeam = preBattleTeam.map((pb) => {

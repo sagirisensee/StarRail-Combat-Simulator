@@ -706,7 +706,7 @@
   }
 }
 
-/* feifeifox 风格队伍列表与顶栏切换器 */
+/* 队伍列表与顶栏切换器 */
 .ax-teams-layout {
   display: grid;
   grid-template-columns: 270px minmax(0, 1fr);

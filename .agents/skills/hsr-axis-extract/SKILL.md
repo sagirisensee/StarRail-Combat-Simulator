@@ -2,7 +2,7 @@
 name: hsr-axis-extract
 description: >-
   Cheap, fast, token-minimal HSR combat axis extraction ("扒轴") from Bilibili/NGA/Hoyolab
-  sources, local V2 JSONL battle logs, or feifeifox exports. Use when asked to extract,
+  sources or structured rotation JSON exports. Use when asked to extract,
   transcribe, or summarize a 0T/low-AV rotation/axis, hold timing, or pro player script
   and verify it with `hsr freerun`.
 ---
@@ -36,7 +36,7 @@ Never feed raw video or screenshots into the LLM when text exists:
   ```bash
   jq -r 'select(.type=="TurnStart" or .type=="Action" or .type=="Skill" or .type=="Ult") | "\(.av // "")\t\(.type)\t\(.actor // .src // "")\t\(.skill // "")\t\(.target // "")"' <file.jsonl> | head -n 120
   ```
-- **feifeifox JSON export**: extract only `team` (id/eidolon/lightcone/speed) and compact action/ultDelay fields via `jq` — drop relics, textmaps, and UI state.
+- **Structured JSON export**: extract only `team` (id/eidolon/lightcone/speed) and compact action/ultDelay fields via `jq` — drop relics, textmaps, and UI state.
 
 ### Tier 3 — Targeted Visual Fallback (Last Resort Only)
 Only when neither text/captions nor structured logs contain the rotation:

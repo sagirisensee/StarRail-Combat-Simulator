@@ -1332,7 +1332,7 @@ fn build_simulate_response(
         }
     }
 
-    // Sliding 150-AV peak burst window (feifeifox-style "最高爆发窗口").
+    // Sliding 150-AV peak burst window ("最高爆发窗口").
     let mut peak_150_dmg = 0.0_f64;
     let mut peak_150_start = 0.0_f64;
     let mut peak_150_end = 0.0_f64;
@@ -1454,7 +1454,7 @@ fn build_simulate_response(
         player_total_dmg
     };
 
-    // Remaining living enemies (for feifeifox-style timeout HP callout banner).
+    // Remaining living enemies (for timeout HP callout banner).
     let mut remaining_enemies: Vec<Value> = Vec::new();
     for e in &sim.world.entities {
         if !e.is_enemy || e.is_countdown || e.is_battle_event || e.is_departed {

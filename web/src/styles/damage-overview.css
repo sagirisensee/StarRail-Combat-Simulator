@@ -1,4 +1,4 @@
-/* feifeifox-inspired Damage Overview, Team Strip & Timeout Banner */
+/* Damage Overview, Team Strip & Timeout Banner */
 .ax-ff-dmg-card {
   background: var(--ax-surface);
   border: 1px solid var(--ax-line);
@@ -221,7 +221,7 @@
   font-family: var(--ax-mono);
 }
 
-/* Compact feifeifox-style team strip on TimelinePage */
+/* Compact team strip on TimelinePage */
 .ax-ff-team-strip {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));

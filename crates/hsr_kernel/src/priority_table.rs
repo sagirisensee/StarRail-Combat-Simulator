@@ -83,7 +83,7 @@ impl DamageType {
         }
     }
 
-    pub fn as_veritas_str(self) -> &'static str {
+    pub fn as_label(self) -> &'static str {
         match self {
             Self::Basic => "Basic",
             Self::Skill => "Skill",

@@ -12,9 +12,8 @@
 
 ## 📌 当前基线状态
 
-- **纯 Rust Workspace 全面收敛**：根目录 [Cargo.toml](Cargo.toml) 统一管理 `crates/{hsr_data,hsr_kernel,hsr_reconcile,hsr_cli,hsr_wasm}`，旧 Python `simulator/`、`server/` 与 `hsr_py` 桥接层已彻底退役。
-- **27/27 严格零钉齐全量归零**：`hsr reconcile --all` 在严格零钉齐（禁用 `replay_pin_next_player_turn`）且 `strict_unknown_tasks = true` 下通过 **27/27** 份 V2 实机黄金日志对账（`< 0.0001%`、零 AV 漂移、`unhandled=0(0)`）。
-- **纯数据驱动 + 官方全序调度**：面板直读官方 `ExcelOutput`，战斗逻辑 100% 由 `ConfigAbility` + `ConfigAI` 驱动；`priority_table`、`ActionScheduler` 与 `StageDirector` 联合执行亡语栅栏、无限波切波栅栏与单一排空入口。
+- **纯 Rust Workspace 全面收敛**：根目录 [Cargo.toml](Cargo.toml) 统一管理 `crates/{hsr_data,hsr_kernel,hsr_cli,hsr_wasm}`，旧 Python 脚本与桥接层已彻底退役。
+- **全数据驱动 + 官方全序调度**：面板直读官方 `ExcelOutput`，战斗逻辑 100% 由 `ConfigAbility` + `ConfigAI` 驱动；`priority_table`、`ActionScheduler` 与 `StageDirector` 联合执行亡语栅栏、无限波切波栅栏与单一排空入口。
 - **M5 纯静态 WASM 就绪**：`hsr_data` 支持 `MemoryDataStore` 零文件系统加载，`hsr pack-web-data` 支持离线裁剪分包与 `--verify` 逐 bit 校验，`hsr_wasm` 通过 `wasm32-unknown-unknown` release 构建并接入 `web/` Web Worker + `IndexedDB` 缓存。
 
 ---
@@ -49,26 +48,17 @@
 | [`stage/`](crates/hsr_kernel/src/stage/) | `director.rs`, `enemy_ai.rs`, `runner.rs` | 波次换波/轮次边界导演、官方 `ConfigAI` 决策执行器与实体/召唤实例化 |
 | [`vm/`](crates/hsr_kernel/src/vm/) | `ir.rs`, `prunable.rs`, `modifier_engine.rs`, `target_alias.rs`, `predicates.rs`, `death.rs`, `replay_oracle.rs`, `executor.rs`, `ops/{combat,modifier,turn,stage,dynamic}.rs` | 预编译 IR、Modifier 宿主引擎、目标集合代数、谓词求值、死亡收口管线与严格模式 AST 执行器 |
 
-### 3. 纯 V2 实机对账与分流 (`crates/hsr_reconcile/src/`)
+### 3. CLI 工具、搜轴与 Web 服务 (`crates/hsr_cli/src/`)
 
 | 文件 | 核心职责 |
 | :--- | :--- |
-| [`v2_log.rs`](crates/hsr_reconcile/src/v2_log.rs) | Veritas V2 (`schema_version == 2`) JSONL 解析与战前面板校验 |
-| [`oracle/`](crates/hsr_reconcile/src/oracle/) | `mod.rs` / `enemy.rs` / `replay.rs` / `rng.rs`：从 V2 日志机械提取暴击、敌方点名、召唤与随机序列先知 |
-| [`golden_cases.rs`](crates/hsr_reconcile/src/golden_cases.rs) | 27 条 V2 黄金用例注册表 |
-| [`reconciler.rs`](crates/hsr_reconcile/src/reconciler.rs) & [`triage.rs`](crates/hsr_reconcile/src/triage.rs) | 逐动零钉齐对账、AV 截断诊断报告与新日志五类自动分流 |
-
-### 4. CLI 工具、搜轴与 Web 服务 (`crates/hsr_cli/src/`)
-
-| 文件 | 核心职责 |
-| :--- | :--- |
-| [`main.rs`](crates/hsr_cli/src/main.rs) | `hsr` 统一入口（`reconcile` / `triage` / `inspect` / `query` / `freerun` / `bench` / `serve` / `pack-web-data`） |
+| [`main.rs`](crates/hsr_cli/src/main.rs) | `hsr` 统一入口（`query` / `freerun` / `goal` / `bench` / `serve` / `pack-web-data`） |
 | [`query.rs`](crates/hsr_cli/src/query.rs) | 官方 Ability / Modifier / Template / `.NET` Hash / Excel 秒查 |
-| [`freerun.rs`](crates/hsr_cli/src/freerun.rs) & [`beam.rs`](crates/hsr_cli/src/beam.rs) | 无日志自由模拟、多核轮转网格搜索、防死锁终结技时机 Beam Search 与吞吐基准 |
-| [`server.rs`](crates/hsr_cli/src/server.rs) | 纯 Rust HTTP 服务（托管 `web/dist` + 全部 9 个 `/api/*` 端点与 SSE 搜轴流） |
+| [`freerun.rs`](crates/hsr_cli/src/freerun.rs) & [`beam.rs`](crates/hsr_cli/src/beam.rs) | 自由模拟、多核轮转网格搜索、防死锁终结技时机 Beam Search 与吞吐基准 |
+| [`server.rs`](crates/hsr_cli/src/server.rs) | 纯 Rust HTTP 服务（托管 `web/dist` + `/api/*` 端点与 SSE 搜轴流） |
 | [`pack_web_data.rs`](crates/hsr_cli/src/pack_web_data.rs) | 离线裁剪分包 `TurnBasedGameData`（`manifest.json` + 精简 JSON chunks + `--verify` 零误差自检） |
 
-### 5. WASM 引擎与纯静态前端 (`crates/hsr_wasm/`, `web/`)
+### 4. WASM 引擎与纯静态前端 (`crates/hsr_wasm/`, `web/`)
 
 | 路径 | 核心职责 |
 | :--- | :--- |
@@ -83,10 +73,10 @@
 
 | 研发 / 调试目标 | 首选目标文件 / 命令 | 关键注意事项 |
 | :--- | :--- | :--- |
-| **定位单关对账分歧点** | `./target/release/hsr reconcile <case> -v --av <av> --av-budget <av+1> --timeline` | 强制 `--av-budget` 截断验证，先算比值 $R = \text{GT}/\text{SIM}$ 数学证伪 |
+| **自由模拟与基准测试** | `./target/release/hsr freerun --config examples/break_moc12.json --av 200 --timeline` | 零外部日志依赖，直接从官方数据与配置 JSON 运行 |
 | **反查官方配置 / Hash / 怪物表** | `./target/release/hsr query <sym \| --hash \| --monster \| --equip \| --buff>` | 严禁手写临时脚本扫描官方 JSON |
 | **扩展官方 `$type` Task / Predicate** | [`crates/hsr_kernel/src/vm/ops/`](crates/hsr_kernel/src/vm/ops/)<br>[`crates/hsr_kernel/src/vm/predicates.rs`](crates/hsr_kernel/src/vm/predicates.rs)<br>[`crates/hsr_kernel/src/vm/prunable.rs`](crates/hsr_kernel/src/vm/prunable.rs) | 纯表现节点进 `prunable.rs` 白名单，逻辑节点原生实现，保持 `unhandled=0(0)` |
 | **调整插队优先级或调度栅栏** | [`crates/hsr_kernel/src/priority_table.rs`](crates/hsr_kernel/src/priority_table.rs)<br>[`crates/hsr_kernel/src/scheduler.rs`](crates/hsr_kernel/src/scheduler.rs)<br>[`crates/hsr_kernel/src/stage/director.rs`](crates/hsr_kernel/src/stage/director.rs) | 严禁新增魔数优先级特判，切波必须遵守三条阶段栅栏 |
 | **修改排轴搜索 / Beam Search** | [`crates/hsr_cli/src/freerun.rs`](crates/hsr_cli/src/freerun.rs)<br>[`crates/hsr_cli/src/beam.rs`](crates/hsr_cli/src/beam.rs) | 保持防死锁 `Cast / Hold` 分支不劣于 `auto_ult` 基线 |
 | **修改 WASM 引擎或静态分包** | [`crates/hsr_data/src/store.rs`](crates/hsr_data/src/store.rs)<br>[`crates/hsr_cli/src/pack_web_data.rs`](crates/hsr_cli/src/pack_web_data.rs)<br>[`crates/hsr_wasm/src/lib.rs`](crates/hsr_wasm/src/lib.rs) | 改动后需通过 `cargo check --target wasm32-unknown-unknown` 与 `hsr pack-web-data --verify` |
-| **提交前全量回归防线** | `.\scripts\rust_check.ps1`（或 `cargo test --workspace` + `hsr reconcile --all`） | 验收标准：单测全绿零告警 + `27/27 PASS (< 0.0001%)` |
+| **提交前全量回归防线** | `.\scripts\rust_check.ps1`（或 `cargo test --workspace` + `cargo build --release -p hsr_cli`） | 验收标准：单测全绿零告警 |

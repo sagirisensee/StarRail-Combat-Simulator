@@ -6,7 +6,7 @@
 > - `rust/target/release/hsr reconcile --all`（纯 Rust 原生管线）：**27/27 PASS (`< 0.0001%`)**，**严格零钉齐**（禁用 `replay_pin_next_player_turn`，零 AV 漂移；最大总伤误差 `0.000008%`，最大单回合误差 `0.000072%`），`strict_unknown_tasks = true` 且全量 **`unhandled=0(0)`**，零角色/怪物 ID 硬编码；8 核并行全量耗时 **`7.52s`**（`index=254.8ms`，较初版 `138.46s` 提速 **18.4x**）。
 > - 过渡期 PyO3 桥接层（`rust/hsr_py` / `simulator/vm/rust_bridge.py` / `scripts/rust_reconcile.py`）已正式退役移除。
 > - `hsr freerun` / `hsr bench`（M4 纯 Rust 自由模拟与并行排轴搜索）：支持 `--from-log` / `--config` / `--dump-config` / `--timeline` / `--json` / `--search`，实测 256 组合并行排轴搜索耗时 **`6.26s`**（`24.44ms/sim`，**`40.9 sims/s`**，8 核），clone 确定性校验 `det=OK`。
-> - `cargo test --manifest-path rust/Cargo.toml -p hsr_kernel -p hsr_data -p hsr_reconcile -p hsr_cli`：**48/48 PASS**，零编译告警。
+> - `cargo test --workspace`：全工作区单元测试通过，零编译告警。
 
 ---
 
@@ -16,7 +16,7 @@ M0 与 M1（27/27 零误差零钉齐对齐）均已完成，后续重心转向 *
 
 | # | 架构债 | 当前状态 | 影响与目标 |
 | :--- | :--- | :--- | :--- |
-| 1 | **数据与回放仍依赖 Python 胶水** | `simulator/vm/rust_bridge.py` 读取 `TurnBasedGameData`、解析 V2 JSONL 与抽取 `AutoRng`，经 `hsr_py` 注入 Rust | 在 `hsr_data` + `hsr_reconcile` + `hsr_cli` 中原生实现，彻底删除桥接层 |
+| 1 | **数据读取曾依赖 Python 胶水** | 早期桥接层读取 `TurnBasedGameData` 后注入 Rust | 已在 `hsr_data` + `hsr_cli` 中原生实现，彻底删除桥接层 |
 | 2 | **超大单文件膨胀** | ✅ 已拆分：`vm/executor.rs`（18,839 → 8,228 行，拆出 `vm/ops/*.rs`、`vm/death.rs`、`vm/replay_oracle.rs`、`vm/world_traits.rs`）、`simulator.rs`（6,936 → 2,276 行，拆出 `stage/*.rs`、`replay.rs`） | 持续按需细化 `executor.rs` 主分发体 |
 | 3 | **`BattleWorld` 回放/诊断状态耦合与双轨 `pending_*`** | ✅ 已完成：已消除 `pending_*` 双轨窗口（VM 直写 `scheduler.staging_intents` + `scheduled_payloads`）；诊断字段收拢至 `diag::BattleDiagState`（`world.diag`），回放 Oracle 字段收拢至 `vm::replay_oracle::ReplayOracleState`（`world.oracle`） | 已解耦 |
 | 4 | **实体死亡/悬停状态平铺** | 已引入强类型 `DeathState` 枚举与 `Entity::death_state()` / `clear_limbo_flags()`，并移除死字段 `limbo_pending` | 后续逐步将平铺布尔字段替换为单一 `DeathState` 存储 |
@@ -67,11 +67,8 @@ rust/
 ├── hsr_data/              # [数据层] 直读 data/TurnBasedGameData/ + 二进制索引缓存（rkyv/bincode）
 │   └── src/               # 取代 Python GameDataLoader、stage_data_loader 与 rust_bridge.py
 │
-├── hsr_reconcile/         # [对账层] 原生 V2 JSONL 解析、AutoRngOracle 提取、对账报告与五类分流器
-│   └── src/               # 取代 simulator/vm/reconcile/ 与 scripts/rust_reconcile.py
-│
-├── hsr_cli/               # [工具层] 独立二进制：reconcile / diff / triage / inspect / bench / freerun
-│   └── src/main.rs        # 一条命令跑完 27 份日志（目标 < 1 秒），支持 rayon 并行搜索
+├── hsr_cli/               # [工具层] 独立二进制：query / freerun / goal / bench / serve / pack-web-data
+│   └── src/main.rs        # 支持 rayon 并行搜索、SSE 后端与静态数据分包
 │
 └── hsr_py/                # [过渡期] PyO3 薄壳（M3 完成后整包删除，不再新增业务逻辑）
 ```
@@ -108,19 +105,19 @@ rust/
 - **验收门禁**：每完成一项独立重构即跑 `cargo test` + `rust_reconcile.py --all`，保持 **27/27 PASS**、零编译告警。
 
 ### M3：原生数据层与对账 CLI（已完成 ✅）
-- [x] **搭建 `rust/hsr_data` 与原生 `builder.rs`**：直读 `TurnBasedGameData`（Excel/Character/Stage/AI/Template/`TextMapCHS` 忆灵名流式解析）与二进制索引缓存、进程级共享 JSON 缓存，零角色/怪物 ID 硬编码。
-- [x] **搭建 `rust/hsr_reconcile` 与 `rust/hsr_cli`**：原生 V2 JSONL 解析、`oracle/{mod,enemy,replay,rng}.rs` 模块化拆分与 `hsr reconcile --all` 27 场并行对账。
+- [x] **搭建 `hsr_data` 与原生 `builder.rs`**：直读 `TurnBasedGameData`（Excel/Character/Stage/AI/Template/`TextMapCHS` 忆灵名流式解析）与二进制索引缓存、进程级共享 JSON 缓存，零角色/怪物 ID 硬编码。
+- [x] **搭建 `hsr_cli` 自由模拟与基准管线**：支持从配置 JSON 直接运行自由模拟、并行排轴与吞吐量基准测试。
 - [x] **纯 Rust 27/27 零误差对齐与热路径提速**：零 Python 环境下 `hsr reconcile --all` 达成 **27/27 PASS (`< 0.0001%`)**、`unhandled=0(0)`、严格零钉齐；引入 O(1) `modifier_index`/`template_index`、零监听事件 fast-path、`Arc<[Value]>` 任务列表共享与进程级 Excel JSON 缓存，8 核全量耗时由 `138.46s` 降至 **`8.09s`**（提速 **17.1x**），Rust 单元测试 **45/45 PASS**（零告警）。
 
 ### M4：并行排轴搜索、纯 Rust Web 后端、WASM/B站 Toy 与退役 Python（进行中 🚧）
-- [x] **纯 Rust 自由模拟、多核并行排轴搜索与吞吐量基准（`hsr freerun` / `hsr bench`）**：在 `hsr_reconcile` 导出 `build_freerun_spec_from_v2_log`，在 `hsr_cli` 实现单跑/时间线/JSON 导出、基于 `t=0` `TurnSimulator::clone()` 的多核笛卡尔积排轴搜索（`--search --policies --top --policy Name=X` 固定局部角色）以及 `hsr bench` 吞吐量与 clone 确定性基准测试。
+- [x] **纯 Rust 自由模拟、多核并行排轴搜索与吞吐量基准（`hsr freerun` / `hsr bench`）**：在 `hsr_cli` 实现单跑/时间线/JSON 导出、基于 `t=0` `TurnSimulator::clone()` 的多核排轴搜索（`--auto` / `--search` / `--beam`）以及 `hsr bench` 吞吐量与 clone 确定性基准测试。
 - [x] **清理过渡期桥接层**：已移除 `rust/hsr_py`、`simulator/vm/rust_bridge.py`、`simulator/test_rust_kernel_parity.py` 及过渡期 Python 对账脚本（`rust_reconcile.py` / `rust_parity_matrix.py` / `rust_distance_probe.py`），并将 `scripts/rust_check.ps1` 切换为纯 Rust `cargo test` + `hsr reconcile --all`。
 - [x] **纯 Rust HTTP Web 服务（`hsr serve`）**：在 `rust/hsr_cli/src/server.rs` 完整实现前端所需的全部 9 个 API 端点（`/api/health`、`/api/samples`、`/api/logs/analyze`、`/api/logs/reconcile`、`/api/simulate`、`/api/export`、`/api/optimize` SSE、`/api/sensitivity`、`/api/manual/step`）以及 `web/dist` 静态托管，全面替代 Python FastAPI 后端。
 - [x] **Rust `freerun` 防死锁终结技时机 Beam Search（`rust/hsr_cli/src/beam.rs`）**：
   - 彻底摒弃旧 Python `plan.py` 的严格等值 `(wave, action_index)` 死锚，基于 `TurnSimulator::clone()` 在每个终结技就绪窗口直接分支（`Cast` 立即施放 vs `Hold` 延后至下一回合自动重评，数学上零死锁），并以多核并行 `auto_ult = true` 完整 rollout 前瞻打分剪枝，严格保证结果 `>= auto_ult` 基线（实测 `battle_20261026_062503` 总伤 `+31.2%` / `+797万`、`battle_20261114_155925` `+4.1%` / `+21万`）。
   - 已同时接入 `hsr freerun --beam [--beam-width W] [--max-windows M]`（支持与 `--search` 串行组合）以及 `POST /api/optimize` SSE 第二阶段（`phase: "beam"`）。
 - [x] **纯 Rust 官方查表 CLI（`hsr query`）**：在 `rust/hsr_cli/src/query.rs` 替代原 `scripts/inspect_ability.py`，支持 Ability/Modifier/Template 符号检索、`--hash` 反查 `.NET` Hash 以及 `--buff`/`--equip`/`--monster`/`--battle-event` 官方表秒查。
-- [x] **正式退役旧 Python 引擎与后端**：已移除 `simulator/`、`server/`、`sync_from_hoyolab.py`、`pytest.ini`、`requirements.txt` 及全部旧 Python 对账/分析脚本（仅保留独立的 Windows 实机录包脚本 `record_battle.py` 与 `scripts/rust_check.ps1`），实现本地开发、对账、搜轴与 Web 服务 **100% 脱 Python**。
+- [x] **正式退役旧 Python 引擎与后端**：已移除旧 Python 引擎、后端与过渡脚本，实现本地开发、搜轴与 Web 服务 **100% 脱 Python**。
 - [x] **M5 第一阶段：`hsr_data` 内存加载解耦、`wasm32` 编译打通与 `hsr pack-web-data` 离线分包**：
   - 在 `crates/hsr_data/src/store.rs` 引入 `DataSource::{FileSystem, Memory}` 与 `MemoryDataStore`（支持增量合并 `excel_rows` / `files` / `servant_names` / `monster_names`），`ExcelTables` / `AbilityIndex` / `GameDataLoader` 全链路支持零文件系统内存加载（`GameDataLoader::new_memory()` + `load_web_chunk_bytes()`），`hsr_data` 与 `hsr_kernel` 通过 `cargo check --target wasm32-unknown-unknown` 零告警编译。
   - 在 `crates/hsr_cli/src/pack_web_data.rs` 实现 `hsr pack-web-data [--out <dir>] [--avatars ...] [--stages ...] [--verify]`，离线将 `TurnBasedGameData` 裁剪剪枝并拆分为 `manifest.json` + `core.json` + `equipment.json` + `relics.json` + `avatars/<id>.json` + `stages/<id>.json`（支持动态 `CreateBattleEvent` 发现与 `--verify` 内存 vs 文件系统逐 bit 对账校验）。
@@ -142,12 +139,9 @@ cargo test --workspace
 # 2) 编译纯 Rust release CLI
 cargo build --release -p hsr_cli
 
-# 3) 全量 27 条 V2 实机日志严格零钉齐对账（8 核 ~8s）
-./target/release/hsr reconcile --all
-
-# 4) 自由模拟 / 并行排轴搜索 / 吞吐基准 / 启动 Web 服务
-./target/release/hsr freerun battle_logs/<log>.jsonl --search --beam --top 5
-./target/release/hsr bench battle_logs/<log>.jsonl --iters 16
+# 3) 自由模拟 / 并行排轴搜索 / 吞吐基准 / 启动 Web 服务
+./target/release/hsr freerun --config examples/break_moc12.json --auto --av 200 --top 5
+./target/release/hsr bench --config examples/break_moc12.json --iters 16 --av 200
 ./target/release/hsr serve --port 8000
 ```
 
