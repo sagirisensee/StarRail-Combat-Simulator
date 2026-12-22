@@ -282,6 +282,14 @@ pub trait TargetWorld {
         let _ = rel;
         None
     }
+    fn modifier_value_for_entity(
+        &self,
+        _entity_id: &str,
+        _mod_name: &str,
+        _value_type: &str,
+    ) -> f64 {
+        0.0
+    }
 }
 
 /// Thin wrapper over a `&dyn TargetWorld` that temporarily enables `include_limbo() == true`
@@ -355,6 +363,14 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     }
     fn relation_group_map(&self, rel: &str) -> Option<&FxHashMap<String, String>> {
         self.0.relation_group_map(rel)
+    }
+    fn modifier_value_for_entity(
+        &self,
+        entity_id: &str,
+        mod_name: &str,
+        value_type: &str,
+    ) -> f64 {
+        self.0.modifier_value_for_entity(entity_id, mod_name, value_type)
     }
 }
 
@@ -1972,6 +1988,87 @@ pub fn resolve_target_type(
                                                 nxt.push(e.name.clone());
                                             }
                                         }
+                                    }
+                                }
+                                cur = dedup_preserve(nxt);
+                            }
+                            "RPG.GameCore.TargetSortByModifierValue" => {
+                                let mod_name = match step.get("ModifierName") {
+                                    Some(Value::String(s)) => s.as_str(),
+                                    Some(Value::Object(o)) => {
+                                        o.get("Value").and_then(Value::as_str).unwrap_or("")
+                                    }
+                                    _ => "",
+                                };
+                                let value_type = step
+                                    .get("ValueType")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Layer");
+                                let highest_first = step
+                                    .get("HighestFirst")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                cur.sort_by(|a, b| {
+                                    let va = world.modifier_value_for_entity(a, mod_name, value_type);
+                                    let vb = world.modifier_value_for_entity(b, mod_name, value_type);
+                                    let ord = va
+                                        .partial_cmp(&vb)
+                                        .unwrap_or(std::cmp::Ordering::Equal);
+                                    if highest_first { ord.reverse() } else { ord }
+                                });
+                            }
+                            "RPG.GameCore.TargetMapActionBarAdjoinEntityList" => {
+                                let contains_src = step
+                                    .get("ContainsSource")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let parse_cnt = |k: &str, def: usize| -> usize {
+                                    match step.get(k) {
+                                        Some(Value::Object(o)) => o
+                                            .get("FixedValue")
+                                            .and_then(|fv| fv.get("Value"))
+                                            .and_then(Value::as_f64)
+                                            .map(|v| v.max(0.0).round() as usize)
+                                            .unwrap_or(def),
+                                        Some(Value::Number(n)) => {
+                                            n.as_f64().map(|v| v.max(0.0).round() as usize).unwrap_or(def)
+                                        }
+                                        _ => def,
+                                    }
+                                };
+                                let less_max = parse_cnt("LessMaxCount", 1);
+                                let greater_max = parse_cnt("GreaterMaxCount", 1);
+                                let mut bar: Vec<&TargetEntityView> = world
+                                    .entities()
+                                    .iter()
+                                    .filter(|e| {
+                                        e.is_alive()
+                                            && !e.is_departed
+                                            && e.speed > 0.0
+                                            && e.remaining_av < 1e11
+                                    })
+                                    .collect();
+                                bar.sort_by(|a, b| {
+                                    a.remaining_av
+                                        .partial_cmp(&b.remaining_av)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                        .then_with(|| a.spawn_seq.cmp(&b.spawn_seq))
+                                });
+                                let mut nxt = Vec::new();
+                                for tid in &cur {
+                                    let Some(pos) = bar.iter().position(|e| e.name == *tid) else {
+                                        continue;
+                                    };
+                                    let lo = pos.saturating_sub(less_max);
+                                    for item in &bar[lo..pos] {
+                                        nxt.push(item.name.clone());
+                                    }
+                                    if contains_src {
+                                        nxt.push(bar[pos].name.clone());
+                                    }
+                                    let hi = (pos + 1 + greater_max).min(bar.len());
+                                    for item in &bar[(pos + 1)..hi] {
+                                        nxt.push(item.name.clone());
                                     }
                                 }
                                 cur = dedup_preserve(nxt);

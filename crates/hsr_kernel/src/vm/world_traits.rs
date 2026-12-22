@@ -124,6 +124,24 @@ impl TargetWorld for BattleWorld {
         })
     }
 
+    fn modifier_value_for_entity(
+        &self,
+        entity_id: &str,
+        mod_name: &str,
+        value_type: &str,
+    ) -> f64 {
+        let mut total = 0.0;
+        let uids = self
+            .modifier_engine
+            .owner_modifier_uids_slice(entity_id, Some(mod_name));
+        for &uid in uids {
+            if let Some(m) = self.modifier_engine.get_modifier(uid) {
+                total += m.read_value(value_type);
+            }
+        }
+        total
+    }
+
     fn elation_time_units(&self) -> &[String] {
         &self.elation_time_units
     }
@@ -470,6 +488,24 @@ impl PredicateWorld for BattleWorld {
         !sources
             .iter()
             .any(|s| e.action_delay_lock_whitelist.contains(s))
+    }
+
+    fn turn_primary_action_done(&self) -> bool {
+        self.turn_primary_action_done
+    }
+
+    fn custom_string_for_ctx(&self, key: &str, ctx: &ExecutionContext) -> Option<String> {
+        if let Some(s) = ctx.custom_strings.get(key) {
+            return Some(s.clone());
+        }
+        if let Some(muid) = ctx.modifier_uid {
+            if let Some(m) = self.modifier_engine.get_modifier(muid) {
+                if let Some(s) = m.custom_strings.get(key) {
+                    return Some(s.clone());
+                }
+            }
+        }
+        None
     }
 
     fn regard_as_attack_types(&self, attacker_id: &str, orig_attack_type: &str) -> Vec<String> {

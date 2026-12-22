@@ -748,6 +748,12 @@ pub trait PredicateWorld: TargetWorld {
     fn is_action_delay_locked_for(&self, _target_id: &str, _sources: &[String]) -> bool {
         false
     }
+    fn turn_primary_action_done(&self) -> bool {
+        false
+    }
+    fn custom_string_for_ctx(&self, _key: &str, _ctx: &ExecutionContext) -> Option<String> {
+        None
+    }
     fn regard_as_attack_types(&self, _attacker_id: &str, _orig_attack_type: &str) -> Vec<String> {
         Vec::new()
     }
@@ -3032,6 +3038,144 @@ fn eval_predicate_rare(
     };
 
     match short {
+        "ByIsPropertyValueMinOrMax" => {
+            let prop_name = pred
+                .get("PropertyRatioType")
+                .or_else(|| pred.get("PropertyType"))
+                .and_then(Value::as_str)
+                .unwrap_or("HPRatio");
+            let is_max = pred.get("IsMax").and_then(Value::as_bool).unwrap_or_else(|| {
+                pred.get("MinOrMax")
+                    .or_else(|| pred.get("CompareType"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("Max") || s.contains("Highest"))
+            });
+            let read_val = |tid: &str| -> Option<f64> {
+                let e = world.get_entity(tid)?;
+                Some(match prop_name {
+                    "HPRatio" => {
+                        if e.max_hp > 0.0 {
+                            e.current_hp / e.max_hp
+                        } else {
+                            0.0
+                        }
+                    }
+                    "SPRatio" => {
+                        if e.max_energy > 0.0 {
+                            e.energy / e.max_energy
+                        } else {
+                            0.0
+                        }
+                    }
+                    "StanceRatio" => {
+                        if e.max_toughness > 0.0 {
+                            e.current_toughness / e.max_toughness
+                        } else {
+                            0.0
+                        }
+                    }
+                    "HP" => e.current_hp,
+                    "MaxHP" => e.max_hp,
+                    "SP" => e.energy,
+                    "Speed" => e.speed,
+                    other => world.entity_property(tid, other),
+                })
+            };
+            let cmp_spec = pred.get("CompareTargetType");
+            let cmp_ids = resolve_target_type(world, cmp_spec, ctx);
+            let mut extreme: Option<f64> = None;
+            for cid in &cmp_ids {
+                if let Some(v) = read_val(cid) {
+                    extreme = Some(match extreme {
+                        None => v,
+                        Some(cur) => {
+                            if is_max {
+                                cur.max(v)
+                            } else {
+                                cur.min(v)
+                            }
+                        }
+                    });
+                }
+            }
+            let Some(ext) = extreme else {
+                return Ok(false);
+            };
+            let tgt_ids = resolve_target_type(world, pred.get("TargetType"), ctx);
+            Ok(tgt_ids
+                .iter()
+                .any(|tid| read_val(tid).is_some_and(|v| (v - ext).abs() <= 1e-6)))
+        }
+
+        "ByIsSubTargetOfHpSharedGroup" => {
+            let Some(rel_map) = world.relation_group_map("HPShare") else {
+                return Ok(false);
+            };
+            let tgt_ids = resolve_target_type(world, pred.get("TargetType"), ctx);
+            Ok(tgt_ids.iter().any(|tid| rel_map.contains_key(tid)))
+        }
+
+        "ByTurnOwnerHasActionInTurn" => Ok(world.turn_primary_action_done()),
+
+        "ByIsCurrentSkillActive" => {
+            if ctx.current_skill_type.is_empty() {
+                return Ok(false);
+            }
+            if pred.contains_key("TargetType") {
+                let tgt_ids = resolve_target_type(world, pred.get("TargetType"), ctx);
+                Ok(tgt_ids.iter().any(|tid| tid == &ctx.caster_id))
+            } else {
+                Ok(true)
+            }
+        }
+
+        "ByContainCustomString" => {
+            let key = match pred.get("Key") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Object(o)) => o
+                    .get("Hash")
+                    .and_then(Value::as_i64)
+                    .map(|h| h.to_string())
+                    .or_else(|| o.get("Value").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            if key.is_empty() {
+                return Ok(false);
+            }
+            Ok(world
+                .custom_string_for_ctx(&key, ctx)
+                .is_some_and(|s| !s.is_empty()))
+        }
+
+        "ByCompareCustomString" => {
+            let resolve_str = |v: Option<&Value>| -> String {
+                match v {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Object(o)) => {
+                        if o.get("Custom").and_then(Value::as_bool) == Some(true) {
+                            let k = o.get("Key").and_then(Value::as_str).unwrap_or("");
+                            world.custom_string_for_ctx(k, ctx).unwrap_or_default()
+                        } else {
+                            o.get("Value")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string()
+                        }
+                    }
+                    _ => String::new(),
+                }
+            };
+            let lhs = resolve_str(pred.get("LeftValue"));
+            let rhs = resolve_str(pred.get("RightValue"));
+            let eq = lhs == rhs;
+            Ok(match cmp_type() {
+                "NotEqual" => !eq,
+                _ => eq,
+            })
+        }
+
         "ByCompareWaveCount" => {
             compare_values(world.current_wave() as f64, eval_num("CompareValue", 1.0), cmp_type())
         }

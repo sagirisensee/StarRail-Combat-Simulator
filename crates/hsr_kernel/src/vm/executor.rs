@@ -7113,6 +7113,97 @@ impl BattleWorld {
                     }
                 }
             }
+            "SetDynamicValueByWeaknessCount" => {
+                self.sync_views_fast();
+                let kh = map
+                    .get("DynamicKey")
+                    .and_then(parse_hash_from_value)
+                    .unwrap_or(0);
+                let wf = map
+                    .get("WeaknessFilter")
+                    .and_then(Value::as_str)
+                    .unwrap_or("All");
+                let src_targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let count: usize = src_targets
+                    .first()
+                    .and_then(|tid| self.get_entity(tid))
+                    .map(|e| match wf {
+                        "Original" => e.base_weaknesses.as_ref().map_or(e.weaknesses.len(), Vec::len),
+                        "Added" => {
+                            let Some(bw) = e.base_weaknesses.as_ref() else {
+                                return 0;
+                            };
+                            e.weaknesses.iter().filter(|w| !bw.contains(w)).count()
+                        }
+                        _ => e.weaknesses.len(),
+                    })
+                    .unwrap_or(0);
+                if map.contains_key("WriteTargetType") {
+                    let scope = map.get("ContextScope").and_then(Value::as_str).unwrap_or("");
+                    if scope == "ContextTaskTemplate" || scope == "ContextAbility" {
+                        self.write_dynamic_scoped(map, ctx, kh, count as f64)?;
+                    } else {
+                        let wtargets = resolve_target_type(self, map.get("WriteTargetType"), ctx);
+                        for wt in wtargets {
+                            self.write_dynamic_to_target(map, ctx, &wt, kh, count as f64)?;
+                        }
+                    }
+                } else {
+                    self.write_dynamic_scoped(map, ctx, kh, count as f64)?;
+                }
+            }
+            "LockTargetActionDelay" => {
+                self.sync_views_fast();
+                let lock = map.get("Lock").and_then(Value::as_bool).unwrap_or(true);
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                for tid in targets {
+                    if let Some(e) = self.get_entity_mut(&tid) {
+                        e.action_delay_locked = lock;
+                        if !lock {
+                            e.action_delay_lock_whitelist.clear();
+                        }
+                    }
+                }
+            }
+            "TriggerBreak" => {
+                self.sync_views_fast();
+                let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                let atk_id = ctx.caster_id.clone();
+                let atk_elem = self
+                    .get_entity(&atk_id)
+                    .map(|e| e.element.clone())
+                    .filter(|s| !s.is_empty());
+                for tid in targets {
+                    let Some((alive, is_broken, max_t, cur_t, first_weak)) = self
+                        .get_entity(&tid)
+                        .map(|e| {
+                            (
+                                e.current_hp > 0.0 || e.is_infinite_hp,
+                                e.is_broken,
+                                e.max_toughness,
+                                e.current_toughness,
+                                e.weaknesses.first().cloned(),
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    if !alive || is_broken || max_t <= 0.0 || cur_t <= 0.0 {
+                        continue;
+                    }
+                    let el = first_weak
+                        .or_else(|| atk_elem.clone())
+                        .unwrap_or_else(|| "Fire".to_string());
+                    self.apply_toughness_reduction(
+                        &atk_id,
+                        &tid,
+                        &el,
+                        cur_t,
+                        &ctx.ability_name,
+                        None,
+                    )?;
+                }
+            }
             "SetDynamicValueByStatusCount" => {
                 self.sync_views_fast();
                 let kh = map
@@ -11253,5 +11344,132 @@ mod tests {
         assert_eq!(world.views_dirty_mask, u64::MAX);
         world.sync_views_fast();
         assert_eq!(world.views_dirty_mask, 0);
+    }
+
+    #[test]
+    fn test_batch1_missing_operators_semantics() {
+        let mut world = BattleWorld::new();
+        let mut a1 = Entity::new(crate::entity::EntityId(1), "A1", 100.0, 1000.0, false);
+        a1.current_hp = 300.0;
+        a1.distance_remaining = 5000.0;
+        a1.spawn_seq = 1;
+        a1.element = "Wind".to_string();
+        let mut a2 = Entity::new(crate::entity::EntityId(2), "A2", 100.0, 1000.0, false);
+        a2.current_hp = 900.0;
+        a2.distance_remaining = 8000.0;
+        a2.spawn_seq = 2;
+        let mut e1 = Entity::new(crate::entity::EntityId(3), "E1", 100.0, 5000.0, true);
+        e1.is_enemy = true;
+        e1.base_weaknesses = Some(vec!["Wind".to_string()]);
+        e1.weaknesses = vec!["Wind".to_string(), "Ice".to_string(), "Quantum".to_string()];
+        e1.max_toughness = 30.0;
+        e1.current_toughness = 30.0;
+        e1.distance_remaining = 2000.0;
+        e1.spawn_seq = 3;
+        world.entities.push(a1);
+        world.entities.push(a2);
+        world.entities.push(e1);
+        world.hp_shared_groups.insert("E1".to_string(), "Boss".to_string());
+        std::sync::Arc::make_mut(&mut world.bundle).load_ability_json("Ab_M", r#"{"Modifiers":{"M_Mark":{"Stacking":"Multiple"}}}"#).unwrap();
+        world.modifier_engine.add_modifier(
+            &world.bundle,
+            crate::vm::modifier_engine::AddModifierParams {
+                owner_id: "E1",
+                caster_id: "A1",
+                mod_name: "M_Mark",
+                ability_name: "Ab_M",
+                count: Some(4),
+                ..Default::default()
+            },
+            |_| 0.0,
+        );
+        world.sync_views();
+
+        let mut ctx = ExecutionContext::new("A1", "Ab_M");
+        ctx.current_skill_type = "Normal".to_string();
+        ctx.custom_strings.insert("Tag".to_string(), "Yes".to_string());
+
+        // SetDynamicValueByWeaknessCount (All=3, Original=1, Added=2)
+        for (wf, exp) in [("All", 3.0), ("Original", 1.0), ("Added", 2.0)] {
+            let t = serde_json::json!({
+                "$type": "RPG.GameCore.SetDynamicValueByWeaknessCount",
+                "ContextScope": "ContextAbility",
+                "DynamicKey": "_WC",
+                "WeaknessFilter": wf,
+                "TargetType": {"Alias": "AllEnemy"}
+            });
+            world.execute_task(&t, &mut ctx).unwrap();
+            assert_eq!(ctx.local_dynamics.get(&dotnet_hash("_WC")).copied(), Some(exp));
+        }
+
+        // LockTargetActionDelay
+        let lock_t = serde_json::json!({
+            "$type": "RPG.GameCore.LockTargetActionDelay",
+            "Lock": true,
+            "TargetType": {"Alias": "AllEnemy"}
+        });
+        world.execute_task(&lock_t, &mut ctx).unwrap();
+        assert!(world.get_entity("E1").unwrap().action_delay_locked);
+        let unlock_t = serde_json::json!({
+            "$type": "RPG.GameCore.LockTargetActionDelay",
+            "Lock": false,
+            "TargetType": {"Alias": "AllEnemy"}
+        });
+        world.execute_task(&unlock_t, &mut ctx).unwrap();
+        assert!(!world.get_entity("E1").unwrap().action_delay_locked);
+
+        // TriggerBreak
+        let brk_t = serde_json::json!({
+            "$type": "RPG.GameCore.TriggerBreak",
+            "TargetType": {"Alias": "AllEnemy"}
+        });
+        world.execute_task(&brk_t, &mut ctx).unwrap();
+        assert!(world.get_entity("E1").unwrap().is_broken);
+
+        // Predicates
+        let p_min = serde_json::json!({
+            "$type": "RPG.GameCore.ByIsPropertyValueMinOrMax",
+            "TargetType": {"Alias": "Caster"},
+            "CompareTargetType": {"Alias": "AllTeamMember"},
+            "PropertyRatioType": "HPRatio"
+        });
+        assert!(eval_predicate(&world, Some(&p_min), &ctx).unwrap());
+        let p_hp_sub = serde_json::json!({
+            "$type": "RPG.GameCore.ByIsSubTargetOfHpSharedGroup",
+            "TargetType": {"Alias": "AllEnemy"}
+        });
+        assert!(eval_predicate(&world, Some(&p_hp_sub), &ctx).unwrap());
+        assert!(!eval_predicate(&world, Some(&serde_json::json!({"$type": "RPG.GameCore.ByTurnOwnerHasActionInTurn"})), &ctx).unwrap());
+        world.turn_primary_action_done = true;
+        assert!(eval_predicate(&world, Some(&serde_json::json!({"$type": "RPG.GameCore.ByTurnOwnerHasActionInTurn"})), &ctx).unwrap());
+        assert!(eval_predicate(&world, Some(&serde_json::json!({"$type": "RPG.GameCore.ByIsCurrentSkillActive", "TargetType": {"Alias": "Caster"}})), &ctx).unwrap());
+        assert!(eval_predicate(&world, Some(&serde_json::json!({"$type": "RPG.GameCore.ByContainCustomString", "Key": "Tag"})), &ctx).unwrap());
+        assert!(eval_predicate(&world, Some(&serde_json::json!({
+            "$type": "RPG.GameCore.ByCompareCustomString",
+            "CompareType": "Equal",
+            "LeftValue": {"Custom": true, "Key": "Tag"},
+            "RightValue": {"Value": "Yes"}
+        })), &ctx).unwrap());
+
+        // TargetTypes
+        let sort_spec = serde_json::json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "AllLightTeam+AllEnemy"},
+                {"$type": "RPG.GameCore.TargetSortByModifierValue", "ModifierName": "M_Mark", "ValueType": "Layer", "HighestFirst": true}
+            ]
+        });
+        assert_eq!(resolve_target_type(&world, Some(&sort_spec), &ctx).first().map(String::as_str), Some("E1"));
+
+        // Action bar order: E1 (2000) < A1 (5000) < A2 (8000)
+        let adj_spec = serde_json::json!({
+            "$type": "RPG.GameCore.TargetSequence",
+            "Sequence": [
+                {"$type": "RPG.GameCore.TargetAlias", "Alias": "Caster"},
+                {"$type": "RPG.GameCore.TargetMapActionBarAdjoinEntityList", "ContainsSource": false, "LessMaxCount": {"FixedValue": {"Value": 1}}, "GreaterMaxCount": {"FixedValue": {"Value": 1}}}
+            ]
+        });
+        let adj = resolve_target_type(&world, Some(&adj_spec), &ctx);
+        assert_eq!(adj, vec!["E1".to_string(), "A2".to_string()]);
     }
 }

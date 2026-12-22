@@ -217,7 +217,9 @@ fn walk_value(val: &Value, ctx: WalkCtx, dom_idx: usize, symbol: &str, state: &m
             if let Some(t) = map.get("$type").and_then(Value::as_str) {
                 if !t.is_empty() {
                     let short = t.strip_prefix("RPG.GameCore.").unwrap_or(t);
-                    let kind = if short.starts_with("By") {
+                    let kind = if is_supported_task_type(t) && matches!(ctx, WalkCtx::Task) {
+                        WalkCtx::Task
+                    } else if short.starts_with("By") {
                         WalkCtx::Predicate
                     } else if short.starts_with("Target") {
                         WalkCtx::Target
