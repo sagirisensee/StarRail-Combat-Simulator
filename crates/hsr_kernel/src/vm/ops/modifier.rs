@@ -875,6 +875,7 @@ impl BattleWorld {
                             e.unselectable_by_teams.remove(&team);
                         }
                     }
+                    self.mark_views_dirty();
                 }
             }
         }
@@ -1074,6 +1075,7 @@ impl BattleWorld {
                 }
             }
         }
+        self.mark_views_dirty();
     }
 
     /// Recompute an entity's elemental `damage_res` from its base `damage_res`,

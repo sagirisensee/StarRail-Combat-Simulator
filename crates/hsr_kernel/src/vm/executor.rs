@@ -1225,11 +1225,7 @@ impl BattleWorld {
     fn sync_views_inner(&mut self, check_links: bool) {
         let count = self.entities.len();
         let cur_epoch = (self.modifier_engine.stat_epoch, self.status_mgr.stat_epoch);
-        let cur_mod_sig = (
-            cur_epoch.0,
-            self.modifier_engine.by_uid.len(),
-            self.modifier_engine.next_uid_snapshot(),
-        );
+        let cur_mod_sig = (cur_epoch.0, 0usize, 0u64);
         let cur_meta_epoch = self.views_meta_epoch;
         let cur_ent_epoch = self.views_entity_epoch;
 
@@ -1385,17 +1381,11 @@ impl BattleWorld {
         self.view_base_snaps.truncate(count);
         self.view_dist_snaps.truncate(count);
         let cur_epoch = (self.modifier_engine.stat_epoch, self.status_mgr.stat_epoch);
-        let cur_mod_sig = (
-            cur_epoch.0,
-            self.modifier_engine.by_uid.len(),
-            self.modifier_engine.next_uid_snapshot(),
-        );
+        let cur_mod_sig = (cur_epoch.0, 0usize, 0u64);
         let cur_meta_epoch = self.views_meta_epoch;
         let cur_ent_epoch = self.views_entity_epoch;
         let epoch_unchanged = cur_epoch == self.last_view_stat_epoch;
         let meta_unchanged = cur_meta_epoch == self.last_view_meta_epoch;
-        let mod_or_meta_unchanged =
-            cur_mod_sig == self.last_view_mod_sig && meta_unchanged;
         let should_check_links = check_links || !meta_unchanged;
 
         for idx in 0..count {
@@ -1529,7 +1519,7 @@ impl BattleWorld {
                 v.vm_limbo_pending = e.vm_limbo_pending;
                 v.formation_index = Some(idx as f64);
 
-                if !mod_or_meta_unchanged {
+                if !meta_unchanged {
                     if v.weaknesses != e.weaknesses {
                         v.weaknesses.clone_from(&e.weaknesses);
                     }
@@ -1553,8 +1543,6 @@ impl BattleWorld {
                         v.unselectable_by_teams
                             .extend(e.unselectable_by_teams.iter().cloned());
                     }
-                }
-                if !meta_unchanged {
                     if v.custom_value_tag_hashes != e.custom_value_tag_hashes {
                         v.custom_value_tag_hashes
                             .clone_from(&e.custom_value_tag_hashes);
@@ -2302,6 +2290,299 @@ impl BattleWorld {
         self.task_count += 1;
 
         let short_t = t.strip_prefix("RPG.GameCore.").unwrap_or(t);
+        let stb = short_t.as_bytes();
+        // Ultra-hot task fast-path dispatch via (len, first_byte) to avoid linear string compares.
+        match (stb.len(), stb.first().copied()) {
+            (17, Some(b'P')) if stb == b"PredicateTaskList" => {
+                self.sync_views_fast();
+                let mut pred_val: Option<&Value> = None;
+                let mut succ_val: Option<&Value> = None;
+                let mut fail_val: Option<&Value> = None;
+                for (k, v) in map {
+                    let kb = k.as_bytes();
+                    match (kb.len(), kb.first().copied()) {
+                        (9, Some(b'P')) if kb == b"Predicate" => pred_val = Some(v),
+                        (15, Some(b'S')) if kb == b"SuccessTaskList" => succ_val = Some(v),
+                        (14, Some(b'F')) if kb == b"FailedTaskList" => fail_val = Some(v),
+                        _ => {}
+                    }
+                }
+                let oracle_check_chance = !self.oracle.enemy_action_delay_deltas.is_empty()
+                    || self.oracle.v2_modifier_oracle_enabled;
+                let is_random_chance = oracle_check_chance
+                    && pred_val
+                        .and_then(|p| p.get("$type"))
+                        .and_then(Value::as_str)
+                        == Some("RPG.GameCore.ByRandomChance");
+                let mut action_delay_override: Option<bool> = None;
+                if is_random_chance && !self.oracle.enemy_action_delay_deltas.is_empty() {
+                    if let (Some(Value::Array(succ_l)), Some(Value::Array(fail_l))) =
+                        (succ_val, fail_val)
+                    {
+                        if succ_l.len() == 1 && fail_l.len() == 1 {
+                            if let (Some(s0), Some(f0)) = (succ_l[0].as_object(), fail_l[0].as_object()) {
+                                if s0.get("$type").and_then(Value::as_str) == Some("RPG.GameCore.ModifyActionDelay")
+                                    && f0.get("$type").and_then(Value::as_str) == Some("RPG.GameCore.ModifyActionDelay")
+                                    && s0.get("AddNormalizedValue").is_some()
+                                    && f0.get("AddNormalizedValue").is_some()
+                                {
+                                    let v_s = self.eval_dynamic_value(s0.get("AddNormalizedValue"), ctx, 0.0);
+                                    let v_f = self.eval_dynamic_value(f0.get("AddNormalizedValue"), ctx, 0.0);
+                                    if (v_s - v_f).abs() > 1e-6 {
+                                        let resolved = s0
+                                            .get("TargetType")
+                                            .map(|ts| resolve_target_type(self, Some(ts), ctx))
+                                            .unwrap_or_default();
+                                        let tgt_id = resolved
+                                            .into_iter()
+                                            .next()
+                                            .or_else(|| ctx.param_entity_id.clone())
+                                            .or_else(|| ctx.modifier_owner_id.clone())
+                                            .unwrap_or_default();
+                                        let t_uid = self
+                                            .get_entity(&tgt_id)
+                                            .map(|e| e.avatar_id as i32)
+                                            .unwrap_or(0);
+                                        let spd = if t_uid != 0 {
+                                            self.calculate_entity_stat(&tgt_id, StatType::Speed, false, None)
+                                        } else {
+                                            0.0
+                                        };
+                                        if t_uid != 0 && spd > 0.0 {
+                                            let cur_av = self.current_av;
+                                            for (d_av, d_uid, d_val, used) in self.oracle.enemy_action_delay_deltas.iter_mut() {
+                                                if *used || *d_uid != t_uid || (cur_av - *d_av).abs() > 0.30 {
+                                                    continue;
+                                                }
+                                                let obs_norm = *d_val * spd / 10000.0;
+                                                let err_s = (obs_norm - v_s).abs();
+                                                let err_f = (obs_norm - v_f).abs();
+                                                if err_s.min(err_f) <= 2e-3 {
+                                                    *used = true;
+                                                    action_delay_override = Some(err_s <= err_f);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let passed = if let Some(ov) = action_delay_override {
+                    ov
+                } else if self.oracle.v2_modifier_oracle_enabled && is_random_chance {
+                    let mut hint_mods = Vec::new();
+                    if let Some(sl) = succ_val {
+                        Self::collect_task_modifier_names(sl, &mut hint_mods);
+                    }
+                    let prev = std::mem::replace(&mut self.pending_chance_hint_mods, hint_mods);
+                    let r = eval_predicate(self, pred_val, ctx);
+                    self.pending_chance_hint_mods = prev;
+                    r?
+                } else {
+                    eval_predicate(self, pred_val, ctx)?
+                };
+                let (taken_val, skipped_val) = if passed {
+                    (succ_val, fail_val)
+                } else {
+                    (fail_val, succ_val)
+                };
+                if !self.oracle.random_config_oracle.borrow().is_empty() {
+                    if let (Some(Value::Array(taken)), Some(Value::Array(skipped))) =
+                        (taken_val, skipped_val)
+                    {
+                        if !taken.is_empty() && !skipped.is_empty() {
+                            for sk in skipped {
+                                let Some(sk_obj) = sk.as_object() else {
+                                    continue;
+                                };
+                                if sk_obj.get("$type").and_then(Value::as_str)
+                                    != Some("RPG.GameCore.RandomConfig")
+                                {
+                                    continue;
+                                };
+                                let Some(Value::Array(rc_tlist)) = sk_obj.get("TaskList") else {
+                                    continue;
+                                };
+                                let mut matched_idx: Option<usize> = None;
+                                for (idx, rc_item) in rc_tlist.iter().enumerate() {
+                                    let matches = (taken.len() == 1 && rc_item == &taken[0])
+                                        || rc_item
+                                            .as_array()
+                                            .is_some_and(|arr| arr.as_slice() == taken.as_slice());
+                                    if matches {
+                                        matched_idx = Some(idx);
+                                        break;
+                                    }
+                                }
+                                if let Some(midx) = matched_idx {
+                                    self.skip_random_config_oracle(&ctx.caster_id, midx);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(Value::Array(list)) = taken_val {
+                    self.execute_tasks(list, ctx)?;
+                }
+                return Ok(());
+            }
+            (15, Some(b'S')) if stb == b"SetDynamicValue" => {
+                self.sync_views_fast();
+                let mut dk_val: Option<&Value> = None;
+                let mut k_val: Option<&Value> = None;
+                let mut val_v: Option<&Value> = None;
+                let mut rv_val: Option<&Value> = None;
+                for (k, v) in map {
+                    let kb = k.as_bytes();
+                    match (kb.len(), kb.first().copied()) {
+                        (10, Some(b'D')) if kb == b"DynamicKey" => dk_val = Some(v),
+                        (3, Some(b'K')) if kb == b"Key" => k_val = Some(v),
+                        (5, Some(b'V')) if kb == b"Value" => val_v = Some(v),
+                        (10, Some(b'R')) if kb == b"ResetValue" => rv_val = Some(v),
+                        _ => {}
+                    }
+                }
+                let kh = dk_val.or(k_val).and_then(parse_hash_from_value).unwrap_or(0);
+                let mut val = self.eval_dynamic_value(val_v.or(rv_val), ctx, 0.0);
+                if val < 0.0 && !self.non_negative_dynamics.is_empty() {
+                    if let Some(tid) = self.dyn_scope_entities(map, ctx).into_iter().next() {
+                        if self.non_negative_dynamics.contains(&(tid, kh)) {
+                            val = 0.0;
+                        }
+                    }
+                }
+                self.write_dynamic_scoped(map, ctx, kh, val)?;
+                return Ok(());
+            }
+            (25, Some(b'S')) if stb == b"SetDynamicValueByAddValue" => {
+                self.sync_views_fast();
+                let mut dk_val: Option<&Value> = None;
+                let mut k_val: Option<&Value> = None;
+                let mut add_val: Option<&Value> = None;
+                let mut val_v: Option<&Value> = None;
+                let mut min_v: Option<&Value> = None;
+                let mut max_v: Option<&Value> = None;
+                let mut scope = "";
+                for (k, v) in map {
+                    let kb = k.as_bytes();
+                    match (kb.len(), kb.first().copied()) {
+                        (10, Some(b'D')) if kb == b"DynamicKey" => dk_val = Some(v),
+                        (3, Some(b'K')) if kb == b"Key" => k_val = Some(v),
+                        (8, Some(b'A')) if kb == b"AddValue" => add_val = Some(v),
+                        (5, Some(b'V')) if kb == b"Value" => val_v = Some(v),
+                        (3, Some(b'M')) if kb == b"Min" => min_v = Some(v),
+                        (3, Some(b'M')) if kb == b"Max" => max_v = Some(v),
+                        (12, Some(b'C')) if kb == b"ContextScope" => {
+                            scope = v.as_str().unwrap_or("")
+                        }
+                        _ => {}
+                    }
+                }
+                let kh = dk_val.or(k_val).and_then(parse_hash_from_value).unwrap_or(0);
+                let delta = self.eval_dynamic_value(add_val.or(val_v), ctx, 0.0);
+                let lo = min_v.map(|v| self.eval_dynamic_value(Some(v), ctx, -1e18));
+                let hi = max_v.map(|v| self.eval_dynamic_value(Some(v), ctx, 1e18));
+                if scope == "ContextTaskTemplate"
+                    || (scope.is_empty()
+                        && ctx
+                            .template_dynamics
+                            .as_ref()
+                            .is_some_and(|td| td.contains_key(&kh)))
+                {
+                    let cur = self.resolve_hash_value(kh, ctx);
+                    let mut nxt = cur + delta;
+                    if let Some(mv) = lo {
+                        nxt = nxt.max(mv);
+                    }
+                    if let Some(mv) = hi {
+                        nxt = nxt.min(mv);
+                    }
+                    if let Some(td) = ctx.template_dynamics.as_mut() {
+                        td.insert(kh, nxt);
+                    } else {
+                        ctx.local_dynamics.insert(kh, nxt);
+                    }
+                } else {
+                    let targets = self.dyn_scope_entities(map, ctx);
+                    for tid in targets {
+                        let mod_cur = if let Some(uid) = ctx.modifier_uid {
+                            if scope == "Modifier" || scope == "ContextModifier" {
+                                self.modifier_engine
+                                    .get_modifier(uid)
+                                    .and_then(|m| m.dynamic_values.get(&kh).copied())
+                            } else if !matches!(
+                                scope,
+                                "ContextCaster" | "SummonerEntity" | "TargetEntity"
+                            ) {
+                                self.modifier_engine.get_modifier(uid).and_then(|m| {
+                                    let owner_ok =
+                                        !map.contains_key("TargetType") || tid == m.owner_id;
+                                    let belongs = owner_ok
+                                        && (m.dynamic_values.contains_key(&kh)
+                                            || self
+                                                .bundle
+                                                .lookup_modifier(&m.name, &m.ability_name)
+                                                .is_some_and(|def| {
+                                                    def.dynamic_float_keys.contains(&kh)
+                                                }));
+                                    if belongs {
+                                        m.dynamic_values.get(&kh).copied()
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let cur = mod_cur
+                            .or_else(|| self.entity_dynamics.get_str(&tid, kh))
+                            .unwrap_or_else(|| self.resolve_hash_value(kh, ctx));
+                        let mut nxt = cur + delta;
+                        if let Some(mv) = lo {
+                            nxt = nxt.max(mv);
+                        }
+                        if let Some(mv) = hi {
+                            nxt = nxt.min(mv);
+                        }
+                        self.write_dynamic_to_target(map, ctx, &tid, kh, nxt)?;
+                    }
+                }
+                return Ok(());
+            }
+            (14, Some(b'S')) if stb == b"SequenceConfig" => {
+                if let Some(Value::Array(list)) = map.get("TaskList") {
+                    self.execute_tasks(list, ctx)?;
+                }
+                return Ok(());
+            }
+            (14, Some(b'A')) if stb == b"ApplyOperation" => {
+                if let Some(Value::Array(list)) = map.get("TaskList") {
+                    self.execute_tasks(list, ctx)?;
+                }
+                return Ok(());
+            }
+            (23, Some(b'I')) if stb == b"IncludeTaskListTemplate" => {
+                self.exec_include_template(map, ctx)?;
+                return Ok(());
+            }
+            (29, Some(b'I')) if stb == b"IncludeGlobalTaskListTemplate" => {
+                self.exec_include_template(map, ctx)?;
+                return Ok(());
+            }
+            (22, Some(b'D')) if stb == b"DamageByAttackProperty" => {
+                self.exec_damage_by_attack_property(map, ctx)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+
         match short_t {
             // ==================== Control Flow ====================
             "SequenceConfig" | "ApplyOperation" => {
@@ -7755,9 +8036,8 @@ impl BattleWorld {
                                     })
                                     .unwrap_or(false);
                             if need_prop_sync {
-                                if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
-                                    m.properties.insert("ElationEchoPoint".to_string(), new_m);
-                                }
+                                self.modifier_engine
+                                    .stack_property(uid, "ElationEchoPoint", new_m, false, true);
                                 self.modifier_engine.invalidate_stat_cache(&tid);
                                 self.check_property_changes(Some(&tid))?;
                             }

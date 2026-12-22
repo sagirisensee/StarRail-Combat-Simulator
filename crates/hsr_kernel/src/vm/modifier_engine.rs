@@ -604,6 +604,7 @@ pub struct ModifierEngine {
     owner_flags_dirty: FxHashSet<String>,
     pub team_block_count: usize,
     pub team_block_uids: Vec<u64>,
+    owner_prop_uids: FxHashMap<String, Vec<u64>>,
 }
 
 impl ModifierEngine {
@@ -629,6 +630,40 @@ impl ModifierEngine {
             self.team_block_uids.swap_remove(pos);
             self.team_block_count = self.team_block_uids.len();
         }
+    }
+
+    #[inline]
+    fn mark_uid_has_props(&mut self, owner_id: &str, uid: u64) {
+        if owner_id.is_empty() {
+            return;
+        }
+        if let Some(list) = self.owner_prop_uids.get_mut(owner_id) {
+            if !list.contains(&uid) {
+                list.push(uid);
+            }
+        } else {
+            self.owner_prop_uids.insert(owner_id.to_string(), vec![uid]);
+        }
+    }
+
+    #[inline]
+    fn unmark_uid_has_props(&mut self, owner_id: &str, uid: u64) {
+        if let Some(list) = self.owner_prop_uids.get_mut(owner_id) {
+            if let Some(pos) = list.iter().position(|&u| u == uid) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                self.owner_prop_uids.remove(owner_id);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn owner_prop_uids_slice(&self, entity_id: &str) -> &[u64] {
+        self.owner_prop_uids
+            .get(entity_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     #[inline]
@@ -965,7 +1000,7 @@ impl ModifierEngine {
             return 1.0;
         }
         let mut mult = 1.0;
-        if let Some(uids) = self.by_owner.get(entity_id) {
+        if let Some(uids) = self.owner_prop_uids.get(entity_id) {
             for &uid in uids {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if !m.destroyed && !m.properties.is_empty() {
@@ -989,7 +1024,7 @@ impl ModifierEngine {
             return 0.0;
         };
         let mut total = 0.0;
-        if let Some(uids) = self.by_owner.get(entity_id) {
+        if let Some(uids) = self.owner_prop_uids.get(entity_id) {
             for &uid in uids {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if !m.destroyed && !m.properties.is_empty() {
@@ -1008,7 +1043,7 @@ impl ModifierEngine {
             return 0.0;
         }
         let mut total = 0.0;
-        if let Some(uids) = self.by_owner.get(entity_id) {
+        if let Some(uids) = self.owner_prop_uids.get(entity_id) {
             for &uid in uids {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if !m.destroyed && !m.properties.is_empty() {
@@ -1027,7 +1062,7 @@ impl ModifierEngine {
             return None;
         }
         let mut best: Option<f64> = None;
-        if let Some(uids) = self.by_owner.get(entity_id) {
+        if let Some(uids) = self.owner_prop_uids.get(entity_id) {
             for &uid in uids {
                 if let Some(m) = self.by_uid.get(&uid) {
                     if !m.destroyed && !m.properties.is_empty() {
@@ -1586,6 +1621,7 @@ impl ModifierEngine {
                         }
                     }
                 }
+                self.mark_uid_has_props(params.owner_id, uid);
                 if wrote_stat_prop || cleared_stat_prop {
                     self.invalidate_stat_cache(params.owner_id);
                 } else {
@@ -1639,6 +1675,9 @@ impl ModifierEngine {
         let owner_id = m.owner_id.clone();
         let props = std::mem::take(&mut m.properties);
         let conv = std::mem::take(&mut m.convert_properties);
+        if !props.is_empty() {
+            self.unmark_uid_has_props(&owner_id, uid);
+        }
         self.invalidate_stat_cache(&owner_id);
         Some((owner_id, props, conv))
     }
@@ -1650,6 +1689,7 @@ impl ModifierEngine {
         props: FxHashMap<String, f64>,
         conv: FxHashMap<String, f64>,
     ) {
+        let has_props = !props.is_empty();
         let owner_id = if let Some(m) = self.by_uid.get_mut(&uid) {
             m.properties = props;
             m.convert_properties = conv;
@@ -1658,6 +1698,11 @@ impl ModifierEngine {
             None
         };
         if let Some(oid) = owner_id {
+            if has_props {
+                self.mark_uid_has_props(&oid, uid);
+            } else {
+                self.unmark_uid_has_props(&oid, uid);
+            }
             self.invalidate_stat_cache(&oid);
         }
     }
@@ -1676,56 +1721,72 @@ impl ModifierEngine {
         let mut had_stat_props = false;
         let mut wrote_static = false;
         let mut wrote_stat_props = false;
-        let Some(m) = self.by_uid.get_mut(&uid) else {
-            return;
-        };
-        if m.destroyed {
-            return;
-        }
-        if !m.properties.is_empty() || !m.convert_properties.is_empty() {
-            had_props = true;
-            had_stat_props = m.properties.keys().any(|p| is_stat_affecting_prop(p));
-            m.properties.clear();
-            m.convert_properties.clear();
-        }
-        if let Some(def) =
-            bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
-        {
-            if !def.static_properties.is_empty() {
-                for (prop_name, spec) in &def.static_properties {
-                    let val = spec.eval(
-                        |h| {
-                            if let Some(bv) = m.resolve_bound_value(h) {
-                                return bv;
+        let owner_id = {
+            let Some(m) = self.by_uid.get_mut(&uid) else {
+                return;
+            };
+            if m.destroyed {
+                return;
+            }
+            if !m.properties.is_empty() || !m.convert_properties.is_empty() {
+                had_props = true;
+                had_stat_props = m.properties.keys().any(|p| is_stat_affecting_prop(p));
+                m.properties.clear();
+                m.convert_properties.clear();
+            }
+            if let Some(def) =
+                bundle.lookup_modifier_with_ref(&m.name, &m.reference_mod_name, &m.ability_name)
+            {
+                if !def.static_properties.is_empty() {
+                    for (prop_name, spec) in &def.static_properties {
+                        let val = spec.eval(
+                            |h| {
+                                if let Some(bv) = m.resolve_bound_value(h) {
+                                    return bv;
+                                }
+                                if let Some(&dv) = m.dynamic_values.get(&h) {
+                                    return dv;
+                                }
+                                hash_resolver(h)
+                            },
+                            0.0,
+                        );
+                        if val != 0.0 {
+                            if is_stat_affecting_prop(prop_name) {
+                                wrote_stat_props = true;
                             }
-                            if let Some(&dv) = m.dynamic_values.get(&h) {
-                                return dv;
+                            if let Some(v) = m.properties.get_mut(prop_name.as_str()) {
+                                *v += val;
+                            } else {
+                                m.properties.insert(prop_name.clone(), val);
                             }
-                            hash_resolver(h)
-                        },
-                        0.0,
-                    );
-                    if val != 0.0 {
-                        if is_stat_affecting_prop(prop_name) {
-                            wrote_stat_props = true;
+                            wrote_static = true;
                         }
-                        if let Some(v) = m.properties.get_mut(prop_name.as_str()) {
-                            *v += val;
-                        } else {
-                            m.properties.insert(prop_name.clone(), val);
-                        }
-                        wrote_static = true;
                     }
                 }
             }
-        }
-        if had_stat_props || wrote_stat_props {
-            if let Some(cache) = self.stat_cache_by_owner.get_mut(&m.owner_id) {
-                cache.valid_mask = 0;
+            if had_stat_props || wrote_stat_props {
+                if let Some(cache) = self.stat_cache_by_owner.get_mut(&m.owner_id) {
+                    cache.valid_mask = 0;
+                }
+                self.stat_epoch = self.stat_epoch.wrapping_add(1);
+            } else if had_props || wrote_static {
+                self.stat_epoch = self.stat_epoch.wrapping_add(1);
             }
-            self.stat_epoch = self.stat_epoch.wrapping_add(1);
-        } else if had_props || wrote_static {
-            self.stat_epoch = self.stat_epoch.wrapping_add(1);
+            if wrote_static {
+                Some((m.owner_id.clone(), true))
+            } else if had_props {
+                Some((m.owner_id.clone(), false))
+            } else {
+                None
+            }
+        };
+        if let Some((oid, has_now)) = owner_id {
+            if has_now {
+                self.mark_uid_has_props(&oid, uid);
+            } else {
+                self.unmark_uid_has_props(&oid, uid);
+            }
         }
     }
 
@@ -1738,60 +1799,71 @@ impl ModifierEngine {
         is_convert: bool,
         is_refresh: bool,
     ) {
-        let Some(m) = self.by_uid.get_mut(&uid) else {
-            return;
-        };
-        if m.destroyed {
-            return;
-        }
-        let changed = if is_refresh {
-            if let Some(v) = m.properties.get_mut(prop_name) {
-                let diff = v.to_bits() != value.to_bits();
-                *v = value;
-                diff
+        let (became_nonempty, owner_for_idx) = {
+            let Some(m) = self.by_uid.get_mut(&uid) else {
+                return;
+            };
+            if m.destroyed {
+                return;
+            }
+            let was_empty = m.properties.is_empty();
+            let changed = if is_refresh {
+                if let Some(v) = m.properties.get_mut(prop_name) {
+                    let diff = v.to_bits() != value.to_bits();
+                    *v = value;
+                    diff
+                } else {
+                    m.properties.insert(prop_name.to_string(), value);
+                    true
+                }
+            } else if let Some(v) = m.properties.get_mut(prop_name) {
+                *v += value;
+                value != 0.0
             } else {
                 m.properties.insert(prop_name.to_string(), value);
-                true
-            }
-        } else if let Some(v) = m.properties.get_mut(prop_name) {
-            *v += value;
-            value != 0.0
-        } else {
-            m.properties.insert(prop_name.to_string(), value);
-            value != 0.0
-        };
-        if let Some(base_prop) = convert_property_pair(prop_name) {
-            if is_refresh {
-                if let Some(v) = m.convert_properties.get_mut(base_prop) {
-                    *v = value;
+                value != 0.0
+            };
+            if let Some(base_prop) = convert_property_pair(prop_name) {
+                if is_refresh {
+                    if let Some(v) = m.convert_properties.get_mut(base_prop) {
+                        *v = value;
+                    } else {
+                        m.convert_properties.insert(base_prop.to_string(), value);
+                    }
+                } else if let Some(v) = m.convert_properties.get_mut(base_prop) {
+                    *v += value;
                 } else {
                     m.convert_properties.insert(base_prop.to_string(), value);
                 }
-            } else if let Some(v) = m.convert_properties.get_mut(base_prop) {
-                *v += value;
-            } else {
-                m.convert_properties.insert(base_prop.to_string(), value);
-            }
-        } else if is_convert {
-            if is_refresh {
-                if let Some(v) = m.convert_properties.get_mut(prop_name) {
-                    *v = value;
+            } else if is_convert {
+                if is_refresh {
+                    if let Some(v) = m.convert_properties.get_mut(prop_name) {
+                        *v = value;
+                    } else {
+                        m.convert_properties.insert(prop_name.to_string(), value);
+                    }
+                } else if let Some(v) = m.convert_properties.get_mut(prop_name) {
+                    *v += value;
                 } else {
                     m.convert_properties.insert(prop_name.to_string(), value);
                 }
-            } else if let Some(v) = m.convert_properties.get_mut(prop_name) {
-                *v += value;
-            } else {
-                m.convert_properties.insert(prop_name.to_string(), value);
             }
-        }
-        if changed {
-            if is_stat_affecting_prop(prop_name) {
-                if let Some(cache) = self.stat_cache_by_owner.get_mut(&m.owner_id) {
-                    cache.valid_mask = 0;
+            if changed {
+                if is_stat_affecting_prop(prop_name) {
+                    if let Some(cache) = self.stat_cache_by_owner.get_mut(&m.owner_id) {
+                        cache.valid_mask = 0;
+                    }
                 }
+                self.stat_epoch = self.stat_epoch.wrapping_add(1);
             }
-            self.stat_epoch = self.stat_epoch.wrapping_add(1);
+            let bn = was_empty && !m.properties.is_empty();
+            let oid = if bn { Some(m.owner_id.clone()) } else { None };
+            (bn, oid)
+        };
+        if became_nonempty {
+            if let Some(oid) = owner_for_idx {
+                self.mark_uid_has_props(&oid, uid);
+            }
         }
     }
 
@@ -2048,6 +2120,9 @@ impl ModifierEngine {
         }
         if let Some(list) = self.by_owner.get_mut(&owner_id) {
             list.retain(|&u| u != uid);
+        }
+        if had_props {
+            self.unmark_uid_has_props(&owner_id, uid);
         }
         if let Some(by_name) = self.by_owner_name.get_mut(&owner_id) {
             if let Some(list) = by_name.get_mut(&mod_name) {
@@ -2497,7 +2572,13 @@ impl ModifierEngine {
             self.one_more_per_turn_owners.insert(owner_id.clone());
         }
         let inst_has_team_block = !inst.destroyed && inst.behavior_flags.contains("TeamBlock");
+        let inst_has_props = !inst.destroyed && !inst.properties.is_empty();
         let _ = self.by_uid.insert(uid, inst);
+        if inst_has_props {
+            self.mark_uid_has_props(&owner_id, uid);
+        } else {
+            self.unmark_uid_has_props(&owner_id, uid);
+        }
         if inst_has_team_block {
             self.record_team_block_uid(uid);
         } else {
@@ -3557,5 +3638,80 @@ mod tests {
         eng.destroy_modifier(&bundle, a1.uid);
         assert!(!eng.has_apc_watcher_for_owner("E1"));
         assert!(!eng.has_apc_watchers());
+    }
+
+    #[test]
+    fn test_owner_prop_uids_index_lifecycle() {
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json(
+                "Ab_PropIdx",
+                &serde_json::json!({
+                    "Name": "Ab_PropIdx",
+                    "Modifiers": {
+                        "M_Empty": { "Stacking": "Multiple" },
+                        "M_Static": {
+                            "Stacking": "ReplaceByCaster",
+                            "Properties": { "BaseDamageMultiRatio": 1.25 }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let mut eng = ModifierEngine::new();
+        let e1 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "Hero",
+                    caster_id: "Hero",
+                    mod_name: "M_Empty",
+                    ability_name: "Ab_PropIdx",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert!(eng.owner_prop_uids_slice("Hero").is_empty());
+
+        let s1 = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "Hero",
+                    caster_id: "Hero",
+                    mod_name: "M_Static",
+                    ability_name: "Ab_PropIdx",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        assert_eq!(eng.owner_prop_uids_slice("Hero"), &[s1.uid]);
+        assert!((eng.get_base_damage_multi_ratio("Hero") - 1.25).abs() < 1e-12);
+
+        eng.stack_property(e1.uid, "BreakDamageExtraAddedRatio", 0.3, false, false);
+        assert_eq!(eng.owner_prop_uids_slice("Hero").len(), 2);
+        assert!((eng.get_modifier_property_sum("Hero", "BreakDamageExtraAddedRatio") - 0.3).abs() < 1e-12);
+
+        // Transient dip take & restore
+        let (oid, props, conv) = eng.take_modifier_props_for_transient_dip(s1.uid).unwrap();
+        assert_eq!(oid, "Hero");
+        assert!((eng.get_base_damage_multi_ratio("Hero") - 1.0).abs() < 1e-12);
+        assert_eq!(eng.owner_prop_uids_slice("Hero"), &[e1.uid]);
+        eng.restore_modifier_props_after_transient_dip(s1.uid, props, conv);
+        assert!((eng.get_base_damage_multi_ratio("Hero") - 1.25).abs() < 1e-12);
+        assert_eq!(eng.owner_prop_uids_slice("Hero").len(), 2);
+
+        // Reset on stack clears dynamic properties on M_Empty
+        eng.reset_properties_for_on_stack(&bundle, e1.uid, |_| 0.0);
+        assert_eq!(eng.owner_prop_uids_slice("Hero"), &[s1.uid]);
+        assert_eq!(eng.get_modifier_property_sum("Hero", "BreakDamageExtraAddedRatio"), 0.0);
+
+        // Destroy cleans up index
+        eng.destroy_modifier(&bundle, s1.uid);
+        assert!(eng.owner_prop_uids_slice("Hero").is_empty());
+        assert!((eng.get_base_damage_multi_ratio("Hero") - 1.0).abs() < 1e-12);
     }
 }

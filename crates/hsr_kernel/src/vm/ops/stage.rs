@@ -1144,6 +1144,7 @@ impl BattleWorld {
             } else {
                 self.entities[pos] = ent;
             }
+            self.mark_views_dirty();
         } else {
             let eid = EntityId(self.next_summon_eid);
             self.next_summon_eid += 1;

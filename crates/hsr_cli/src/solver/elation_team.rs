@@ -704,10 +704,10 @@ mod tests {
             },
             |_| 0.0,
         );
-        if let Some(m) = out
-            .and_then(|o| sim.world.modifier_engine.get_modifier_mut(o.uid))
-        {
-            m.properties.insert("ElationEchoPoint".to_string(), value);
+        if let Some(o) = out {
+            sim.world
+                .modifier_engine
+                .stack_property(o.uid, "ElationEchoPoint", value, false, true);
         }
     }
 
