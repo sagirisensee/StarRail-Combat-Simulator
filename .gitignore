@@ -43,5 +43,10 @@ web/public/data/
 target/
 *.whl
 
+# Local recorder binaries and scripts
+*.dll
+record_battle.py
+start_recorder.bat
+
 
 
