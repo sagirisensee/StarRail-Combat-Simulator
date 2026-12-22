@@ -1671,6 +1671,36 @@ pub struct CompiledModifyDamageDataEntry {
     pub is_set: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct CompiledStackProperty {
+    pub prop_name: Box<str>,
+    pub value: DynamicFloatSpec,
+    pub is_refresh: bool,
+    pub is_convert: bool,
+    pub alive_only_check: bool,
+    pub is_max_hp_prop: bool,
+    pub is_dirty_hp_ratio: bool,
+    pub is_speed_override: bool,
+    pub is_base_speed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModDynFunc {
+    Set,
+    Add,
+    Sub,
+    Mul,
+    MaxSet,
+    MinSet,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledSetModifierDynamicValue {
+    pub key_hash: i32,
+    pub value: DynamicFloatSpec,
+    pub func: ModDynFunc,
+}
+
 /// Direct pre-compiled task IR node for the hottest `ConfigAbility` control-flow and leaf tasks.
 #[derive(Debug, Clone)]
 pub enum CompiledTask {
@@ -1685,6 +1715,8 @@ pub enum CompiledTask {
     SetDynamicValue(Box<CompiledSetDynamicValue>),
     SetDynamicValueByAddValue(Box<CompiledSetDynamicValueByAddValue>),
     ModifyDamageData(Box<[CompiledModifyDamageDataEntry]>),
+    StackProperty(Box<CompiledStackProperty>),
+    SetModifierDynamicValue(Box<CompiledSetModifierDynamicValue>),
     Raw(Value),
 }
 
@@ -1903,6 +1935,76 @@ pub fn compile_task_list(tasks: &[Value]) -> Arc<[CompiledTask]> {
                         CompiledTask::ModifyDamageData(entries.into_boxed_slice())
                     }
                 }
+                "StackProperty" | "ModifyProperty" => {
+                    let prop_name = map.get("Property").and_then(Value::as_str).unwrap_or("");
+                    if short == "ModifyProperty" && prop_name == "CurExtraSpecialSP" {
+                        CompiledTask::Raw(task.clone())
+                    } else {
+                        let value = map
+                            .get("ModifyValue")
+                            .or_else(|| map.get("PropertyValue"))
+                            .or_else(|| map.get("Value"))
+                            .map(|v| DynamicFloatSpec::from_json(v, 0.0))
+                            .unwrap_or(DynamicFloatSpec::Fixed(0.0));
+                        let is_refresh = map
+                            .get("IsRefresh")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            || short == "ModifyProperty";
+                        CompiledTask::StackProperty(Box::new(CompiledStackProperty {
+                            prop_name: prop_name.into(),
+                            value,
+                            is_refresh,
+                            is_convert: prop_name.ends_with("Convert"),
+                            alive_only_check: short == "StackProperty"
+                                && map
+                                    .get("AliveOnly")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true),
+                            is_max_hp_prop: crate::vm::modifier_engine::is_max_hp_affecting_prop(
+                                prop_name,
+                            ),
+                            is_dirty_hp_ratio: prop_name == "DirtyHPRatio",
+                            is_speed_override: prop_name == "SpeedOverride",
+                            is_base_speed: prop_name == "BaseSpeed",
+                        }))
+                    }
+                }
+                "SetModifierDynamicValue" => {
+                    if map.contains_key("ModifierName") || map.contains_key("TargetType") {
+                        CompiledTask::Raw(task.clone())
+                    } else {
+                        let key_hash = map
+                            .get("DynamicKey")
+                            .or_else(|| map.get("Key"))
+                            .and_then(parse_hash_from_value)
+                            .unwrap_or(0);
+                        let value = map
+                            .get("NewValue")
+                            .or_else(|| map.get("Value"))
+                            .map(|v| DynamicFloatSpec::from_json(v, 0.0))
+                            .unwrap_or(DynamicFloatSpec::Fixed(0.0));
+                        let func = match map
+                            .get("ModifyFunction")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Set")
+                        {
+                            "Add" => ModDynFunc::Add,
+                            "Sub" | "Minus" => ModDynFunc::Sub,
+                            "Multiply" | "Mul" => ModDynFunc::Mul,
+                            "MaxSet" => ModDynFunc::MaxSet,
+                            "MinSet" => ModDynFunc::MinSet,
+                            _ => ModDynFunc::Set,
+                        };
+                        CompiledTask::SetModifierDynamicValue(Box::new(
+                            CompiledSetModifierDynamicValue {
+                                key_hash,
+                                value,
+                                func,
+                            },
+                        ))
+                    }
+                }
                 _ => CompiledTask::Raw(task.clone()),
             }
         })
@@ -2009,7 +2111,10 @@ fn index_compiled_slice_postfix(
                 index_compiled_slice_postfix(success, postfix_cache);
                 index_compiled_slice_postfix(failed, postfix_cache);
             }
-            CompiledTask::IncludeTemplate(_) | CompiledTask::ModifyDamageData(_) => {}
+            CompiledTask::IncludeTemplate(_)
+            | CompiledTask::ModifyDamageData(_)
+            | CompiledTask::StackProperty(_)
+            | CompiledTask::SetModifierDynamicValue(_) => {}
             CompiledTask::SetDynamicValue(s) => index_value_postfix(&s.raw, postfix_cache),
             CompiledTask::SetDynamicValueByAddValue(s) => {
                 index_value_postfix(&s.raw, postfix_cache)

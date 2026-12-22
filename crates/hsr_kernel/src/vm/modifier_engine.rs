@@ -242,7 +242,7 @@ fn accumulate_stat_entry(
 fn compute_stat_table_into(
     out: &mut [(f64, f64); STAT_TYPE_COUNT],
     by_owner: &FxHashMap<String, Vec<u64>>,
-    by_uid: &FxHashMap<u64, VmModifierInstance>,
+    by_uid: &ModifierMap,
     deferred_prev_props_by_uid: &FxHashMap<u64, FxHashMap<String, f64>>,
     reinit_zero_props_by_owner: &FxHashMap<String, FxHashSet<String>>,
     entity_name: &str,
@@ -667,11 +667,112 @@ pub struct DispatchedCallbackRef {
     pub ability_name: String,
 }
 
+/// Compact sparse-set map keyed by dense monotonic `uid: u64` for zero-hash O(1) modifier lookups
+/// and cache-friendly contiguous iteration over live instances.
+#[derive(Debug, Default, Clone)]
+pub struct ModifierMap {
+    dense: Vec<VmModifierInstance>,
+    uid_to_slot: Vec<u32>,
+}
+
+impl ModifierMap {
+    #[inline]
+    pub fn get(&self, uid: &u64) -> Option<&VmModifierInstance> {
+        let idx = *self.uid_to_slot.get(*uid as usize)?;
+        if idx == u32::MAX {
+            None
+        } else {
+            self.dense.get(idx as usize)
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, uid: &u64) -> Option<&mut VmModifierInstance> {
+        let idx = *self.uid_to_slot.get(*uid as usize)?;
+        if idx == u32::MAX {
+            None
+        } else {
+            self.dense.get_mut(idx as usize)
+        }
+    }
+
+    #[inline]
+    pub fn contains_key(&self, uid: &u64) -> bool {
+        self.uid_to_slot
+            .get(*uid as usize)
+            .is_some_and(|&idx| idx != u32::MAX)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.dense.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.dense.is_empty()
+    }
+
+    #[inline]
+    pub fn values(&self) -> std::slice::Iter<'_, VmModifierInstance> {
+        self.dense.iter()
+    }
+
+    #[inline]
+    pub fn values_mut(&mut self) -> std::slice::IterMut<'_, VmModifierInstance> {
+        self.dense.iter_mut()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &VmModifierInstance)> {
+        self.dense.iter().map(|m| (&m.uid, m))
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = &u64> {
+        self.dense.iter().map(|m| &m.uid)
+    }
+
+    pub fn insert(&mut self, uid: u64, inst: VmModifierInstance) -> Option<VmModifierInstance> {
+        let u = uid as usize;
+        if u >= self.uid_to_slot.len() {
+            self.uid_to_slot.resize(u + 1, u32::MAX);
+        }
+        let existing = self.uid_to_slot[u];
+        if existing != u32::MAX {
+            return Some(std::mem::replace(&mut self.dense[existing as usize], inst));
+        }
+        let slot = self.dense.len() as u32;
+        self.dense.push(inst);
+        self.uid_to_slot[u] = slot;
+        None
+    }
+
+    pub fn remove(&mut self, uid: &u64) -> Option<VmModifierInstance> {
+        let u = *uid as usize;
+        let slot = *self.uid_to_slot.get(u)?;
+        if slot == u32::MAX {
+            return None;
+        }
+        self.uid_to_slot[u] = u32::MAX;
+        let removed = self.dense.swap_remove(slot as usize);
+        if let Some(moved) = self.dense.get(slot as usize) {
+            self.uid_to_slot[moved.uid as usize] = slot;
+        }
+        Some(removed)
+    }
+
+    pub fn clear(&mut self) {
+        self.dense.clear();
+        self.uid_to_slot.clear();
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ModifierEngine {
     next_uid: u64,
     next_order: u64,
-    pub by_uid: FxHashMap<u64, VmModifierInstance>,
+    pub by_uid: ModifierMap,
     pub by_owner: FxHashMap<String, Vec<u64>>,
     by_owner_name: FxHashMap<String, FxHashMap<String, Vec<u64>>>,
     by_event_hot: [Vec<u64>; crate::vm::ir::HOT_EVENT_COUNT],
@@ -2981,7 +3082,7 @@ impl ModifierEngine {
     }
 
     fn insert_watcher_sorted(
-        by_uid: &FxHashMap<u64, VmModifierInstance>,
+        by_uid: &ModifierMap,
         list: &mut Vec<u64>,
         uid: u64,
         spawn_order: u64,
@@ -4137,5 +4238,79 @@ mod tests {
             |_| 0.0,
         );
         assert!(eng.owner_stat_epoch("AllyB") > b0);
+    }
+
+    #[test]
+    fn test_modifier_map_sparse_set_lifecycle() {
+        let mut eng = ModifierEngine::default();
+        let mut bundle = CompiledAbilityBundle::new();
+        bundle
+            .load_ability_json("Ab_Map", r#"{"Modifiers":{"M_A":{}}}"#)
+            .unwrap();
+        let out = eng
+            .add_modifier(
+                &bundle,
+                AddModifierParams {
+                    owner_id: "Hero",
+                    caster_id: "Hero",
+                    mod_name: "M_A",
+                    ability_name: "Ab_Map",
+                    ..Default::default()
+                },
+                |_| 0.0,
+            )
+            .unwrap();
+        let base = eng.get_modifier(out.uid).unwrap().clone();
+
+        let mut map = ModifierMap::default();
+        assert!(map.is_empty());
+        assert!(map.get(&1).is_none());
+
+        let mk = |uid: u64, name: &str| {
+            let mut m = base.clone();
+            m.uid = uid;
+            m.name = name.to_string();
+            m
+        };
+
+        assert!(map.insert(1, mk(1, "A")).is_none());
+        assert!(map.insert(5, mk(5, "B")).is_none());
+        assert!(map.insert(3, mk(3, "C")).is_none());
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&1).unwrap().name, "A");
+        assert_eq!(map.get(&5).unwrap().name, "B");
+        assert_eq!(map.get(&3).unwrap().name, "C");
+
+        // Overwrite existing slot
+        let prev = map.insert(5, mk(5, "B2")).unwrap();
+        assert_eq!(prev.name, "B");
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&5).unwrap().name, "B2");
+
+        // Mutate in place
+        map.get_mut(&1).unwrap().name = "A2".to_string();
+        assert_eq!(map.get(&1).unwrap().name, "A2");
+
+        // Remove middle (triggers swap_remove with last element uid=3)
+        let rem = map.remove(&5).unwrap();
+        assert_eq!(rem.name, "B2");
+        assert!(map.remove(&5).is_none());
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&3).unwrap().name, "C");
+        assert_eq!(map.get(&1).unwrap().name, "A2");
+
+        // Remove first, verify remaining
+        assert_eq!(map.remove(&1).unwrap().name, "A2");
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&3).unwrap().name, "C");
+
+        // Re-insert into previously removed uid
+        assert!(map.insert(5, mk(5, "B3")).is_none());
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&5).unwrap().name, "B3");
+
+        map.clear();
+        assert!(map.is_empty());
+        assert!(map.get(&3).is_none());
     }
 }

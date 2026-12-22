@@ -2497,6 +2497,94 @@ impl BattleWorld {
                 }
                 Ok(())
             }
+            CT::StackProperty(sp) => {
+                self.task_count += 1;
+                let val = sp.value.eval(|h| self.resolve_hash_value(h, ctx), 0.0);
+                if let Some(uid) = ctx.modifier_uid {
+                    let is_deferred = self.deferred_hp_sync_uids.contains(&uid);
+                    let owner_opt = self
+                        .modifier_engine
+                        .get_modifier(uid)
+                        .map(|m| m.owner_id.clone());
+                    if sp.alive_only_check {
+                        if let Some(oid) = owner_opt.as_deref() {
+                            if oid != "__LEVEL__"
+                                && oid != "__LIGHT_TEAM__"
+                                && self.get_entity(oid).is_some_and(|e| e.vm_limbo_pending)
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let old_max = if !is_deferred && sp.is_max_hp_prop {
+                        owner_opt.as_deref().map(|oid| {
+                            self.calculate_entity_stat(oid, StatType::MaxHpPercent, false, None)
+                        })
+                    } else {
+                        None
+                    };
+                    self.modifier_engine.stack_property(
+                        uid,
+                        sp.prop_name.as_ref(),
+                        val,
+                        sp.is_convert,
+                        sp.is_refresh,
+                    );
+                    if !is_deferred {
+                        if let Some(oid) = owner_opt {
+                            if sp.is_dirty_hp_ratio {
+                                self.recompute_dirty_hp_ratio(&oid)?;
+                            } else if sp.is_speed_override {
+                                let cur_val = self
+                                    .modifier_engine
+                                    .get_modifier(uid)
+                                    .and_then(|m| m.properties.get("SpeedOverride").copied())
+                                    .unwrap_or(val);
+                                self.apply_speed_override_side_effect(&oid, cur_val);
+                            } else if sp.is_base_speed {
+                                self.recompute_countdown_base_speed(&oid);
+                            }
+                            if let Some(om) = old_max {
+                                self.sync_entity_hp_after_max_hp_change(&oid, om, false);
+                            }
+                            self.check_property_changes(Some(&oid))?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            CT::SetModifierDynamicValue(smdv) => {
+                self.task_count += 1;
+                if let Some(uid) = ctx.modifier_uid {
+                    let val = smdv.value.eval(|h| self.resolve_hash_value(h, ctx), 0.0);
+                    let old_val = self
+                        .modifier_engine
+                        .get_modifier(uid)
+                        .and_then(|m| m.dynamic_values.get(&smdv.key_hash).copied())
+                        .unwrap_or(0.0);
+                    let new_val = match smdv.func {
+                        crate::vm::ir::ModDynFunc::Add => old_val + val,
+                        crate::vm::ir::ModDynFunc::Sub => old_val - val,
+                        crate::vm::ir::ModDynFunc::Mul => old_val * val,
+                        crate::vm::ir::ModDynFunc::MaxSet => old_val.max(val),
+                        crate::vm::ir::ModDynFunc::MinSet => old_val.min(val),
+                        crate::vm::ir::ModDynFunc::Set => val,
+                    };
+                    if let Some(m) = self.modifier_engine.get_modifier_mut_preserving_flags(uid) {
+                        m.dynamic_values.insert(smdv.key_hash, new_val);
+                    }
+                    if (new_val - old_val).abs() > 1e-12 {
+                        self.check_dynamic_value_changes(
+                            None,
+                            Some(uid),
+                            smdv.key_hash,
+                            old_val,
+                            new_val,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
             CT::Raw(v) => self.execute_task(v, ctx),
         }
     }
