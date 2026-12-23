@@ -722,6 +722,32 @@ export interface ManualDecision {
   casts?: Array<{ actor: string; target?: string | null }>;
 }
 
+export interface ManualCombatHit {
+  target: string;
+  damage: number;
+  element: string;
+  is_crit: boolean;
+  toughness_damage: number;
+}
+
+export interface ManualTimelineEvent {
+  seq: number;
+  av: number;
+  cycle: number;
+  wave: number;
+  side: ActionSide;
+  actor: string;
+  is_enemy: boolean;
+  is_ult: boolean;
+  action_type: string;
+  skill_id: number;
+  skill_name: string;
+  damage: number;
+  sp_after: number | null;
+  targets?: string[];
+  hits?: ManualCombatHit[];
+}
+
 export interface ManualBattleState {
   av: number;
   cycle: number;
@@ -737,21 +763,7 @@ export interface ManualBattleState {
   allies: StageAllyUnit[];
   enemies: StageEnemyUnit[];
   action_bar: ActionBarToken[];
-  timeline: Array<{
-    seq: number;
-    av: number;
-    cycle: number;
-    wave: number;
-    side: ActionSide;
-    actor: string;
-    is_enemy: boolean;
-    is_ult: boolean;
-    action_type: string;
-    skill_id: number;
-    skill_name: string;
-    damage: number;
-    sp_after: number | null;
-  }>;
+  timeline: ManualTimelineEvent[];
   prompt: ManualPrompt | null;
 }
 

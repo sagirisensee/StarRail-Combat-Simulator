@@ -3293,6 +3293,7 @@ fn capture_manual_state(
     });
     let action_bar_json: Vec<Value> = action_bar.into_iter().take(12).map(|(_, _, v)| v).collect();
 
+    let mut used_dmg = vec![false; sim.world.damage_log.len()];
     let timeline: Vec<Value> = sim
         .turn_log
         .iter()
@@ -3308,6 +3309,74 @@ fn capture_manual_state(
             } else {
                 "ally"
             };
+            let mut matched_indices: Vec<usize> = Vec::new();
+            if ev.damage_dealt > 0.0 || !ev.targets.is_empty() {
+                if !ev.ability_name.is_empty() {
+                    for (di, de) in sim.world.damage_log.iter().enumerate() {
+                        if used_dmg[di] {
+                            continue;
+                        }
+                        if (de.av - ev.av).abs() < 1e-3
+                            && de.attacker_id == ev.actor_name
+                            && de.ability_name == ev.ability_name
+                            && (ev.targets.is_empty() || ev.targets.contains(&de.target_id))
+                        {
+                            matched_indices.push(di);
+                        }
+                    }
+                }
+                if matched_indices.is_empty() {
+                    let mut acc = 0.0_f64;
+                    for (di, de) in sim.world.damage_log.iter().enumerate() {
+                        if used_dmg[di] {
+                            continue;
+                        }
+                        if (de.av - ev.av).abs() < 1e-3
+                            && de.attacker_id == ev.actor_name
+                            && (ev.targets.is_empty() || ev.targets.contains(&de.target_id))
+                        {
+                            let d = de.breakdown.final_damage;
+                            if ev.damage_dealt > 0.0
+                                && !matched_indices.is_empty()
+                                && acc + d > ev.damage_dealt + 1e-2
+                            {
+                                break;
+                            }
+                            matched_indices.push(di);
+                            acc += d;
+                        }
+                    }
+                }
+            }
+            let mut hit_order: Vec<String> = Vec::new();
+            let mut hit_agg: FxHashMap<String, (f64, String, bool, f64)> = FxHashMap::default();
+            for di in matched_indices {
+                used_dmg[di] = true;
+                let de = &sim.world.damage_log[di];
+                let entry = hit_agg.entry(de.target_id.clone()).or_insert_with(|| {
+                    hit_order.push(de.target_id.clone());
+                    (0.0, de.element.clone(), false, 0.0)
+                });
+                entry.0 += de.breakdown.final_damage;
+                if entry.1.is_empty() && !de.element.is_empty() {
+                    entry.1 = de.element.clone();
+                }
+                entry.2 |= de.breakdown.is_crit;
+                entry.3 += de.toughness_damage;
+            }
+            let hits_json: Vec<Value> = hit_order
+                .into_iter()
+                .map(|tgt| {
+                    let (dmg, elem, is_crit, tough) = hit_agg.remove(&tgt).unwrap_or_default();
+                    json!({
+                        "target": tgt,
+                        "damage": round1(dmg),
+                        "element": elem,
+                        "is_crit": is_crit,
+                        "toughness_damage": round1(tough),
+                    })
+                })
+                .collect();
             json!({
                 "seq": idx + 1,
                 "av": round2(ev.av),
@@ -3322,6 +3391,8 @@ fn capture_manual_state(
                 "skill_name": ev.ability_name,
                 "damage": round2(ev.damage_dealt),
                 "sp_after": ev.sp_after,
+                "targets": ev.targets,
+                "hits": hits_json,
             })
         })
         .collect();

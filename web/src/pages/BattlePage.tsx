@@ -1,9 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Bot, RotateCcw, Save, Shield, Swords, Undo2, X, Zap } from 'lucide-react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Bot, Crosshair, FastForward, RotateCcw, Save, Shield, Swords, Undo2, X, Zap } from 'lucide-react';
 import { AvatarMedallion } from '../components/AvatarMedallion';
 import { resolveSkillType, shouldShowSkillTypeBadge } from '../lib/dict';
 import { useWorkspace } from '../state/workspace';
-import type { StageAllyUnit, StageEnemyUnit } from '../types';
+import type { ManualTimelineEvent, StageAllyUnit, StageEnemyUnit } from '../types';
 
 const ELEMENT_CN_MAP: Record<string, string> = {
   Physical: '物理',
@@ -15,6 +15,43 @@ const ELEMENT_CN_MAP: Record<string, string> = {
   Quantum: '量子',
   Imaginary: '虚数',
 };
+
+const ELEMENT_COLOR_MAP: Record<string, string> = {
+  Physical: '#e5e7eb',
+  Fire: '#ff7a59',
+  Ice: '#7dd3fc',
+  Lightning: '#c084fc',
+  Thunder: '#c084fc',
+  Wind: '#4ade80',
+  Quantum: '#818cf8',
+  Imaginary: '#facc15',
+};
+
+interface ActiveVfxBeam {
+  key: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  color: string;
+}
+
+interface ActiveDmgPopup {
+  key: string;
+  x: number;
+  y: number;
+  damage: number;
+  isCrit: boolean;
+  isEnemyHit: boolean;
+  toughnessDamage: number;
+}
+
+interface ActiveVfxFrame {
+  event: ManualTimelineEvent;
+  beams: ActiveVfxBeam[];
+  popups: ActiveDmgPopup[];
+  hitTargets: Set<string>;
+}
 
 function formatElementCn(el: string): string {
   return ELEMENT_CN_MAP[el] ?? el;
@@ -28,7 +65,7 @@ function formatBattleSkillLabel(skillName: string, actionType: string): string {
     if (low.includes('insert') || low.includes('followup')) return '追加攻击';
     if (low.includes('skill02') || low.includes('bpskill') || low === 'skill ') return '战技';
     if (low.includes('skill01') || low.includes('basic') || low.includes('normal')) return '普攻';
-    if (low.includes('enemy')) return '敌方行动';
+    if (low.includes('enemy')) return '敌方攻击';
     return '技能释放';
   }
   return skillName;
@@ -54,6 +91,19 @@ export const BattlePage: React.FC = () => {
   const [pendingUltActor, setPendingUltActor] = useState<StageAllyUnit | null>(null);
   const [inspectModsUnit, setInspectModsUnit] = useState<StageAllyUnit | StageEnemyUnit | null>(null);
   const [logOpen, setLogOpen] = useState(true);
+  const [playbackSpeed, setPlaybackSpeed] = useState<1 | 2 | 0>(1);
+  const [playbackQueue, setPlaybackQueue] = useState<ManualTimelineEvent[]>([]);
+  const [activeEvent, setActiveEvent] = useState<ManualTimelineEvent | null>(null);
+  const [vfxFrame, setVfxFrame] = useState<ActiveVfxFrame | null>(null);
+
+  const stageFieldRef = useRef<HTMLDivElement | null>(null);
+  const unitRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const lastSeenSeqRef = useRef<number>(0);
+
+  const setUnitRef = useCallback((name: string) => (el: HTMLDivElement | null) => {
+    if (el) unitRefs.current.set(name, el);
+    else unitRefs.current.delete(name);
+  }, []);
 
   useEffect(() => {
     if (backendOk && session && session.pre_battle_team.length > 0 && !manualStepData && !manualBusy) {
@@ -72,6 +122,205 @@ export const BattlePage: React.FC = () => {
 
   const state = manualStepData?.state ?? null;
   const prompt = state?.prompt ?? null;
+
+  const visibleBattleLog = useMemo(
+    () =>
+      (state?.timeline ?? []).filter(
+        (row) => !row.actor.startsWith('__') && !(row.actor.startsWith('BattleEvent_') && row.damage <= 0),
+      ),
+    [state?.timeline],
+  );
+
+  // 检测新生成的我方/敌方行动事件并推入演出队列
+  useEffect(() => {
+    if (!state) {
+      lastSeenSeqRef.current = 0;
+      setPlaybackQueue([]);
+      setActiveEvent(null);
+      setVfxFrame(null);
+      return;
+    }
+    const maxSeq = state.timeline.length > 0 ? state.timeline[state.timeline.length - 1].seq : 0;
+    if (maxSeq < lastSeenSeqRef.current) {
+      // 撤销或重开：立刻清空旧演出队列
+      lastSeenSeqRef.current = maxSeq;
+      setPlaybackQueue([]);
+      setActiveEvent(null);
+      setVfxFrame(null);
+      return;
+    }
+    if (maxSeq > lastSeenSeqRef.current) {
+      const prev = lastSeenSeqRef.current;
+      lastSeenSeqRef.current = maxSeq;
+      if (playbackSpeed === 0) {
+        return;
+      }
+      const added = visibleBattleLog.filter((row) => row.seq > prev);
+      if (added.length > 0) {
+        // 避免托管跳过几十回合时排队过久，只保留最近 8 条做动画
+        const slice = added.length > 8 ? added.slice(-8) : added;
+        setPlaybackQueue((q) => [...q, ...slice]);
+      }
+    }
+  }, [playbackSpeed, state, visibleBattleLog]);
+
+  // 逐帧驱动播放队列
+  useEffect(() => {
+    if (playbackSpeed === 0) {
+      if (playbackQueue.length > 0) setPlaybackQueue([]);
+      if (activeEvent) setActiveEvent(null);
+      if (vfxFrame) setVfxFrame(null);
+      return;
+    }
+    if (activeEvent) {
+      const dur = playbackSpeed === 2 ? 290 : 580;
+      const timer = window.setTimeout(() => {
+        setActiveEvent(null);
+        setVfxFrame(null);
+      }, dur);
+      return () => window.clearTimeout(timer);
+    }
+    if (playbackQueue.length > 0) {
+      const [next, ...rest] = playbackQueue;
+      setPlaybackQueue(rest);
+      setActiveEvent(next);
+    }
+  }, [activeEvent, playbackQueue, playbackSpeed, vfxFrame]);
+
+  // 根据 DOM 坐标生成攻击射线、命中闪烁与飘字
+  useLayoutEffect(() => {
+    if (!activeEvent || !stageFieldRef.current) {
+      setVfxFrame(null);
+      return;
+    }
+    const containerRect = stageFieldRef.current.getBoundingClientRect();
+    if (containerRect.width <= 0 || containerRect.height <= 0) {
+      setVfxFrame(null);
+      return;
+    }
+
+    const getCenter = (name: string): { x: number; y: number } | null => {
+      const el = unitRefs.current.get(name);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return {
+        x: r.left - containerRect.left + r.width / 2,
+        y: r.top - containerRect.top + r.height / 2,
+      };
+    };
+
+    const isEnemyAtk = activeEvent.is_enemy;
+    const fromPt =
+      getCenter(activeEvent.actor) ?? {
+        x: containerRect.width / 2,
+        y: isEnemyAtk ? containerRect.height * 0.18 : containerRect.height * 0.82,
+      };
+
+    const fallbackTargets =
+      activeEvent.hits && activeEvent.hits.length > 0
+        ? activeEvent.hits.map((h) => h.target)
+        : activeEvent.targets && activeEvent.targets.length > 0
+          ? activeEvent.targets
+          : [];
+
+    const beamColor = isEnemyAtk
+      ? '#ff4769'
+      : activeEvent.is_ult
+        ? '#f5ca69'
+        : ELEMENT_COLOR_MAP[activeEvent.hits?.[0]?.element ?? ''] ?? '#5be3c6';
+
+    const hitTargets = new Set<string>();
+    const beams: ActiveVfxBeam[] = [];
+    const popups: ActiveDmgPopup[] = [];
+
+    if (activeEvent.hits && activeEvent.hits.length > 0) {
+      activeEvent.hits.forEach((hit, idx) => {
+        hitTargets.add(hit.target);
+        const toPt =
+          getCenter(hit.target) ?? {
+            x: containerRect.width / 2 + (idx - (activeEvent.hits!.length - 1) / 2) * 80,
+            y: isEnemyAtk ? containerRect.height * 0.78 : containerRect.height * 0.22,
+          };
+        beams.push({
+          key: `${activeEvent.seq}-b-${hit.target}-${idx}`,
+          x1: fromPt.x,
+          y1: fromPt.y,
+          x2: toPt.x,
+          y2: toPt.y,
+          color: beamColor,
+        });
+        popups.push({
+          key: `${activeEvent.seq}-p-${hit.target}-${idx}`,
+          x: toPt.x,
+          y: toPt.y - 16,
+          damage: hit.damage,
+          isCrit: hit.is_crit,
+          isEnemyHit: isEnemyAtk,
+          toughnessDamage: hit.toughness_damage,
+        });
+      });
+    } else if (fallbackTargets.length > 0) {
+      fallbackTargets.forEach((tgt, idx) => {
+        hitTargets.add(tgt);
+        const toPt =
+          getCenter(tgt) ?? {
+            x: containerRect.width / 2 + (idx - (fallbackTargets.length - 1) / 2) * 80,
+            y: isEnemyAtk ? containerRect.height * 0.78 : containerRect.height * 0.22,
+          };
+        beams.push({
+          key: `${activeEvent.seq}-b-${tgt}-${idx}`,
+          x1: fromPt.x,
+          y1: fromPt.y,
+          x2: toPt.x,
+          y2: toPt.y,
+          color: beamColor,
+        });
+        if (activeEvent.damage > 0 && idx === 0) {
+          popups.push({
+            key: `${activeEvent.seq}-p-${tgt}-${idx}`,
+            x: toPt.x,
+            y: toPt.y - 16,
+            damage: activeEvent.damage,
+            isCrit: false,
+            isEnemyHit: isEnemyAtk,
+            toughnessDamage: 0,
+          });
+        }
+      });
+    } else if (activeEvent.damage > 0 || isEnemyAtk) {
+      const toPt = {
+        x: containerRect.width / 2,
+        y: isEnemyAtk ? containerRect.height * 0.78 : containerRect.height * 0.22,
+      };
+      beams.push({
+        key: `${activeEvent.seq}-b-center`,
+        x1: fromPt.x,
+        y1: fromPt.y,
+        x2: toPt.x,
+        y2: toPt.y,
+        color: beamColor,
+      });
+      if (activeEvent.damage > 0) {
+        popups.push({
+          key: `${activeEvent.seq}-p-center`,
+          x: toPt.x,
+          y: toPt.y - 16,
+          damage: activeEvent.damage,
+          isCrit: false,
+          isEnemyHit: isEnemyAtk,
+          toughnessDamage: 0,
+        });
+      }
+    }
+
+    setVfxFrame({ event: activeEvent, beams, popups, hitTargets });
+  }, [activeEvent]);
+
+  const skipPlayback = useCallback(() => {
+    setPlaybackQueue([]);
+    setActiveEvent(null);
+    setVfxFrame(null);
+  }, []);
 
   useEffect(() => {
     setPendingUltActor(null);
@@ -107,6 +356,154 @@ export const BattlePage: React.FC = () => {
     }
     return [];
   }, [prompt]);
+
+  const visibleAllies = useMemo(
+    () => (state?.allies ?? []).filter((al) => !(al.is_memosprite && !al.alive)),
+    [state?.allies],
+  );
+
+  const primaryAllies = useMemo(
+    () => visibleAllies.filter((al) => !al.is_memosprite),
+    [visibleAllies],
+  );
+
+  const submitAllyUltCast = useCallback(
+    (actor: string, target: string | null) => {
+      skipPlayback();
+      if (prompt?.kind === 'ultimate_window') {
+        void submitManualDecision({ kind: 'ult', casts: [{ actor, target }] });
+      } else {
+        void submitManualDecision({
+          kind: 'ult_now',
+          actor,
+          before_actor: currentActorName || undefined,
+          target,
+        });
+      }
+    },
+    [currentActorName, prompt?.kind, skipPlayback, submitManualDecision],
+  );
+
+  const handleTriggerAllyUlt = useCallback(
+    (al: StageAllyUnit) => {
+      if (manualBusy || !al.can_ult || !al.alive) return;
+      const cands = al.ult_candidates ?? [];
+      if (cands.length === 0) {
+        setPendingUltActor(null);
+        submitAllyUltCast(al.name, null);
+      } else {
+        setPendingUltActor((cur) => (cur?.name === al.name ? null : al));
+      }
+    },
+    [manualBusy, submitAllyUltCast],
+  );
+
+  const handleBasicClick = useCallback(() => {
+    if (manualBusy || (prompt?.kind !== 'turn_action' && prompt?.kind !== 'insert_action')) return;
+    skipPlayback();
+    const basicTarget =
+      prompt.basic_targets.length === 0
+        ? null
+        : prompt.basic_targets.includes(selectedTarget)
+          ? selectedTarget
+          : prompt.basic_targets[0];
+    void submitManualDecision({
+      kind: prompt.kind === 'insert_action' ? 'insert' : 'turn',
+      actor: prompt.actor,
+      action: 'basic',
+      target: basicTarget,
+    });
+  }, [manualBusy, prompt, selectedTarget, skipPlayback, submitManualDecision]);
+
+  const handleSkillClick = useCallback(() => {
+    if (
+      manualBusy ||
+      (prompt?.kind !== 'turn_action' && prompt?.kind !== 'insert_action') ||
+      !prompt.can_skill
+    ) {
+      return;
+    }
+    skipPlayback();
+    const skillTarget =
+      prompt.skill_targets.length === 0
+        ? null
+        : prompt.skill_targets.includes(selectedTarget)
+          ? selectedTarget
+          : prompt.skill_targets[0];
+    void submitManualDecision({
+      kind: prompt.kind === 'insert_action' ? 'insert' : 'turn',
+      actor: prompt.actor,
+      action: 'skill',
+      target: skillTarget,
+    });
+  }, [manualBusy, prompt, selectedTarget, skipPlayback, submitManualDecision]);
+
+  // 键盘快捷键：Q 普攻 / E 战技 / 1-4 大招 / A/D 切目标 / Space 跳过演出或继续
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (inspectModsUnit) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const k = e.key.toLowerCase();
+      if (k === 'q' && (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action')) {
+        e.preventDefault();
+        handleBasicClick();
+      } else if (
+        k === 'e' &&
+        (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action') &&
+        prompt.can_skill
+      ) {
+        e.preventDefault();
+        handleSkillClick();
+      } else if ((k === 'a' || k === 'd') && allTargetsForUnit.length > 1) {
+        e.preventDefault();
+        const curIdx = allTargetsForUnit.indexOf(selectedTarget);
+        const dir = k === 'a' ? -1 : 1;
+        const nextIdx = (curIdx + dir + allTargetsForUnit.length) % allTargetsForUnit.length;
+        setSelectedTarget(allTargetsForUnit[nextIdx]);
+      } else if (k === '1' || k === '2' || k === '3' || k === '4') {
+        const slotIdx = Number(k) - 1;
+        const al = primaryAllies[slotIdx];
+        if (al && al.can_ult && al.alive && canFireAllyUltNow) {
+          e.preventDefault();
+          handleTriggerAllyUlt(al);
+        }
+      } else if (e.code === 'Space') {
+        if (activeEvent || playbackQueue.length > 0) {
+          e.preventDefault();
+          skipPlayback();
+        } else if (prompt?.kind === 'auto_turn' && !manualBusy) {
+          e.preventDefault();
+          void submitManualDecision({ kind: 'proceed' });
+        } else if (prompt?.kind === 'ultimate_window' && !manualBusy) {
+          e.preventDefault();
+          void submitManualDecision({ kind: 'ult', casts: [] });
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeEvent,
+    allTargetsForUnit,
+    canFireAllyUltNow,
+    handleBasicClick,
+    handleSkillClick,
+    handleTriggerAllyUlt,
+    inspectModsUnit,
+    manualBusy,
+    playbackQueue.length,
+    primaryAllies,
+    prompt,
+    selectedTarget,
+    skipPlayback,
+    submitManualDecision,
+  ]);
 
   if (!session || !session.pre_battle_team.length) {
     return (
@@ -154,44 +551,26 @@ export const BattlePage: React.FC = () => {
     );
   }
 
-  const submitAllyUltCast = (actor: string, target: string | null) => {
-    if (prompt?.kind === 'ultimate_window') {
-      void submitManualDecision({ kind: 'ult', casts: [{ actor, target }] });
-    } else {
-      void submitManualDecision({
-        kind: 'ult_now',
-        actor,
-        before_actor: currentActorName || undefined,
-        target,
-      });
-    }
-  };
-
-  const handleTriggerAllyUlt = (al: StageAllyUnit) => {
-    if (manualBusy || !al.can_ult || !al.alive) return;
-    const cands = al.ult_candidates ?? [];
-    if (cands.length === 0) {
-      // 自身 / 群体终结技（如云璃、符玄、知更鸟、缇宝）：一键直接释放，无需选目标
-      setPendingUltActor(null);
-      submitAllyUltCast(al.name, null);
-    } else {
-      setPendingUltActor((cur) => (cur?.name === al.name ? null : al));
-    }
-  };
-
   const displayTotalDamage = Math.abs(state.total_damage) < 0.5 ? 0 : Math.round(state.total_damage);
-  const visibleAllies = state.allies.filter((al) => !(al.is_memosprite && !al.alive));
   const visibleActionBar = state.action_bar.filter(
     (tok) => !tok.name.startsWith('BattleEvent_') && !tok.name.startsWith('__'),
   );
-  const visibleBattleLog = state.timeline.filter(
-    (row) => !row.actor.startsWith('__') && !(row.actor.startsWith('BattleEvent_') && row.damage <= 0),
-  );
+
+  const isPlaying = Boolean(activeEvent);
+  const playingActor = activeEvent?.actor ?? '';
+  const hitTargetSet = vfxFrame?.hitTargets ?? new Set<string>();
+  const calloutClass = activeEvent
+    ? activeEvent.is_enemy
+      ? 'is-playback-enemy'
+      : activeEvent.is_ult
+        ? 'is-playback-ult'
+        : 'is-playback-ally'
+    : '';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <section className="ax-stage-arena">
-        {/* 顶栏状态与工具 */}
+        {/* 顶栏 HUD 与工具 */}
         <header className="ax-stage-head">
           <div className="ax-stage-metrics">
             <span className="ax-stage-chip">第 {state.cycle + 1} 轮 ({state.cycle}T)</span>
@@ -205,64 +584,211 @@ export const BattlePage: React.FC = () => {
             )}
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            <div className="ax-speed-group" role="group" aria-label="演出倍速">
+              <button
+                type="button"
+                className={`ax-speed-btn ${playbackSpeed === 1 ? 'is-active' : ''}`}
+                onClick={() => setPlaybackSpeed(1)}
+              >
+                1x
+              </button>
+              <button
+                type="button"
+                className={`ax-speed-btn ${playbackSpeed === 2 ? 'is-active' : ''}`}
+                onClick={() => setPlaybackSpeed(2)}
+              >
+                2x
+              </button>
+              <button
+                type="button"
+                className={`ax-speed-btn ${playbackSpeed === 0 ? 'is-active' : ''}`}
+                onClick={() => {
+                  setPlaybackSpeed(0);
+                  skipPlayback();
+                }}
+              >
+                跳过
+              </button>
+            </div>
+
+            {isPlaying && (
+              <button type="button" className="ax-stage-btn" style={{ height: 30, fontSize: 12 }} onClick={skipPlayback}>
+                <FastForward size={13} /> 立即结算
+              </button>
+            )}
+
             <button
               type="button"
               className="ax-stage-btn"
+              style={{ height: 32, fontSize: 12.5 }}
               disabled={manualBusy || manualDecisions.length === 0}
-              onClick={() => void undoManualDecision()}
+              onClick={() => {
+                skipPlayback();
+                void undoManualDecision();
+              }}
             >
-              <Undo2 size={14} /> 撤销 ({manualDecisions.length})
+              <Undo2 size={13} /> 撤销 ({manualDecisions.length})
             </button>
             <button
               type="button"
               className="ax-stage-btn"
+              style={{ height: 32, fontSize: 12.5 }}
               disabled={manualBusy}
-              onClick={() => void resetManualBattle()}
+              onClick={() => {
+                skipPlayback();
+                void resetManualBattle();
+              }}
             >
-              <RotateCcw size={14} /> 重开
+              <RotateCcw size={13} /> 重开
             </button>
             {manualStepData?.status !== 'finished' && (
               <button
                 type="button"
                 className="ax-stage-btn"
+                style={{ height: 32, fontSize: 12.5 }}
                 disabled={manualBusy}
-                onClick={() => void autoFinishManualBattle()}
+                onClick={() => {
+                  skipPlayback();
+                  void autoFinishManualBattle();
+                }}
               >
-                <Bot size={14} /> 托管余下回合
+                <Bot size={13} /> 托管余下回合
               </button>
             )}
             <button
               type="button"
               className="ax-stage-btn is-ult"
+              style={{ height: 32, fontSize: 12.5 }}
               disabled={manualBusy}
               onClick={() => void applyManualPlanToTimeline()}
             >
-              <Save size={14} /> 保存方案回行动轴
+              <Save size={13} /> 保存方案回行动轴
             </button>
           </div>
         </header>
 
-        {/* 主战场 + 右侧实时行动条 */}
+        {/* 左侧实时行动轴 + 中央主战场 */}
         <div className="ax-stage-body">
-          <div className="ax-stage-field">
+          <aside className="ax-action-bar">
+            <h4>
+              <span>行动序列</span>
+              <span style={{ fontFamily: 'var(--ax-mono)', fontSize: 10.5 }}>AV</span>
+            </h4>
+            {visibleActionBar.map((tok, i) => {
+              const isAnim = Boolean(playingActor) && tok.name === playingActor;
+              return (
+                <div
+                  key={`${tok.name}-${i}`}
+                  className={`ax-bar-token ${tok.is_active ? 'is-active' : ''} ${tok.is_enemy ? 'is-enemy' : ''} ${
+                    tok.is_memosprite ? 'is-memo' : ''
+                  } ${isAnim ? 'is-animating' : ''}`}
+                >
+                  <span className="ax-bar-av">
+                    {isAnim ? '行动' : tok.is_active ? '当前' : tok.remaining_av.toFixed(1)}
+                  </span>
+                  <AvatarMedallion
+                    name={tok.name}
+                    element={tok.element}
+                    size={24}
+                    square={tok.is_enemy || tok.is_countdown}
+                  />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 }}>
+                    {tok.name}
+                  </span>
+                </div>
+              );
+            })}
+          </aside>
+
+          <div className="ax-stage-field" ref={stageFieldRef}>
+            {/* 轻量级攻击射线 + 爆炸环 + 伤害飘字层 */}
+            {vfxFrame && (
+              <div className="ax-vfx-layer" aria-hidden="true">
+                <svg
+                  width="100%"
+                  height="100%"
+                  style={{ position: 'absolute', inset: 0, overflow: 'visible' }}
+                >
+                  {vfxFrame.beams.map((b) => (
+                    <g key={b.key} style={{ color: b.color }}>
+                      <line
+                        x1={b.x1}
+                        y1={b.y1}
+                        x2={b.x2}
+                        y2={b.y2}
+                        stroke={b.color}
+                        strokeWidth={vfxFrame.event.is_ult ? 7 : 4.5}
+                        className="ax-vfx-beam"
+                      />
+                      <line
+                        x1={b.x1}
+                        y1={b.y1}
+                        x2={b.x2}
+                        y2={b.y2}
+                        strokeWidth={2}
+                        className="ax-vfx-beam-core"
+                      />
+                      <circle cx={b.x2} cy={b.y2} r={16} stroke={b.color} className="ax-vfx-ring" />
+                      <g transform={`translate(${b.x2}, ${b.y2})`} className="ax-vfx-burst">
+                        <line x1={-16} y1={-16} x2={16} y2={16} stroke={b.color} strokeWidth={2.6} />
+                        <line x1={16} y1={-16} x2={-16} y2={16} stroke={b.color} strokeWidth={2.6} />
+                        <line x1={0} y1={-22} x2={0} y2={22} stroke="#fff" strokeWidth={1.8} opacity={0.85} />
+                        <line x1={-22} y1={0} x2={22} y2={0} stroke="#fff" strokeWidth={1.8} opacity={0.85} />
+                      </g>
+                    </g>
+                  ))}
+                </svg>
+
+                {vfxFrame.popups.map((p) => (
+                  <div
+                    key={p.key}
+                    className={`ax-dmg-popup ${
+                      p.damage <= 0 ? 'is-zero' : p.isEnemyHit ? 'is-enemy-hit' : 'is-ally-hit'
+                    } ${p.isCrit && !p.isEnemyHit ? 'is-crit' : ''}`}
+                    style={{ left: p.x, top: p.y }}
+                  >
+                    {p.isCrit && !p.isEnemyHit && p.damage > 0 && <span className="ax-dmg-tag">暴击</span>}
+                    {p.isEnemyHit && p.damage > 0 && <span className="ax-dmg-tag is-enemy">受击</span>}
+                    <span>
+                      {p.damage > 0 ? `-${Math.round(p.damage).toLocaleString()}` : p.isEnemyHit ? '护盾抵挡' : '命中'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* 敌方阵地 */}
             <div className="ax-enemy-row">
               {state.enemies.map((en) => {
                 const hpPct = Math.max(0, Math.min(100, (en.current_hp / en.max_hp) * 100));
-                const toughPct = en.max_toughness > 0 ? Math.max(0, Math.min(100, (en.current_toughness / en.max_toughness) * 100)) : 0;
+                const toughPct =
+                  en.max_toughness > 0 ? Math.max(0, Math.min(100, (en.current_toughness / en.max_toughness) * 100)) : 0;
                 const targeted = selectedTarget === en.name;
+                const isAtk = Boolean(activeEvent?.is_enemy && playingActor === en.name);
+                const isHit = hitTargetSet.has(en.name);
                 return (
                   <div
                     key={en.name}
-                    className={`ax-enemy-unit ${targeted ? 'is-targeted' : ''}`}
+                    ref={setUnitRef(en.name)}
+                    data-unit-name={en.name}
+                    className={`ax-enemy-unit ${targeted ? 'is-targeted' : ''} ${isAtk ? 'is-attacking-ally' : ''} ${
+                      isHit ? 'is-hit' : ''
+                    }`}
                     onClick={() => setSelectedTarget(en.name)}
                     role="button"
                     tabIndex={0}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                      <strong style={{ fontSize: 13.5 }}>
-                        {en.name} {en.is_boss ? '★' : ''}
+                      <strong style={{ fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <span>
+                          {en.name} {en.is_boss ? '★' : ''}
+                        </span>
+                        {targeted && (
+                          <span className="ax-target-reticle">
+                            <Crosshair size={10} /> 目标
+                          </span>
+                        )}
                       </strong>
                       <button
                         type="button"
@@ -288,7 +814,9 @@ export const BattlePage: React.FC = () => {
                     {en.max_toughness > 0 && (
                       <>
                         <div style={{ fontSize: 11, color: 'var(--st-muted)', display: 'flex', justifyContent: 'space-between' }}>
-                          <span>{en.is_broken ? '已破韧' : '韧性'}</span>
+                          <span style={{ color: en.is_broken ? 'var(--st-enemy)' : undefined }}>
+                            {en.is_broken ? '已破韧' : '韧性'}
+                          </span>
                           <span>
                             {Math.round(en.current_toughness)} / {Math.round(en.max_toughness)}
                           </span>
@@ -300,8 +828,17 @@ export const BattlePage: React.FC = () => {
                     )}
 
                     {en.weaknesses.length > 0 && (
-                      <div style={{ fontSize: 11, color: 'var(--st-muted)' }}>
-                        弱点: {en.weaknesses.map(formatElementCn).join(' · ')}
+                      <div className="ax-weak-row">
+                        <span style={{ fontSize: 10.5, color: 'var(--st-muted)' }}>弱点</span>
+                        {en.weaknesses.map((w) => (
+                          <span
+                            key={w}
+                            className="ax-weak-chip"
+                            style={{ color: ELEMENT_COLOR_MAP[w] ?? undefined }}
+                          >
+                            {formatElementCn(w)}
+                          </span>
+                        ))}
                       </div>
                     )}
                   </div>
@@ -309,9 +846,34 @@ export const BattlePage: React.FC = () => {
               })}
             </div>
 
-            {/* 中央当前回合播报 */}
-            <div className="ax-turn-callout">
-              {manualStepData?.status === 'finished' ? (
+            {/* 中央招式 / 怪物攻击 / 回合播报横幅 */}
+            <div className={`ax-turn-callout ${calloutClass}`}>
+              {activeEvent ? (
+                <>
+                  <strong
+                    style={{
+                      color: activeEvent.is_enemy
+                        ? 'var(--st-enemy)'
+                        : activeEvent.is_ult
+                          ? 'var(--st-ult)'
+                          : 'var(--st-ally)',
+                    }}
+                  >
+                    {activeEvent.is_enemy ? '敌方行动' : activeEvent.is_ult ? '终结技' : '我方行动'} · {activeEvent.actor}{' '}
+                    施放 {formatBattleSkillLabel(activeEvent.skill_name, activeEvent.action_type)}
+                  </strong>
+                  <span>
+                    AV {activeEvent.av.toFixed(2)}
+                    {activeEvent.targets && activeEvent.targets.length > 0
+                      ? ` · 目标：${activeEvent.targets.join(' / ')}`
+                      : ''}
+                    {activeEvent.damage > 0
+                      ? ` · 造成 ${Math.round(activeEvent.damage).toLocaleString()} 伤害`
+                      : ''}
+                    {playbackQueue.length > 0 ? `（队列剩余 ${playbackQueue.length}）` : ''}
+                  </span>
+                </>
+              ) : manualStepData?.status === 'finished' ? (
                 <>
                   <strong style={{ color: state.cleared ? 'var(--st-ally)' : 'var(--st-enemy)' }}>
                     {state.cleared ? '战斗通关！' : state.team_wiped ? '我方团灭' : '已达到预算上限'}
@@ -324,7 +886,7 @@ export const BattlePage: React.FC = () => {
                 <>
                   <strong style={{ color: 'var(--st-ult)' }}>终结技就绪 · AV {state.av.toFixed(2)}</strong>
                   <span>
-                    {prompt.ready_ults.map((u) => u.actor).join(' / ')} 能量已满 — 点角色卡片「释放终结技」立即插大，或点继续憋大
+                    {prompt.ready_ults.map((u) => u.actor).join(' / ')} 能量已满 — 点角色头像/快捷键 1-4 插大，或按 Space 憋大
                   </span>
                 </>
               ) : prompt?.kind === 'auto_turn' ? (
@@ -332,7 +894,7 @@ export const BattlePage: React.FC = () => {
                   <strong>
                     即将行动：{prompt.actor}（{prompt.is_memosprite ? '忆灵自动行动' : '自动行动'}）
                   </strong>
-                  <span>可先点击满能量角色的「释放终结技」抢先开大，或直接点击下方继续</span>
+                  <span>可先点击满能量角色的终结技抢先开大，或按 Space 执行行动</span>
                 </>
               ) : (
                 <>
@@ -341,7 +903,7 @@ export const BattlePage: React.FC = () => {
                   </strong>
                   <span>
                     {prompt?.kind === 'turn_action'
-                      ? `第 ${prompt.turn_index} 动 · AV ${state.av.toFixed(2)}`
+                      ? `第 ${prompt.turn_index} 动 · AV ${state.av.toFixed(2)} · Q 普攻 / E 战技 / A D 切目标`
                       : `AV ${state.av.toFixed(2)}`}
                   </span>
                 </>
@@ -354,12 +916,17 @@ export const BattlePage: React.FC = () => {
                 const hpPct = Math.max(0, Math.min(100, (al.current_hp / al.max_hp) * 100));
                 const enPct = al.max_energy > 0 ? Math.max(0, Math.min(100, (al.energy / al.max_energy) * 100)) : 0;
                 const targeted = selectedTarget === al.name;
+                const isAtk = Boolean(activeEvent && !activeEvent.is_enemy && playingActor === al.name);
+                const isHit = hitTargetSet.has(al.name);
+                const slotNum = !al.is_memosprite ? primaryAllies.indexOf(al) + 1 : 0;
                 return (
                   <div
                     key={al.name}
+                    ref={setUnitRef(al.name)}
+                    data-unit-name={al.name}
                     className={`ax-ally-unit ${currentActorName === al.name ? 'is-active' : ''} ${
                       targeted ? 'is-targeted' : ''
-                    } ${!al.alive ? 'is-down' : ''}`}
+                    } ${isAtk ? 'is-attacking-enemy' : ''} ${isHit ? 'is-hit' : ''} ${!al.alive ? 'is-down' : ''}`}
                     onClick={() => {
                       if (allTargetsForUnit.includes(al.name)) setSelectedTarget(al.name);
                     }}
@@ -379,13 +946,14 @@ export const BattlePage: React.FC = () => {
                       <AvatarMedallion
                         name={al.name}
                         element={al.element}
-                        size={50}
+                        size={52}
                         ultReady={al.can_ult}
                       />
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <strong style={{ fontSize: 13 }}>{al.name}</strong>
                       {al.is_memosprite && <span className="ax-stage-chip">忆灵</span>}
+                      {slotNum >= 1 && slotNum <= 4 && <span className="ax-hotkey-badge">{slotNum}</span>}
                     </div>
 
                     <div className="ax-ally-bars">
@@ -449,28 +1017,6 @@ export const BattlePage: React.FC = () => {
               })}
             </div>
           </div>
-
-          {/* 右侧实时行动条 */}
-          <aside className="ax-action-bar">
-            <h4>行动轴</h4>
-            {visibleActionBar.map((tok, i) => (
-              <div
-                key={`${tok.name}-${i}`}
-                className={`ax-bar-token ${tok.is_active ? 'is-active' : ''} ${tok.is_enemy ? 'is-enemy' : ''}`}
-              >
-                <span className="ax-bar-av">{tok.is_active ? '当前' : `${tok.remaining_av.toFixed(1)}`}</span>
-                <AvatarMedallion
-                  name={tok.name}
-                  element={tok.element}
-                  size={24}
-                  square={tok.is_enemy || tok.is_countdown}
-                />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 }}>
-                  {tok.name}
-                </span>
-              </div>
-            ))}
-          </aside>
         </div>
 
         {/* 底部交互指令台 */}
@@ -487,7 +1033,13 @@ export const BattlePage: React.FC = () => {
                 {state.sp} / {state.max_sp}
               </strong>
             </div>
-            {manualBusy && <span style={{ fontSize: 12.5, color: 'var(--st-ult)' }}>结算推进中...</span>}
+            <span style={{ fontSize: 11.5, color: 'var(--st-muted)' }}>
+              {manualBusy ? (
+                <span style={{ color: 'var(--st-ult)' }}>结算推进中...</span>
+              ) : (
+                '快捷键：Q 普攻 · E 战技 · 1-4 大招 · A/D 切目标 · Space 跳过/继续'
+              )}
+            </span>
           </div>
 
           {pendingUltActor && (pendingUltActor.ult_candidates?.length ?? 0) > 0 && (
@@ -540,15 +1092,18 @@ export const BattlePage: React.FC = () => {
           {prompt?.kind === 'auto_turn' && (
             <div className="ax-cmd-row" style={{ justifyContent: 'space-between' }}>
               <span style={{ fontSize: 12.5, color: 'var(--st-muted)' }}>
-                {prompt.actor} 为自动行动单位（不消耗战技点）。如需抢先开大，直接点上方高亮角色的「释放终结技」。
+                {prompt.actor} 为自动行动单位（不消耗战技点）。如需抢先开大，直接点上方高亮角色或按 1-4。
               </span>
               <button
                 type="button"
-                className="ax-stage-btn is-skill"
+                className="ax-stage-btn is-skill is-cmd-lg"
                 disabled={manualBusy}
-                onClick={() => void submitManualDecision({ kind: 'proceed' })}
+                onClick={() => {
+                  skipPlayback();
+                  void submitManualDecision({ kind: 'proceed' });
+                }}
               >
-                继续（执行 {prompt.actor} 行动）
+                继续（执行 {prompt.actor} 行动） <span className="ax-hotkey-badge">Space</span>
               </button>
             </div>
           )}
@@ -581,66 +1136,42 @@ export const BattlePage: React.FC = () => {
                 )}
               </div>
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
                 <button
                   type="button"
-                  className="ax-stage-btn"
+                  className="ax-stage-btn is-basic is-cmd-lg"
                   disabled={manualBusy}
-                  onClick={() => {
-                    const basicTarget =
-                      prompt.basic_targets.length === 0
-                        ? null
-                        : prompt.basic_targets.includes(selectedTarget)
-                          ? selectedTarget
-                          : prompt.basic_targets[0];
-                    void submitManualDecision({
-                      kind: prompt.kind === 'insert_action' ? 'insert' : 'turn',
-                      actor: prompt.actor,
-                      action: 'basic',
-                      target: basicTarget,
-                    });
-                  }}
+                  onClick={handleBasicClick}
                 >
-                  普攻 (A)
+                  普攻 <span className="ax-hotkey-badge">Q</span>
                 </button>
                 <button
                   type="button"
-                  className="ax-stage-btn is-skill"
+                  className="ax-stage-btn is-skill is-cmd-lg"
                   disabled={manualBusy || !prompt.can_skill}
-                  onClick={() => {
-                    const skillTarget =
-                      prompt.skill_targets.length === 0
-                        ? null
-                        : prompt.skill_targets.includes(selectedTarget)
-                          ? selectedTarget
-                          : prompt.skill_targets[0];
-                    void submitManualDecision({
-                      kind: prompt.kind === 'insert_action' ? 'insert' : 'turn',
-                      actor: prompt.actor,
-                      action: 'skill',
-                      target: skillTarget,
-                    });
-                  }}
+                  onClick={handleSkillClick}
                 >
-                  战技 (E){' '}
+                  战技{' '}
                   {!prompt.can_skill
                     ? '(战技点不足)'
                     : prompt.kind === 'turn_action' && prompt.sp_cost === 0
                       ? '(不耗点)'
-                      : ''}
+                      : ''}{' '}
+                  <span className="ax-hotkey-badge">E</span>
                 </button>
                 {prompt.kind === 'insert_action' && prompt.allow_stop && (
                   <button
                     type="button"
-                    className="ax-stage-btn"
+                    className="ax-stage-btn is-cmd-lg"
                     disabled={manualBusy}
-                    onClick={() =>
+                    onClick={() => {
+                      skipPlayback();
                       void submitManualDecision({
                         kind: 'insert',
                         actor: prompt.actor,
                         action: 'stop',
-                      })
-                    }
+                      });
+                    }}
                   >
                     结束连段
                   </button>
@@ -652,15 +1183,18 @@ export const BattlePage: React.FC = () => {
           {prompt?.kind === 'ultimate_window' && (
             <div className="ax-cmd-row" style={{ justifyContent: 'space-between' }}>
               <span style={{ fontSize: 12.5, color: 'var(--st-muted)' }}>
-                点击上方高亮角色的「释放终结技」可立即在当前 AV ({state.av.toFixed(2)}) 插大；暂不施放则继续推进，憋大期间不会重复弹窗。
+                点击上方高亮角色在当前 AV ({state.av.toFixed(2)}) 插大；暂不施放则继续推进，憋大期间不会重复弹窗。
               </span>
               <button
                 type="button"
-                className="ax-stage-btn"
+                className="ax-stage-btn is-cmd-lg"
                 disabled={manualBusy}
-                onClick={() => void submitManualDecision({ kind: 'ult', casts: [] })}
+                onClick={() => {
+                  skipPlayback();
+                  void submitManualDecision({ kind: 'ult', casts: [] });
+                }}
               >
-                继续（暂不施放 / 憋大）
+                继续（暂不施放 / 憋大） <span className="ax-hotkey-badge">Space</span>
               </button>
             </div>
           )}
@@ -683,24 +1217,34 @@ export const BattlePage: React.FC = () => {
           </div>
           {logOpen && (
             <div className="ax-stage-log-list">
-              {visibleBattleLog.slice(-24).reverse().map((row) => {
-                const skillType = resolveSkillType(row);
-                const skillLabel = formatBattleSkillLabel(row.skill_name, row.action_type);
-                const showType = shouldShowSkillTypeBadge(skillLabel, skillType);
-                return (
-                  <div key={row.seq} style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
-                    <span className="ax-stage-log-entry">
-                      <code>#{row.seq}</code> [{row.av.toFixed(1)} AV] {row.actor} · {skillLabel}
-                      {showType && skillType && (
-                        <span className={`ax-stage-skill-type is-${skillType.tone}`}>
-                          {skillType.label}
-                        </span>
+              {visibleBattleLog
+                .slice(-24)
+                .reverse()
+                .map((row) => {
+                  const skillType = resolveSkillType(row);
+                  const skillLabel = formatBattleSkillLabel(row.skill_name, row.action_type);
+                  const showType = shouldShowSkillTypeBadge(skillLabel, skillType);
+                  return (
+                    <div key={row.seq} className={`ax-stage-log-row ${row.is_enemy ? 'is-enemy' : ''}`}>
+                      <span className="ax-stage-log-entry">
+                        <code>#{row.seq}</code> [{row.av.toFixed(1)} AV] {row.actor} · {skillLabel}
+                        {showType && skillType && (
+                          <span className={`ax-stage-skill-type is-${skillType.tone}`}>
+                            {skillType.label}
+                          </span>
+                        )}
+                        {row.targets && row.targets.length > 0 && (
+                          <span style={{ opacity: 0.78 }}>→ {row.targets.join(' / ')}</span>
+                        )}
+                      </span>
+                      {row.damage > 0 && (
+                        <strong style={{ color: row.is_enemy ? 'var(--st-enemy)' : 'var(--st-ult)' }}>
+                          {Math.round(row.damage).toLocaleString()}
+                        </strong>
                       )}
-                    </span>
-                    {row.damage > 0 && <strong style={{ color: 'var(--st-ult)' }}>{Math.round(row.damage).toLocaleString()}</strong>}
-                  </div>
-                );
-              })}
+                    </div>
+                  );
+                })}
             </div>
           )}
         </div>
