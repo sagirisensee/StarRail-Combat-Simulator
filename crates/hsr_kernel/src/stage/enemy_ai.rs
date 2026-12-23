@@ -1224,6 +1224,8 @@ impl TurnSimulator {
                     } else {
                         Vec::new()
                     },
+                    dmg_log_start: dmg_before,
+                    dmg_log_end: self.world.damage_log.len(),
                 });
             }
 

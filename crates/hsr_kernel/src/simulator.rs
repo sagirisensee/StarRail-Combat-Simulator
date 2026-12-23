@@ -99,6 +99,8 @@ pub struct TurnEventRecord {
     pub damage_dealt: f64,
     pub targets: Vec<String>,
     pub action_tags: Vec<String>,
+    pub dmg_log_start: usize,
+    pub dmg_log_end: usize,
 }
 
 /// Summary returned by `TurnSimulator::run_until_av`.
@@ -2043,6 +2045,8 @@ impl TurnSimulator {
                                     } else {
                                         Vec::new()
                                     },
+                                    dmg_log_start: dmg_before,
+                                    dmg_log_end: self.world.damage_log.len(),
                                 });
                             }
                             executed += 1;
@@ -2150,6 +2154,8 @@ impl TurnSimulator {
                                             } else {
                                                 Vec::new()
                                             },
+                                            dmg_log_start: dmg_before,
+                                            dmg_log_end: self.world.damage_log.len(),
                                         });
                                     }
                                     executed += 1;

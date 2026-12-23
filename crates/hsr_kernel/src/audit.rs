@@ -298,6 +298,8 @@ mod tests {
             damage_dealt: 0.0,
             targets: vec!["SupportA".to_string()],
             action_tags: Vec::new(),
+            dmg_log_start: 0,
+            dmg_log_end: 0,
         });
 
         let report = audit_turn_log(&sim);

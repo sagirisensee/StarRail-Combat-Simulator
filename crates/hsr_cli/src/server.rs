@@ -3318,7 +3318,6 @@ fn capture_manual_state(
         .iter()
         .map(|e| (e.name.as_str(), (e.avatar_id as i32, e.monster_template_id)))
         .collect();
-    let mut used_dmg = vec![false; sim.world.damage_log.len()];
     let mut prev_sp: Option<i32> = None;
     let timeline: Vec<Value> = sim
         .turn_log
@@ -3344,50 +3343,11 @@ fn capture_manual_state(
             } else {
                 "ally"
             };
-            let mut matched_indices: Vec<usize> = Vec::new();
-            if ev.damage_dealt > 0.0 || !ev.targets.is_empty() {
-                let mut acc = 0.0_f64;
-                // Pass 1: match all hits by the acting entity at this AV (including Blast/Bounce/triggered sub-abilities).
-                for (di, de) in sim.world.damage_log.iter().enumerate() {
-                    if used_dmg[di] {
-                        continue;
-                    }
-                    if (de.av - ev.av).abs() < 1e-3 && de.attacker_id == ev.actor_name {
-                        let d = de.breakdown.final_damage;
-                        if ev.damage_dealt > 0.0
-                            && !matched_indices.is_empty()
-                            && acc + d > ev.damage_dealt + 0.5
-                        {
-                            break;
-                        }
-                        matched_indices.push(di);
-                        acc += d;
-                    }
-                }
-                // Pass 2: include additional/proc damage attributed to other casters within the same action frame.
-                if ev.damage_dealt > 0.0 && acc + 0.5 < ev.damage_dealt {
-                    for (di, de) in sim.world.damage_log.iter().enumerate() {
-                        if used_dmg[di] || matched_indices.contains(&di) {
-                            continue;
-                        }
-                        if (de.av - ev.av).abs() < 1e-3 {
-                            let d = de.breakdown.final_damage;
-                            if acc + d <= ev.damage_dealt + 0.5 {
-                                matched_indices.push(di);
-                                acc += d;
-                            }
-                            if acc + 0.5 >= ev.damage_dealt {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            let start = ev.dmg_log_start.min(sim.world.damage_log.len());
+            let end = ev.dmg_log_end.min(sim.world.damage_log.len()).max(start);
             let mut hit_order: Vec<String> = Vec::new();
             let mut hit_agg: FxHashMap<String, (f64, String, bool, f64)> = FxHashMap::default();
-            for di in matched_indices {
-                used_dmg[di] = true;
-                let de = &sim.world.damage_log[di];
+            for de in &sim.world.damage_log[start..end] {
                 let entry = hit_agg.entry(de.target_id.clone()).or_insert_with(|| {
                     hit_order.push(de.target_id.clone());
                     (0.0, de.element.clone(), false, 0.0)
