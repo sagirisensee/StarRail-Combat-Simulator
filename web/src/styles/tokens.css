@@ -1,0 +1,126 @@
+/* 星穹排轴工坊 · Astral Axis 原始设计令牌系统 */
+:root {
+  /* Light Workbench — Astral Dawn */
+  --ax-canvas: #f8f6fb;
+  --ax-surface: #ffffff;
+  --ax-surface-soft: #f2eef8;
+  --ax-surface-muted: #ebe5f4;
+  --ax-surface-elevated: #ffffff;
+  --ax-line: #e2daee;
+  --ax-line-strong: #c9bddc;
+
+  --ax-ink: #221c30;
+  --ax-ink-soft: #4e4463;
+  --ax-ink-muted: #706685;
+
+  --ax-brand: #5b46e8;
+  --ax-brand-strong: #4431c7;
+  --ax-brand-soft: color-mix(in srgb, var(--ax-brand) 11%, var(--ax-surface));
+  --ax-rose: #dd4274;
+  --ax-rose-strong: #b92a59;
+  --ax-rose-soft: color-mix(in srgb, var(--ax-rose) 11%, var(--ax-surface));
+  --ax-gold: #cf8f17;
+  --ax-gold-soft: color-mix(in srgb, var(--ax-gold) 13%, var(--ax-surface));
+  --ax-teal: #0f8a6e;
+  --ax-teal-soft: color-mix(in srgb, var(--ax-teal) 12%, var(--ax-surface));
+  --ax-danger: #c93450;
+  --ax-danger-soft: color-mix(in srgb, var(--ax-danger) 11%, var(--ax-surface));
+  --ax-info: #2d6fa3;
+  --ax-info-soft: color-mix(in srgb, var(--ax-info) 12%, var(--ax-surface));
+
+  /* 元素属性识别色 */
+  --el-physical: #8b95ad;
+  --el-fire: #ef6347;
+  --el-ice: #3ca9e2;
+  --el-thunder: #9d68e8;
+  --el-wind: #2ab68b;
+  --el-quantum: #6b52dc;
+  --el-imaginary: #d69c1c;
+
+  --ax-radius-xs: 6px;
+  --ax-radius-sm: 10px;
+  --ax-radius-md: 14px;
+  --ax-radius-lg: 18px;
+  --ax-radius-full: 999px;
+
+  --ax-shadow-1: 0 2px 8px rgba(34, 28, 48, 0.05);
+  --ax-shadow-2: 0 10px 28px rgba(34, 28, 48, 0.11);
+  --ax-shadow-3: 0 18px 46px rgba(34, 28, 48, 0.18);
+
+  --ax-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --ax-mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+
+  --ax-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ax-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --ax-canvas: #12101c;
+  --ax-surface: #1b1829;
+  --ax-surface-soft: #231f35;
+  --ax-surface-muted: #2c2743;
+  --ax-surface-elevated: #26223b;
+  --ax-line: #342e4e;
+  --ax-line-strong: #4a426d;
+
+  --ax-ink: #f3effa;
+  --ax-ink-soft: #d2cae6;
+  --ax-ink-muted: #988eb3;
+
+  --ax-brand: #8a7aff;
+  --ax-brand-strong: #a79bff;
+  --ax-brand-soft: color-mix(in srgb, var(--ax-brand) 16%, var(--ax-surface));
+  --ax-rose: #f06292;
+  --ax-rose-strong: #ff86ae;
+  --ax-rose-soft: color-mix(in srgb, var(--ax-rose) 16%, var(--ax-surface));
+  --ax-gold: #f0b94b;
+  --ax-gold-soft: color-mix(in srgb, var(--ax-gold) 15%, var(--ax-surface));
+  --ax-teal: #49cca8;
+  --ax-teal-soft: color-mix(in srgb, var(--ax-teal) 15%, var(--ax-surface));
+  --ax-danger: #ff7a90;
+  --ax-danger-soft: color-mix(in srgb, var(--ax-danger) 15%, var(--ax-surface));
+  --ax-info: #6db8f2;
+  --ax-info-soft: color-mix(in srgb, var(--ax-info) 15%, var(--ax-surface));
+
+  --ax-shadow-1: 0 2px 10px rgba(0, 0, 0, 0.25);
+  --ax-shadow-2: 0 12px 32px rgba(0, 0, 0, 0.42);
+  --ax-shadow-3: 0 22px 54px rgba(0, 0, 0, 0.56);
+
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  height: 100%;
+  background: var(--ax-canvas);
+  color: var(--ax-ink);
+  font-family: var(--ax-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--ax-brand);
+  outline-offset: 2px;
+}
