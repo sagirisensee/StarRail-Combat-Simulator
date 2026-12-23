@@ -1985,7 +1985,74 @@ impl TurnSimulator {
         Ok(executed)
     }
 
+    pub fn crazy_ai_valid_types(&self, actor_name: &str) -> Option<Vec<String>> {
+        let mut best: Option<(u64, &Vec<String>)> = None;
+        for (&uid, m) in self.world.modifier_engine.by_uid.iter() {
+            if let Some(entries) = m.attached_crazy_ai_behaviors.get(actor_name) {
+                if let Some((_, valid_types)) = entries.last() {
+                    if best.is_none_or(|(best_uid, _)| uid > best_uid) {
+                        best = Some((uid, valid_types));
+                    }
+                }
+            }
+        }
+        if let Some((_, valid_types)) = best {
+            return if valid_types.is_empty() {
+                None
+            } else {
+                Some(valid_types.clone())
+            };
+        }
+        self.world
+            .static_crazy_ai_behaviors
+            .get(actor_name)
+            .and_then(|v| v.last())
+            .and_then(|(_, valid_types)| {
+                if valid_types.is_empty() {
+                    None
+                } else {
+                    Some(valid_types.clone())
+                }
+            })
+    }
+
+    pub fn is_manual_skill_locked(&mut self, actor_name: &str) -> bool {
+        let skill_sk_key = self
+            .world
+            .control_skill_mapping
+            .get(&(actor_name.to_string(), "ControlSkill02".to_string()))
+            .cloned()
+            .unwrap_or_else(|| "Skill02".to_string());
+        let has_skill = self.skill_sets.get(actor_name).is_some_and(|ss| {
+            !ss.skill_ability.is_empty()
+                || ss
+                    .skill_abilities_by_key
+                    .get(&skill_sk_key)
+                    .is_some_and(|a| !a.is_empty())
+        });
+        let crazy_blocks_skill = self.crazy_ai_valid_types(actor_name).is_some_and(|vt| {
+            !vt.iter()
+                .any(|t| matches!(t.as_str(), "BPSkill" | "Skill" | "ControlSkill02"))
+        });
+        !has_skill
+            || crazy_blocks_skill
+            || !self.is_skill_usable(actor_name, &skill_sk_key)
+            || self.has_disabled_skill_type(actor_name, "Skill")
+            || self.has_disabled_skill_type(actor_name, "BPSkill")
+            || self.has_disabled_skill_type(actor_name, "ControlSkill02")
+            || self.world.modifier_engine.has_behavior_flag(
+                actor_name,
+                "DisableBPSkill",
+                None,
+            )
+            || (self.world.scheduler.continuous_action_hold()
+                && self.world.should_stop_continuous_skill(actor_name))
+    }
+
     pub fn can_use_manual_skill(&mut self, actor_name: &str) -> bool {
+        if self.is_manual_skill_locked(actor_name) {
+            return false;
+        }
         let skill_sk_key = self
             .world
             .control_skill_mapping
@@ -1999,26 +2066,7 @@ impl TurnSimulator {
             .unwrap_or(-1);
         let eff_skill_sp = self.resolve_sp_delta(actor_name, &skill_sk_key, default_delta);
         let cost = (-eff_skill_sp).max(0);
-        let has_skill = self.skill_sets.get(actor_name).is_some_and(|ss| {
-            !ss.skill_ability.is_empty()
-                || ss
-                    .skill_abilities_by_key
-                    .get(&skill_sk_key)
-                    .is_some_and(|a| !a.is_empty())
-        });
-        has_skill
-            && self.is_skill_usable(actor_name, &skill_sk_key)
-            && !self.has_disabled_skill_type(actor_name, "Skill")
-            && !self.has_disabled_skill_type(actor_name, "BPSkill")
-            && !self.has_disabled_skill_type(actor_name, "ControlSkill02")
-            && !self.world.modifier_engine.has_behavior_flag(
-                actor_name,
-                "DisableBPSkill",
-                None,
-            )
-            && (!self.world.scheduler.continuous_action_hold()
-                || !self.world.should_stop_continuous_skill(actor_name))
-            && (cost == 0 || self.world.can_consume_sp_with_boost(actor_name, cost))
+        cost == 0 || self.world.can_consume_sp_with_boost(actor_name, cost)
     }
 
     pub fn resume_paused_insert_action(

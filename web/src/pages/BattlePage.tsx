@@ -550,6 +550,7 @@ export const BattlePage: React.FC = () => {
   const allTargetsForUnit = useMemo(() => {
     if (!prompt) return [];
     if (prompt.kind === 'turn_action' || prompt.kind === 'insert_action') {
+      if (prompt.skill_locked) return prompt.basic_targets;
       return Array.from(new Set([...prompt.skill_targets, ...prompt.basic_targets]));
     }
     return [];
@@ -1291,7 +1292,7 @@ export const BattlePage: React.FC = () => {
                   </strong>
                   <span>
                     {prompt?.kind === 'turn_action'
-                      ? `第 ${prompt.turn_index} 动 · AV ${state.av.toFixed(2)} · Q 普攻 / E 战技 / A D 切目标`
+                      ? `第 ${prompt.turn_index} 动 · AV ${state.av.toFixed(2)} · Q 普攻${prompt.skill_locked ? '' : ' / E 战技'} / A D 切目标`
                       : `AV ${state.av.toFixed(2)}`}
                   </span>
                 </>
@@ -1661,26 +1662,28 @@ export const BattlePage: React.FC = () => {
                   {prompt.in_continuous_hold ? '施放强普' : '普攻'}{' '}
                   <span className="ax-hotkey-badge">Q</span>
                 </button>
-                <button
-                  type="button"
-                  className="ax-stage-btn is-skill is-cmd-lg"
-                  disabled={manualBusy || !prompt.can_skill}
-                  onPointerDown={(e) => {
-                    if (e.button !== 0 || manualBusy || !prompt.can_skill) return;
-                    startSkillHold(prompt.actor);
-                  }}
-                  onPointerUp={stopSkillHold}
-                  onPointerLeave={stopSkillHold}
-                  onPointerCancel={stopSkillHold}
-                >
-                  {prompt.in_continuous_hold && prompt.can_skill ? '继续战技 (长按连抽)' : '战技'}{' '}
-                  {!prompt.can_skill
-                    ? '(战技点不足)'
-                    : prompt.kind === 'turn_action' && prompt.sp_cost === 0
-                      ? '(不耗点)'
-                      : ''}{' '}
-                  <span className="ax-hotkey-badge">E</span>
-                </button>
+                {!prompt.skill_locked && (
+                  <button
+                    type="button"
+                    className="ax-stage-btn is-skill is-cmd-lg"
+                    disabled={manualBusy || !prompt.can_skill}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0 || manualBusy || !prompt.can_skill) return;
+                      startSkillHold(prompt.actor);
+                    }}
+                    onPointerUp={stopSkillHold}
+                    onPointerLeave={stopSkillHold}
+                    onPointerCancel={stopSkillHold}
+                  >
+                    {prompt.in_continuous_hold && prompt.can_skill ? '继续战技 (长按连抽)' : '战技'}{' '}
+                    {!prompt.can_skill
+                      ? '(战技点不足)'
+                      : prompt.kind === 'turn_action' && prompt.sp_cost === 0
+                        ? '(不耗点)'
+                        : ''}{' '}
+                    <span className="ax-hotkey-badge">E</span>
+                  </button>
+                )}
                 {prompt.kind === 'insert_action' && prompt.allow_stop && (
                   <button
                     type="button"

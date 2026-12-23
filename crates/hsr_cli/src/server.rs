@@ -3960,12 +3960,14 @@ fn handle_manual_step(
                 manual_candidate_pool(&sim, &ins_actor, ActionKind::Skill);
             let (basic_side, basic_cands) =
                 manual_candidate_pool(&sim, &ins_actor, ActionKind::Basic);
+            let skill_locked = sim.is_manual_skill_locked(&ins_actor);
             let prompt = json!({
                 "kind": "insert_action",
                 "actor": ins_actor,
                 "is_memosprite": false,
                 "allow_stop": false,
                 "can_skill": can_skill,
+                "skill_locked": skill_locked,
                 "in_continuous_hold": sim.world.scheduler.continuous_action_hold(),
                 "skill_target_side": skill_side,
                 "skill_targets": skill_cands,
@@ -4252,12 +4254,14 @@ fn handle_manual_step(
             .map(|s| (-s.skill_sp_delta).max(0))
             .unwrap_or(1);
         let can_skill = sim.can_use_manual_skill(&actor_name);
+        let skill_locked = sim.is_manual_skill_locked(&actor_name);
         let prompt = json!({
             "kind": "turn_action",
             "actor": actor_name,
             "is_natural_turn": true,
             "sp_cost": sp_cost,
             "can_skill": can_skill,
+            "skill_locked": skill_locked,
             "in_continuous_hold": sim.world.scheduler.continuous_action_hold(),
             "skill_target_side": skill_side,
             "skill_targets": skill_cands,
