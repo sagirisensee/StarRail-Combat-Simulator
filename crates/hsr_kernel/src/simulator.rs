@@ -98,6 +98,7 @@ pub struct TurnEventRecord {
     pub sp_after: i32,
     pub damage_dealt: f64,
     pub targets: Vec<String>,
+    pub action_tags: Vec<String>,
 }
 
 /// Summary returned by `TurnSimulator::run_until_av`.
@@ -1928,6 +1929,9 @@ impl TurnSimulator {
                             self.action_seq += 1;
                             self.av_batch_seq += 1;
                             let dmg_before = self.world.damage_log.len();
+                            if self.world.track_action_tags {
+                                self.world.action_template_tags.clear();
+                            }
                             let sp_base_opt = if !ability_name.is_empty() && actor_name != "__LEVEL__" {
                                 self.skill_sets.get(&actor_name).and_then(|s| {
                                     s.skill_sp_bases.get(&ability_name).copied().or_else(|| {
@@ -2034,6 +2038,11 @@ impl TurnSimulator {
                                     sp_after: self.world.sp.current_sp,
                                     damage_dealt: dmg_dealt,
                                     targets: logged_targets,
+                                    action_tags: if self.world.track_action_tags {
+                                        std::mem::take(&mut self.world.action_template_tags)
+                                    } else {
+                                        Vec::new()
+                                    },
                                 });
                             }
                             executed += 1;
@@ -2089,6 +2098,9 @@ impl TurnSimulator {
                                     self.action_seq += 1;
                                     self.av_batch_seq += 1;
                                     let dmg_before = self.world.damage_log.len();
+                                    if self.world.track_action_tags {
+                                        self.world.action_template_tags.clear();
+                                    }
                                     let prev_sp_base = self.world.active_skill_sp_base;
                                     if unit.sp_base > 0.0 {
                                         self.world.active_skill_sp_base = Some(unit.sp_base);
@@ -2133,6 +2145,11 @@ impl TurnSimulator {
                                             sp_after: self.world.sp.current_sp,
                                             damage_dealt: dmg_dealt,
                                             targets: logged_targets,
+                                            action_tags: if self.world.track_action_tags {
+                                                std::mem::take(&mut self.world.action_template_tags)
+                                            } else {
+                                                Vec::new()
+                                            },
                                         });
                                     }
                                     executed += 1;

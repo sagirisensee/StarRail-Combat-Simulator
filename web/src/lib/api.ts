@@ -165,6 +165,20 @@ export async function simulateSandboxOnServer(
   return postJson<SandboxSimulateResponse>(baseUrl, '/api/sandbox/simulate', payload);
 }
 
+export async function analyzeLogOnServer(
+  baseUrl: string,
+  payload: { sample_file?: string; log_text?: string; filename?: string; char_db_json?: Record<string, unknown> | null },
+): Promise<WorkspaceSession> {
+  return postJson<WorkspaceSession>(baseUrl, '/api/logs/analyze', payload);
+}
+
+export async function reconcileLogOnServer(
+  baseUrl: string,
+  payload: { sample_file?: string; log_text?: string; filename?: string },
+): Promise<ReconcileSummary> {
+  return postJson<ReconcileSummary>(baseUrl, '/api/logs/reconcile', payload);
+}
+
 export async function simulateOnServer(
   baseUrl: string,
   payload: {
@@ -226,6 +240,7 @@ export async function stepManualOnServer(
     decisions: ManualDecision[];
     auto_finish?: boolean;
     pause_ult_windows?: boolean;
+    use_rng?: boolean;
     seed?: number;
     crit_mode?: string;
     av_budget?: number;

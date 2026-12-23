@@ -1171,6 +1171,9 @@ impl TurnSimulator {
                 .entry((actor_name.to_string(), sk_key.clone()))
                 .or_insert((sk_meta.skill_id, tpl_id));
             let dmg_before = self.world.damage_log.len();
+            if self.world.track_action_tags {
+                self.world.action_template_tags.clear();
+            }
             let prev_enemy_sp_hit_base = self.world.current_enemy_sp_hit_base;
             let prev_enemy_has_damage = self.world.oracle.current_enemy_skill_has_damage;
             let prev_enemy_plan_idx = self.world.oracle.current_enemy_plan_idx;
@@ -1216,6 +1219,11 @@ impl TurnSimulator {
                     sp_after: self.world.sp.current_sp,
                     damage_dealt: dmg_dealt,
                     targets: logged_targets,
+                    action_tags: if self.world.track_action_tags {
+                        std::mem::take(&mut self.world.action_template_tags)
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
 

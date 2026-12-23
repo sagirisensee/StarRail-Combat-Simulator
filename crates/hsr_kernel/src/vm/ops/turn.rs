@@ -381,6 +381,9 @@ impl BattleWorld {
         else {
             return Ok(());
         };
+        if self.track_action_tags && !self.action_template_tags.iter().any(|s| s == tpl_name) {
+            self.action_template_tags.push(tpl_name.to_string());
+        }
         let saved_td = ctx.template_dynamics.clone();
         let saved_ld = if ctx.local_dynamics.is_empty() {
             None

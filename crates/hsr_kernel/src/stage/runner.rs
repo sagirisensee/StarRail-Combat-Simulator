@@ -217,6 +217,9 @@ impl TurnSimulator {
             targets.clone()
         };
         let dmg_before = self.world.damage_log.len();
+        if self.world.track_action_tags {
+            self.world.action_template_tags.clear();
+        }
         let eff_attack_type = be_attack_type_override.as_deref().unwrap_or(&skill_type_str);
         self.execute_skill_frame(
             actor_id,
@@ -352,6 +355,11 @@ impl TurnSimulator {
                 sp_after: self.world.sp.current_sp,
                 damage_dealt: dmg_dealt,
                 targets: logged_targets,
+                action_tags: if self.world.track_action_tags {
+                    std::mem::take(&mut self.world.action_template_tags)
+                } else {
+                    Vec::new()
+                },
             });
         }
         Ok(true)
@@ -549,6 +557,9 @@ impl TurnSimulator {
             targets.clone()
         };
         let dmg_before = self.world.damage_log.len();
+        if self.world.track_action_tags {
+            self.world.action_template_tags.clear();
+        }
         self.execute_skill_frame(actor_name, &ult_ab, &ult_sk_key, targets, "Ultra", "Ultra", true)?;
         if self.world.score_only {
             self.record_turn_score(actor_name, "Ultimate", first_target.as_deref());
@@ -569,6 +580,11 @@ impl TurnSimulator {
                 sp_after: self.world.sp.current_sp,
                 damage_dealt: dmg_dealt,
                 targets: logged_targets,
+                action_tags: if self.world.track_action_tags {
+                    std::mem::take(&mut self.world.action_template_tags)
+                } else {
+                    Vec::new()
+                },
             });
         }
         Ok(true)
@@ -1046,6 +1062,9 @@ impl TurnSimulator {
                 targets.clone()
             };
             let dmg_before = self.world.damage_log.len();
+            if self.world.track_action_tags {
+                self.world.action_template_tags.clear();
+            }
             self.execute_skill_frame(
                 &actor_name,
                 &ability_name,
@@ -1241,6 +1260,11 @@ impl TurnSimulator {
                     sp_after: self.world.sp.current_sp,
                     damage_dealt: dmg_dealt,
                     targets: logged_targets,
+                    action_tags: if self.world.track_action_tags {
+                        std::mem::take(&mut self.world.action_template_tags)
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             }

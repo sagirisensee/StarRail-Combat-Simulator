@@ -297,6 +297,7 @@ mod tests {
             sp_after: -1,
             damage_dealt: 0.0,
             targets: vec!["SupportA".to_string()],
+            action_tags: Vec::new(),
         });
 
         let report = audit_turn_log(&sim);

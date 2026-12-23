@@ -18,9 +18,11 @@ import type {
   WorkspaceSession,
 } from '../types';
 import {
+  analyzeLogOnServer,
   fetchSamples,
   getStoredApiUrl,
   probeBackendHealth,
+  reconcileLogOnServer,
   sensitivityOnServer,
   setStoredApiUrl,
   simulateOnServer,
@@ -74,8 +76,8 @@ interface SavedManualProgress {
 
 function parseHashRoute(): RoutePage {
   const h = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].toLowerCase();
-  if (h === 'timeline' || h === 'battle' || h === 'sandbox') return h;
-  return 'sandbox';
+  if (h === 'timeline' || h === 'battle' || h === 'upload' || h === 'sandbox') return h;
+  return 'upload';
 }
 
 function clonePlan(plan: RotationPlan): RotationPlan {
@@ -142,7 +144,16 @@ interface WorkspaceContextValue {
   manualDecisions: ManualDecision[];
   manualPrefixSeq: number;
   manualBusy: boolean;
-  startManualBattle: (opts?: { prefixUntilSeq?: number; prefixPlan?: RotationPlan | null; decisions?: ManualDecision[] }) => Promise<void>;
+  manualUseRng: boolean;
+  manualSeed: number;
+  setManualRngConfig: (useRng: boolean, seed?: number) => Promise<void>;
+  startManualBattle: (opts?: {
+    prefixUntilSeq?: number;
+    prefixPlan?: RotationPlan | null;
+    decisions?: ManualDecision[];
+    useRng?: boolean;
+    seed?: number;
+  }) => Promise<void>;
   submitManualDecision: (dec: ManualDecision) => Promise<void>;
   undoManualDecision: () => Promise<void>;
   resetManualBattle: () => Promise<void>;
@@ -206,6 +217,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [manualPrefixSeq, setManualPrefixSeq] = useState(0);
   const [manualPrefixPlan, setManualPrefixPlan] = useState<RotationPlan | null>(null);
   const [manualBusy, setManualBusy] = useState(false);
+  const [manualUseRng, setManualUseRng] = useState(true);
+  const [manualSeed, setManualSeed] = useState(42);
 
   // Hash routing sync
   useEffect(() => {
@@ -356,27 +369,60 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setLoadingSession(true);
       setErrorBanner(null);
       try {
-        const sess = parseV2LogOffline(text, filename, charDbJson);
+        let sess: WorkspaceSession;
+        if (backendOk) {
+          try {
+            sess = await analyzeLogOnServer(apiBaseUrl, {
+              log_text: text,
+              filename,
+              char_db_json: charDbJson,
+            });
+          } catch {
+            sess = parseV2LogOffline(text, filename, charDbJson);
+          }
+        } else {
+          sess = parseV2LogOffline(text, filename, charDbJson);
+        }
         applyNewSession(sess, text, null);
       } catch (err) {
-        setErrorBanner((err as Error).message || '解析配置失败');
+        setErrorBanner((err as Error).message || '解析日志失败');
       } finally {
         setLoadingSession(false);
       }
     },
-    [applyNewSession, charDbJson],
+    [apiBaseUrl, applyNewSession, backendOk, charDbJson],
   );
 
   const loadSampleLog = useCallback(
-    async (_sampleFile: string) => {
-      applyNewSession(DEMO_SESSION, null, null);
+    async (sampleFile: string) => {
+      if (!backendOk) {
+        setErrorBanner('当前未连接本地 Python VM 引擎，无法加载仓库样本；请直接拖入本地 .jsonl 或体验离线演示轴。');
+        return;
+      }
+      setLoadingSession(true);
+      setErrorBanner(null);
+      try {
+        const sess = await analyzeLogOnServer(apiBaseUrl, {
+          sample_file: sampleFile,
+          char_db_json: charDbJson,
+        });
+        applyNewSession(sess, null, sampleFile);
+      } catch (err) {
+        setErrorBanner((err as Error).message || '加载样本日志失败');
+      } finally {
+        setLoadingSession(false);
+      }
     },
-    [applyNewSession],
+    [apiBaseUrl, applyNewSession, backendOk, charDbJson],
   );
 
   const loadDemoSession = useCallback(() => {
+    if (backendOk) {
+      void loadSampleLog('风堇知更鸟•晴歌缇宝长夜月混沌回忆.jsonl');
+      return;
+    }
     applyNewSession(DEMO_SESSION, null, null);
-  }, [applyNewSession]);
+  }, [applyNewSession, backendOk, loadSampleLog]);
 
   const setCharDbFile = useCallback(
     (filename: string, rawJson: Record<string, unknown>) => {
@@ -390,9 +436,31 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const runReconcile = useCallback(async () => {
-    setReconciling(false);
-    setReconcileReport(null);
-  }, []);
+    if (!session) return;
+    if (!backendOk) {
+      setErrorBanner('请先启动本地 Python VM 引擎（scripts/run_web_server.py）再执行官方对账复核。');
+      return;
+    }
+    if (!rawLogText && !activeSampleFile) {
+      setErrorBanner('内置演示样板不包含原始 Veritas 事件流，请导入真实 V2 .jsonl 或选择仓库样本进行对账。');
+      return;
+    }
+    setReconciling(true);
+    setErrorBanner(null);
+    try {
+      const rep = await reconcileLogOnServer(
+        apiBaseUrl,
+        activeSampleFile
+          ? { sample_file: activeSampleFile }
+          : { log_text: rawLogText || '', filename: session.meta.filename || 'uploaded.jsonl' },
+      );
+      setReconcileReport(rep);
+    } catch (err) {
+      setErrorBanner((err as Error).message || '官方对账失败');
+    } finally {
+      setReconciling(false);
+    }
+  }, [activeSampleFile, apiBaseUrl, backendOk, rawLogText, session]);
 
   const simulateWithPlan = useCallback(
     async (nextPlan: RotationPlan) => {
@@ -586,12 +654,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       prefixSeq: number,
       prefPlan: RotationPlan | null,
       autoFinish = false,
+      rngOverride?: { useRng?: boolean; seed?: number },
     ) => {
       if (!session || !session.pre_battle_team.length) return;
       if (!backendOk) {
         setErrorBanner('手动排轴需要连接本地服务，请先启动本地服务后再试。');
         return;
       }
+      const effUseRng = rngOverride?.useRng ?? manualUseRng;
+      const effSeed = rngOverride?.seed ?? manualSeed;
       setManualBusy(true);
       setErrorBanner(null);
       try {
@@ -609,12 +680,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           decisions,
           auto_finish: autoFinish,
           pause_ult_windows: false,
+          use_rng: effUseRng,
+          seed: effSeed,
           av_budget: Math.max(450, (session.meta.final_av || 300) + 150),
         });
         setManualStepData(resp);
         setManualDecisions(decisions);
         setManualPrefixSeq(prefixSeq);
         setManualPrefixPlan(prefPlan);
+        setManualUseRng(effUseRng);
+        setManualSeed(effSeed);
         persistManualProgress(decisions, prefixSeq, prefPlan);
       } catch (err) {
         setErrorBanner((err as Error).message || '手动排轴推进失败');
@@ -622,11 +697,40 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setManualBusy(false);
       }
     },
-    [apiBaseUrl, backendOk, persistManualProgress, session],
+    [apiBaseUrl, backendOk, manualSeed, manualUseRng, persistManualProgress, session],
+  );
+
+  const setManualRngConfig = useCallback(
+    async (useRng: boolean, seed?: number) => {
+      const nextSeed = seed ?? manualSeed;
+      setManualUseRng(useRng);
+      setManualSeed(nextSeed);
+      if (session && session.pre_battle_team.length > 0 && backendOk) {
+        await executeManualStep(manualDecisions, manualPrefixSeq, manualPrefixPlan, false, {
+          useRng,
+          seed: nextSeed,
+        });
+      }
+    },
+    [
+      backendOk,
+      executeManualStep,
+      manualDecisions,
+      manualPrefixPlan,
+      manualPrefixSeq,
+      manualSeed,
+      session,
+    ],
   );
 
   const startManualBattle = useCallback(
-    async (opts?: { prefixUntilSeq?: number; prefixPlan?: RotationPlan | null; decisions?: ManualDecision[] }) => {
+    async (opts?: {
+      prefixUntilSeq?: number;
+      prefixPlan?: RotationPlan | null;
+      decisions?: ManualDecision[];
+      useRng?: boolean;
+      seed?: number;
+    }) => {
       if (!session || !session.pre_battle_team.length) return;
       let nextDecisions = opts?.decisions ?? [];
       let nextPrefix = opts?.prefixUntilSeq ?? 0;
@@ -647,7 +751,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           // ignore
         }
       }
-      await executeManualStep(nextDecisions, nextPrefix, nextPrefPlan, false);
+      await executeManualStep(
+        nextDecisions,
+        nextPrefix,
+        nextPrefPlan,
+        false,
+        opts?.useRng !== undefined || opts?.seed !== undefined
+          ? { useRng: opts.useRng, seed: opts.seed }
+          : undefined,
+      );
     },
     [executeManualStep, plan, session],
   );
@@ -751,6 +863,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         manualDecisions,
         manualPrefixSeq,
         manualBusy,
+        manualUseRng,
+        manualSeed,
+        setManualRngConfig,
         startManualBattle,
         submitManualDecision,
         undoManualDecision,

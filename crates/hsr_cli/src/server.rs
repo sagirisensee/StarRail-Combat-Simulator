@@ -3274,6 +3274,7 @@ fn capture_manual_state(
                 "max_energy": round1(e.max_energy),
                 "uses_special_sp": e.uses_special_sp,
                 "extra_special_sp": round1(e.extra_special_sp),
+                "boost_points": round1(sim.world.entity_boost_points.get(&e.name).copied().unwrap_or(0.0)),
                 "can_ult": can_ult_now,
                 "ult_target_side": ult_side,
                 "ult_candidates": ult_cands,
@@ -3316,11 +3317,21 @@ fn capture_manual_state(
         .map(|e| (e.name.as_str(), (e.avatar_id as i32, e.monster_template_id)))
         .collect();
     let mut used_dmg = vec![false; sim.world.damage_log.len()];
+    let mut prev_sp: Option<i32> = None;
     let timeline: Vec<Value> = sim
         .turn_log
         .iter()
         .enumerate()
         .map(|(idx, ev)| {
+            let sp_delta = prev_sp.map(|p| ev.sp_after - p);
+            prev_sp = Some(ev.sp_after);
+            let draw_result = if ev.action_tags.iter().any(|t| t.contains("GrandPrize")) {
+                Some("grand_prize")
+            } else if ev.action_tags.iter().any(|t| t.contains("MinorPrize")) {
+                Some("minor_prize")
+            } else {
+                None
+            };
             let is_enemy = enemy_names.contains(&ev.actor_name);
             let is_system =
                 ev.actor_name.starts_with("__") || ev.actor_name.starts_with("BattleEvent_");
@@ -3420,6 +3431,8 @@ fn capture_manual_state(
                 "skill_display_name": skill_display_name,
                 "damage": round2(ev.damage_dealt),
                 "sp_after": ev.sp_after,
+                "sp_delta": sp_delta,
+                "draw_result": draw_result,
                 "targets": ev.targets,
                 "hits": hits_json,
             })
@@ -3443,6 +3456,8 @@ fn capture_manual_state(
         "has_elation_team": has_elation_team,
         "elation_points": round1(sim.world.elation_points),
         "in_elation_time": sim.world.in_elation_time,
+        "use_rng": sim.world.free_run_rng_seed.is_some(),
+        "rng_seed": sim.world.free_run_rng_seed.unwrap_or(42),
         "total_damage": round2(sim_player_damage(sim).max(0.0)),
         "cleared": cleared,
         "team_wiped": team_wiped,
@@ -3628,8 +3643,12 @@ fn handle_manual_step(
     body: &Value,
 ) -> Result<Value, (u16, String)> {
     let prefix_plan = body.get("prefix_plan").filter(|v| v.is_object());
-    let (spec, team_names, av_budget, max_steps, _seed, _crit_str) =
+    let (spec, team_names, av_budget, max_steps, seed, _crit_str) =
         build_battle_spec_from_request(body, prefix_plan, false)?;
+    let use_rng = body
+        .get("use_rng")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let prefix_until_seq = body
         .get("prefix_until_seq")
         .and_then(Value::as_u64)
@@ -3652,6 +3671,10 @@ fn handle_manual_step(
     let mut loader = GameDataLoader::with_ability_index(&data_root, Arc::clone(ability_index));
     let mut sim = build_battle(&mut loader, &spec)
         .map_err(|e| (400, format!("构建战斗失败: {e}")))?;
+    sim.world.track_action_tags = true;
+    if use_rng {
+        sim.world.set_free_run_rng_seed(Some(seed as u64));
+    }
     if !sim.battle_started {
         sim.start_battle(false)
             .map_err(|e| (500, format!("启动战斗失败: {e}")))?;

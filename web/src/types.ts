@@ -640,6 +640,7 @@ export interface StageAllyUnit {
   max_energy: number;
   uses_special_sp?: boolean;
   extra_special_sp?: number;
+  boost_points?: number;
   can_ult: boolean;
   ult_target_side?: 'ally' | 'enemy' | 'none';
   ult_candidates?: string[];
@@ -757,6 +758,8 @@ export interface ManualTimelineEvent {
   skill_display_name?: string | null;
   damage: number;
   sp_after: number | null;
+  sp_delta?: number | null;
+  draw_result?: 'grand_prize' | 'minor_prize' | null;
   targets?: string[];
   hits?: ManualCombatHit[];
 }
@@ -770,6 +773,8 @@ export interface ManualBattleState {
   has_elation_team?: boolean;
   elation_points: number;
   in_elation_time: boolean;
+  use_rng?: boolean;
+  rng_seed?: number;
   total_damage: number;
   cleared: boolean;
   team_wiped: boolean;

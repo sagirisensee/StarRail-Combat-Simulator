@@ -2246,3 +2246,33 @@ fn test_batch4_obfuscated_operators_semantics() {
         Some(3.0)
     );
 }
+
+#[test]
+fn test_track_action_tags_records_include_template_only_when_enabled() {
+    let mut world = BattleWorld::new();
+    let mut bundle = crate::vm::ir::CompiledAbilityBundle::new();
+    bundle
+        .global_templates
+        .insert("Test_GrandPrize".to_string(), std::sync::Arc::from([]));
+    bundle
+        .compiled_global_templates
+        .insert("Test_GrandPrize".to_string(), std::sync::Arc::from([]));
+    world.bundle = std::sync::Arc::new(bundle);
+
+    let mut ctx = ExecutionContext::new("UnitA".to_string(), "Ab".to_string());
+    let task = serde_json::json!({
+        "$type": "RPG.GameCore.IncludeTaskListTemplate",
+        "Name": "Test_GrandPrize"
+    });
+
+    // Disabled by default -> zero tags recorded.
+    assert!(!world.track_action_tags);
+    world.execute_task(&task, &mut ctx).unwrap();
+    assert!(world.action_template_tags.is_empty());
+
+    // Enabled -> template name captured without duplicates.
+    world.track_action_tags = true;
+    world.execute_task(&task, &mut ctx).unwrap();
+    world.execute_task(&task, &mut ctx).unwrap();
+    assert_eq!(world.action_template_tags, vec!["Test_GrandPrize".to_string()]);
+}

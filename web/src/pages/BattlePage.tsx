@@ -100,16 +100,16 @@ function pickKeyStackMods(mods: StageModifierInfo[], limit = 3): Array<{ key: st
   const best = new Map<string, { label: string; layer: number; maxLayer: number; isVisible: boolean }>();
   for (const m of mods) {
     if (m.layer <= 0 || m.max_layer <= 1) continue;
-    const isVisible = Boolean(m.is_visible && m.display_name);
-    if (!isVisible && (m.name.startsWith('_') || /Internal|Dummy|Flag_/i.test(m.name))) continue;
-    const label = isVisible ? m.display_name! : formatShortModName(m.name);
+    // 严格按官方 *StatusConfig*.json 可见状态过滤，避免内部计数器（如 Skill03 Ca...）漏到头像下方
+    if (!m.is_visible || !m.display_name) continue;
+    const label = m.display_name;
     const prev = best.get(label);
-    if (!prev || (isVisible && !prev.isVisible) || (isVisible === prev.isVisible && m.layer > prev.layer)) {
-      best.set(label, { label, layer: m.layer, maxLayer: m.max_layer, isVisible });
+    if (!prev || m.layer > prev.layer) {
+      best.set(label, { label, layer: m.layer, maxLayer: m.max_layer, isVisible: true });
     }
   }
   return Array.from(best.entries())
-    .sort((a, b) => Number(b[1].isVisible) - Number(a[1].isVisible) || b[1].layer - a[1].layer)
+    .sort((a, b) => b[1].layer - a[1].layer)
     .slice(0, limit)
     .map(([key, v]) => ({ key, ...v }));
 }
@@ -149,6 +149,9 @@ export const BattlePage: React.FC = () => {
     manualStepData,
     manualDecisions,
     manualBusy,
+    manualUseRng,
+    manualSeed,
+    setManualRngConfig,
     navigate,
     startManualBattle,
     submitManualDecision,
@@ -161,7 +164,6 @@ export const BattlePage: React.FC = () => {
   const [selectedTarget, setSelectedTarget] = useState<string>('');
   const [pendingUltActor, setPendingUltActor] = useState<StageAllyUnit | null>(null);
   const [inspectModsUnit, setInspectModsUnit] = useState<StageAllyUnit | StageEnemyUnit | null>(null);
-  const [showInternalMods, setShowInternalMods] = useState(false);
   const [logOpen, setLogOpen] = useState(true);
   const [playbackSpeed, setPlaybackSpeed] = useState<1 | 2 | 0>(1);
   const [playbackQueue, setPlaybackQueue] = useState<ManualTimelineEvent[]>([]);
@@ -189,7 +191,6 @@ export const BattlePage: React.FC = () => {
   }, [backendOk, manualBusy, manualStepData, session, startManualBattle]);
 
   useEffect(() => {
-    setShowInternalMods(false);
     if (!inspectModsUnit) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setInspectModsUnit(null);
@@ -768,6 +769,36 @@ export const BattlePage: React.FC = () => {
               </button>
             </div>
 
+            <div className="ax-speed-group" role="group" aria-label="随机抽签模式">
+              <button
+                type="button"
+                className={`ax-speed-btn ${manualUseRng ? 'is-active' : ''}`}
+                disabled={manualBusy}
+                title="开启后按游戏真实概率抽签（如火花大奖）；关闭则固定走最大权重+保底"
+                onClick={() => {
+                  skipPlayback();
+                  void setManualRngConfig(!manualUseRng, manualSeed);
+                }}
+              >
+                {manualUseRng ? '🎲 真实概率' : '📌 固定权重'}
+              </button>
+              {manualUseRng && (
+                <button
+                  type="button"
+                  className="ax-speed-btn"
+                  disabled={manualBusy}
+                  title={`当前随机种子 #${manualSeed}，点击切换新种子`}
+                  onClick={() => {
+                    const nextSeed = Math.floor(Math.random() * 999999) + 1;
+                    skipPlayback();
+                    void setManualRngConfig(true, nextSeed);
+                  }}
+                >
+                  #{manualSeed} 换种子
+                </button>
+              )}
+            </div>
+
             {isPlaying && (
               <button type="button" className="ax-stage-btn" style={{ height: 30, fontSize: 12 }} onClick={skipPlayback}>
                 <FastForward size={13} /> 立即结算
@@ -1162,8 +1193,14 @@ export const BattlePage: React.FC = () => {
                       if (allTargetsForUnit.includes(al.name)) setSelectedTarget(al.name);
                     }}
                   >
-                    {alToasts.length > 0 && (
+                    {(alToasts.length > 0 || (activeEvent && !activeEvent.is_enemy && playingActor === al.name && activeEvent.draw_result)) && (
                       <div className="ax-buff-toast-stack" aria-hidden="true">
+                        {activeEvent && !activeEvent.is_enemy && playingActor === al.name && activeEvent.draw_result === 'grand_prize' && (
+                          <span className="ax-buff-toast is-grand-prize">🎉 出大奖！</span>
+                        )}
+                        {activeEvent && !activeEvent.is_enemy && playingActor === al.name && activeEvent.draw_result === 'minor_prize' && (
+                          <span className="ax-buff-toast is-minor-prize">小奖</span>
+                        )}
                         {alToasts.map((t) => (
                           <span
                             key={t.id}
@@ -1243,9 +1280,20 @@ export const BattlePage: React.FC = () => {
 
                       {(() => {
                         const stacks = pickKeyStackMods(al.modifiers, 3);
-                        if (stacks.length === 0) return null;
+                        const hasBoostMod = stacks.some((s) => s.label === '爆点');
+                        const boostPts = Math.round(al.boost_points ?? 0);
+                        const showBoostBadge = boostPts > 0 && !hasBoostMod;
+                        if (stacks.length === 0 && !showBoostBadge) return null;
                         return (
                           <div className="ax-stack-row" style={{ marginTop: 2 }}>
+                            {showBoostBadge && (
+                              <span
+                                className="ax-boost-pill"
+                                title="爆点：施放战技时优先替代战技点消耗"
+                              >
+                                🔥 爆点 {boostPts}
+                              </span>
+                            )}
                             {stacks.map((s) => (
                               <span
                                 key={s.key}
@@ -1513,6 +1561,12 @@ export const BattlePage: React.FC = () => {
                             {skillType.label}
                           </span>
                         )}
+                        {row.draw_result === 'grand_prize' && (
+                          <span className="ax-draw-badge is-grand">🎉 大奖</span>
+                        )}
+                        {row.draw_result === 'minor_prize' && (
+                          <span className="ax-draw-badge is-minor">小奖</span>
+                        )}
                         {row.targets && row.targets.length > 0 && (
                           <span style={{ opacity: 0.78 }}>→ {row.targets.join(' / ')}</span>
                         )}
@@ -1530,10 +1584,9 @@ export const BattlePage: React.FC = () => {
         </div>
       </section>
 
-      {/* 状态 / Buff 检查浮窗（优先展示游戏内中文名，内部状态默认折叠） */}
+      {/* 状态 / Buff 检查浮窗（仅展示游戏内官方可见状态，完全隐藏内部状态） */}
       {inspectModsUnit && (() => {
         const visibleMods = inspectModsUnit.modifiers.filter((m) => m.is_visible && m.display_name);
-        const internalMods = inspectModsUnit.modifiers.filter((m) => !(m.is_visible && m.display_name));
         return (
           <div className="ax-modal-backdrop" onClick={() => setInspectModsUnit(null)}>
             <div className="ax-modal" style={{ width: 'min(540px, 100%)' }} onClick={(e) => e.stopPropagation()}>
@@ -1574,31 +1627,6 @@ export const BattlePage: React.FC = () => {
                       </div>
                     );
                   })
-                )}
-
-                {internalMods.length > 0 && (
-                  <div style={{ marginTop: 4, display: 'grid', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="ax-btn is-ghost is-sm"
-                      style={{ justifyContent: 'flex-start', paddingLeft: 4, fontSize: 12, color: 'var(--ax-ink-muted)' }}
-                      onClick={() => setShowInternalMods((v) => !v)}
-                    >
-                      {showInternalMods ? '▾' : '▸'} 查看内部状态 ({internalMods.length})
-                    </button>
-                    {showInternalMods &&
-                      internalMods.map((m, idx) => (
-                        <div key={`i-${idx}`} className="ax-reason-item" style={{ opacity: 0.78 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                            <strong style={{ fontSize: 12, fontFamily: 'var(--ax-mono)' }}>{m.name}</strong>
-                            <span className="ax-badge">
-                              层 {m.layer}/{m.max_layer} · {m.life_time !== null ? `${m.life_time}T` : '∞'}
-                            </span>
-                          </div>
-                          <span style={{ fontSize: 11, color: 'var(--ax-ink-muted)' }}>来源：{m.caster}</span>
-                        </div>
-                      ))}
-                  </div>
                 )}
               </div>
             </div>

@@ -626,6 +626,8 @@ pub struct BattleWorld {
     /// free-run simulation (`None` keeps deterministic argmax for strict replay parity).
     pub free_run_rng_seed: Option<u64>,
     pub free_run_rng_state: u64,
+    pub track_action_tags: bool,
+    pub action_template_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -856,6 +858,8 @@ impl BattleWorld {
             continuous_skill_count_baseline: None,
             free_run_rng_seed: None,
             free_run_rng_state: 0,
+            track_action_tags: false,
+            action_template_tags: Vec::new(),
         }
     }
 
