@@ -114,6 +114,30 @@ function pickKeyStackMods(mods: StageModifierInfo[], limit = 3): Array<{ key: st
     .map(([key, v]) => ({ key, ...v }));
 }
 
+function pickKeyFieldDots(
+  mods: StageModifierInfo[],
+  ownerName: string,
+  limit = 2,
+): Array<{ key: string; modName: string; label: string; rem: number }> {
+  const best = new Map<string, { modName: string; label: string; rem: number }>();
+  for (const m of mods) {
+    if (!m.is_visible || !m.display_name) continue;
+    if (m.caster !== ownerName || m.max_layer > 1) continue;
+    if (m.life_time === null || m.life_time <= 0 || m.life_time > 6) continue;
+    if (!m.is_aura_host && !m.is_skill_icon) continue;
+    const rem = Math.ceil(m.life_time);
+    const label = m.display_name;
+    const prev = best.get(label);
+    if (!prev || rem > prev.rem) {
+      best.set(label, { modName: m.name, label, rem });
+    }
+  }
+  return Array.from(best.entries())
+    .sort((a, b) => b[1].rem - a[1].rem)
+    .slice(0, limit)
+    .map(([key, v]) => ({ key, ...v }));
+}
+
 interface BuffToast {
   id: string;
   unitName: string;
@@ -175,6 +199,7 @@ export const BattlePage: React.FC = () => {
   const stageFieldRef = useRef<HTMLDivElement | null>(null);
   const unitRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const lastSeenSeqRef = useRef<number>(0);
+  const maxDotTurnsRef = useRef<Map<string, number>>(new Map());
   const prevVisibleModsRef = useRef<Map<string, Map<string, number>>>(new Map());
   const prevBattleSeqForBuffsRef = useRef<number>(0);
   const buffTimerRef = useRef<number | null>(null);
@@ -302,6 +327,7 @@ export const BattlePage: React.FC = () => {
     if (maxSeq < lastSeenSeqRef.current) {
       // 撤销或重开：立刻清空旧演出队列
       lastSeenSeqRef.current = maxSeq;
+      if (maxSeq === 0) maxDotTurnsRef.current.clear();
       setPlaybackQueue([]);
       setActiveEvent(null);
       setVfxFrame(null);
@@ -1324,6 +1350,45 @@ export const BattlePage: React.FC = () => {
                           </div>
                         </>
                       )}
+
+                      {(() => {
+                        const fieldDots = pickKeyFieldDots(al.modifiers, al.name, 2);
+                        if (fieldDots.length === 0) return null;
+                        return (
+                          <div className="ax-stack-row" style={{ marginTop: 2 }}>
+                            {fieldDots.map((f) => {
+                              const k = `${al.name}::${f.modName}`;
+                              const prevMax = maxDotTurnsRef.current.get(k) ?? 0;
+                              const maxDots =
+                                prevMax > 0
+                                  ? Math.max(prevMax, f.rem)
+                                  : Math.max(f.rem, 3);
+                              maxDotTurnsRef.current.set(k, maxDots);
+                              return (
+                                <span
+                                  key={f.key}
+                                  className="ax-field-dot-pill"
+                                  title={`${f.label}：剩余 ${f.rem} 回合（点击查看全部 Buff）`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setInspectModsUnit(al);
+                                  }}
+                                >
+                                  <span className="ax-field-dot-label">{f.label}</span>
+                                  <span className="ax-field-dots" aria-label={`剩余 ${f.rem} 回合`}>
+                                    {Array.from({ length: maxDots }).map((_, i) => (
+                                      <span
+                                        key={i}
+                                        className={`ax-field-dot ${i < f.rem ? 'is-filled' : ''}`}
+                                      />
+                                    ))}
+                                  </span>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
 
                       {(() => {
                         const stacks = pickKeyStackMods(al.modifiers, 3);

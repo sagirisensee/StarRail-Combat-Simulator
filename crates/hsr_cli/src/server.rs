@@ -3238,6 +3238,8 @@ fn capture_manual_state(
                         "status_type": disp.map(|d| d.status_type.as_str()),
                         "can_dispel": disp.map(|d| d.can_dispel),
                         "is_visible": disp.is_some(),
+                        "is_aura_host": !m.sub_modifier_links.is_empty() && m.caster_id == e.name,
+                        "is_skill_icon": disp.is_some_and(|d| d.is_skill_icon),
                         "layer": m.layer,
                         "max_layer": m.max_layer,
                         "life_time": m.life_time.map(round1),

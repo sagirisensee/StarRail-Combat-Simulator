@@ -619,6 +619,8 @@ export interface StageModifierInfo {
   status_type?: 'Buff' | 'Debuff' | 'Other' | string | null;
   can_dispel?: boolean | null;
   is_visible?: boolean;
+  is_aura_host?: boolean;
+  is_skill_icon?: boolean;
   layer: number;
   max_layer: number;
   life_time: number | null;

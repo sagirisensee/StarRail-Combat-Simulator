@@ -1671,7 +1671,7 @@ impl ExcelTables {
         > = std::sync::OnceLock::new();
         let map = MODIFIER_STATUS_DISPLAY.get_or_init(|| {
             let mut hash_to_ids: FxHashMap<String, Vec<i64>> = FxHashMap::default();
-            let mut meta: Vec<(String, String, bool)> = Vec::new();
+            let mut meta: Vec<(String, String, bool, bool)> = Vec::new();
             let mut seen: FxHashMap<String, usize> = FxHashMap::default();
             let parse_hash = |v: Option<&Value>| -> Option<String> {
                 let hv = v?.get("Hash")?;
@@ -1717,8 +1717,14 @@ impl ExcelTables {
                         .get("CanDispel")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let icon_path = row
+                        .get("StatusIconPath")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let is_skill_icon = icon_path.contains("Inlevel/Avatar/")
+                        && (icon_path.ends_with("BP.png") || icon_path.contains("Skill02"));
                     seen.insert(mn.to_string(), idx);
-                    meta.push((mn.to_string(), st, can_dispel));
+                    meta.push((mn.to_string(), st, can_dispel, is_skill_icon));
                     if let Some(nh) = parse_hash(row.get("StatusName")) {
                         hash_to_ids.entry(nh).or_default().push((idx * 2) as i64);
                     }
@@ -1732,7 +1738,7 @@ impl ExcelTables {
             }
             let resolved = Self::resolve_text_map_by_hashes(root, &hash_to_ids);
             let mut out: FxHashMap<String, ModifierStatusDisplay> = FxHashMap::default();
-            for (idx, (mn, status_type, can_dispel)) in meta.into_iter().enumerate() {
+            for (idx, (mn, status_type, can_dispel, is_skill_icon)) in meta.into_iter().enumerate() {
                 let name = resolved
                     .get(&((idx * 2) as i64))
                     .map(|s| strip_rich_text_tags(s))
@@ -1751,6 +1757,7 @@ impl ExcelTables {
                         desc: desc.trim().to_string(),
                         status_type,
                         can_dispel,
+                        is_skill_icon,
                     },
                 );
             }
@@ -1927,6 +1934,7 @@ pub struct ModifierStatusDisplay {
     pub desc: String,
     pub status_type: String,
     pub can_dispel: bool,
+    pub is_skill_icon: bool,
 }
 
 fn strip_rich_text_tags(s: &str) -> String {
