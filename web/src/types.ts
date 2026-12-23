@@ -614,6 +614,11 @@ export interface OptimizeResult {
 
 export interface StageModifierInfo {
   name: string;
+  display_name?: string | null;
+  desc?: string | null;
+  status_type?: 'Buff' | 'Debuff' | 'Other' | string | null;
+  can_dispel?: boolean | null;
+  is_visible?: boolean;
   layer: number;
   max_layer: number;
   life_time: number | null;

@@ -85,19 +85,31 @@ function formatShortModName(raw: string): string {
   return base.length > 10 ? `${base.slice(0, 10)}…` : base;
 }
 
-function pickKeyStackMods(mods: StageModifierInfo[], limit = 3): Array<{ key: string; label: string; layer: number; maxLayer: number }> {
-  const best = new Map<string, { label: string; layer: number; maxLayer: number }>();
+function formatStatusTypeLabel(t?: string | null): { label: string; cls: string } {
+  if (t === 'Buff') return { label: '增益', cls: 'is-buff' };
+  if (t === 'Debuff') return { label: '负面', cls: 'is-debuff' };
+  return { label: '状态', cls: 'is-other' };
+}
+
+function cleanStatusDesc(desc?: string | null): string {
+  if (!desc) return '';
+  return desc.replace(/#\d+\[[a-zA-Z0-9]+\]%?/g, '…').trim();
+}
+
+function pickKeyStackMods(mods: StageModifierInfo[], limit = 3): Array<{ key: string; label: string; layer: number; maxLayer: number; isVisible: boolean }> {
+  const best = new Map<string, { label: string; layer: number; maxLayer: number; isVisible: boolean }>();
   for (const m of mods) {
     if (m.layer <= 0 || m.max_layer <= 1) continue;
-    if (m.name.startsWith('_') || /Internal|Dummy|Flag_/i.test(m.name)) continue;
-    const label = formatShortModName(m.name);
+    const isVisible = Boolean(m.is_visible && m.display_name);
+    if (!isVisible && (m.name.startsWith('_') || /Internal|Dummy|Flag_/i.test(m.name))) continue;
+    const label = isVisible ? m.display_name! : formatShortModName(m.name);
     const prev = best.get(label);
-    if (!prev || m.layer > prev.layer) {
-      best.set(label, { label, layer: m.layer, maxLayer: m.max_layer });
+    if (!prev || (isVisible && !prev.isVisible) || (isVisible === prev.isVisible && m.layer > prev.layer)) {
+      best.set(label, { label, layer: m.layer, maxLayer: m.max_layer, isVisible });
     }
   }
   return Array.from(best.entries())
-    .sort((a, b) => b[1].layer - a[1].layer)
+    .sort((a, b) => Number(b[1].isVisible) - Number(a[1].isVisible) || b[1].layer - a[1].layer)
     .slice(0, limit)
     .map(([key, v]) => ({ key, ...v }));
 }
@@ -135,6 +147,7 @@ export const BattlePage: React.FC = () => {
   const [selectedTarget, setSelectedTarget] = useState<string>('');
   const [pendingUltActor, setPendingUltActor] = useState<StageAllyUnit | null>(null);
   const [inspectModsUnit, setInspectModsUnit] = useState<StageAllyUnit | StageEnemyUnit | null>(null);
+  const [showInternalMods, setShowInternalMods] = useState(false);
   const [logOpen, setLogOpen] = useState(true);
   const [playbackSpeed, setPlaybackSpeed] = useState<1 | 2 | 0>(1);
   const [playbackQueue, setPlaybackQueue] = useState<ManualTimelineEvent[]>([]);
@@ -157,6 +170,7 @@ export const BattlePage: React.FC = () => {
   }, [backendOk, manualBusy, manualStepData, session, startManualBattle]);
 
   useEffect(() => {
+    setShowInternalMods(false);
     if (!inspectModsUnit) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setInspectModsUnit(null);
@@ -848,12 +862,13 @@ export const BattlePage: React.FC = () => {
                         type="button"
                         className="ax-stage-btn"
                         style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                        title={`共 ${en.modifiers.length} 项（含内部状态）`}
                         onClick={(e) => {
                           e.stopPropagation();
                           setInspectModsUnit(en);
                         }}
                       >
-                        Buff {en.modifiers.length}
+                        状态 {en.modifiers.filter((m) => m.is_visible && m.display_name).length}
                       </button>
                     </div>
 
@@ -1139,12 +1154,13 @@ export const BattlePage: React.FC = () => {
                       type="button"
                       className="ax-stage-btn"
                       style={{ height: 24, padding: '0 10px', fontSize: 11, width: '100%', justifyContent: 'center' }}
+                      title={`共 ${al.modifiers.length} 项（含内部状态）`}
                       onClick={(e) => {
                         e.stopPropagation();
                         setInspectModsUnit(al);
                       }}
                     >
-                      <Shield size={11} /> Buff ({al.modifiers.length})
+                      <Shield size={11} /> 状态 ({al.modifiers.filter((m) => m.is_visible && m.display_name).length})
                     </button>
                   </div>
                 );
@@ -1384,38 +1400,81 @@ export const BattlePage: React.FC = () => {
         </div>
       </section>
 
-      {/* Buff / Modifier 检查浮窗 */}
-      {inspectModsUnit && (
-        <div className="ax-modal-backdrop" onClick={() => setInspectModsUnit(null)}>
-          <div className="ax-modal" style={{ width: 'min(520px, 100%)' }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong style={{ fontSize: 15 }}>
-                {inspectModsUnit.name} · 激活状态 ({inspectModsUnit.modifiers.length} 项)
-              </strong>
-              <button type="button" className="ax-btn is-ghost is-sm" onClick={() => setInspectModsUnit(null)}>
-                <X size={15} />
-              </button>
-            </div>
-            {inspectModsUnit.modifiers.length === 0 ? (
-              <span style={{ color: 'var(--ax-ink-muted)', fontSize: 13 }}>当前无激活状态。</span>
-            ) : (
-              <div style={{ display: 'grid', gap: 6, maxHeight: 360, overflowY: 'auto' }}>
-                {inspectModsUnit.modifiers.map((m, idx) => (
-                  <div key={idx} className="ax-reason-item">
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <strong>{m.name}</strong>
-                      <span className="ax-badge">
-                        层 {m.layer}/{m.max_layer} · 剩余 {m.life_time !== null ? `${m.life_time}T` : '∞'}
-                      </span>
-                    </div>
-                    <span style={{ fontSize: 11.5, color: 'var(--ax-ink-muted)' }}>来源: {m.caster}</span>
-                  </div>
-                ))}
+      {/* 状态 / Buff 检查浮窗（优先展示游戏内中文名，内部状态默认折叠） */}
+      {inspectModsUnit && (() => {
+        const visibleMods = inspectModsUnit.modifiers.filter((m) => m.is_visible && m.display_name);
+        const internalMods = inspectModsUnit.modifiers.filter((m) => !(m.is_visible && m.display_name));
+        return (
+          <div className="ax-modal-backdrop" onClick={() => setInspectModsUnit(null)}>
+            <div className="ax-modal" style={{ width: 'min(540px, 100%)' }} onClick={(e) => e.stopPropagation()}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong style={{ fontSize: 15 }}>
+                  {inspectModsUnit.name} · 战斗状态 ({visibleMods.length})
+                </strong>
+                <button type="button" className="ax-btn is-ghost is-sm" onClick={() => setInspectModsUnit(null)}>
+                  <X size={15} />
+                </button>
               </div>
-            )}
+              <div style={{ display: 'grid', gap: 8, maxHeight: 420, overflowY: 'auto' }}>
+                {visibleMods.length === 0 ? (
+                  <span style={{ color: 'var(--ax-ink-muted)', fontSize: 13 }}>当前无游戏内可见状态。</span>
+                ) : (
+                  visibleMods.map((m, idx) => {
+                    const st = formatStatusTypeLabel(m.status_type);
+                    const desc = cleanStatusDesc(m.desc);
+                    return (
+                      <div key={`v-${idx}`} className="ax-reason-item" style={{ display: 'grid', gap: 4 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <strong>{m.display_name}</strong>
+                            <span className={`ax-status-tag ${st.cls}`}>{st.label}</span>
+                            {m.can_dispel && <span className="ax-status-tag is-dispel">可解除</span>}
+                          </span>
+                          <span className="ax-badge">
+                            {m.max_layer > 1 ? `${m.layer}/${m.max_layer} 层 · ` : ''}
+                            {m.life_time !== null ? `剩余 ${m.life_time}T` : '常驻'}
+                          </span>
+                        </div>
+                        {desc && (
+                          <div style={{ fontSize: 12, color: 'var(--ax-ink)', opacity: 0.86, lineHeight: 1.45 }}>
+                            {desc}
+                          </div>
+                        )}
+                        <span style={{ fontSize: 11, color: 'var(--ax-ink-muted)' }}>来源：{m.caster}</span>
+                      </div>
+                    );
+                  })
+                )}
+
+                {internalMods.length > 0 && (
+                  <div style={{ marginTop: 4, display: 'grid', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="ax-btn is-ghost is-sm"
+                      style={{ justifyContent: 'flex-start', paddingLeft: 4, fontSize: 12, color: 'var(--ax-ink-muted)' }}
+                      onClick={() => setShowInternalMods((v) => !v)}
+                    >
+                      {showInternalMods ? '▾' : '▸'} 查看内部状态 ({internalMods.length})
+                    </button>
+                    {showInternalMods &&
+                      internalMods.map((m, idx) => (
+                        <div key={`i-${idx}`} className="ax-reason-item" style={{ opacity: 0.78 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                            <strong style={{ fontSize: 12, fontFamily: 'var(--ax-mono)' }}>{m.name}</strong>
+                            <span className="ax-badge">
+                              层 {m.layer}/{m.max_layer} · {m.life_time !== null ? `${m.life_time}T` : '∞'}
+                            </span>
+                          </div>
+                          <span style={{ fontSize: 11, color: 'var(--ax-ink-muted)' }}>来源：{m.caster}</span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

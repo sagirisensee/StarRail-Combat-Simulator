@@ -3169,6 +3169,7 @@ fn manual_candidate_pool(
 
 fn capture_manual_state(
     sim: &TurnSimulator,
+    tables: &hsr_data::excel::ExcelTables,
     prompt: Option<Value>,
     cleared: bool,
     team_wiped: bool,
@@ -3229,8 +3230,14 @@ fn capture_manual_state(
         for uid in sim.world.modifier_engine.get_owner_modifier_uids(&e.name, None) {
             if let Some(m) = sim.world.modifier_engine.get_modifier(uid) {
                 if !m.destroyed {
+                    let disp = tables.get_modifier_status_display(&m.name);
                     mods_out.push(json!({
                         "name": m.name,
+                        "display_name": disp.map(|d| d.name.as_str()),
+                        "desc": disp.map(|d| d.desc.as_str()),
+                        "status_type": disp.map(|d| d.status_type.as_str()),
+                        "can_dispel": disp.map(|d| d.can_dispel),
+                        "is_visible": disp.is_some(),
                         "layer": m.layer,
                         "max_layer": m.max_layer,
                         "life_time": m.life_time.map(round1),
@@ -3825,7 +3832,7 @@ fn handle_manual_step(
                 });
                 return Ok(json!({
                     "status": "awaiting_decision",
-                    "state": capture_manual_state(&sim, Some(prompt), false, false),
+                    "state": capture_manual_state(&sim, &loader.tables, Some(prompt), false, false),
                     "decisions_consumed": cursor,
                     "recorded_decisions": recorded_decisions,
                     "derived_plan": synthesize_manual_plan(&team_names, &recorded_decisions, prefix_plan),
@@ -3962,7 +3969,7 @@ fn handle_manual_step(
                     });
                     return Ok(json!({
                         "status": "awaiting_decision",
-                        "state": capture_manual_state(&sim, Some(prompt), false, false),
+                        "state": capture_manual_state(&sim, &loader.tables, Some(prompt), false, false),
                         "decisions_consumed": cursor,
                         "recorded_decisions": recorded_decisions,
                         "derived_plan": synthesize_manual_plan(&team_names, &recorded_decisions, prefix_plan),
@@ -4102,7 +4109,7 @@ fn handle_manual_step(
         });
         return Ok(json!({
             "status": "awaiting_decision",
-            "state": capture_manual_state(&sim, Some(prompt), false, false),
+            "state": capture_manual_state(&sim, &loader.tables, Some(prompt), false, false),
             "decisions_consumed": cursor,
             "recorded_decisions": recorded_decisions,
             "derived_plan": synthesize_manual_plan(&team_names, &recorded_decisions, prefix_plan),
@@ -4113,7 +4120,7 @@ fn handle_manual_step(
     let team_wiped = !manual_has_living_side(&sim, false);
     Ok(json!({
         "status": "finished",
-        "state": capture_manual_state(&sim, None, cleared, team_wiped),
+        "state": capture_manual_state(&sim, &loader.tables, None, cleared, team_wiped),
         "decisions_consumed": cursor,
         "recorded_decisions": recorded_decisions,
         "derived_plan": synthesize_manual_plan(&team_names, &recorded_decisions, prefix_plan),

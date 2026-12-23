@@ -523,6 +523,41 @@
   font-weight: 800;
 }
 
+.ax-status-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.5;
+  border: 1px solid transparent;
+}
+
+.ax-status-tag.is-buff {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.42);
+  color: #059669;
+}
+
+.ax-status-tag.is-debuff {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.42);
+  color: #dc2626;
+}
+
+.ax-status-tag.is-other {
+  background: rgba(124, 58, 237, 0.12);
+  border-color: rgba(124, 58, 237, 0.36);
+  color: #6d28d9;
+}
+
+.ax-status-tag.is-dispel {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #b45309;
+}
+
 /* 中央回合 / 招式演出横幅 */
 .ax-turn-callout {
   position: relative;

@@ -1654,4 +1654,131 @@ impl ExcelTables {
         out.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.0.cmp(&a.0)));
         out
     }
+
+    /// Resolve localized Chinese status name, description, type (`Buff`/`Debuff`/`Other`),
+    /// and dispel flag for a `ModifierName` from the official `*StatusConfig*.json` tables
+    /// + `TextMap/TextMapCHS.json`. Returns `None` for hidden internal VM modifiers.
+    pub fn get_modifier_status_display(
+        &self,
+        modifier_name: &str,
+    ) -> Option<&'static ModifierStatusDisplay> {
+        if modifier_name.is_empty() {
+            return None;
+        }
+        let root = self.root();
+        static MODIFIER_STATUS_DISPLAY: std::sync::OnceLock<
+            FxHashMap<String, ModifierStatusDisplay>,
+        > = std::sync::OnceLock::new();
+        let map = MODIFIER_STATUS_DISPLAY.get_or_init(|| {
+            let mut hash_to_ids: FxHashMap<String, Vec<i64>> = FxHashMap::default();
+            let mut meta: Vec<(String, String, bool)> = Vec::new();
+            let mut seen: FxHashMap<String, usize> = FxHashMap::default();
+            let parse_hash = |v: Option<&Value>| -> Option<String> {
+                let hv = v?.get("Hash")?;
+                hv.as_u64()
+                    .map(|u| u.to_string())
+                    .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                    .or_else(|| hv.as_str().map(str::to_string))
+            };
+            for fn_name in [
+                "AvatarStatusConfig.json",
+                "AvatarStatusConfigLD.json",
+                "MonsterStatusConfig.json",
+                "StatusConfig.json",
+                "StatusConfigLD.json",
+            ] {
+                let path = root.join("ExcelOutput").join(fn_name);
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let rows: Vec<&Value> = match &val {
+                    Value::Array(arr) => arr.iter().collect(),
+                    Value::Object(obj) => obj.values().collect(),
+                    _ => Vec::new(),
+                };
+                for row in rows {
+                    let mn = row
+                        .get("ModifierName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if mn.is_empty() || seen.contains_key(mn) {
+                        continue;
+                    }
+                    let idx = meta.len();
+                    let st = row
+                        .get("StatusType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Other")
+                        .to_string();
+                    let can_dispel = row
+                        .get("CanDispel")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    seen.insert(mn.to_string(), idx);
+                    meta.push((mn.to_string(), st, can_dispel));
+                    if let Some(nh) = parse_hash(row.get("StatusName")) {
+                        hash_to_ids.entry(nh).or_default().push((idx * 2) as i64);
+                    }
+                    if let Some(dh) = parse_hash(row.get("StatusDesc")) {
+                        hash_to_ids
+                            .entry(dh)
+                            .or_default()
+                            .push((idx * 2 + 1) as i64);
+                    }
+                }
+            }
+            let resolved = Self::resolve_text_map_by_hashes(root, &hash_to_ids);
+            let mut out: FxHashMap<String, ModifierStatusDisplay> = FxHashMap::default();
+            for (idx, (mn, status_type, can_dispel)) in meta.into_iter().enumerate() {
+                let name = resolved
+                    .get(&((idx * 2) as i64))
+                    .map(|s| strip_rich_text_tags(s))
+                    .unwrap_or_default();
+                if name.trim().is_empty() {
+                    continue;
+                }
+                let desc = resolved
+                    .get(&((idx * 2 + 1) as i64))
+                    .map(|s| strip_rich_text_tags(s))
+                    .unwrap_or_default();
+                out.insert(
+                    mn,
+                    ModifierStatusDisplay {
+                        name: name.trim().to_string(),
+                        desc: desc.trim().to_string(),
+                        status_type,
+                        can_dispel,
+                    },
+                );
+            }
+            out
+        });
+        map.get(modifier_name)
+    }
+}
+
+/// Localized in-game display metadata for a visible modifier status.
+#[derive(Debug, Clone)]
+pub struct ModifierStatusDisplay {
+    pub name: String,
+    pub desc: String,
+    pub status_type: String,
+    pub can_dispel: bool,
+}
+
+fn strip_rich_text_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("\\n", "\n")
 }

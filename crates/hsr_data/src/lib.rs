@@ -251,6 +251,15 @@ mod tests {
         let lv80 = *break_tbl.get(&80).expect("lv80 break base damage");
         assert!((lv80 - 3767.5535).abs() < 1e-3, "lv80={lv80}");
 
+        // StatusConfig + TextMapCHS localized display lookup
+        let disp = loader
+            .tables
+            .get_modifier_status_display("MAvatar_March7th_00_BPSkill_Shield")
+            .expect("March7th shield status display");
+        assert!(!disp.name.is_empty());
+        assert_eq!(disp.status_type, "Buff");
+        assert!(disp.can_dispel);
+
         // Load Kafka (1005) enhanced & base
         let kafka = loader
             .load_character(1005, 0, None, true, &[])
