@@ -158,7 +158,7 @@ pub struct TurnSimulator {
     pub skill_sets: crate::vm::executor::Shared<FxHashMap<String, ActorSkillSet>>,
     pub(crate) enemy_turn_cursor: FxHashMap<String, usize>,
     pub enemy_ai_states: FxHashMap<String, EnemyAIState>,
-    pub(crate) pending_waves: Vec<WaveSpec>,
+    pub pending_waves: Vec<WaveSpec>,
     pub active_wave_ability: Option<String>,
 
     pub(crate) pending_ult_actors: FxHashSet<String>,

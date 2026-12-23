@@ -1920,6 +1920,59 @@ impl ExcelTables {
         }
         None
     }
+
+    /// Resolve localized display name and Elation flag for a `BattleEventID` from
+    /// `ExcelOutput/BattleEventConfig.json`.
+    pub fn get_battle_event_meta(&self, event_id: i64) -> Option<(&'static str, bool)> {
+        let root = self.root();
+        static BATTLE_EVENT_META: std::sync::OnceLock<FxHashMap<i64, (&'static str, bool)>> =
+            std::sync::OnceLock::new();
+        let map = BATTLE_EVENT_META.get_or_init(|| {
+            let mut out: FxHashMap<i64, (&'static str, bool)> = FxHashMap::default();
+            let path = root.join("ExcelOutput").join("BattleEventConfig.json");
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                return out;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                return out;
+            };
+            let rows: Vec<&Value> = match &val {
+                Value::Array(arr) => arr.iter().collect(),
+                Value::Object(obj) => obj.values().collect(),
+                _ => Vec::new(),
+            };
+            for row in rows {
+                let id = unwrap_excel_i64(row.get("BattleEventID"), 0);
+                if id <= 0 {
+                    continue;
+                }
+                let sub = row
+                    .get("EventSubType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if sub == "Elation" {
+                    out.insert(id, ("阿哈", true));
+                    continue;
+                }
+                let has_countdown = row
+                    .get("AbilityList")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|v| {
+                            v.as_str()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains("countdown"))
+                        })
+                    });
+                if has_countdown {
+                    out.insert(id, ("轮次倒计时", false));
+                } else if sub.contains("Warning") || sub.contains("Versus") {
+                    out.insert(id, ("场地倒计时", false));
+                }
+            }
+            out
+        });
+        map.get(&event_id).copied()
+    }
 }
 
 struct SkillDisplayIndex {

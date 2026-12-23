@@ -672,6 +672,7 @@ export interface StageEnemyUnit {
 
 export interface ActionBarToken {
   name: string;
+  display_name?: string | null;
   is_enemy: boolean;
   is_countdown: boolean;
   is_battle_event?: boolean;

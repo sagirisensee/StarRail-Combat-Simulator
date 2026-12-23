@@ -63,6 +63,7 @@ function isElationToken(tok: ActionBarToken): boolean {
 
 function formatActionBarName(tok: ActionBarToken): string {
   if (isElationToken(tok)) return '星神★阿哈';
+  if (tok.display_name && tok.display_name.trim().length > 0) return tok.display_name.trim();
   if (tok.name.startsWith('BattleEvent_')) {
     const cleaned = tok.name
       .replace(/^BattleEvent_(Avatar_|Monster_)?/, '')

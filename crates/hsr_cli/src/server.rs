@@ -3203,13 +3203,25 @@ fn capture_manual_state(
         if alive && e.have_action_delay && rem_av < 1e8 {
             let is_active = e.name == active_name;
             let ord_flag = if is_active { 0 } else { 1 };
-            let is_elation_event = e.is_battle_event
-                && (e.name.contains("Elation") || e.name.contains("阿哈") || e.name.contains("Aha"));
+            let be_meta = if e.is_battle_event {
+                e.name
+                    .strip_prefix("BattleEvent_")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .and_then(|id| tables.get_battle_event_meta(id))
+            } else {
+                None
+            };
+            let is_elation_event = be_meta.is_some_and(|(_, is_el)| is_el)
+                || (e.is_battle_event
+                    && (e.name.contains("Elation")
+                        || e.name.contains("阿哈")
+                        || e.name.contains("Aha")));
             action_bar.push((
                 ord_flag,
                 rem_av,
                 json!({
                     "name": e.name,
+                    "display_name": be_meta.map(|(n, _)| n),
                     "is_enemy": e.is_enemy,
                     "is_countdown": e.is_countdown || e.is_battle_event,
                     "is_battle_event": e.is_battle_event,
@@ -3658,7 +3670,9 @@ fn handle_manual_step(
             loop {
                 sim.check_and_transition_wave()
                     .map_err(|e| (500, format!("波次切换失败: {e}")))?;
-                if !manual_has_living_side(&sim, true) || !manual_has_living_side(&sim, false) {
+                if (!manual_has_living_side(&sim, true) && sim.pending_waves.is_empty())
+                    || !manual_has_living_side(&sim, false)
+                {
                     break;
                 }
                 let ready_allies: Vec<(String, f64, f64)> = sim
@@ -3847,7 +3861,9 @@ fn handle_manual_step(
     for _ in 0..max_steps {
         sim.check_and_transition_wave()
             .map_err(|e| (500, format!("波次切换失败: {e}")))?;
-        if !manual_has_living_side(&sim, true) || !manual_has_living_side(&sim, false) {
+        if (!manual_has_living_side(&sim, true) && sim.pending_waves.is_empty())
+            || !manual_has_living_side(&sim, false)
+        {
             break;
         }
         let next_av = sim.peek_landing_av();
@@ -3861,7 +3877,15 @@ fn handle_manual_step(
             if sim.world.current_turn_entity.is_some() {
                 break;
             }
-            if !manual_has_living_side(&sim, true) || !manual_has_living_side(&sim, false) {
+            if sim
+                .check_and_transition_wave()
+                .map_err(|e| (500, format!("波次切换失败: {e}")))?
+            {
+                continue;
+            }
+            if (!manual_has_living_side(&sim, true) && sim.pending_waves.is_empty())
+                || !manual_has_living_side(&sim, false)
+            {
                 break;
             }
             if sim
@@ -3873,6 +3897,12 @@ fn handle_manual_step(
             }
         }
         let Some(actor_name) = sim.world.current_turn_entity.clone() else {
+            if sim
+                .check_and_transition_wave()
+                .map_err(|e| (500, format!("波次切换失败: {e}")))?
+            {
+                continue;
+            }
             break;
         };
 
@@ -3935,7 +3965,11 @@ fn handle_manual_step(
                     }
                 }
             }
-            if !manual_has_living_side(&sim, true) || !manual_has_living_side(&sim, false) {
+            sim.check_and_transition_wave()
+                .map_err(|e| (500, format!("波次切换失败: {e}")))?;
+            if (!manual_has_living_side(&sim, true) && sim.pending_waves.is_empty())
+                || !manual_has_living_side(&sim, false)
+            {
                 break;
             }
             if sim.world.current_turn_entity.is_none() {
@@ -4032,7 +4066,11 @@ fn handle_manual_step(
                 }
             }
         }
-        if !manual_has_living_side(&sim, true) || !manual_has_living_side(&sim, false) {
+        sim.check_and_transition_wave()
+            .map_err(|e| (500, format!("波次切换失败: {e}")))?;
+        if (!manual_has_living_side(&sim, true) && sim.pending_waves.is_empty())
+            || !manual_has_living_side(&sim, false)
+        {
             break;
         }
         if sim.world.current_turn_entity.is_none() {
@@ -4119,7 +4157,7 @@ fn handle_manual_step(
         }));
     }
 
-    let cleared = !manual_has_living_side(&sim, true);
+    let cleared = !manual_has_living_side(&sim, true) && sim.pending_waves.is_empty();
     let team_wiped = !manual_has_living_side(&sim, false);
     Ok(json!({
         "status": "finished",
