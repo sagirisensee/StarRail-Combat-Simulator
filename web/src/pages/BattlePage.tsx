@@ -188,6 +188,19 @@ export const BattlePage: React.FC = () => {
 
   const [selectedTarget, setSelectedTarget] = useState<string>('');
   const [pendingUltActor, setPendingUltActor] = useState<StageAllyUnit | null>(null);
+  const skillHoldActiveRef = useRef<boolean>(false);
+  const skillHoldTimerRef = useRef<number | null>(null);
+  const skillHoldActorRef = useRef<string | null>(null);
+  const [skillHoldTick, setSkillHoldTick] = useState<number>(0);
+
+  const stopSkillHold = useCallback(() => {
+    if (skillHoldTimerRef.current !== null) {
+      window.clearTimeout(skillHoldTimerRef.current);
+      skillHoldTimerRef.current = null;
+    }
+    skillHoldActiveRef.current = false;
+    skillHoldActorRef.current = null;
+  }, []);
   const [inspectModsUnit, setInspectModsUnit] = useState<StageAllyUnit | StageEnemyUnit | null>(null);
   const [logOpen, setLogOpen] = useState(true);
   const [playbackSpeed, setPlaybackSpeed] = useState<1 | 2 | 0>(1);
@@ -628,6 +641,55 @@ export const BattlePage: React.FC = () => {
     });
   }, [manualBusy, prompt, selectedTarget, skipPlayback, submitManualDecision]);
 
+  const startSkillHold = useCallback(
+    (actor: string) => {
+      stopSkillHold();
+      skillHoldActorRef.current = actor;
+      handleSkillClick();
+      skillHoldTimerRef.current = window.setTimeout(() => {
+        skillHoldTimerRef.current = null;
+        if (skillHoldActorRef.current === actor) {
+          skillHoldActiveRef.current = true;
+          setSkillHoldTick((v) => v + 1);
+        }
+      }, 320);
+    },
+    [handleSkillClick, stopSkillHold],
+  );
+
+  // 长按战技连抽：每次响应回来后若仍按住且处于连动 hold 状态，间隔 160ms 自动续抽
+  useEffect(() => {
+    if (!skillHoldActiveRef.current) return;
+    if (
+      !prompt ||
+      (prompt.kind !== 'turn_action' && prompt.kind !== 'insert_action') ||
+      prompt.actor !== skillHoldActorRef.current ||
+      !prompt.in_continuous_hold ||
+      !prompt.can_skill
+    ) {
+      stopSkillHold();
+      return;
+    }
+    if (manualBusy) return;
+    const t = window.setTimeout(() => {
+      if (skillHoldActiveRef.current && skillHoldActorRef.current === prompt.actor) {
+        handleSkillClick();
+      }
+    }, 160);
+    return () => window.clearTimeout(t);
+  }, [handleSkillClick, manualBusy, prompt, skillHoldTick, stopSkillHold]);
+
+  useEffect(() => {
+    const onGlobalRelease = () => stopSkillHold();
+    window.addEventListener('pointerup', onGlobalRelease);
+    window.addEventListener('blur', onGlobalRelease);
+    return () => {
+      window.removeEventListener('pointerup', onGlobalRelease);
+      window.removeEventListener('blur', onGlobalRelease);
+      stopSkillHold();
+    };
+  }, [stopSkillHold]);
+
   // 键盘快捷键：Q 普攻 / E 战技 / 1-4 大招 / A/D 切目标 / Space 跳过演出或继续
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -654,7 +716,9 @@ export const BattlePage: React.FC = () => {
         prompt.can_skill
       ) {
         e.preventDefault();
-        handleSkillClick();
+        if (!e.repeat) {
+          startSkillHold(prompt.actor);
+        }
       } else if ((k === 'a' || k === 'd') && allTargetsForUnit.length > 1) {
         e.preventDefault();
         const curIdx = allTargetsForUnit.indexOf(selectedTarget);
@@ -681,14 +745,22 @@ export const BattlePage: React.FC = () => {
         }
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() === 'e') {
+        stopSkillHold();
+      }
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
   }, [
     activeEvent,
     allTargetsForUnit,
     canFireAllyUltNow,
     handleBasicClick,
-    handleSkillClick,
     handleTriggerAllyUlt,
     inspectModsUnit,
     manualBusy,
@@ -698,6 +770,8 @@ export const BattlePage: React.FC = () => {
     prompt,
     selectedTarget,
     skipPlayback,
+    startSkillHold,
+    stopSkillHold,
     submitManualDecision,
   ]);
 
@@ -1584,15 +1658,22 @@ export const BattlePage: React.FC = () => {
                   disabled={manualBusy}
                   onClick={handleBasicClick}
                 >
-                  普攻 <span className="ax-hotkey-badge">Q</span>
+                  {prompt.in_continuous_hold ? '施放强普' : '普攻'}{' '}
+                  <span className="ax-hotkey-badge">Q</span>
                 </button>
                 <button
                   type="button"
                   className="ax-stage-btn is-skill is-cmd-lg"
                   disabled={manualBusy || !prompt.can_skill}
-                  onClick={handleSkillClick}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0 || manualBusy || !prompt.can_skill) return;
+                    startSkillHold(prompt.actor);
+                  }}
+                  onPointerUp={stopSkillHold}
+                  onPointerLeave={stopSkillHold}
+                  onPointerCancel={stopSkillHold}
                 >
-                  战技{' '}
+                  {prompt.in_continuous_hold && prompt.can_skill ? '继续战技 (长按连抽)' : '战技'}{' '}
                   {!prompt.can_skill
                     ? '(战技点不足)'
                     : prompt.kind === 'turn_action' && prompt.sp_cost === 0

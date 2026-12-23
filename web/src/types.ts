@@ -691,6 +691,7 @@ export type ManualPrompt =
       is_natural_turn: boolean;
       sp_cost: number;
       can_skill: boolean;
+      in_continuous_hold?: boolean;
       skill_target_side: 'ally' | 'enemy' | 'none';
       skill_targets: string[];
       basic_target_side: 'ally' | 'enemy' | 'none';
@@ -703,6 +704,7 @@ export type ManualPrompt =
       is_memosprite: boolean;
       allow_stop: boolean;
       can_skill: boolean;
+      in_continuous_hold?: boolean;
       skill_target_side: 'ally' | 'enemy' | 'none';
       skill_targets: string[];
       basic_target_side: 'ally' | 'enemy' | 'none';

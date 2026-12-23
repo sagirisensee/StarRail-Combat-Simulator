@@ -3905,7 +3905,7 @@ fn handle_manual_step(
             if sim.paused_insert_action.is_none() {
                 continue;
             }
-            let can_skill = sim.world.can_consume_sp_with_boost(&ins_actor, 1);
+            let can_skill = sim.can_use_manual_skill(&ins_actor);
             let in_prefix_ins = prefix_plan.is_some() && sim.turn_log.len() < prefix_until_seq;
             if cursor < decisions.len()
                 && decisions[cursor].get("kind").and_then(Value::as_str) == Some("insert")
@@ -3935,7 +3935,9 @@ fn handle_manual_step(
                     "action": if kind == ActionKind::Skill { "skill" } else { "basic" },
                     "target": tgt.and_then(|v| v.into_iter().next()),
                 }));
-                process_ult_window!(ins_actor.as_str());
+                if !sim.paused_insert_in_hold {
+                    process_ult_window!(ins_actor.as_str());
+                }
                 continue;
             }
             if auto_finish || in_prefix_ins {
@@ -3964,6 +3966,7 @@ fn handle_manual_step(
                 "is_memosprite": false,
                 "allow_stop": false,
                 "can_skill": can_skill,
+                "in_continuous_hold": sim.world.scheduler.continuous_action_hold(),
                 "skill_target_side": skill_side,
                 "skill_targets": skill_cands,
                 "basic_target_side": basic_side,
@@ -4132,7 +4135,7 @@ fn handle_manual_step(
         }
 
         let t_idx = *turn_counts.get(&actor_name).unwrap_or(&0) + 1;
-        let can_skill = sim.world.can_consume_sp_with_boost(&actor_name, 1);
+        let can_skill = sim.can_use_manual_skill(&actor_name);
         let in_prefix = prefix_plan.is_some() && sim.turn_log.len() < prefix_until_seq;
 
         if in_prefix {
@@ -4187,7 +4190,7 @@ fn handle_manual_step(
         if sim.world.current_turn_entity.is_none() {
             continue;
         }
-        let can_skill = sim.world.can_consume_sp_with_boost(&actor_name, 1);
+        let can_skill = sim.can_use_manual_skill(&actor_name);
 
         if cursor < decisions.len() {
             if decisions[cursor].get("kind").and_then(Value::as_str) == Some("turn") {
@@ -4218,7 +4221,9 @@ fn handle_manual_step(
                     "target": tgt.and_then(|v| v.into_iter().next()),
                     "turn_index": t_idx,
                 }));
-                process_ult_window!(actor_name.as_str());
+                if !sim.world.scheduler.continuous_action_hold() {
+                    process_ult_window!(actor_name.as_str());
+                }
                 continue;
             }
         }
@@ -4246,13 +4251,14 @@ fn handle_manual_step(
             .get(&actor_name)
             .map(|s| (-s.skill_sp_delta).max(0))
             .unwrap_or(1);
-        let can_skill = sp_cost == 0 || sim.world.can_consume_sp_with_boost(&actor_name, sp_cost);
+        let can_skill = sim.can_use_manual_skill(&actor_name);
         let prompt = json!({
             "kind": "turn_action",
             "actor": actor_name,
             "is_natural_turn": true,
             "sp_cost": sp_cost,
             "can_skill": can_skill,
+            "in_continuous_hold": sim.world.scheduler.continuous_action_hold(),
             "skill_target_side": skill_side,
             "skill_targets": skill_cands,
             "basic_target_side": basic_side,

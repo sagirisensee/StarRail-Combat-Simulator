@@ -184,6 +184,8 @@ pub struct TurnSimulator {
     /// extra turns (`ScheduledPayload::InsertAction`) so the player can choose Skill/Basic or insert Ults.
     pub manual_pause_on_insert: bool,
     pub paused_insert_action: Option<crate::vm::world::PendingInsertAction>,
+    pub paused_insert_in_hold: bool,
+    paused_insert_prev_in_insert: bool,
 }
 
 impl Default for TurnSimulator {
@@ -224,6 +226,8 @@ impl TurnSimulator {
             has_windwalk_events: false,
             manual_pause_on_insert: false,
             paused_insert_action: None,
+            paused_insert_in_hold: false,
+            paused_insert_prev_in_insert: false,
         }
     }
 
@@ -1981,6 +1985,42 @@ impl TurnSimulator {
         Ok(executed)
     }
 
+    pub fn can_use_manual_skill(&mut self, actor_name: &str) -> bool {
+        let skill_sk_key = self
+            .world
+            .control_skill_mapping
+            .get(&(actor_name.to_string(), "ControlSkill02".to_string()))
+            .cloned()
+            .unwrap_or_else(|| "Skill02".to_string());
+        let default_delta = self
+            .skill_sets
+            .get(actor_name)
+            .map(|s| s.skill_sp_delta)
+            .unwrap_or(-1);
+        let eff_skill_sp = self.resolve_sp_delta(actor_name, &skill_sk_key, default_delta);
+        let cost = (-eff_skill_sp).max(0);
+        let has_skill = self.skill_sets.get(actor_name).is_some_and(|ss| {
+            !ss.skill_ability.is_empty()
+                || ss
+                    .skill_abilities_by_key
+                    .get(&skill_sk_key)
+                    .is_some_and(|a| !a.is_empty())
+        });
+        has_skill
+            && self.is_skill_usable(actor_name, &skill_sk_key)
+            && !self.has_disabled_skill_type(actor_name, "Skill")
+            && !self.has_disabled_skill_type(actor_name, "BPSkill")
+            && !self.has_disabled_skill_type(actor_name, "ControlSkill02")
+            && !self.world.modifier_engine.has_behavior_flag(
+                actor_name,
+                "DisableBPSkill",
+                None,
+            )
+            && (!self.world.scheduler.continuous_action_hold()
+                || !self.world.should_stop_continuous_skill(actor_name))
+            && (cost == 0 || self.world.can_consume_sp_with_boost(actor_name, cost))
+    }
+
     pub fn resume_paused_insert_action(
         &mut self,
         kind: ActionKind,
@@ -1993,6 +2033,65 @@ impl TurnSimulator {
             .world
             .get_entity(&action.actor_id)
             .is_some_and(|e| e.is_enemy);
+        if self.manual_pause_on_insert {
+            if !self.paused_insert_in_hold {
+                self.paused_insert_prev_in_insert = self.world.in_insert_action;
+                self.world.in_insert_action = true;
+                self.world.continuous_skill_uses = 0;
+                self.world.continuous_skill_count_baseline =
+                    if self.world.continuous_skill_caps.contains_key(&action.actor_id) {
+                        Some(self.world.skill_count_layers(&action.actor_id))
+                    } else {
+                        None
+                    };
+            }
+            if matches!(kind, ActionKind::Skill) {
+                self.world.continuous_skill_uses += 1;
+            }
+            let exec_res = self.execute_insert_single_action(
+                &action.actor_id,
+                kind,
+                target_ids,
+                is_enemy,
+            );
+            if let Err(err) = exec_res {
+                while self.world.scheduler.continuous_action_hold() {
+                    self.world.scheduler.release_continuous_action_hold();
+                }
+                self.world.in_insert_action = self.paused_insert_prev_in_insert;
+                self.paused_insert_in_hold = false;
+                return Err(err);
+            }
+            let still_alive = self
+                .world
+                .get_entity(&action.actor_id)
+                .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+            if self.world.scheduler.continuous_action_hold() && still_alive {
+                self.paused_insert_action = Some(action);
+                self.paused_insert_in_hold = true;
+                return Ok(true);
+            }
+            while self.world.scheduler.continuous_action_hold() {
+                self.world.scheduler.release_continuous_action_hold();
+            }
+            if self.world.merged_attack_scope_active {
+                self.world.merged_attack_scope_active = false;
+                self.world.settle_attack_boundary()?;
+            }
+            self.world.in_insert_action = self.paused_insert_prev_in_insert;
+            self.paused_insert_in_hold = false;
+            if action.emit_insert_events {
+                let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
+                ev_ctx.param_entity_id = Some(action.actor_id.clone());
+                ev_ctx.param_strings = action.custom_tags;
+                self.world
+                    .dispatch_event("OnInsertActionFinish", Some(&action.actor_id), &mut ev_ctx)?;
+                self.world
+                    .dispatch_event("OnListenInsertActionFinish", None, &mut ev_ctx)?;
+            }
+            self.drain_scheduler()?;
+            return Ok(true);
+        }
         self.execute_insert_action_body(action, is_enemy, Some((kind, target_ids)))?;
         self.drain_scheduler()?;
         Ok(true)
