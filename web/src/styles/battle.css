@@ -376,6 +376,17 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--st-ult) 36%, transparent), 0 8px 22px rgba(0, 0, 0, 0.38);
 }
 
+.ax-enemy-unit.is-ult-target-cand {
+  cursor: pointer;
+  border-color: #facc15;
+  box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.58), 0 0 22px rgba(250, 204, 21, 0.38);
+}
+
+.ax-enemy-unit.is-ult-target-cand:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 0 0 3px rgba(250, 204, 21, 0.85), 0 0 28px rgba(250, 204, 21, 0.56);
+}
+
 .ax-enemy-unit.is-attacking-ally {
   border-color: var(--st-enemy-hot);
   box-shadow: 0 0 20px rgba(255, 71, 105, 0.48);
@@ -745,6 +756,17 @@
 .ax-ally-unit.is-targeted {
   border-color: var(--st-ult);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--st-ult) 36%, transparent);
+}
+
+.ax-ally-unit.is-ult-target-cand {
+  cursor: pointer;
+  border-color: #facc15;
+  box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.58), 0 0 22px rgba(250, 204, 21, 0.38);
+}
+
+.ax-ally-unit.is-ult-target-cand:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 0 0 3px rgba(250, 204, 21, 0.85), 0 0 28px rgba(250, 204, 21, 0.56);
 }
 
 .ax-ally-unit.is-attacking-enemy {

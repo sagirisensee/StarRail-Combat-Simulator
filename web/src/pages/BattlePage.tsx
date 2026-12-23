@@ -525,6 +525,11 @@ export const BattlePage: React.FC = () => {
     [visibleAllies],
   );
 
+  const pendingUltTargets = useMemo(
+    () => pendingUltActor?.ult_candidates ?? [],
+    [pendingUltActor],
+  );
+
   const submitAllyUltCast = useCallback(
     (actor: string, target: string | null) => {
       skipPlayback();
@@ -608,6 +613,11 @@ export const BattlePage: React.FC = () => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       const k = e.key.toLowerCase();
+      if (e.key === 'Escape' && pendingUltActor) {
+        e.preventDefault();
+        setPendingUltActor(null);
+        return;
+      }
       if (k === 'q' && (prompt?.kind === 'turn_action' || prompt?.kind === 'insert_action')) {
         e.preventDefault();
         handleBasicClick();
@@ -655,6 +665,7 @@ export const BattlePage: React.FC = () => {
     handleTriggerAllyUlt,
     inspectModsUnit,
     manualBusy,
+    pendingUltActor,
     playbackQueue.length,
     primaryAllies,
     prompt,
@@ -961,7 +972,8 @@ export const BattlePage: React.FC = () => {
                 const hpPct = Math.max(0, Math.min(100, (en.current_hp / en.max_hp) * 100));
                 const toughPct =
                   en.max_toughness > 0 ? Math.max(0, Math.min(100, (en.current_toughness / en.max_toughness) * 100)) : 0;
-                const targeted = selectedTarget === en.name;
+                const isUltCand = Boolean(pendingUltActor && pendingUltTargets.includes(en.name));
+                const targeted = pendingUltActor ? false : selectedTarget === en.name;
                 const isAtk = Boolean(activeEvent?.is_enemy && playingActor === en.name);
                 const isHit = hitTargetSet.has(en.name);
                 const enFlash = buffFlashUnits[en.name];
@@ -971,10 +983,20 @@ export const BattlePage: React.FC = () => {
                     key={en.name}
                     ref={setUnitRef(en.name)}
                     data-unit-name={en.name}
-                    className={`ax-enemy-unit ${targeted ? 'is-targeted' : ''} ${isAtk ? 'is-attacking-ally' : ''} ${
+                    className={`ax-enemy-unit ${targeted ? 'is-targeted' : ''} ${
+                      isUltCand ? 'is-ult-target-cand' : ''
+                    } ${isAtk ? 'is-attacking-ally' : ''} ${
                       isHit ? 'is-hit' : ''
                     } ${enFlash ? (enFlash === 'debuff' ? 'is-debuff-flash' : 'is-buff-flash') : ''}`}
-                    onClick={() => setSelectedTarget(en.name)}
+                    onClick={() => {
+                      if (pendingUltActor && isUltCand && !manualBusy) {
+                        const actor = pendingUltActor.name;
+                        setPendingUltActor(null);
+                        submitAllyUltCast(actor, en.name);
+                        return;
+                      }
+                      if (allTargetsForUnit.includes(en.name)) setSelectedTarget(en.name);
+                    }}
                     role="button"
                     tabIndex={0}
                   >
@@ -1140,6 +1162,13 @@ export const BattlePage: React.FC = () => {
                     {state.cycle}T · {state.av.toFixed(2)} AV · 总伤害 {Math.round(state.total_damage).toLocaleString()}
                   </span>
                 </>
+              ) : pendingUltActor ? (
+                <>
+                  <strong style={{ color: 'var(--st-ult)' }}>
+                    正在为「{pendingUltActor.name}」终结技选择目标
+                  </strong>
+                  <span>直接点击上方高亮卡片即可释放，按 Esc 取消</span>
+                </>
               ) : prompt?.kind === 'ultimate_window' ? (
                 <>
                   <strong style={{ color: 'var(--st-ult)' }}>终结技就绪 · AV {state.av.toFixed(2)}</strong>
@@ -1173,7 +1202,8 @@ export const BattlePage: React.FC = () => {
               {visibleAllies.map((al) => {
                 const hpPct = Math.max(0, Math.min(100, (al.current_hp / al.max_hp) * 100));
                 const enPct = al.max_energy > 0 ? Math.max(0, Math.min(100, (al.energy / al.max_energy) * 100)) : 0;
-                const targeted = selectedTarget === al.name;
+                const isUltCand = Boolean(pendingUltActor && pendingUltTargets.includes(al.name));
+                const targeted = pendingUltActor ? false : selectedTarget === al.name;
                 const isAtk = Boolean(activeEvent && !activeEvent.is_enemy && playingActor === al.name);
                 const isHit = hitTargetSet.has(al.name);
                 const alFlash = buffFlashUnits[al.name];
@@ -1186,10 +1216,16 @@ export const BattlePage: React.FC = () => {
                     data-unit-name={al.name}
                     className={`ax-ally-unit ${currentActorName === al.name ? 'is-active' : ''} ${
                       targeted ? 'is-targeted' : ''
-                    } ${isAtk ? 'is-attacking-enemy' : ''} ${isHit ? 'is-hit' : ''} ${
+                    } ${isUltCand ? 'is-ult-target-cand' : ''} ${isAtk ? 'is-attacking-enemy' : ''} ${isHit ? 'is-hit' : ''} ${
                       alFlash ? (alFlash === 'debuff' ? 'is-debuff-flash' : 'is-buff-flash') : ''
                     } ${!al.alive ? 'is-down' : ''}`}
                     onClick={() => {
+                      if (pendingUltActor && isUltCand && !manualBusy) {
+                        const actor = pendingUltActor.name;
+                        setPendingUltActor(null);
+                        submitAllyUltCast(actor, al.name);
+                        return;
+                      }
                       if (allTargetsForUnit.includes(al.name)) setSelectedTarget(al.name);
                     }}
                   >
@@ -1214,15 +1250,26 @@ export const BattlePage: React.FC = () => {
                     )}
                     <div
                       onClick={(e) => {
-                        if (al.can_ult && al.alive && canFireAllyUltNow) {
+                        if (!pendingUltActor && al.can_ult && al.alive && canFireAllyUltNow) {
                           e.stopPropagation();
                           handleTriggerAllyUlt(al);
                         }
                       }}
                       style={{
-                        cursor: al.can_ult && al.alive && canFireAllyUltNow ? 'pointer' : undefined,
+                        cursor:
+                          pendingUltActor && isUltCand
+                            ? 'pointer'
+                            : !pendingUltActor && al.can_ult && al.alive && canFireAllyUltNow
+                              ? 'pointer'
+                              : undefined,
                       }}
-                      title={al.can_ult ? `点击释放 ${al.name} 终结技` : undefined}
+                      title={
+                        pendingUltActor && isUltCand
+                          ? `点击对 ${al.name} 释放「${pendingUltActor.name}」终结技`
+                          : al.can_ult
+                            ? `点击释放 ${al.name} 终结技`
+                            : undefined
+                      }
                     >
                       <AvatarMedallion
                         name={al.name}
