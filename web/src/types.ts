@@ -633,6 +633,8 @@ export interface StageAllyUnit {
   shield: number;
   energy: number;
   max_energy: number;
+  uses_special_sp?: boolean;
+  extra_special_sp?: number;
   can_ult: boolean;
   ult_target_side?: 'ally' | 'enemy' | 'none';
   ult_candidates?: string[];
@@ -651,6 +653,9 @@ export interface StageEnemyUnit {
   current_toughness: number;
   max_toughness: number;
   is_broken: boolean;
+  exo_toughness_active?: boolean;
+  current_exo_toughness?: number;
+  max_exo_toughness?: number;
   weaknesses: string[];
   speed: number;
   remaining_av: number | null;
@@ -661,6 +666,8 @@ export interface ActionBarToken {
   name: string;
   is_enemy: boolean;
   is_countdown: boolean;
+  is_battle_event?: boolean;
+  is_elation_event?: boolean;
   is_memosprite: boolean;
   remaining_av: number;
   is_active: boolean;
@@ -754,6 +761,7 @@ export interface ManualBattleState {
   wave: number;
   sp: number;
   max_sp: number;
+  has_elation_team?: boolean;
   elation_points: number;
   in_elation_time: boolean;
   total_damage: number;

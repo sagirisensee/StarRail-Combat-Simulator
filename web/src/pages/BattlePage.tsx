@@ -3,7 +3,7 @@ import { Bot, Crosshair, FastForward, RotateCcw, Save, Shield, Swords, Undo2, X,
 import { AvatarMedallion } from '../components/AvatarMedallion';
 import { resolveSkillType, shouldShowSkillTypeBadge } from '../lib/dict';
 import { useWorkspace } from '../state/workspace';
-import type { ManualTimelineEvent, StageAllyUnit, StageEnemyUnit } from '../types';
+import type { ActionBarToken, ManualTimelineEvent, StageAllyUnit, StageEnemyUnit, StageModifierInfo } from '../types';
 
 const ELEMENT_CN_MAP: Record<string, string> = {
   Physical: '物理',
@@ -55,6 +55,51 @@ interface ActiveVfxFrame {
 
 function formatElementCn(el: string): string {
   return ELEMENT_CN_MAP[el] ?? el;
+}
+
+function isElationToken(tok: ActionBarToken): boolean {
+  return Boolean(tok.is_elation_event) || /elation|aha|阿哈/i.test(tok.name);
+}
+
+function formatActionBarName(tok: ActionBarToken): string {
+  if (isElationToken(tok)) return '星神★阿哈';
+  if (tok.name.startsWith('BattleEvent_')) {
+    const cleaned = tok.name
+      .replace(/^BattleEvent_(Avatar_|Monster_)?/, '')
+      .replace(/_\d+$/, '')
+      .replace(/_/g, ' ');
+    return cleaned.trim() || '倒计时';
+  }
+  return tok.name;
+}
+
+function formatShortModName(raw: string): string {
+  if (/[\u4e00-\u9fa5]/.test(raw)) return raw;
+  const stripped = raw
+    .replace(/^M?(?:Avatar|Servant|Monster|BattleEvent)_[^_]+_(?:\d+_)?/, '')
+    .replace(/^Modifier_/, '')
+    .replace(/^M_/, '')
+    .replace(/_/g, ' ')
+    .trim();
+  const base = stripped || raw;
+  return base.length > 10 ? `${base.slice(0, 10)}…` : base;
+}
+
+function pickKeyStackMods(mods: StageModifierInfo[], limit = 3): Array<{ key: string; label: string; layer: number; maxLayer: number }> {
+  const best = new Map<string, { label: string; layer: number; maxLayer: number }>();
+  for (const m of mods) {
+    if (m.layer <= 0 || m.max_layer <= 1) continue;
+    if (m.name.startsWith('_') || /Internal|Dummy|Flag_/i.test(m.name)) continue;
+    const label = formatShortModName(m.name);
+    const prev = best.get(label);
+    if (!prev || m.layer > prev.layer) {
+      best.set(label, { label, layer: m.layer, maxLayer: m.max_layer });
+    }
+  }
+  return Array.from(best.entries())
+    .sort((a, b) => b[1].layer - a[1].layer)
+    .slice(0, limit)
+    .map(([key, v]) => ({ key, ...v }));
 }
 
 function formatBattleSkillLabel(skillName: string, actionType: string): string {
@@ -552,9 +597,8 @@ export const BattlePage: React.FC = () => {
   }
 
   const displayTotalDamage = Math.abs(state.total_damage) < 0.5 ? 0 : Math.round(state.total_damage);
-  const visibleActionBar = state.action_bar.filter(
-    (tok) => !tok.name.startsWith('BattleEvent_') && !tok.name.startsWith('__'),
-  );
+  const visibleActionBar = state.action_bar.filter((tok) => !tok.name.startsWith('__'));
+  const showElationHud = Boolean(state.has_elation_team || state.elation_points > 0 || state.in_elation_time);
 
   const isPlaying = Boolean(activeEvent);
   const playingActor = activeEvent?.actor ?? '';
@@ -577,9 +621,9 @@ export const BattlePage: React.FC = () => {
             <span className="ax-stage-chip">第 {state.wave} 波</span>
             <span className="ax-stage-chip">AV {state.av.toFixed(2)}</span>
             <span className="ax-stage-chip is-gold">总伤 {displayTotalDamage.toLocaleString()}</span>
-            {(state.elation_points > 0 || state.in_elation_time) && (
-              <span className="ax-stage-chip is-gold">
-                笑点 {state.elation_points} {state.in_elation_time ? '· 阿哈时刻' : ''}
+            {showElationHud && (
+              <span className={`ax-stage-chip is-elation ${state.in_elation_time ? 'is-live' : ''}`}>
+                笑点 {Math.round(state.elation_points)} {state.in_elation_time ? '· 阿哈时刻' : ''}
               </span>
             )}
           </div>
@@ -677,25 +721,35 @@ export const BattlePage: React.FC = () => {
             </h4>
             {visibleActionBar.map((tok, i) => {
               const isAnim = Boolean(playingActor) && tok.name === playingActor;
+              const isElation = isElationToken(tok);
+              const isCountdown = tok.is_countdown && !isElation && !tok.is_enemy;
+              const label = formatActionBarName(tok);
               return (
                 <div
                   key={`${tok.name}-${i}`}
                   className={`ax-bar-token ${tok.is_active ? 'is-active' : ''} ${tok.is_enemy ? 'is-enemy' : ''} ${
                     tok.is_memosprite ? 'is-memo' : ''
+                  } ${isElation ? `is-elation ${state.in_elation_time ? 'is-live' : ''}` : ''} ${
+                    isCountdown ? 'is-countdown' : ''
                   } ${isAnim ? 'is-animating' : ''}`}
                 >
                   <span className="ax-bar-av">
                     {isAnim ? '行动' : tok.is_active ? '当前' : tok.remaining_av.toFixed(1)}
                   </span>
                   <AvatarMedallion
-                    name={tok.name}
-                    element={tok.element}
+                    name={label}
+                    element={isElation ? 'Imaginary' : tok.element}
                     size={24}
                     square={tok.is_enemy || tok.is_countdown}
                   />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 }}>
-                    {tok.name}
+                    {label}
                   </span>
+                  {isElation && (
+                    <span className="ax-bar-badge" title="当前队伍笑点数">
+                      笑点 {Math.round(state.elation_points)}
+                    </span>
+                  )}
                 </div>
               );
             })}
@@ -827,6 +881,28 @@ export const BattlePage: React.FC = () => {
                       </>
                     )}
 
+                    {en.exo_toughness_active && (en.max_exo_toughness ?? 0) > 0 && (
+                      <>
+                        <div style={{ fontSize: 10.5, color: '#f5b8da', display: 'flex', justifyContent: 'space-between' }}>
+                          <span>虚韧性</span>
+                          <span>
+                            {Math.round(en.current_exo_toughness ?? 0)} / {Math.round(en.max_exo_toughness!)}
+                          </span>
+                        </div>
+                        <div className="ax-meter-track">
+                          <div
+                            className="ax-meter-fill is-exo-tough"
+                            style={{
+                              width: `${Math.max(
+                                0,
+                                Math.min(100, ((en.current_exo_toughness ?? 0) / en.max_exo_toughness!) * 100),
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      </>
+                    )}
+
                     {en.weaknesses.length > 0 && (
                       <div className="ax-weak-row">
                         <span style={{ fontSize: 10.5, color: 'var(--st-muted)' }}>弱点</span>
@@ -841,6 +917,29 @@ export const BattlePage: React.FC = () => {
                         ))}
                       </div>
                     )}
+
+                    {(() => {
+                      const stacks = pickKeyStackMods(en.modifiers, 3);
+                      if (stacks.length === 0) return null;
+                      return (
+                        <div className="ax-stack-row">
+                          {stacks.map((s) => (
+                            <span
+                              key={s.key}
+                              className="ax-stack-pill is-enemy"
+                              title={`${s.label} ${s.layer}/${s.maxLayer}（点击查看全部 Buff）`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setInspectModsUnit(en);
+                              }}
+                            >
+                              <span>{s.label}</span>
+                              <span className="ax-stack-pill-cnt">×{s.layer}</span>
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}
@@ -968,22 +1067,57 @@ export const BattlePage: React.FC = () => {
                         <div className="ax-meter-fill is-ally-hp" style={{ width: `${hpPct}%` }} />
                       </div>
 
-                      {al.max_energy > 0 && (
+                      {(al.max_energy > 0 || al.uses_special_sp || (al.extra_special_sp ?? 0) > 0) && (
                         <>
-                          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                            <span>能量</span>
-                            <span style={{ color: al.can_ult ? 'var(--st-ult)' : undefined }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <span>{al.uses_special_sp ? '特殊充能' : '能量'}</span>
+                            <span
+                              style={{ color: al.can_ult || al.uses_special_sp ? 'var(--st-ult)' : undefined }}
+                              title={
+                                (al.extra_special_sp ?? 0) > 0
+                                  ? `当前 ${Math.round(al.energy)} + 溢出/隐藏分 ${Math.round(al.extra_special_sp!)} = 总计 ${Math.round(al.energy + al.extra_special_sp!)}`
+                                  : undefined
+                              }
+                            >
                               {Math.round(al.energy)}/{Math.round(al.max_energy)}
+                              {(al.extra_special_sp ?? 0) > 0 && (
+                                <span className="ax-extra-sp-badge">+{Math.round(al.extra_special_sp!)}</span>
+                              )}
                             </span>
                           </div>
                           <div className="ax-meter-track">
                             <div
-                              className={`ax-meter-fill is-energy ${al.can_ult ? 'is-full' : ''}`}
+                              className={`ax-meter-fill is-energy ${al.uses_special_sp ? 'is-special-sp' : ''} ${
+                                al.can_ult ? 'is-full' : ''
+                              }`}
                               style={{ width: `${enPct}%` }}
                             />
                           </div>
                         </>
                       )}
+
+                      {(() => {
+                        const stacks = pickKeyStackMods(al.modifiers, 3);
+                        if (stacks.length === 0) return null;
+                        return (
+                          <div className="ax-stack-row" style={{ marginTop: 2 }}>
+                            {stacks.map((s) => (
+                              <span
+                                key={s.key}
+                                className="ax-stack-pill"
+                                title={`${s.label} ${s.layer}/${s.maxLayer}（点击查看全部 Buff）`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setInspectModsUnit(al);
+                                }}
+                              >
+                                <span>{s.label}</span>
+                                <span className="ax-stack-pill-cnt">×{s.layer}</span>
+                              </span>
+                            ))}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {al.can_ult && al.alive && canFireAllyUltNow && (

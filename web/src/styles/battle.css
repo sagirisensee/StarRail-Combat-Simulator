@@ -57,6 +57,17 @@
   color: var(--st-ult);
 }
 
+.ax-stage-chip.is-elation {
+  border-color: color-mix(in srgb, #f472b6 65%, transparent);
+  background: linear-gradient(90deg, rgba(244, 114, 182, 0.2), rgba(245, 202, 105, 0.18));
+  color: #ffe08a;
+}
+
+.ax-stage-chip.is-elation.is-live {
+  box-shadow: 0 0 12px rgba(244, 114, 182, 0.42);
+  animation: ax-elation-pulse 1.3s ease-in-out infinite;
+}
+
 .ax-speed-group {
   display: inline-flex;
   align-items: center;
@@ -145,6 +156,37 @@
 
 .ax-bar-token.is-enemy::before {
   background: var(--st-enemy-hot);
+}
+
+.ax-bar-token.is-countdown::before {
+  background: repeating-linear-gradient(180deg, var(--st-ult) 0 4px, transparent 4px 7px);
+}
+
+.ax-bar-token.is-elation {
+  border-color: color-mix(in srgb, #f472b6 58%, var(--st-ult));
+  background: linear-gradient(90deg, rgba(244, 114, 182, 0.2), rgba(36, 29, 63, 0.96));
+}
+
+.ax-bar-token.is-elation::before {
+  background: linear-gradient(180deg, #f472b6, var(--st-ult));
+}
+
+.ax-bar-token.is-elation.is-live {
+  box-shadow: 0 0 14px rgba(244, 114, 182, 0.45);
+  animation: ax-elation-pulse 1.3s ease-in-out infinite;
+}
+
+.ax-bar-badge {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--ax-mono);
+  font-size: 10px;
+  font-weight: 800;
+  background: rgba(244, 114, 182, 0.24);
+  border: 1px solid rgba(245, 202, 105, 0.65);
+  color: #ffe599;
 }
 
 .ax-bar-token.is-active {
@@ -410,6 +452,10 @@
   background: linear-gradient(90deg, #e5b84f, var(--st-ult));
 }
 
+.ax-meter-fill.is-exo-tough {
+  background: linear-gradient(90deg, #c084fc, #f472b6);
+}
+
 .ax-meter-fill.is-ally-hp {
   background: linear-gradient(90deg, #3fd4b4, var(--st-ally));
 }
@@ -418,8 +464,63 @@
   background: linear-gradient(90deg, #876ef8, var(--st-energy));
 }
 
+.ax-meter-fill.is-energy.is-special-sp {
+  background: linear-gradient(90deg, #ec4899, #f5ca69);
+}
+
 .ax-meter-fill.is-energy.is-full {
   background: linear-gradient(90deg, #f2b749, #ffe28c);
+}
+
+.ax-extra-sp-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--ax-mono);
+  font-size: 10px;
+  font-weight: 800;
+  background: rgba(244, 114, 182, 0.22);
+  border: 1px solid rgba(244, 114, 182, 0.65);
+  color: #ffd6eb;
+}
+
+.ax-stack-row {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ax-stack-pill {
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(167, 142, 255, 0.42);
+  background: rgba(167, 142, 255, 0.14);
+  color: #e4dcff;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ax-stack-pill.is-enemy {
+  border-color: rgba(255, 122, 143, 0.42);
+  background: rgba(255, 122, 143, 0.14);
+  color: #ffd1da;
+}
+
+.ax-stack-pill-cnt {
+  color: var(--st-ult);
+  font-family: var(--ax-mono);
+  font-weight: 800;
 }
 
 /* 中央回合 / 招式演出横幅 */
@@ -761,6 +862,11 @@
   18% { transform: translate(-50%, -55%) scale(1.12); opacity: 1; }
   72% { transform: translate(-50%, -95%) scale(1); opacity: 1; }
   100% { transform: translate(-50%, -130%) scale(0.92); opacity: 0; }
+}
+
+@keyframes ax-elation-pulse {
+  0%, 100% { filter: brightness(1); }
+  50% { filter: brightness(1.22); }
 }
 
 @media (max-width: 960px) {

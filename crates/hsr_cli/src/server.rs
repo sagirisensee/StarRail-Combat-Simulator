@@ -3202,6 +3202,8 @@ fn capture_manual_state(
         if alive && e.have_action_delay && rem_av < 1e8 {
             let is_active = e.name == active_name;
             let ord_flag = if is_active { 0 } else { 1 };
+            let is_elation_event = e.is_battle_event
+                && (e.name.contains("Elation") || e.name.contains("阿哈") || e.name.contains("Aha"));
             action_bar.push((
                 ord_flag,
                 rem_av,
@@ -3209,6 +3211,8 @@ fn capture_manual_state(
                     "name": e.name,
                     "is_enemy": e.is_enemy,
                     "is_countdown": e.is_countdown || e.is_battle_event,
+                    "is_battle_event": e.is_battle_event,
+                    "is_elation_event": is_elation_event,
                     "is_memosprite": e.is_memosprite,
                     "remaining_av": round2(rem_av),
                     "is_active": is_active,
@@ -3261,6 +3265,8 @@ fn capture_manual_state(
                 "shield": round1(e.shield),
                 "energy": round1(e.energy),
                 "max_energy": round1(e.max_energy),
+                "uses_special_sp": e.uses_special_sp,
+                "extra_special_sp": round1(e.extra_special_sp),
                 "can_ult": can_ult_now,
                 "ult_target_side": ult_side,
                 "ult_candidates": ult_cands,
@@ -3279,6 +3285,9 @@ fn capture_manual_state(
                 "current_toughness": round1(e.current_toughness),
                 "max_toughness": round1(e.max_toughness),
                 "is_broken": e.is_broken,
+                "exo_toughness_active": e.red_stance_active && e.max_red_stance > 0.0,
+                "current_exo_toughness": round1(e.current_red_stance),
+                "max_exo_toughness": round1(e.max_red_stance),
                 "weaknesses": e.weaknesses,
                 "speed": round2(eff_spd),
                 "remaining_av": if rem_av < 1e8 { Some(round2(rem_av)) } else { None },
@@ -3397,12 +3406,21 @@ fn capture_manual_state(
         })
         .collect();
 
+    let has_elation_team = sim.world.in_elation_time
+        || sim.world.elation_points > 0.0
+        || !sim.world.entity_elation_skills.is_empty()
+        || sim.world.entities.iter().any(|e| {
+            e.is_battle_event
+                && (e.name.contains("Elation") || e.name.contains("阿哈") || e.name.contains("Aha"))
+        });
+
     json!({
         "av": round2(sim.world.current_av),
         "cycle": sim.current_cycle(),
         "wave": sim.world.current_wave,
         "sp": sim.world.sp.current_sp,
         "max_sp": sim.world.sp.max_sp,
+        "has_elation_team": has_elation_team,
         "elation_points": round1(sim.world.elation_points),
         "in_elation_time": sim.world.in_elation_time,
         "total_damage": round2(sim_player_damage(sim).max(0.0)),
