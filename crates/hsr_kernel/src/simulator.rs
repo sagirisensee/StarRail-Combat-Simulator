@@ -180,6 +180,10 @@ pub struct TurnSimulator {
     pub enemy_windwalk_names: FxHashSet<String>,
     pub enemy_windwalk_events: Vec<(f64, String)>,
     pub has_windwalk_events: bool,
+    /// When `true` (interactive manual battle), pause `drain_scheduler()` on player-controlled
+    /// extra turns (`ScheduledPayload::InsertAction`) so the player can choose Skill/Basic or insert Ults.
+    pub manual_pause_on_insert: bool,
+    pub paused_insert_action: Option<crate::vm::world::PendingInsertAction>,
 }
 
 impl Default for TurnSimulator {
@@ -218,6 +222,8 @@ impl TurnSimulator {
             enemy_windwalk_names: FxHashSet::default(),
             enemy_windwalk_events: Vec::new(),
             has_windwalk_events: false,
+            manual_pause_on_insert: false,
+            paused_insert_action: None,
         }
     }
 
@@ -1744,11 +1750,278 @@ impl TurnSimulator {
         Ok(())
     }
 
+    fn execute_insert_action_body(
+        &mut self,
+        action: crate::vm::world::PendingInsertAction,
+        is_enemy: bool,
+        manual_override: Option<(ActionKind, Option<Vec<String>>)>,
+    ) -> Result<usize, String> {
+        let mut executed = 0usize;
+        if action.emit_insert_events {
+            let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
+            ev_ctx.param_entity_id = Some(action.actor_id.clone());
+            ev_ctx.param_strings = action.custom_tags.clone();
+            self.world.dispatch_event("OnBeforeInsertActionPrepare", Some(&action.actor_id), &mut ev_ctx)?;
+            self.world.dispatch_event("OnInsertActionStart", Some(&action.actor_id), &mut ev_ctx)?;
+            self.world.dispatch_event("OnListenInsertActionStart", None, &mut ev_ctx)?;
+        }
+        let prev_ins = self.world.in_insert_action;
+        if action.emit_insert_events {
+            self.world.in_insert_action = true;
+        }
+        let is_memosprite_actor = self
+            .world
+            .get_entity(&action.actor_id)
+            .is_some_and(|e| e.is_memosprite);
+        let mut eff_kind = action.action_kind;
+        let mut eff_targets = if action.target_ids.is_empty() {
+            None
+        } else {
+            Some(action.target_ids.clone())
+        };
+        if let Some((ov_kind, ov_tgts)) = manual_override {
+            eff_kind = ov_kind;
+            if ov_tgts.is_some() {
+                eff_targets = ov_tgts;
+            }
+        } else if self.replay_plan.is_some() {
+            if action.emit_insert_events
+                || (is_memosprite_actor && action.category != ActionScheduleCategory::AutoSkill)
+            {
+                if let Some((dec_kind, dec_tgts)) =
+                    self.pop_replay_actor_decision(&action.actor_id, true)
+                {
+                    eff_kind = dec_kind;
+                    if dec_tgts.is_some() {
+                        eff_targets = dec_tgts;
+                    }
+                }
+            } else if action.category == ActionScheduleCategory::AutoSkill {
+                self.replay_on_auto_chained_skill(&action.actor_id, 0);
+            }
+        } else if !is_enemy
+            && !is_memosprite_actor
+            && action.emit_insert_events
+            && action.category != ActionScheduleCategory::AutoSkill
+        {
+            if let Some((pol, pidx)) = self
+                .world
+                .get_entity(&action.actor_id)
+                .map(|e| (e.policy.clone(), e.policy_index))
+            {
+                let want_skill = self.eval_policy_want_skill(&action.actor_id, &pol, pidx);
+                let skill_sk_key = self
+                    .world
+                    .control_skill_mapping
+                    .get(&(action.actor_id.clone(), "ControlSkill02".to_string()))
+                    .cloned()
+                    .unwrap_or_else(|| "Skill02".to_string());
+                let default_delta = self
+                    .skill_sets
+                    .get(&action.actor_id)
+                    .map(|s| s.skill_sp_delta)
+                    .unwrap_or(-1);
+                let eff_skill_sp = self.resolve_sp_delta(
+                    &action.actor_id,
+                    &skill_sk_key,
+                    default_delta,
+                );
+                let cost = (-eff_skill_sp).max(0);
+                let has_skill = self.skill_sets.get(&action.actor_id).is_some_and(|ss| {
+                    !ss.skill_ability.is_empty()
+                        || ss
+                            .skill_abilities_by_key
+                            .get(&skill_sk_key)
+                            .is_some_and(|a| !a.is_empty())
+                });
+                let can_use_skill = want_skill
+                    && has_skill
+                    && self.is_skill_usable(&action.actor_id, &skill_sk_key)
+                    && !self.has_disabled_skill_type(&action.actor_id, "Skill")
+                    && !self.has_disabled_skill_type(&action.actor_id, "BPSkill")
+                    && !self.has_disabled_skill_type(&action.actor_id, "ControlSkill02")
+                    && !self.world.modifier_engine.has_behavior_flag(
+                        &action.actor_id,
+                        "DisableBPSkill",
+                        None,
+                    )
+                    && (cost == 0 || self.world.can_consume_sp_with_boost(&action.actor_id, cost));
+                if let Some(e) = self.world.get_entity_mut(&action.actor_id) {
+                    e.policy_index += 1;
+                }
+                eff_kind = if can_use_skill {
+                    ActionKind::Skill
+                } else {
+                    ActionKind::Basic
+                };
+            }
+        }
+        let exec_res: Result<(), String> = (|| {
+            self.world.continuous_skill_uses = 0;
+            self.world.continuous_skill_count_baseline =
+                if self.world.continuous_skill_caps.contains_key(&action.actor_id) {
+                    Some(self.world.skill_count_layers(&action.actor_id))
+                } else {
+                    None
+                };
+            if matches!(eff_kind, ActionKind::Skill) {
+                self.world.continuous_skill_uses += 1;
+            }
+            if self.execute_insert_single_action(
+                &action.actor_id,
+                eff_kind,
+                eff_targets,
+                is_enemy,
+            )? {
+                executed += 1;
+            }
+            if self.replay_plan.is_some() && self.world.scheduler.continuous_action_hold() {
+                self.replay_fire_due_ults(false)?;
+            }
+            let mut hold_guard = 0usize;
+            while self.world.scheduler.continuous_action_hold() {
+                hold_guard += 1;
+                if hold_guard >= 48 {
+                    while self.world.scheduler.continuous_action_hold() {
+                        self.world.scheduler.release_continuous_action_hold();
+                    }
+                    break;
+                }
+                let still_alive = self
+                    .world
+                    .get_entity(&action.actor_id)
+                    .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+                if !still_alive {
+                    while self.world.scheduler.continuous_action_hold() {
+                        self.world.scheduler.release_continuous_action_hold();
+                    }
+                    break;
+                }
+                let nxt = if self.replay_plan.is_some() {
+                    self.pop_replay_actor_decision(&action.actor_id, true)
+                } else if !is_enemy {
+                    let skill_sk_key = self
+                        .world
+                        .control_skill_mapping
+                        .get(&(action.actor_id.clone(), "ControlSkill02".to_string()))
+                        .cloned()
+                        .unwrap_or_else(|| "Skill02".to_string());
+                    let default_delta = self
+                        .skill_sets
+                        .get(&action.actor_id)
+                        .map(|s| s.skill_sp_delta)
+                        .unwrap_or(-1);
+                    let eff_skill_sp = self.resolve_sp_delta(
+                        &action.actor_id,
+                        &skill_sk_key,
+                        default_delta,
+                    );
+                    let cost = (-eff_skill_sp).max(0);
+                    let skill_disabled = self.has_disabled_skill_type(&action.actor_id, "Skill")
+                        || self.has_disabled_skill_type(&action.actor_id, "BPSkill")
+                        || self.has_disabled_skill_type(&action.actor_id, "ControlSkill02")
+                        || self.world.modifier_engine.has_behavior_flag(
+                            &action.actor_id,
+                            "DisableBPSkill",
+                            None,
+                        );
+                    let can_continue_skill = hold_guard <= 30
+                        && !skill_disabled
+                        && !self.world.should_stop_continuous_skill(&action.actor_id)
+                        && self.is_skill_usable(&action.actor_id, &skill_sk_key)
+                        && (cost == 0
+                            || self.world.can_consume_sp_with_boost(&action.actor_id, cost));
+                    if can_continue_skill {
+                        self.world.continuous_skill_uses += 1;
+                    }
+                    Some((
+                        if can_continue_skill {
+                            ActionKind::Skill
+                        } else {
+                            ActionKind::Basic
+                        },
+                        None,
+                    ))
+                } else {
+                    None
+                };
+                let Some((nxt_kind, nxt_tgts)) = nxt else {
+                    while self.world.scheduler.continuous_action_hold() {
+                        self.world.scheduler.release_continuous_action_hold();
+                    }
+                    break;
+                };
+                if self.execute_insert_single_action(
+                    &action.actor_id,
+                    nxt_kind,
+                    nxt_tgts,
+                    is_enemy,
+                )? {
+                    executed += 1;
+                }
+                if self.replay_plan.is_some() && self.world.scheduler.continuous_action_hold() {
+                    self.replay_fire_due_ults(false)?;
+                }
+            }
+            if self.world.merged_attack_scope_active {
+                self.world.merged_attack_scope_active = false;
+                self.world.settle_attack_boundary()?;
+            }
+            Ok(())
+        })();
+        self.world.in_insert_action = prev_ins;
+        exec_res?;
+        if action.emit_insert_events {
+            let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
+            ev_ctx.param_entity_id = Some(action.actor_id.clone());
+            ev_ctx.param_strings = action.custom_tags;
+            self.world.dispatch_event("OnInsertActionFinish", Some(&action.actor_id), &mut ev_ctx)?;
+            self.world.dispatch_event("OnListenInsertActionFinish", None, &mut ev_ctx)?;
+        }
+        Ok(executed)
+    }
+
+    pub fn resume_paused_insert_action(
+        &mut self,
+        kind: ActionKind,
+        target_ids: Option<Vec<String>>,
+    ) -> Result<bool, String> {
+        let Some(action) = self.paused_insert_action.take() else {
+            return Ok(false);
+        };
+        let is_enemy = self
+            .world
+            .get_entity(&action.actor_id)
+            .is_some_and(|e| e.is_enemy);
+        self.execute_insert_action_body(action, is_enemy, Some((kind, target_ids)))?;
+        self.drain_scheduler()?;
+        Ok(true)
+    }
+
     pub fn drain_scheduler(&mut self) -> Result<usize, String> {
         let mut executed = 0usize;
         for _ in 0..MAX_SCHEDULED_ACTIONS_PER_DRAIN {
             let sw = self.build_scheduler_world();
             self.world.scheduler.commit_staging_wave(&sw);
+            if self.paused_insert_action.is_some() {
+                if let Some(ult_intent) = self.world.scheduler.pop_pending_ultimate() {
+                    if let Some(ScheduledPayload::Ultimate {
+                        actor_name,
+                        target_ids,
+                    }) = self.world.scheduled_payloads.remove(&ult_intent.payload_id)
+                    {
+                        self.pending_ult_actors.remove(&actor_name);
+                        if self.execute_ultimate_now(&actor_name, target_ids)? {
+                            executed += 1;
+                        }
+                        if self.can_transition_wave() {
+                            self.transition_to_next_wave()?;
+                        }
+                        continue;
+                    }
+                }
+                break;
+            }
             let next_allows_ult = self
                 .world
                 .scheduler
@@ -2242,245 +2515,22 @@ impl TurnSimulator {
                                     run_abort(&mut self.world, &action.on_insert_abort, &action.pred_ctx, &action.actor_id)?;
                                     continue;
                                 }
-                                let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
-                                ev_ctx.param_entity_id = Some(action.actor_id.clone());
-                                ev_ctx.param_strings = action.custom_tags.clone();
-                                self.world.dispatch_event("OnBeforeInsertActionPrepare", Some(&action.actor_id), &mut ev_ctx)?;
-                                self.world.dispatch_event("OnInsertActionStart", Some(&action.actor_id), &mut ev_ctx)?;
-                                self.world.dispatch_event("OnListenInsertActionStart", None, &mut ev_ctx)?;
-                            }
-                            let prev_ins = self.world.in_insert_action;
-                            if action.emit_insert_events {
-                                self.world.in_insert_action = true;
                             }
                             let is_memosprite_actor = self
                                 .world
                                 .get_entity(&action.actor_id)
                                 .is_some_and(|e| e.is_memosprite);
-                            let mut eff_kind = action.action_kind;
-                            let mut eff_targets = if action.target_ids.is_empty() {
-                                None
-                            } else {
-                                Some(action.target_ids.clone())
-                            };
-                            if self.replay_plan.is_some() {
-                                if action.emit_insert_events
-                                    || (is_memosprite_actor
-                                        && action.category != ActionScheduleCategory::AutoSkill)
-                                {
-                                    if let Some((dec_kind, dec_tgts)) =
-                                        self.pop_replay_actor_decision(&action.actor_id, true)
-                                    {
-                                        eff_kind = dec_kind;
-                                        if dec_tgts.is_some() {
-                                            eff_targets = dec_tgts;
-                                        }
-                                    }
-                                } else if action.category == ActionScheduleCategory::AutoSkill {
-                                    self.replay_on_auto_chained_skill(&action.actor_id, 0);
-                                }
-                            } else if !is_enemy
+                            if self.manual_pause_on_insert
+                                && self.replay_plan.is_none()
+                                && !is_enemy
                                 && !is_memosprite_actor
                                 && action.emit_insert_events
                                 && action.category != ActionScheduleCategory::AutoSkill
                             {
-                                // Free-run extra turn (e.g. Sparxie E2 / Seele Resurgence): respect actor policy + SP.
-                                if let Some((pol, pidx)) = self
-                                    .world
-                                    .get_entity(&action.actor_id)
-                                    .map(|e| (e.policy.clone(), e.policy_index))
-                                {
-                                    let want_skill =
-                                        self.eval_policy_want_skill(&action.actor_id, &pol, pidx);
-                                    let skill_sk_key = self
-                                        .world
-                                        .control_skill_mapping
-                                        .get(&(action.actor_id.clone(), "ControlSkill02".to_string()))
-                                        .cloned()
-                                        .unwrap_or_else(|| "Skill02".to_string());
-                                    let default_delta = self
-                                        .skill_sets
-                                        .get(&action.actor_id)
-                                        .map(|s| s.skill_sp_delta)
-                                        .unwrap_or(-1);
-                                    let eff_skill_sp = self.resolve_sp_delta(
-                                        &action.actor_id,
-                                        &skill_sk_key,
-                                        default_delta,
-                                    );
-                                    let cost = (-eff_skill_sp).max(0);
-                                    let has_skill = self.skill_sets.get(&action.actor_id).is_some_and(
-                                        |ss| {
-                                            !ss.skill_ability.is_empty()
-                                                || ss
-                                                    .skill_abilities_by_key
-                                                    .get(&skill_sk_key)
-                                                    .is_some_and(|a| !a.is_empty())
-                                        },
-                                    );
-                                    let can_use_skill = want_skill
-                                        && has_skill
-                                        && self.is_skill_usable(&action.actor_id, &skill_sk_key)
-                                        && !self.has_disabled_skill_type(&action.actor_id, "Skill")
-                                        && !self.has_disabled_skill_type(&action.actor_id, "BPSkill")
-                                        && !self.has_disabled_skill_type(
-                                            &action.actor_id,
-                                            "ControlSkill02",
-                                        )
-                                        && !self.world.modifier_engine.has_behavior_flag(
-                                            &action.actor_id,
-                                            "DisableBPSkill",
-                                            None,
-                                        )
-                                        && (cost == 0
-                                            || self
-                                                .world
-                                                .can_consume_sp_with_boost(&action.actor_id, cost));
-                                    if let Some(e) = self.world.get_entity_mut(&action.actor_id) {
-                                        e.policy_index += 1;
-                                    }
-                                    eff_kind = if can_use_skill {
-                                        ActionKind::Skill
-                                    } else {
-                                        ActionKind::Basic
-                                    };
-                                }
+                                self.paused_insert_action = Some(action);
+                                return Ok(executed);
                             }
-                            let exec_res: Result<(), String> = (|| {
-                                self.world.continuous_skill_uses = 0;
-                                self.world.continuous_skill_count_baseline =
-                                    if self.world.continuous_skill_caps.contains_key(&action.actor_id) {
-                                        Some(self.world.skill_count_layers(&action.actor_id))
-                                    } else {
-                                        None
-                                    };
-                                if matches!(eff_kind, ActionKind::Skill) {
-                                    self.world.continuous_skill_uses += 1;
-                                }
-                                if self.execute_insert_single_action(
-                                    &action.actor_id,
-                                    eff_kind,
-                                    eff_targets,
-                                    is_enemy,
-                                )? {
-                                    executed += 1;
-                                }
-                                if self.replay_plan.is_some() && self.world.scheduler.continuous_action_hold() {
-                                    self.replay_fire_due_ults(false)?;
-                                }
-                                let mut hold_guard = 0usize;
-                                while self.world.scheduler.continuous_action_hold() {
-                                    hold_guard += 1;
-                                    if hold_guard >= 48 {
-                                        while self.world.scheduler.continuous_action_hold() {
-                                            self.world.scheduler.release_continuous_action_hold();
-                                        }
-                                        break;
-                                    }
-                                    let still_alive = self
-                                        .world
-                                        .get_entity(&action.actor_id)
-                                        .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
-                                    if !still_alive {
-                                        while self.world.scheduler.continuous_action_hold() {
-                                            self.world.scheduler.release_continuous_action_hold();
-                                        }
-                                        break;
-                                    }
-                                    let nxt = if self.replay_plan.is_some() {
-                                        self.pop_replay_actor_decision(&action.actor_id, true)
-                                    } else if !is_enemy {
-                                        // Free-run continuous action hold (e.g. Sparxie Skill02 -> Skill21* -> Skill11):
-                                        // keep casting Skill while SP permits & not disabled, then finish with Basic.
-                                        let skill_sk_key = self
-                                            .world
-                                            .control_skill_mapping
-                                            .get(&(
-                                                action.actor_id.clone(),
-                                                "ControlSkill02".to_string(),
-                                            ))
-                                            .cloned()
-                                            .unwrap_or_else(|| "Skill02".to_string());
-                                        let default_delta = self
-                                            .skill_sets
-                                            .get(&action.actor_id)
-                                            .map(|s| s.skill_sp_delta)
-                                            .unwrap_or(-1);
-                                        let eff_skill_sp = self.resolve_sp_delta(
-                                            &action.actor_id,
-                                            &skill_sk_key,
-                                            default_delta,
-                                        );
-                                        let cost = (-eff_skill_sp).max(0);
-                                        let skill_disabled = self
-                                            .has_disabled_skill_type(&action.actor_id, "Skill")
-                                            || self
-                                                .has_disabled_skill_type(&action.actor_id, "BPSkill")
-                                            || self.has_disabled_skill_type(
-                                                &action.actor_id,
-                                                "ControlSkill02",
-                                            )
-                                            || self.world.modifier_engine.has_behavior_flag(
-                                                &action.actor_id,
-                                                "DisableBPSkill",
-                                                None,
-                                            );
-                                        let can_continue_skill = hold_guard <= 30
-                                            && !skill_disabled
-                                            && !self.world.should_stop_continuous_skill(&action.actor_id)
-                                            && self.is_skill_usable(&action.actor_id, &skill_sk_key)
-                                            && (cost == 0
-                                                || self.world.can_consume_sp_with_boost(
-                                                    &action.actor_id,
-                                                    cost,
-                                                ));
-                                        if can_continue_skill {
-                                            self.world.continuous_skill_uses += 1;
-                                        }
-                                        Some((
-                                            if can_continue_skill {
-                                                ActionKind::Skill
-                                            } else {
-                                                ActionKind::Basic
-                                            },
-                                            None,
-                                        ))
-                                    } else {
-                                        None
-                                    };
-                                    let Some((nxt_kind, nxt_tgts)) = nxt else {
-                                        while self.world.scheduler.continuous_action_hold() {
-                                            self.world.scheduler.release_continuous_action_hold();
-                                        }
-                                        break;
-                                    };
-                                    if self.execute_insert_single_action(
-                                        &action.actor_id,
-                                        nxt_kind,
-                                        nxt_tgts,
-                                        is_enemy,
-                                    )? {
-                                        executed += 1;
-                                    }
-                                    if self.replay_plan.is_some() && self.world.scheduler.continuous_action_hold() {
-                                        self.replay_fire_due_ults(false)?;
-                                    }
-                                }
-                                if self.world.merged_attack_scope_active {
-                                    self.world.merged_attack_scope_active = false;
-                                    self.world.settle_attack_boundary()?;
-                                }
-                                Ok(())
-                            })();
-                            self.world.in_insert_action = prev_ins;
-                            exec_res?;
-                            if action.emit_insert_events {
-                                let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
-                                ev_ctx.param_entity_id = Some(action.actor_id.clone());
-                                ev_ctx.param_strings = action.custom_tags;
-                                self.world.dispatch_event("OnInsertActionFinish", Some(&action.actor_id), &mut ev_ctx)?;
-                                self.world.dispatch_event("OnListenInsertActionFinish", None, &mut ev_ctx)?;
-                            }
+                            executed += self.execute_insert_action_body(action, is_enemy, None)?;
                         }
                     }
                     if self.replay_plan.is_some() {

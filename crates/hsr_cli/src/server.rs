@@ -3651,6 +3651,7 @@ fn handle_manual_step(
     let mut sim = build_battle(&mut loader, &spec)
         .map_err(|e| (400, format!("构建战斗失败: {e}")))?;
     sim.world.track_action_tags = true;
+    sim.manual_pause_on_insert = true;
     if use_rng {
         sim.world.set_free_run_rng_seed(Some(seed as u64));
     }
@@ -3865,6 +3866,116 @@ fn handle_manual_step(
             || !manual_has_living_side(&sim, false)
         {
             break;
+        }
+        if let Some(ins_actor) = sim.paused_insert_action.as_ref().map(|a| a.actor_id.clone()) {
+            while cursor < decisions.len()
+                && decisions[cursor].get("kind").and_then(Value::as_str) == Some("ult_now")
+            {
+                let dec = decisions[cursor].clone();
+                cursor += 1;
+                let u_actor = dec.get("actor").and_then(Value::as_str).unwrap_or("");
+                let u_tgt = dec
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_string()]);
+                if !u_actor.is_empty() && sim.can_cast_ultimate(u_actor) {
+                    if sim
+                        .cast_ultimate(u_actor, u_tgt.clone())
+                        .map_err(|e| (500, format!("释放终结技失败: {e}")))?
+                    {
+                        sim.check_and_transition_wave()
+                            .map_err(|e| (500, format!("波次切换失败: {e}")))?;
+                        recorded_decisions.push(json!({
+                            "kind": "ult_now",
+                            "actor": u_actor,
+                            "before_actor": ins_actor,
+                            "target": u_tgt.and_then(|v| v.into_iter().next()),
+                        }));
+                    }
+                }
+            }
+            sim.check_and_transition_wave()
+                .map_err(|e| (500, format!("波次切换失败: {e}")))?;
+            if (!manual_has_living_side(&sim, true) && sim.pending_waves.is_empty())
+                || !manual_has_living_side(&sim, false)
+            {
+                break;
+            }
+            if sim.paused_insert_action.is_none() {
+                continue;
+            }
+            let can_skill = sim.world.can_consume_sp_with_boost(&ins_actor, 1);
+            let in_prefix_ins = prefix_plan.is_some() && sim.turn_log.len() < prefix_until_seq;
+            if cursor < decisions.len()
+                && decisions[cursor].get("kind").and_then(Value::as_str) == Some("insert")
+            {
+                let dec = decisions[cursor].clone();
+                cursor += 1;
+                let raw_act = dec
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("basic")
+                    .to_ascii_lowercase();
+                let kind = if matches!(raw_act.as_str(), "skill" | "e") && can_skill {
+                    ActionKind::Skill
+                } else {
+                    ActionKind::Basic
+                };
+                let tgt = dec
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_string()]);
+                sim.resume_paused_insert_action(kind, tgt.clone())
+                    .map_err(|e| (500, format!("执行额外回合失败: {e}")))?;
+                recorded_decisions.push(json!({
+                    "kind": "insert",
+                    "actor": ins_actor,
+                    "action": if kind == ActionKind::Skill { "skill" } else { "basic" },
+                    "target": tgt.and_then(|v| v.into_iter().next()),
+                }));
+                process_ult_window!(ins_actor.as_str());
+                continue;
+            }
+            if auto_finish || in_prefix_ins {
+                let kind = if can_skill {
+                    ActionKind::Skill
+                } else {
+                    ActionKind::Basic
+                };
+                sim.resume_paused_insert_action(kind, None)
+                    .map_err(|e| (500, format!("执行额外回合失败: {e}")))?;
+                recorded_decisions.push(json!({
+                    "kind": "insert",
+                    "actor": ins_actor,
+                    "action": if kind == ActionKind::Skill { "skill" } else { "basic" },
+                    "target": null,
+                }));
+                continue;
+            }
+            let (skill_side, skill_cands) =
+                manual_candidate_pool(&sim, &ins_actor, ActionKind::Skill);
+            let (basic_side, basic_cands) =
+                manual_candidate_pool(&sim, &ins_actor, ActionKind::Basic);
+            let prompt = json!({
+                "kind": "insert_action",
+                "actor": ins_actor,
+                "is_memosprite": false,
+                "allow_stop": false,
+                "can_skill": can_skill,
+                "skill_target_side": skill_side,
+                "skill_targets": skill_cands,
+                "basic_target_side": basic_side,
+                "basic_targets": basic_cands,
+            });
+            return Ok(json!({
+                "status": "awaiting_decision",
+                "state": capture_manual_state(&sim, &loader.tables, Some(prompt), false, false),
+                "decisions_consumed": cursor,
+                "recorded_decisions": recorded_decisions,
+                "derived_plan": synthesize_manual_plan(&team_names, &recorded_decisions, prefix_plan),
+            }));
         }
         let next_av = sim.peek_landing_av();
         if next_av > av_budget + 1e-6 {
