@@ -2674,6 +2674,12 @@ impl TurnSimulator {
                                 && action.emit_insert_events
                                 && action.category != ActionScheduleCategory::AutoSkill
                             {
+                                let mut ev_ctx = ExecutionContext::new(action.actor_id.clone(), String::new());
+                                ev_ctx.param_entity_id = Some(action.actor_id.clone());
+                                ev_ctx.param_strings = action.custom_tags.clone();
+                                self.world.dispatch_event("OnBeforeInsertActionPrepare", Some(&action.actor_id), &mut ev_ctx)?;
+                                self.world.dispatch_event("OnInsertActionStart", Some(&action.actor_id), &mut ev_ctx)?;
+                                self.world.dispatch_event("OnListenInsertActionStart", None, &mut ev_ctx)?;
                                 self.paused_insert_action = Some(action);
                                 return Ok(executed);
                             }
