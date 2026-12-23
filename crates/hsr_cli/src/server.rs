@@ -4091,6 +4091,9 @@ fn handle_manual_step(
             if sim.world.current_turn_entity.is_none() {
                 continue;
             }
+            if sim.paused_insert_action.is_some() {
+                continue;
+            }
 
             let in_prefix_auto = prefix_plan.is_some() && sim.turn_log.len() < prefix_until_seq;
             if cursor < decisions.len()
@@ -4190,6 +4193,9 @@ fn handle_manual_step(
             break;
         }
         if sim.world.current_turn_entity.is_none() {
+            continue;
+        }
+        if sim.paused_insert_action.is_some() {
             continue;
         }
         let can_skill = sim.can_use_manual_skill(&actor_name);
