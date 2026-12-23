@@ -3346,39 +3346,39 @@ fn capture_manual_state(
             };
             let mut matched_indices: Vec<usize> = Vec::new();
             if ev.damage_dealt > 0.0 || !ev.targets.is_empty() {
-                if !ev.ability_name.is_empty() {
-                    for (di, de) in sim.world.damage_log.iter().enumerate() {
-                        if used_dmg[di] {
-                            continue;
-                        }
-                        if (de.av - ev.av).abs() < 1e-3
-                            && de.attacker_id == ev.actor_name
-                            && de.ability_name == ev.ability_name
-                            && (ev.targets.is_empty() || ev.targets.contains(&de.target_id))
+                let mut acc = 0.0_f64;
+                // Pass 1: match all hits by the acting entity at this AV (including Blast/Bounce/triggered sub-abilities).
+                for (di, de) in sim.world.damage_log.iter().enumerate() {
+                    if used_dmg[di] {
+                        continue;
+                    }
+                    if (de.av - ev.av).abs() < 1e-3 && de.attacker_id == ev.actor_name {
+                        let d = de.breakdown.final_damage;
+                        if ev.damage_dealt > 0.0
+                            && !matched_indices.is_empty()
+                            && acc + d > ev.damage_dealt + 0.5
                         {
-                            matched_indices.push(di);
+                            break;
                         }
+                        matched_indices.push(di);
+                        acc += d;
                     }
                 }
-                if matched_indices.is_empty() {
-                    let mut acc = 0.0_f64;
+                // Pass 2: include additional/proc damage attributed to other casters within the same action frame.
+                if ev.damage_dealt > 0.0 && acc + 0.5 < ev.damage_dealt {
                     for (di, de) in sim.world.damage_log.iter().enumerate() {
-                        if used_dmg[di] {
+                        if used_dmg[di] || matched_indices.contains(&di) {
                             continue;
                         }
-                        if (de.av - ev.av).abs() < 1e-3
-                            && de.attacker_id == ev.actor_name
-                            && (ev.targets.is_empty() || ev.targets.contains(&de.target_id))
-                        {
+                        if (de.av - ev.av).abs() < 1e-3 {
                             let d = de.breakdown.final_damage;
-                            if ev.damage_dealt > 0.0
-                                && !matched_indices.is_empty()
-                                && acc + d > ev.damage_dealt + 1e-2
-                            {
+                            if acc + d <= ev.damage_dealt + 0.5 {
+                                matched_indices.push(di);
+                                acc += d;
+                            }
+                            if acc + 0.5 >= ev.damage_dealt {
                                 break;
                             }
-                            matched_indices.push(di);
-                            acc += d;
                         }
                     }
                 }
@@ -3399,6 +3399,11 @@ fn capture_manual_state(
                 entry.2 |= de.breakdown.is_crit;
                 entry.3 += de.toughness_damage;
             }
+            let targets_out: Vec<String> = if !hit_order.is_empty() {
+                hit_order.clone()
+            } else {
+                ev.targets.clone()
+            };
             let hits_json: Vec<Value> = hit_order
                 .into_iter()
                 .map(|tgt| {
@@ -3435,7 +3440,7 @@ fn capture_manual_state(
                 "sp_after": ev.sp_after,
                 "sp_delta": sp_delta,
                 "draw_result": draw_result,
-                "targets": ev.targets,
+                "targets": targets_out,
                 "hits": hits_json,
             })
         })
