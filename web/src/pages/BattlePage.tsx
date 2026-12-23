@@ -114,9 +114,23 @@ function pickKeyStackMods(mods: StageModifierInfo[], limit = 3): Array<{ key: st
     .map(([key, v]) => ({ key, ...v }));
 }
 
-function formatBattleSkillLabel(skillName: string, actionType: string): string {
+interface BuffToast {
+  id: string;
+  unitName: string;
+  label: string;
+  isDebuff: boolean;
+  delayMs: number;
+}
+
+function formatBattleSkillLabel(skillName: string, actionType: string, displayName?: string | null): string {
+  if (displayName && displayName.trim().length > 0) {
+    return displayName.trim();
+  }
   if (!skillName || /^[A-Za-z0-9_]+$/.test(skillName)) {
     const low = `${actionType} ${skillName}`.toLowerCase();
+    if (low.includes('elation') || low.includes('skill20') || low.includes('skillaha')) return '欢愉技';
+    if (low.includes('skill11')) return '强化普攻';
+    if (low.includes('skill21')) return '强化战技';
     if (low.includes('ultimate') || low.includes('skill03') || low.includes('ultra')) return '终结技';
     if (low.includes('servant') || low.includes('memosprite')) return '忆灵技';
     if (low.includes('insert') || low.includes('followup')) return '追加攻击';
@@ -153,10 +167,15 @@ export const BattlePage: React.FC = () => {
   const [playbackQueue, setPlaybackQueue] = useState<ManualTimelineEvent[]>([]);
   const [activeEvent, setActiveEvent] = useState<ManualTimelineEvent | null>(null);
   const [vfxFrame, setVfxFrame] = useState<ActiveVfxFrame | null>(null);
+  const [buffToasts, setBuffToasts] = useState<BuffToast[]>([]);
+  const [buffFlashUnits, setBuffFlashUnits] = useState<Record<string, 'buff' | 'debuff'>>({});
 
   const stageFieldRef = useRef<HTMLDivElement | null>(null);
   const unitRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const lastSeenSeqRef = useRef<number>(0);
+  const prevVisibleModsRef = useRef<Map<string, Map<string, number>>>(new Map());
+  const prevBattleSeqForBuffsRef = useRef<number>(0);
+  const buffTimerRef = useRef<number | null>(null);
 
   const setUnitRef = useCallback((name: string) => (el: HTMLDivElement | null) => {
     if (el) unitRefs.current.set(name, el);
@@ -194,12 +213,91 @@ export const BattlePage: React.FC = () => {
   useEffect(() => {
     if (!state) {
       lastSeenSeqRef.current = 0;
+      prevVisibleModsRef.current = new Map();
+      prevBattleSeqForBuffsRef.current = 0;
+      if (buffTimerRef.current !== null) {
+        window.clearTimeout(buffTimerRef.current);
+        buffTimerRef.current = null;
+      }
+      setBuffToasts([]);
+      setBuffFlashUnits({});
       setPlaybackQueue([]);
       setActiveEvent(null);
       setVfxFrame(null);
       return;
     }
     const maxSeq = state.timeline.length > 0 ? state.timeline[state.timeline.length - 1].seq : 0;
+
+    // 计算每个单位新增/叠层的游戏内可见状态，用于头像闪烁提示
+    const nextModsMap = new Map<string, Map<string, number>>();
+    const allUnits: Array<StageAllyUnit | StageEnemyUnit> = [...state.allies, ...state.enemies];
+    for (const u of allUnits) {
+      const um = new Map<string, number>();
+      for (const m of u.modifiers) {
+        if (m.is_visible && m.display_name) {
+          um.set(m.display_name, Math.max(um.get(m.display_name) ?? 0, m.layer));
+        }
+      }
+      nextModsMap.set(u.name, um);
+    }
+    if (maxSeq < prevBattleSeqForBuffsRef.current) {
+      // 撤销或重开
+      prevVisibleModsRef.current = nextModsMap;
+      prevBattleSeqForBuffsRef.current = maxSeq;
+      if (buffTimerRef.current !== null) {
+        window.clearTimeout(buffTimerRef.current);
+        buffTimerRef.current = null;
+      }
+      setBuffToasts([]);
+      setBuffFlashUnits({});
+    } else if (maxSeq > prevBattleSeqForBuffsRef.current) {
+      const hadPrev = prevBattleSeqForBuffsRef.current > 0;
+      const prevMods = prevVisibleModsRef.current;
+      prevVisibleModsRef.current = nextModsMap;
+      prevBattleSeqForBuffsRef.current = maxSeq;
+      if (hadPrev && playbackSpeed !== 0) {
+        const addedToasts: BuffToast[] = [];
+        const flashes: Record<string, 'buff' | 'debuff'> = {};
+        for (const u of allUnits) {
+          const prevU = prevMods.get(u.name) ?? new Map<string, number>();
+          const seenLabel = new Set<string>();
+          let unitCount = 0;
+          for (const m of u.modifiers) {
+            if (!m.is_visible || !m.display_name || seenLabel.has(m.display_name)) continue;
+            seenLabel.add(m.display_name);
+            const prevLayer = prevU.get(m.display_name);
+            const isDebuff = m.status_type === 'Debuff';
+            if (prevLayer === undefined || (m.max_layer > 1 && m.layer > prevLayer)) {
+              const label =
+                prevLayer === undefined ? m.display_name : `${m.display_name} +${m.layer - prevLayer}`;
+              if (unitCount < 3) {
+                addedToasts.push({
+                  id: `${maxSeq}-${u.name}-${m.display_name}-${unitCount}`,
+                  unitName: u.name,
+                  label,
+                  isDebuff,
+                  delayMs: unitCount * 120,
+                });
+              }
+              unitCount += 1;
+              if (!flashes[u.name] || isDebuff) {
+                flashes[u.name] = isDebuff ? 'debuff' : 'buff';
+              }
+            }
+          }
+        }
+        if (addedToasts.length > 0) {
+          setBuffToasts(addedToasts);
+          setBuffFlashUnits(flashes);
+          if (buffTimerRef.current !== null) window.clearTimeout(buffTimerRef.current);
+          buffTimerRef.current = window.setTimeout(() => {
+            setBuffToasts([]);
+            setBuffFlashUnits({});
+            buffTimerRef.current = null;
+          }, 1250);
+        }
+      }
+    }
     if (maxSeq < lastSeenSeqRef.current) {
       // 撤销或重开：立刻清空旧演出队列
       lastSeenSeqRef.current = maxSeq;
@@ -835,6 +933,8 @@ export const BattlePage: React.FC = () => {
                 const targeted = selectedTarget === en.name;
                 const isAtk = Boolean(activeEvent?.is_enemy && playingActor === en.name);
                 const isHit = hitTargetSet.has(en.name);
+                const enFlash = buffFlashUnits[en.name];
+                const enToasts = buffToasts.filter((t) => t.unitName === en.name);
                 return (
                   <div
                     key={en.name}
@@ -842,11 +942,24 @@ export const BattlePage: React.FC = () => {
                     data-unit-name={en.name}
                     className={`ax-enemy-unit ${targeted ? 'is-targeted' : ''} ${isAtk ? 'is-attacking-ally' : ''} ${
                       isHit ? 'is-hit' : ''
-                    }`}
+                    } ${enFlash ? (enFlash === 'debuff' ? 'is-debuff-flash' : 'is-buff-flash') : ''}`}
                     onClick={() => setSelectedTarget(en.name)}
                     role="button"
                     tabIndex={0}
                   >
+                    {enToasts.length > 0 && (
+                      <div className="ax-buff-toast-stack" aria-hidden="true">
+                        {enToasts.map((t) => (
+                          <span
+                            key={t.id}
+                            className={`ax-buff-toast ${t.isDebuff ? 'is-debuff' : 'is-buff'}`}
+                            style={{ animationDelay: `${t.delayMs}ms` }}
+                          >
+                            {t.isDebuff ? '▼' : '▲'} {t.label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                       <strong style={{ fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                         <span>
@@ -974,7 +1087,7 @@ export const BattlePage: React.FC = () => {
                     }}
                   >
                     {activeEvent.is_enemy ? '敌方行动' : activeEvent.is_ult ? '终结技' : '我方行动'} · {activeEvent.actor}{' '}
-                    施放 {formatBattleSkillLabel(activeEvent.skill_name, activeEvent.action_type)}
+                    施放 {formatBattleSkillLabel(activeEvent.skill_name, activeEvent.action_type, activeEvent.skill_display_name)}
                   </strong>
                   <span>
                     AV {activeEvent.av.toFixed(2)}
@@ -1032,6 +1145,8 @@ export const BattlePage: React.FC = () => {
                 const targeted = selectedTarget === al.name;
                 const isAtk = Boolean(activeEvent && !activeEvent.is_enemy && playingActor === al.name);
                 const isHit = hitTargetSet.has(al.name);
+                const alFlash = buffFlashUnits[al.name];
+                const alToasts = buffToasts.filter((t) => t.unitName === al.name);
                 const slotNum = !al.is_memosprite ? primaryAllies.indexOf(al) + 1 : 0;
                 return (
                   <div
@@ -1040,11 +1155,26 @@ export const BattlePage: React.FC = () => {
                     data-unit-name={al.name}
                     className={`ax-ally-unit ${currentActorName === al.name ? 'is-active' : ''} ${
                       targeted ? 'is-targeted' : ''
-                    } ${isAtk ? 'is-attacking-enemy' : ''} ${isHit ? 'is-hit' : ''} ${!al.alive ? 'is-down' : ''}`}
+                    } ${isAtk ? 'is-attacking-enemy' : ''} ${isHit ? 'is-hit' : ''} ${
+                      alFlash ? (alFlash === 'debuff' ? 'is-debuff-flash' : 'is-buff-flash') : ''
+                    } ${!al.alive ? 'is-down' : ''}`}
                     onClick={() => {
                       if (allTargetsForUnit.includes(al.name)) setSelectedTarget(al.name);
                     }}
                   >
+                    {alToasts.length > 0 && (
+                      <div className="ax-buff-toast-stack" aria-hidden="true">
+                        {alToasts.map((t) => (
+                          <span
+                            key={t.id}
+                            className={`ax-buff-toast ${t.isDebuff ? 'is-debuff' : 'is-buff'}`}
+                            style={{ animationDelay: `${t.delayMs}ms` }}
+                          >
+                            {t.isDebuff ? '▼' : '▲'} {t.label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div
                       onClick={(e) => {
                         if (al.can_ult && al.alive && canFireAllyUltNow) {
@@ -1372,7 +1502,7 @@ export const BattlePage: React.FC = () => {
                 .reverse()
                 .map((row) => {
                   const skillType = resolveSkillType(row);
-                  const skillLabel = formatBattleSkillLabel(row.skill_name, row.action_type);
+                  const skillLabel = formatBattleSkillLabel(row.skill_name, row.action_type, row.skill_display_name);
                   const showType = shouldShowSkillTypeBadge(skillLabel, skillType);
                   return (
                     <div key={row.seq} className={`ax-stage-log-row ${row.is_enemy ? 'is-enemy' : ''}`}>

@@ -260,6 +260,13 @@ mod tests {
         assert_eq!(disp.status_type, "Buff");
         assert!(disp.can_dispel);
 
+        // AvatarSkillConfig + TextMapCHS localized skill display lookup
+        let sk_name = loader
+            .tables
+            .get_skill_display_name(1005, 0, "Avatar_Kafka_00_Skill02_Phase01", "Skill")
+            .expect("Kafka skill02 localized display name");
+        assert!(!sk_name.is_empty());
+
         // Load Kafka (1005) enhanced & base
         let kafka = loader
             .load_character(1005, 0, None, true, &[])

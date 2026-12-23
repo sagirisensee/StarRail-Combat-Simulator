@@ -754,6 +754,7 @@ export interface ManualTimelineEvent {
   action_type: string;
   skill_id: number;
   skill_name: string;
+  skill_display_name?: string | null;
   damage: number;
   sp_after: number | null;
   targets?: string[];

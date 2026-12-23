@@ -1758,6 +1758,166 @@ impl ExcelTables {
         });
         map.get(modifier_name)
     }
+
+    /// Resolve localized Chinese in-game skill name from `AvatarSkillConfig*` /
+    /// `AvatarServantSkillConfig` / `MonsterSkillConfig` + `TextMap/TextMapCHS.json`.
+    pub fn get_skill_display_name(
+        &self,
+        avatar_id: i32,
+        monster_template_id: i32,
+        ability_name: &str,
+        action_kind: &str,
+    ) -> Option<String> {
+        let root = self.root();
+        static SKILL_DISPLAY_NAMES: std::sync::OnceLock<SkillDisplayIndex> =
+            std::sync::OnceLock::new();
+        let idx = SKILL_DISPLAY_NAMES.get_or_init(|| {
+            let mut hash_to_ids: FxHashMap<String, Vec<i64>> = FxHashMap::default();
+            let mut entries: Vec<(bool, i32, String)> = Vec::new(); // (is_monster, owner_id, trigger_key)
+            let mut seen_avatar: FxHashMap<(i32, String), usize> = FxHashMap::default();
+            let mut seen_monster: FxHashMap<(i32, String), usize> = FxHashMap::default();
+            let parse_hash = |v: Option<&Value>| -> Option<String> {
+                let hv = v?.get("Hash")?;
+                hv.as_u64()
+                    .map(|u| u.to_string())
+                    .or_else(|| hv.as_i64().map(|i| i.to_string()))
+                    .or_else(|| hv.as_str().map(str::to_string))
+            };
+            let load_file = |fn_name: &str,
+                             is_monster: bool,
+                             hash_to_ids: &mut FxHashMap<String, Vec<i64>>,
+                             entries: &mut Vec<(bool, i32, String)>,
+                             seen: &mut FxHashMap<(i32, String), usize>| {
+                let path = root.join("ExcelOutput").join(fn_name);
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    return;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                    return;
+                };
+                let rows: Vec<&Value> = match &val {
+                    Value::Array(arr) => arr.iter().collect(),
+                    Value::Object(obj) => obj.values().collect(),
+                    _ => Vec::new(),
+                };
+                for row in rows {
+                    let sid = unwrap_excel_i64(row.get("SkillID"), 0);
+                    if sid <= 0 {
+                        continue;
+                    }
+                    let owner_id = (sid / 100) as i32;
+                    let mut tk = row
+                        .get("SkillTriggerKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !is_monster && tk.is_empty() && sid % 100 == 20 {
+                        tk = "Elation".to_string();
+                    }
+                    if tk.is_empty() {
+                        continue;
+                    }
+                    let key = (owner_id, tk.clone());
+                    if seen.contains_key(&key) {
+                        continue;
+                    }
+                    let Some(nh) = parse_hash(row.get("SkillName")) else {
+                        continue;
+                    };
+                    let eidx = entries.len();
+                    seen.insert(key, eidx);
+                    entries.push((is_monster, owner_id, tk.clone()));
+                    hash_to_ids.entry(nh.clone()).or_default().push(eidx as i64);
+                    // Also index Skill20 / SkillAha under "Elation" for avatar fallback lookup.
+                    if !is_monster && (tk == "Skill20" || tk == "SkillAha" || sid % 100 == 20) {
+                        let ekey = (owner_id, "Elation".to_string());
+                        if !seen.contains_key(&ekey) {
+                            let eidx2 = entries.len();
+                            seen.insert(ekey, eidx2);
+                            entries.push((false, owner_id, "Elation".to_string()));
+                            hash_to_ids.entry(nh).or_default().push(eidx2 as i64);
+                        }
+                    }
+                }
+            };
+            for fn_name in [
+                "AvatarSkillConfig.json",
+                "AvatarSkillConfigLD.json",
+                "AvatarServantSkillConfig.json",
+            ] {
+                load_file(
+                    fn_name,
+                    false,
+                    &mut hash_to_ids,
+                    &mut entries,
+                    &mut seen_avatar,
+                );
+            }
+            load_file(
+                "MonsterSkillConfig.json",
+                true,
+                &mut hash_to_ids,
+                &mut entries,
+                &mut seen_monster,
+            );
+            let resolved = Self::resolve_text_map_by_hashes(root, &hash_to_ids);
+            let mut avatar_map = FxHashMap::default();
+            let mut monster_map = FxHashMap::default();
+            for (eidx, (is_monster, owner_id, tk)) in entries.into_iter().enumerate() {
+                let Some(raw_name) = resolved.get(&(eidx as i64)) else {
+                    continue;
+                };
+                let cleaned = strip_rich_text_tags(raw_name).trim().to_string();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if is_monster {
+                    monster_map.insert((owner_id, tk), cleaned);
+                } else {
+                    avatar_map.insert((owner_id, tk), cleaned);
+                }
+            }
+            SkillDisplayIndex {
+                avatar: avatar_map,
+                monster: monster_map,
+            }
+        });
+
+        let mut token_key: Option<&str> = ability_name
+            .split('_')
+            .find(|tok| tok.starts_with("Skill") && tok.len() >= 6);
+        if token_key.is_none() {
+            token_key = match action_kind {
+                "Basic" => Some("Skill01"),
+                "Skill" => Some("Skill02"),
+                "Ultimate" => Some("Skill03"),
+                "Elation" => Some("Elation"),
+                _ => None,
+            };
+        }
+        let tk = token_key?;
+        if avatar_id > 0 {
+            if let Some(s) = idx.avatar.get(&(avatar_id, tk.to_string())) {
+                return Some(s.clone());
+            }
+            if action_kind == "Elation" || tk == "Skill20" || tk == "SkillAha" {
+                if let Some(s) = idx.avatar.get(&(avatar_id, "Elation".to_string())) {
+                    return Some(s.clone());
+                }
+            }
+        }
+        if monster_template_id > 0 {
+            if let Some(s) = idx.monster.get(&(monster_template_id, tk.to_string())) {
+                return Some(s.clone());
+            }
+        }
+        None
+    }
+}
+
+struct SkillDisplayIndex {
+    avatar: FxHashMap<(i32, String), String>,
+    monster: FxHashMap<(i32, String), String>,
 }
 
 /// Localized in-game display metadata for a visible modifier status.

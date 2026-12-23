@@ -3309,6 +3309,12 @@ fn capture_manual_state(
     });
     let action_bar_json: Vec<Value> = action_bar.into_iter().take(12).map(|(_, _, v)| v).collect();
 
+    let actor_ids: FxHashMap<&str, (i32, i32)> = sim
+        .world
+        .entities
+        .iter()
+        .map(|e| (e.name.as_str(), (e.avatar_id as i32, e.monster_template_id)))
+        .collect();
     let mut used_dmg = vec![false; sim.world.damage_log.len()];
     let timeline: Vec<Value> = sim
         .turn_log
@@ -3393,6 +3399,12 @@ fn capture_manual_state(
                     })
                 })
                 .collect();
+            let (aid, mtid) = actor_ids
+                .get(ev.actor_name.as_str())
+                .copied()
+                .unwrap_or((0, 0));
+            let skill_display_name =
+                tables.get_skill_display_name(aid, mtid, &ev.ability_name, &ev.action_kind);
             json!({
                 "seq": idx + 1,
                 "av": round2(ev.av),
@@ -3405,6 +3417,7 @@ fn capture_manual_state(
                 "action_type": ev.action_kind,
                 "skill_id": 0,
                 "skill_name": ev.ability_name,
+                "skill_display_name": skill_display_name,
                 "damage": round2(ev.damage_dealt),
                 "sp_after": ev.sp_after,
                 "targets": ev.targets,
