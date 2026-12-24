@@ -2386,6 +2386,10 @@ impl BattleWorld {
                         .or_else(|| map.get("ModifierName")),
                 );
                 if !mod_name.is_empty() {
+                    let removed_owner = self
+                        .active_bp_features
+                        .remove(&mod_name)
+                        .map(|(o, _)| o);
                     let targets: Vec<String> = if let Some(tt_spec) = map.get("TargetType") {
                         resolve_target_type(self, Some(tt_spec), ctx)
                     } else {
@@ -2405,6 +2409,21 @@ impl BattleWorld {
                             .modifier_engine
                             .get_owner_modifier_uids(&tid, Some(&mod_name));
                         for uid in uids {
+                            self.destroy_modifier_with_lifecycle(uid)?;
+                        }
+                    }
+                    if let Some(owner_id) = removed_owner {
+                        let extra_uids: Vec<u64> = self
+                            .modifier_engine
+                            .all_active_uids()
+                            .into_iter()
+                            .filter(|&uid| {
+                                self.modifier_engine.get_modifier(uid).is_some_and(|m| {
+                                    m.name == mod_name && m.caster_id == owner_id
+                                })
+                            })
+                            .collect();
+                        for uid in extra_uids {
                             self.destroy_modifier_with_lifecycle(uid)?;
                         }
                     }
@@ -3467,6 +3486,69 @@ impl BattleWorld {
                                 e.is_unselectable = false;
                             }
                         }
+                    }
+                }
+            }
+            "SetTargetTeamLocation" => {
+                let loc = map.get("Location").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    loc,
+                    "KeepOnFirst" | "First" | "KeepOnLast" | "Last" | "BeforeCaster" | "AfterCaster"
+                ) {
+                    self.sync_views_fast();
+                    let targets = resolve_target_type(self, map.get("TargetType"), ctx);
+                    let custom_caster = map
+                        .get("CustomCaster")
+                        .and_then(|spec| resolve_target_type(self, Some(spec), ctx).into_iter().next())
+                        .unwrap_or_else(|| ctx.caster_id.clone());
+                    let mut changed = false;
+                    for tid in targets {
+                        let Some(cur_idx) = self.entities.iter().position(|e| e.name == tid) else {
+                            continue;
+                        };
+                        let is_enemy = self.entities[cur_idx].is_enemy;
+                        if self.entities[cur_idx].is_battle_event
+                            || self.entities[cur_idx].is_countdown
+                        {
+                            continue;
+                        }
+                        let ent = self.entities.remove(cur_idx);
+                        let insert_idx = match loc {
+                            "KeepOnFirst" | "First" => self
+                                .entities
+                                .iter()
+                                .position(|e| {
+                                    e.is_enemy == is_enemy && !e.is_battle_event && !e.is_countdown
+                                })
+                                .unwrap_or(self.entities.len()),
+                            "KeepOnLast" | "Last" => self
+                                .entities
+                                .iter()
+                                .rposition(|e| {
+                                    e.is_enemy == is_enemy && !e.is_battle_event && !e.is_countdown
+                                })
+                                .map(|i| i + 1)
+                                .unwrap_or(self.entities.len()),
+                            "BeforeCaster" => self
+                                .entities
+                                .iter()
+                                .position(|e| e.name == custom_caster && e.is_enemy == is_enemy)
+                                .unwrap_or(cur_idx.min(self.entities.len())),
+                            "AfterCaster" => self
+                                .entities
+                                .iter()
+                                .position(|e| e.name == custom_caster && e.is_enemy == is_enemy)
+                                .map(|i| i + 1)
+                                .unwrap_or(cur_idx.min(self.entities.len())),
+                            _ => cur_idx.min(self.entities.len()),
+                        };
+                        self.entities.insert(insert_idx, ent);
+                        changed = true;
+                    }
+                    if changed {
+                        self.views_dirty_mask = u64::MAX;
+                        self.views_entity_epoch = self.views_entity_epoch.wrapping_add(1);
+                        self.sync_views_fast();
                     }
                 }
             }

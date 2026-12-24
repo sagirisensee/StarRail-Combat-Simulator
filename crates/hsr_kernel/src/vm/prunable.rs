@@ -296,7 +296,6 @@ pub const PRUNABLE_PRESENTATION_TYPES: &[&str] = &[
     "RPG.GameCore.SetTargetDamageTextVisible",
     "RPG.GameCore.SetTargetEntityFadeWithAnim",
     "RPG.GameCore.SetTargetModelDynamicLoadPriority",
-    "RPG.GameCore.SetTargetTeamLocation",
     "RPG.GameCore.SetTeamFormation",
     "RPG.GameCore.SetTeamRootOffset",
     "RPG.GameCore.SetTriggeredFormationAssetAutoCenter",

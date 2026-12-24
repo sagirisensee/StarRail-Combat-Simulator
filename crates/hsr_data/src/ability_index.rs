@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const CACHE_MAGIC: &[u8; 8] = b"HSRABI01";
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Default)]
 pub struct AbilityIndex {

@@ -176,6 +176,7 @@ impl BattleWorld {
             self.destroy_modifier_with_lifecycle(uid)?;
         }
         self.added_abilities.retain(|(owner, _)| owner != owner_id);
+        self.active_bp_features.retain(|_, (o, _)| o != owner_id);
         Ok(())
     }
 

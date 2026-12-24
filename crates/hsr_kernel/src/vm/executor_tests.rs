@@ -1513,6 +1513,129 @@ fn test_set_and_remove_bp_feature() {
 }
 
 #[test]
+fn test_bp_feature_attaches_to_sp_spender_and_clears_on_remove() {
+    let mut world = BattleWorld::new();
+    let boss = Entity::new(crate::entity::EntityId(1), "BossSam", 100.0, 1000.0, true);
+    let ally = Entity::new(crate::entity::EntityId(2), "AllyA", 100.0, 1000.0, false);
+    world.add_entity(boss);
+    world.add_entity(ally);
+    world.sp.set_max_sp(5);
+    world.sp.current_sp = 5;
+
+    let ab_json = serde_json::json!({
+        "Name": "Ab_BpFeatureSpTest",
+        "Modifiers": {
+            "M_UseBurningBP": {
+                "_CallbackList": [
+                    {
+                        "Event": "OnActionEnd",
+                        "CallbackConfig": [
+                            { "$type": "RPG.GameCore.RemoveSelfModifier" }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    std::sync::Arc::make_mut(&mut world.bundle)
+        .load_ability_json("Ab_BpFeatureSpTest", &ab_json.to_string())
+        .unwrap();
+
+    let mut ctx = ExecutionContext::new("BossSam", "Ab_BpFeatureSpTest");
+    let set_task = serde_json::json!({
+        "$type": "RPG.GameCore.SetBpFeature",
+        "SpecialBpFeature": {
+            "ModifierName": "M_UseBurningBP",
+            "DisplayStyle": "SamBurning"
+        }
+    });
+    world.execute_task(&set_task, &mut ctx).unwrap();
+
+    // Even after the boss's own copy ends on OnActionEnd, the BP feature stays registered.
+    let mut boss_end_ctx = ExecutionContext::new("BossSam", "Ab_BpFeatureSpTest");
+    world
+        .dispatch_event("OnActionEnd", Some("BossSam"), &mut boss_end_ctx)
+        .unwrap();
+    assert!(world
+        .modifier_engine
+        .get_owner_modifier_uids("BossSam", Some("M_UseBurningBP"))
+        .is_empty());
+
+    // Zero-cost action does not attach the BP feature modifier.
+    assert!(world.consume_sp_with_boost("AllyA", 0, "Basic"));
+    assert!(world
+        .modifier_engine
+        .get_owner_modifier_uids("AllyA", Some("M_UseBurningBP"))
+        .is_empty());
+
+    // SP-consuming action attaches the BP feature modifier to the acting ally.
+    assert!(world.consume_sp_with_boost("AllyA", 1, "Skill"));
+    assert!(!world
+        .modifier_engine
+        .get_owner_modifier_uids("AllyA", Some("M_UseBurningBP"))
+        .is_empty());
+
+    // RemoveBpFeature clears both the registry and any remaining ally instance.
+    let rm_task = serde_json::json!({
+        "$type": "RPG.GameCore.RemoveBpFeature",
+        "ModifierNameOfSpeicalBp": "M_UseBurningBP"
+    });
+    world.execute_task(&rm_task, &mut ctx).unwrap();
+    assert!(world.active_bp_features.is_empty());
+    assert!(world
+        .modifier_engine
+        .get_owner_modifier_uids("AllyA", Some("M_UseBurningBP"))
+        .is_empty());
+
+    // Subsequent SP consumption no longer attaches the feature modifier.
+    assert!(world.consume_sp_with_boost("AllyA", 1, "Skill"));
+    assert!(world
+        .modifier_engine
+        .get_owner_modifier_uids("AllyA", Some("M_UseBurningBP"))
+        .is_empty());
+}
+
+#[test]
+fn test_set_target_team_location_reorders_formation() {
+    let mut world = BattleWorld::new();
+    let e_a = Entity::new(crate::entity::EntityId(1), "A", 100.0, 1000.0, true);
+    let e_b = Entity::new(crate::entity::EntityId(2), "B", 100.0, 1000.0, true);
+    let m1 = Entity::new(crate::entity::EntityId(3), "M1", 100.0, 500.0, true);
+    let m2 = Entity::new(crate::entity::EntityId(4), "M2", 100.0, 500.0, true);
+    let m3 = Entity::new(crate::entity::EntityId(5), "M3", 100.0, 500.0, true);
+    for e in [m1, e_a, m3, e_b, m2] {
+        world.add_entity(e);
+    }
+    let names = |w: &BattleWorld| -> Vec<String> {
+        w.entities.iter().map(|e| e.name.clone()).collect()
+    };
+
+    // Simulate alternating KeepOnFirst / KeepOnLast on [M1, M2, M3].
+    let mut ctx = ExecutionContext::new("B", "Ab_Loc");
+    for (tgt, loc) in [("M1", "KeepOnFirst"), ("M2", "KeepOnLast"), ("M3", "KeepOnFirst")] {
+        ctx.ability_target_ids = vec![tgt.to_string()];
+        let task = serde_json::json!({
+            "$type": "RPG.GameCore.SetTargetTeamLocation",
+            "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "AbilityTargetEntity" },
+            "Location": loc
+        });
+        world.execute_task(&task, &mut ctx).unwrap();
+    }
+    assert_eq!(names(&world), vec!["M3", "M1", "A", "B", "M2"]);
+
+    // BeforeCaster / AfterCaster relative to CustomCaster.
+    ctx.ability_target_ids = vec!["M2".to_string()];
+    let before = serde_json::json!({
+        "$type": "RPG.GameCore.SetTargetTeamLocation",
+        "TargetType": { "$type": "RPG.GameCore.TargetAlias", "Alias": "AbilityTargetEntity" },
+        "Location": "BeforeCaster",
+        "CustomCaster": { "$type": "RPG.GameCore.TargetAlias", "Alias": "Caster" }
+    });
+    world.execute_task(&before, &mut ctx).unwrap();
+    assert_eq!(names(&world), vec!["M3", "M1", "A", "M2", "B"]);
+}
+
+#[test]
 fn test_sync_views_fast_dirty_tracking_and_arc_template_ctx() {
     let mut world = BattleWorld::new();
     let mut ally = Entity::new(crate::entity::EntityId(1), "AllyA", 120.0, 2000.0, false);

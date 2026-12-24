@@ -192,6 +192,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "SetMonsterPhase",
     "SetResilience",
     "SetStanceCount",
+    "SetTargetTeamLocation",
     "SetTargetUniqueName",
     "SetVersusBar",
     "SetupActionDelayLink",

@@ -584,6 +584,10 @@ pub struct BattleWorld {
     pub hp_shared_groups: FxHashMap<String, String>,
     pub relation_groups: FxHashMap<String, FxHashMap<String, String>>,
     pub entity_boost_points: FxHashMap<String, f64>,
+    /// Active special BP feature modifiers registered by `SetBpFeature`:
+    /// `modifier_name -> (owner_id, ability_name)`. Attached to player entities
+    /// that consume SP while active and cleared on `RemoveBpFeature` or owner death.
+    pub active_bp_features: FxHashMap<String, (String, String)>,
     pub direct_skill_type_disables: FxHashMap<String, FxHashSet<String>>,
     pub triggered_custom_strings: Vec<String>,
     pub skill_property_overrides: FxHashMap<String, Vec<SkillPropertyOverride>>,
@@ -825,6 +829,7 @@ impl BattleWorld {
             hp_shared_groups: FxHashMap::default(),
             relation_groups: FxHashMap::default(),
             entity_boost_points: FxHashMap::default(),
+            active_bp_features: FxHashMap::default(),
             direct_skill_type_disables: FxHashMap::default(),
             triggered_custom_strings: Vec::new(),
             skill_property_overrides: FxHashMap::default(),

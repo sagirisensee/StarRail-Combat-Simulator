@@ -3088,6 +3088,42 @@ impl BattleWorld {
         if used_extra > 0 {
             let _ = self.check_property_changes(Some(actor_id));
         }
+        if ok && !self.active_bp_features.is_empty() && !actor_id.is_empty() {
+            let is_valid_actor = self
+                .get_entity(actor_id)
+                .is_some_and(|e| !e.is_enemy && e.current_hp > 0.0);
+            if is_valid_actor {
+                let feats: Vec<(String, String, String)> = self
+                    .active_bp_features
+                    .iter()
+                    .map(|(m, (o, a))| (m.clone(), o.clone(), a.clone()))
+                    .collect();
+                for (mod_name, owner_id, ab_name) in feats {
+                    let owner_alive = self
+                        .get_entity(&owner_id)
+                        .is_some_and(|e| e.current_hp > 0.0 || e.is_infinite_hp);
+                    if !owner_alive {
+                        continue;
+                    }
+                    let mut add_ctx = ExecutionContext::new(owner_id, ab_name);
+                    add_ctx.ability_target_ids = vec![actor_id.to_string()];
+                    let _ = self.add_modifier_with_lifecycle(
+                        actor_id,
+                        &mod_name,
+                        &mod_name,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        false,
+                        FxHashMap::default(),
+                        FxHashMap::default(),
+                        &add_ctx,
+                    );
+                }
+            }
+        }
         ok
     }
 
@@ -3111,19 +3147,22 @@ impl BattleWorld {
             }
         };
         if !mod_name.is_empty() {
+            let feature_owner = ctx
+                .modifier_owner_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(ctx.caster_id.as_str())
+                .to_string();
+            if !feature_owner.is_empty() {
+                self.active_bp_features
+                    .insert(mod_name.clone(), (feature_owner.clone(), ctx.ability_name.clone()));
+            }
             let targets: Vec<String> = if let Some(tt_spec) = map.get("TargetType") {
                 resolve_target_type(self, Some(tt_spec), ctx)
+            } else if feature_owner.is_empty() {
+                Vec::new()
             } else {
-                let owner = ctx
-                    .modifier_owner_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(ctx.caster_id.as_str());
-                if owner.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![owner.to_string()]
-                }
+                vec![feature_owner]
             };
             for tid in targets {
                 let mut add_ctx = ctx.clone();
