@@ -403,6 +403,7 @@ fn parse_pre_battle_team_from_json(body: &Value, plan: Option<&Value>) -> Result
             promotion: Some(obj.get("promotion").and_then(Value::as_i64).unwrap_or(6)),
             eidolon: obj.get("rank").and_then(Value::as_i64).unwrap_or(0),
             enhanced: obj.get("enhanced_id").and_then(Value::as_i64).unwrap_or(0) > 0,
+            ex_ranks: Vec::new(),
             light_cone_id: lc_id,
             light_cone_level: obj
                 .get("light_cone_level")

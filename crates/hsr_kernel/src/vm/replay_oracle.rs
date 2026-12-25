@@ -63,6 +63,8 @@ pub struct ReplayOracleState {
     /// Optional V2 GT ByRandomChance trigger oracle: `(av, caster_uid, used)`.
     pub random_chance_oracle_enabled: bool,
     pub random_chance_oracle: RefCell<Vec<(f64, i32, bool)>>,
+    /// Optional V2 GT modifier-keyed ByRandomChance oracle: `(av, caster_uid, mod_name, outcome, used)`.
+    pub random_chance_mod_oracle: RefCell<Vec<(f64, i32, String, bool, bool)>>,
     /// Enemy entity name -> V2 log entity UID mapping for oracle resolution.
     pub enemy_uid_by_name: FxHashMap<String, i32>,
     /// Optional V2 GT modifier truth stream for `AddModifier` / `ByRandomChance` / `RandomConfig`.
@@ -105,6 +107,7 @@ impl Default for ReplayOracleState {
             random_config_oracle: RefCell::new(Vec::new()),
             random_chance_oracle_enabled: false,
             random_chance_oracle: RefCell::new(Vec::new()),
+            random_chance_mod_oracle: RefCell::new(Vec::new()),
             enemy_uid_by_name: FxHashMap::default(),
             v2_modifier_oracle_enabled: false,
             v2_modifier_oracle_events: Vec::new(),
@@ -763,6 +766,78 @@ impl BattleWorld {
         false
     }
 
+    pub(crate) fn json_task_may_deal_damage(
+        &self,
+        node: &Value,
+        ctx: &crate::vm::target_alias::ExecutionContext,
+        depth: u8,
+    ) -> bool {
+        if depth > 4 {
+            return true;
+        }
+        match node {
+            Value::Array(arr) => arr
+                .iter()
+                .any(|v| self.json_task_may_deal_damage(v, ctx, depth)),
+            Value::Object(map) => {
+                if let Some(t) = map.get("$type").and_then(Value::as_str) {
+                    match t {
+                        "RPG.GameCore.DamageByAttackProperty"
+                        | "RPG.GameCore.LoseHP"
+                        | "RPG.GameCore.LoseHPByRatio"
+                        | "RPG.GameCore.TaskTemplateFetchParamSequence"
+                        | "RPG.GameCore.TurnInsertAbility" => {
+                            return true;
+                        }
+                        "RPG.GameCore.IncludeTaskListTemplate"
+                        | "RPG.GameCore.IncludeGlobalTaskListTemplate" => {
+                            let tpl_name = map
+                                .get("Name")
+                                .or_else(|| map.get("TemplateName"))
+                                .and_then(|v| {
+                                    v.as_str().or_else(|| v.get("Value").and_then(Value::as_str))
+                                });
+                            if let Some(tpl_name) = tpl_name.filter(|s| !s.is_empty()) {
+                                let mod_name_opt = ctx
+                                    .modifier_uid
+                                    .and_then(|u| self.modifier_engine.get_modifier(u))
+                                    .map(|m| m.name.as_str());
+                                if let Some((tasks, _)) = self.bundle.find_compiled_template(
+                                    tpl_name,
+                                    &ctx.ability_name,
+                                    mod_name_opt,
+                                ) {
+                                    return tasks
+                                        .iter()
+                                        .any(|v| self.json_task_may_deal_damage(v, ctx, depth + 1));
+                                }
+                            }
+                            return false;
+                        }
+                        "RPG.GameCore.TriggerAbility" => {
+                            let ab_name = map.get("AbilityName").and_then(|v| {
+                                v.as_str().or_else(|| v.get("Value").and_then(Value::as_str))
+                            });
+                            if let Some(ab_name) = ab_name.filter(|s| !s.is_empty()) {
+                                if let Some(ab) = self.bundle.abilities.get(ab_name) {
+                                    return ab
+                                        .on_start
+                                        .iter()
+                                        .any(|v| self.json_task_may_deal_damage(v, ctx, depth + 1));
+                                }
+                            }
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+                map.values()
+                    .any(|v| self.json_task_may_deal_damage(v, ctx, depth))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn collect_task_modifier_names(node: &Value, out: &mut Vec<String>) {
         match node {
             Value::Array(arr) => {
@@ -848,7 +923,93 @@ impl BattleWorld {
             bsets.push(mods);
         }
         let non_empty_count = bsets.iter().filter(|s| !s.is_empty()).count();
-        if non_empty_count < 2 || non_empty_sets.len() < 2 {
+        if non_empty_count < 2 {
+            return None;
+        }
+        let base_ab = ctx.ability_name.split(':').next().unwrap_or(&ctx.ability_name);
+        if non_empty_sets.len() < 2 {
+            // Branches emit the same modifier name(s) — disambiguate by distinct target entity
+            // (including modifiers triggered in `OnCreate`, e.g. shell-game cup assignments).
+            let mut branch_pairs: Vec<(Vec<String>, Vec<String>)> = Vec::with_capacity(tlist.len());
+            let mut any_distinct_targets = false;
+            let mut first_targets: Option<Vec<String>> = None;
+            for branch in tlist {
+                let mut owners: Vec<String> = Vec::new();
+                let mut mods: Vec<String> = Vec::new();
+                let collect_node = |n: &Value, owners: &mut Vec<String>, mods: &mut Vec<String>| {
+                    let Some(obj) = n.as_object() else { return };
+                    if obj.get("$type").and_then(Value::as_str) != Some("RPG.GameCore.AddModifier") {
+                        return;
+                    }
+                    let mn = obj
+                        .get("ModifierName")
+                        .and_then(|v| v.get("Value").and_then(Value::as_str).or_else(|| v.as_str()))
+                        .unwrap_or("");
+                    if mn.is_empty() {
+                        return;
+                    }
+                    let ts = resolve_target_type(self, obj.get("TargetType"), ctx);
+                    for t in ts {
+                        if !t.is_empty() && !owners.contains(&t) {
+                            owners.push(t);
+                        }
+                    }
+                    if !mods.iter().any(|m| m == mn) {
+                        mods.push(mn.to_string());
+                    }
+                    if let Some(mdef) = self.bundle.lookup_modifier(mn, base_ab) {
+                        if let Some(cbs) = mdef.callbacks_by_event.get("OnCreate") {
+                            for cb in cbs {
+                                for sub in cb.tasks.iter() {
+                                    Self::collect_task_modifier_names(sub, mods);
+                                }
+                            }
+                        }
+                    }
+                };
+                match branch {
+                    Value::Object(_) => collect_node(branch, &mut owners, &mut mods),
+                    Value::Array(arr) => {
+                        for item in arr {
+                            collect_node(item, &mut owners, &mut mods);
+                        }
+                    }
+                    _ => {}
+                }
+                owners.sort();
+                if let Some(ref ft) = first_targets {
+                    if ft != &owners {
+                        any_distinct_targets = true;
+                    }
+                } else {
+                    first_targets = Some(owners.clone());
+                }
+                branch_pairs.push((owners, mods));
+            }
+            if any_distinct_targets {
+                let cur_av = self.current_av;
+                let caster_id = ctx.caster_id.as_str();
+                let tl = self.oracle.v2_modifier_timeline.borrow();
+                for (m_av, is_resist, m_caster, m_owner, m_name, _m_layer, _m_flags, used) in tl.iter() {
+                    if *used || *is_resist || (m_av - cur_av).abs() > 0.25 {
+                        continue;
+                    }
+                    if !caster_id.is_empty() && !m_caster.is_empty() && m_caster != caster_id {
+                        continue;
+                    }
+                    let hits: Vec<usize> = branch_pairs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (owners, mods))| {
+                            owners.iter().any(|o| o == m_owner) && mods.iter().any(|m| m == m_name)
+                        })
+                        .map(|(bi, _)| bi)
+                        .collect();
+                    if hits.len() == 1 {
+                        return Some(hits[0]);
+                    }
+                }
+            }
             return None;
         }
         let mut owner_of_mod: FxHashMap<&str, Vec<usize>> = FxHashMap::default();

@@ -105,6 +105,15 @@ pub struct DamageEventRecord {
     pub breakdown: DamageBreakdown,
 }
 
+/// Bound teammate assist skill registered by `CMFFNNENPNL`.
+#[derive(Debug, Clone)]
+pub struct BoundAssistSkill {
+    pub provider_id: String,
+    pub fake_skill_key: String,
+    pub real_skill_key: String,
+    pub bind_key: String,
+}
+
 /// Queued `TurnInsertAbility` / `TurnInsertAction` emitted during VM execution,
 /// drained by `TurnSimulator` into `ActionScheduler`.
 #[derive(Debug, Clone)]
@@ -138,6 +147,10 @@ pub struct PendingInsertAction {
     pub abort_on_wave_clear: bool,
     pub emit_insert_events: bool,
     pub can_insert_ultra_skill: bool,
+    pub override_ability: Option<(String, String)>,
+    pub abort_behavior_flags: Vec<String>,
+    pub dynamic_values: FxHashMap<i32, f64>,
+    pub custom_strings: FxHashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -172,6 +185,17 @@ pub struct PendingElationStart {
     pub units: Vec<PendingElationUnit>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingInsertElationUnit {
+    pub unit: PendingElationUnit,
+    pub param_strings: Vec<String>,
+    pub override_points: f64,
+    pub abort_behavior_flags: Vec<String>,
+    pub on_abort: Option<Value>,
+    pub dynamic_values: FxHashMap<i32, f64>,
+    pub pred_ctx: ExecutionContext,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PendingElationEchoAdd {
     pub base: f64,
@@ -200,6 +224,9 @@ pub(crate) enum ScheduledPayload {
     },
     ElationUnit {
         unit: PendingElationUnit,
+    },
+    InsertElationUnit {
+        item: PendingInsertElationUnit,
     },
     EndElationTime {
         be_id: String,
@@ -384,6 +411,15 @@ impl EntityDynMap {
     }
 
     #[inline]
+    pub fn remove_str(&mut self, owner: &str, key_hash: i32) -> Option<f64> {
+        let entries = self.by_hash.get_mut(&key_hash)?;
+        if let Some(pos) = entries.iter().position(|(o, _)| o == owner) {
+            return Some(entries.swap_remove(pos).1);
+        }
+        None
+    }
+
+    #[inline]
     pub fn get_hash_entries(&self, key_hash: i32) -> Option<&[(String, f64)]> {
         self.by_hash.get(&key_hash).map(Vec::as_slice)
     }
@@ -443,7 +479,7 @@ pub struct BattleWorld {
     pub equip_dynamics: FxHashMap<i32, Vec<(String, String, f64)>>,
     pub control_skill_mapping: FxHashMap<(String, String), String>,
     pub turn_control_skill_snapshot: FxHashMap<String, String>,
-    pub pending_use_skill_one_more: FxHashMap<String, Vec<String>>,
+    pub pending_use_skill_one_more: FxHashMap<String, Vec<(String, Option<usize>)>>,
     pub named_targets_map: FxHashMap<String, Vec<String>>,
     pub dynamic_entity_params: FxHashMap<(String, String), Vec<String>>,
     pub rank_activated: FxHashSet<(String, i32)>,
@@ -467,8 +503,10 @@ pub struct BattleWorld {
     pub current_av: f64,
     pub global_action_delay: f64,
     pub current_turn_entity: Option<String>,
+    pub current_turn_skill_targets: Vec<String>,
     pub current_turn_id: i64,
     pub current_skill_name: String,
+    pub current_skill_actor: String,
     pub active_skill_sp_base: Option<f64>,
     pub skill_sp_ratio_granted: bool,
     pub skill_sp_explicit_modify_granted: bool,
@@ -484,6 +522,7 @@ pub struct BattleWorld {
     pub in_modifier_phase1_depth: usize,
     pub apc_defer_depth: usize,
     pub dirty_apc_entities: std::collections::HashSet<String>,
+    pub pending_clamped_prop_deltas: FxHashMap<(String, String), f64>,
     pub hit_damage_split_stack: Vec<(f64, Vec<(Vec<String>, f64)>)>,
     pub in_elation_time: bool,
     pub elation_points: f64,
@@ -492,7 +531,9 @@ pub struct BattleWorld {
     pub elation_time_units: Vec<String>,
     pub entity_elation_skills: FxHashMap<String, Vec<ElationSkillSpec>>,
     pub entity_skill_lists: FxHashMap<String, Vec<(String, String)>>,
+    pub entity_skills_by_key: FxHashMap<String, FxHashMap<String, (String, String)>>,
     pub entity_hold_turn_skills: FxHashMap<String, FxHashSet<String>>,
+    pub ability_stance_damage_types: FxHashMap<String, Option<String>>,
     pub appended_global_avatar_ids: FxHashSet<u32>,
     pub appended_global_avatar_props: FxHashMap<u32, FxHashMap<String, f64>>,
     pub(crate) elation_time_be_id: String,
@@ -534,6 +575,14 @@ pub struct BattleWorld {
     pub(crate) next_payload_id: u64,
     pub(crate) scheduled_payloads: FxHashMap<u64, ScheduledPayload>,
     pub in_insert_action: bool,
+    pub in_charm_action: bool,
+    pub charm_target_override: Option<String>,
+    pub charm_active_target: Option<String>,
+    pub charm_skill_max_hit_count: f64,
+    pub pending_charm_skill: Option<(String, Vec<String>)>,
+    pub bound_assist_skills: FxHashMap<String, Vec<BoundAssistSkill>>,
+    pub entity_assist_counter_keys: FxHashMap<String, (i32, i32)>,
+    pub entity_assist_energy: FxHashMap<String, (f64, f64)>,
     pub pending_deathrattle_together: i32,
     pub versus_bar: VersusBarState,
     pub mechanism_bars: FxHashMap<i32, f64>,
@@ -550,8 +599,11 @@ pub struct BattleWorld {
     pub attack_blocked_targets: FxHashSet<String>,
     pub attack_targets_by_attacker: FxHashMap<String, Vec<String>>,
     pub pending_after_attack: Option<PendingAfterAttack>,
+    pub settling_attack_targets: Vec<String>,
+    pub pending_exit_break_tdr_restore: Vec<(String, f64)>,
     pub merged_attack_scope_active: bool,
     pub regard_as_attack_types: FxHashMap<(String, String, String), String>,
+    pub regard_as_skill_types: FxHashMap<(String, String, String), String>,
 
     pub summon_blueprints: Shared<FxHashMap<i32, SummonMonsterBlueprint>>,
     pub summon_seq_by_caster: FxHashMap<String, usize>,
@@ -582,7 +634,9 @@ pub struct BattleWorld {
     pub active_deathrattle_entities: FxHashSet<String>,
     pub deferred_hp_sync_uids: FxHashSet<u64>,
     pub hp_shared_groups: FxHashMap<String, String>,
+    pub hp_shared_no_sub_die: FxHashSet<String>,
     pub relation_groups: FxHashMap<String, FxHashMap<String, String>>,
+    pub action_delay_redirects: FxHashMap<String, String>,
     pub entity_boost_points: FxHashMap<String, f64>,
     /// Active special BP feature modifiers registered by `SetBpFeature`:
     /// `modifier_name -> (owner_id, ability_name)`. Attached to player entities
@@ -726,8 +780,10 @@ impl BattleWorld {
             current_av: 0.0,
             global_action_delay: 0.0,
             current_turn_entity: None,
+            current_turn_skill_targets: Vec::new(),
             current_turn_id: 0,
             current_skill_name: String::new(),
+            current_skill_actor: String::new(),
             active_skill_sp_base: None,
             skill_sp_ratio_granted: false,
             skill_sp_explicit_modify_granted: false,
@@ -743,6 +799,7 @@ impl BattleWorld {
             in_modifier_phase1_depth: 0,
             apc_defer_depth: 0,
             dirty_apc_entities: std::collections::HashSet::new(),
+            pending_clamped_prop_deltas: FxHashMap::default(),
             hit_damage_split_stack: Vec::new(),
             in_elation_time: false,
             elation_points: 0.0,
@@ -751,7 +808,9 @@ impl BattleWorld {
             elation_time_units: Vec::new(),
             entity_elation_skills: FxHashMap::default(),
             entity_skill_lists: FxHashMap::default(),
+            entity_skills_by_key: FxHashMap::default(),
             entity_hold_turn_skills: FxHashMap::default(),
+            ability_stance_damage_types: FxHashMap::default(),
             appended_global_avatar_ids: FxHashSet::default(),
             appended_global_avatar_props: FxHashMap::default(),
             elation_time_be_id: String::new(),
@@ -783,6 +842,14 @@ impl BattleWorld {
             next_payload_id: 1,
             scheduled_payloads: FxHashMap::default(),
             in_insert_action: false,
+            in_charm_action: false,
+            charm_target_override: None,
+            charm_active_target: None,
+            charm_skill_max_hit_count: 1.0,
+            pending_charm_skill: None,
+            bound_assist_skills: FxHashMap::default(),
+            entity_assist_counter_keys: FxHashMap::default(),
+            entity_assist_energy: FxHashMap::default(),
             pending_deathrattle_together: 0,
             versus_bar: VersusBarState::default(),
             mechanism_bars: FxHashMap::default(),
@@ -798,8 +865,11 @@ impl BattleWorld {
             attack_blocked_targets: FxHashSet::default(),
             attack_targets_by_attacker: FxHashMap::default(),
             pending_after_attack: None,
+            settling_attack_targets: Vec::new(),
+            pending_exit_break_tdr_restore: Vec::new(),
             merged_attack_scope_active: false,
             regard_as_attack_types: FxHashMap::default(),
+            regard_as_skill_types: FxHashMap::default(),
             summon_blueprints: Shared::default(),
             summon_seq_by_caster: FxHashMap::default(),
             summon_seq_by_name: FxHashMap::default(),
@@ -827,7 +897,9 @@ impl BattleWorld {
             active_deathrattle_entities: FxHashSet::default(),
             deferred_hp_sync_uids: FxHashSet::default(),
             hp_shared_groups: FxHashMap::default(),
+            hp_shared_no_sub_die: FxHashSet::default(),
             relation_groups: FxHashMap::default(),
+            action_delay_redirects: FxHashMap::default(),
             entity_boost_points: FxHashMap::default(),
             active_bp_features: FxHashMap::default(),
             direct_skill_type_disables: FxHashMap::default(),
@@ -995,6 +1067,7 @@ impl BattleWorld {
                 t,
                 "RPG.GameCore.IncludeTaskListTemplate"
                     | "RPG.GameCore.IncludeGlobalTaskListTemplate"
+                    | "RPG.GameCore.TaskTemplateFetchParamSequence"
             ) {
                 return true;
             }
@@ -1145,12 +1218,16 @@ impl BattleWorld {
         if main_max <= 0.0 {
             return;
         }
-        let main_cur = self.get_entity(main_id).map(|e| e.current_hp).unwrap_or(0.0);
+        let (main_cur, main_vm_limbo) = self
+            .get_entity(main_id)
+            .map(|e| (e.current_hp, e.vm_limbo_pending))
+            .unwrap_or((0.0, false));
         let hp_ratio = (main_cur / main_max).max(0.0);
         for sid in sub_ids {
             if sid == main_id {
                 continue;
             }
+            let no_sub_die = self.hp_shared_no_sub_die.contains(&sid);
             let sub_max = self.calculate_entity_stat(&sid, StatType::MaxHpPercent, false, None);
             if sub_max <= 0.0 {
                 continue;
@@ -1160,6 +1237,11 @@ impl BattleWorld {
                 let locked = sub_ent.min_locked_hp_floor();
                 if locked > 0.0 {
                     new_hp = new_hp.max(locked);
+                }
+                if main_vm_limbo && !no_sub_die && new_hp < 1.0 {
+                    new_hp = 1.0;
+                } else if no_sub_die && new_hp < 0.001 {
+                    new_hp = 0.001;
                 }
                 sub_ent.current_hp = new_hp;
             }
@@ -1172,7 +1254,7 @@ impl BattleWorld {
         loss: f64,
         attacker_id: &str,
     ) -> Result<f64, String> {
-        self.propagate_hp_shared_group_with_floor(target_id, loss, attacker_id, false)
+        self.propagate_hp_shared_group_with_floor(target_id, loss, attacker_id, "", false)
     }
 
     pub fn propagate_hp_shared_group_with_floor(
@@ -1180,6 +1262,7 @@ impl BattleWorld {
         target_id: &str,
         loss: f64,
         attacker_id: &str,
+        attack_type: &str,
         is_nonlethal: bool,
     ) -> Result<f64, String> {
         if loss <= 0.0 {
@@ -1191,8 +1274,34 @@ impl BattleWorld {
         if main_id == target_id {
             return Ok(0.0);
         }
+        let should_fire_mortal = match self.get_entity(&main_id) {
+            Some(main_ent) if main_ent.current_hp > 0.0 => {
+                let old_hp = main_ent.current_hp;
+                let phase_floor = if is_nonlethal { old_hp.min(1.0) } else { 0.0 };
+                let locked_floor = main_ent.min_locked_hp_floor();
+                !is_nonlethal
+                    && phase_floor <= 0.0
+                    && locked_floor <= 0.0
+                    && main_ent.is_enemy
+                    && !main_ent.is_infinite_hp
+                    && loss > 0.0
+                    && old_hp > 0.0
+                    && old_hp - loss <= 0.0
+            }
+            Some(_) => return Ok(0.0),
+            None => false,
+        };
+        if should_fire_mortal {
+            let mut mortal_ctx = ExecutionContext::new(main_id.clone(), "");
+            mortal_ctx.param_entity_id = Some(attacker_id.to_string());
+            mortal_ctx.change_value = loss;
+            mortal_ctx.current_attack_type = attack_type.to_string();
+            mortal_ctx.param_flags.push("IsHPChangeByDamage".to_string());
+            self.dispatch_event("OnBeforeMortallyWonded", Some(&main_id), &mut mortal_ctx)?;
+        }
         let mut became_dead = false;
         let mut limbo_triggered = false;
+        let mut lock_hp_reached = false;
         let mut actual_shared = 0.0;
         if let Some(main_ent) = self.get_entity_mut(&main_id) {
             if main_ent.current_hp <= 0.0 {
@@ -1200,26 +1309,49 @@ impl BattleWorld {
             }
             let was_alive = main_ent.current_hp > 0.0;
             let old_hp = main_ent.current_hp;
-            let mut phase_floor = if is_nonlethal { old_hp.min(1.0) } else { 0.0 };
+            let phase_floor = if is_nonlethal { old_hp.min(1.0) } else { 0.0 };
+            let locked_floor = main_ent.min_locked_hp_floor();
+            let mut eff_loss = loss;
+            if locked_floor > 0.0
+                && old_hp >= locked_floor - 1e-6
+                && old_hp - eff_loss < locked_floor - 1e-6
+            {
+                lock_hp_reached = true;
+                eff_loss = (old_hp - locked_floor).max(0.0);
+            }
             if !is_nonlethal
+                && locked_floor <= 0.0
+                && phase_floor <= 0.0
                 && main_ent.is_enemy
                 && !main_ent.is_infinite_hp
+                && eff_loss > 0.0
                 && old_hp > 0.0
-                && old_hp - loss <= 0.0
+                && old_hp - eff_loss <= 0.0
                 && main_ent.monster_phase.max(1) < main_ent.max_phase.max(1)
             {
-                phase_floor = 1.0;
                 main_ent.vm_limbo_pending = true;
                 limbo_triggered = true;
             }
-            let floor = main_ent.min_locked_hp_floor().max(phase_floor);
-            main_ent.current_hp = (old_hp - loss).max(floor);
+            let floor = locked_floor.max(phase_floor);
+            main_ent.current_hp = (old_hp - eff_loss).max(floor);
             actual_shared = (old_hp - main_ent.current_hp).max(0.0);
-            if was_alive && main_ent.current_hp <= 0.0 && !main_ent.is_infinite_hp {
+            if was_alive
+                && main_ent.current_hp <= 0.0
+                && !main_ent.is_infinite_hp
+                && !main_ent.vm_limbo_pending
+            {
                 became_dead = true;
             }
         }
+        if lock_hp_reached {
+            let mut lock_ctx = ExecutionContext::new(main_id.clone(), "");
+            lock_ctx.param_entity_id = Some(main_id.clone());
+            self.dispatch_event("OnLockHPThresholdReached", Some(&main_id), &mut lock_ctx)?;
+        }
         self.sync_hp_shared_subtargets(&main_id);
+        if actual_shared > 0.0 {
+            self.emit_hp_change(&main_id, -actual_shared, Some(attacker_id), attack_type, true)?;
+        }
         if became_dead {
             if self.modifier_engine.has_behavior_flag(&main_id, "Deathrattle", None) {
                 if let Some(me) = self.get_entity_mut(&main_id) {

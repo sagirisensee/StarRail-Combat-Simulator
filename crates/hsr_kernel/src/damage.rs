@@ -67,6 +67,7 @@ pub struct DamageInput {
     pub target_damage_reduction: f64,
     pub fatigue: f64,
     pub min_fatigue_ratio: f64,
+    pub level_final_damage_added_ratio: f64,
 }
 
 impl Default for DamageInput {
@@ -105,6 +106,7 @@ impl Default for DamageInput {
             target_damage_reduction: 0.0,
             fatigue: 0.0,
             min_fatigue_ratio: 0.2,
+            level_final_damage_added_ratio: 0.0,
         }
     }
 }
@@ -291,6 +293,8 @@ pub fn calculate_damage(inp: &DamageInput) -> DamageBreakdown {
         1.0
     };
 
+    let level_final_mult = (1.0 + inp.level_final_damage_added_ratio).max(0.0);
+
     let final_damage = base_dmg
         * crit_mult
         * dmg_boost_mult
@@ -299,7 +303,8 @@ pub fn calculate_damage(inp: &DamageInput) -> DamageBreakdown {
         * vuln_mult
         * reduction_mult
         * barrier_mult
-        * fatigue_mult;
+        * fatigue_mult
+        * level_final_mult;
 
     DamageBreakdown {
         base_dmg,
@@ -385,5 +390,29 @@ mod tests {
         let bd_td = calculate_damage(&td);
         assert_eq!(bd_td.final_damage, 2469.0);
         assert_eq!(bd_td.def_mult, 1.0);
+    }
+
+    #[test]
+    fn test_level_final_damage_added_ratio_multiplier_and_clamp() {
+        let base = DamageInput {
+            base_stat: 1000.0,
+            skill_multiplier: 1.0,
+            attacker_level: 80,
+            target_level: 80,
+            target_is_enemy: true,
+            target_base_res: 0.0,
+            target_is_broken: true,
+            force_crit: Some(false),
+            ..Default::default()
+        };
+        let bd0 = calculate_damage(&base);
+        let mut boosted = base.clone();
+        boosted.level_final_damage_added_ratio = 0.198;
+        let bd1 = calculate_damage(&boosted);
+        assert!((bd1.final_damage / bd0.final_damage - 1.198).abs() < 1e-12);
+
+        let mut clamped = base;
+        clamped.level_final_damage_added_ratio = -2.0;
+        assert_eq!(calculate_damage(&clamped).final_damage, 0.0);
     }
 }

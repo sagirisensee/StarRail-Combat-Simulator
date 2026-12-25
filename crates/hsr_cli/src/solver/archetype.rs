@@ -836,6 +836,9 @@ mod tests {
             skill_sp_needs: FxHashMap::default(),
             skill_target_infos: FxHashMap::default(),
             skill_usable_conditions: FxHashMap::default(),
+            skill_child_lists: FxHashMap::default(),
+            skill_ids_by_key: FxHashMap::default(),
+            damaging_skill_keys: Default::default(),
         }
     }
 

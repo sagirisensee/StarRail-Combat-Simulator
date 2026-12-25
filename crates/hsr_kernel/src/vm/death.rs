@@ -61,6 +61,9 @@ impl BattleWorld {
     }
 
     pub(crate) fn flush_pending_limbo(&mut self) -> Result<(), String> {
+        if self.merged_attack_scope_active {
+            return Ok(());
+        }
         while !self.pending_limbo_after_dying.is_empty() {
             let batch = std::mem::take(&mut self.pending_limbo_after_dying);
             for (limbo_tid, limbo_killer) in batch {

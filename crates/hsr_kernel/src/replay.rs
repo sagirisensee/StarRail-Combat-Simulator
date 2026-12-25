@@ -18,6 +18,7 @@ pub struct ReplayUltEntry {
     pub turn_owner: String,
     pub turn_seq: i32,
     pub between_enemy_sub_actions: bool,
+    pub after_elation_skill: bool,
     pub target_ids: Option<Vec<String>>,
 }
 
@@ -483,7 +484,12 @@ impl TurnSimulator {
             now_av,
         ));
         let is_skill = head.kind == "skill";
+        let is_assist = head.kind == "assist";
         let tgts = head.target_ids;
+        if is_assist {
+            self.pending_replay_assist_skill_id = Some(head.skill_id);
+            return Some((ActionKind::Skill, tgts));
+        }
         if is_skill {
             let ss_sp_delta = self
                 .skill_sets
@@ -528,8 +534,8 @@ impl TurnSimulator {
                         plan.fired_master.insert(head.master_idx);
                         plan.turns_matched += 1;
                     }
+                    return;
                 }
-                return;
             }
         }
         if let Some(sq) = plan.servant_insert_queues.get_mut(actor_name) {
@@ -538,6 +544,18 @@ impl TurnSimulator {
                     if let Some(head) = sq.pop_front() {
                         plan.fired_master.insert(head.master_idx);
                     }
+                    return;
+                }
+            }
+        }
+        if let Some(front) = plan.ult_queue.front() {
+            if front.actor == actor_name
+                && (front.av - now_av).abs() <= 0.25
+                && (front.skill_id == skill_id || skill_id == 0)
+            {
+                if let Some(head) = plan.ult_queue.pop_front() {
+                    plan.fired_master.insert(head.master_idx);
+                    plan.ults_matched += 1;
                 }
             }
         }
@@ -909,6 +927,8 @@ impl TurnSimulator {
             };
             if head.av > now_av + 1e-4
                 || self.replay_ult_blocked(&head, now_av, allow_cur_enemy)
+                || (head.after_elation_skill
+                    && self.world.scheduler.has_pending_non_immediate())
             {
                 break;
             }
@@ -1008,6 +1028,10 @@ impl TurnSimulator {
                 false
             } else if head.turn_owner == "环境/插队"
                 && self.world.scheduler.has_pending_ahead_of_staging_ult()
+            {
+                false
+            } else if head.after_elation_skill
+                && self.world.scheduler.has_pending_non_immediate()
             {
                 false
             } else if self.replay_ult_blocked(&head, now_av, false) {
@@ -1199,7 +1223,11 @@ impl TurnSimulator {
             None => (false, false, false, 0.0),
         };
         if alive && !skip_reset {
-            let base_d = self.world.pending_turn_reset_distance.unwrap_or(10000.0);
+            let pre_rolled = !suppressed && saved_pre > 1e-6 && saved_pre < 1e5;
+            let base_d = self
+                .world
+                .pending_turn_reset_distance
+                .unwrap_or(if pre_rolled { saved_pre } else { 10000.0 });
             if let Some(e) = self.world.get_entity_mut(actor_name) {
                 e.distance_remaining = base_d;
             }
@@ -1211,6 +1239,8 @@ impl TurnSimulator {
             let delta_d = cur_d - base_d;
             if delta_d.abs() > 1e-6 {
                 self.world.pending_turn_reset_distance = Some((base_d + delta_d).max(0.0));
+            } else if self.world.pending_turn_reset_distance.is_none() && pre_rolled {
+                self.world.pending_turn_reset_distance = Some(saved_pre);
             }
             if suppressed {
                 if let Some(e) = self.world.get_entity_mut(actor_name) {

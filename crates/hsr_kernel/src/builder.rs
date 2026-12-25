@@ -73,6 +73,8 @@ pub struct TeamMemberSetup {
     #[serde(default)]
     pub enhanced: bool,
     #[serde(default)]
+    pub ex_ranks: Vec<i64>,
+    #[serde(default)]
     pub light_cone_id: Option<i64>,
     #[serde(default = "default_level")]
     pub light_cone_level: i64,
@@ -120,6 +122,7 @@ impl Default for TeamMemberSetup {
             promotion: None,
             eidolon: 0,
             enhanced: false,
+            ex_ranks: Vec::new(),
             light_cone_id: None,
             light_cone_level: 80,
             light_cone_promotion: None,
@@ -200,9 +203,11 @@ struct CompiledMemberArtifacts {
     servant_bp: Option<ServantBlueprint>,
     servant_preload_abilities: Vec<String>,
     servant_ability_stance_lists: FxHashMap<String, Vec<f64>>,
+    servant_ability_stance_damage_types: FxHashMap<String, Option<String>>,
     skill_props: FxHashMap<String, FxHashMap<String, f64>>,
     elation_skills: Vec<ElationSkillSpec>,
     entity_skill_list: Vec<(String, String)>,
+    entity_skills_by_key: FxHashMap<String, (String, String)>,
     hold_turn_skills: FxHashSet<String>,
     damaging_control_skills: FxHashSet<String>,
     entity_skill_tags: FxHashMap<String, Vec<(i32, i32)>>,
@@ -235,6 +240,7 @@ fn build_skill_set_and_props(
         FxHashMap<String, FxHashMap<String, f64>>,
         Vec<ElationSkillSpec>,
         Vec<(String, String)>,
+        FxHashMap<String, (String, String)>,
         FxHashSet<String>,
         FxHashSet<String>,
         FxHashMap<String, Vec<(i32, i32)>>,
@@ -245,6 +251,7 @@ fn build_skill_set_and_props(
     let mut skill_props: FxHashMap<String, FxHashMap<String, f64>> = FxHashMap::default();
     let mut elation_skills: Vec<ElationSkillSpec> = Vec::new();
     let mut entity_skill_list: Vec<(String, String)> = Vec::new();
+    let mut entity_skills_by_key: FxHashMap<String, (String, String)> = FxHashMap::default();
     let mut hold_turn_skills: FxHashSet<String> = FxHashSet::default();
     let mut damaging_control_skills: FxHashSet<String> = FxHashSet::default();
     let mut entity_skill_tags: FxHashMap<String, Vec<(i32, i32)>> = FxHashMap::default();
@@ -350,6 +357,12 @@ fn build_skill_set_and_props(
                 }
             }
         }
+        if matches!(
+            row.get("SkillEffect").and_then(Value::as_str).unwrap_or(""),
+            "SingleAttack" | "Blast" | "AoEAttack" | "Bounce"
+        ) {
+            ss.damaging_skill_keys.insert(tkey.clone());
+        }
         let sp_base = unwrap_excel_f64(row.get("SPBase"), 0.0);
         let sp_need = unwrap_excel_f64(row.get("SPNeed"), 0.0);
         let bp_need = unwrap_excel_i64(row.get("BPNeed"), 0) as i32;
@@ -371,6 +384,17 @@ fn build_skill_set_and_props(
         }
         if sp_need != 0.0 {
             props.insert("SPNeed".to_string(), sp_need);
+        }
+        if let Some(ssl) = row.get("ShowStanceList").and_then(Value::as_array) {
+            if let Some(v) = ssl.first() {
+                props.insert("Stance_One".to_string(), unwrap_excel_f64(Some(v), 0.0));
+            }
+            if let Some(v) = ssl.get(1) {
+                props.insert("Stance_All".to_string(), unwrap_excel_f64(Some(v), 0.0));
+            }
+            if let Some(v) = ssl.get(2) {
+                props.insert("Stance_Spread".to_string(), unwrap_excel_f64(Some(v), 0.0));
+            }
         }
         if !props.is_empty() {
             skill_props.insert(tkey.clone(), props);
@@ -424,6 +448,23 @@ fn build_skill_set_and_props(
         if !entry_ab.is_empty() {
             ss.skill_abilities_by_key
                 .insert(sk_name.to_string(), entry_ab.clone());
+            if ss.damaging_skill_keys.contains(sk_name) {
+                ss.damaging_skill_keys.insert(entry_ab.clone());
+            }
+        }
+        if let Some(&sid) = skill_id_by_key.get(sk_name) {
+            ss.skill_ids_by_key.insert(sk_name.to_string(), sid as i32);
+        }
+        if let Some(children) = sk_cfg.get("ChildSkillList").and_then(Value::as_array) {
+            let names: Vec<String> = children
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !names.is_empty() {
+                ss.skill_child_lists.insert(sk_name.to_string(), names);
+            }
         }
         if let Some(ti) = sk_cfg.get("TargetInfo").filter(|v| v.is_object()) {
             ss.skill_target_infos.insert(sk_name.to_string(), ti.clone());
@@ -452,6 +493,12 @@ fn build_skill_set_and_props(
             .and_then(Value::as_str)
             .unwrap_or("");
         entity_skill_list.push((entry_ab.clone(), sk_type_raw.to_string()));
+        if !sk_name.is_empty() && !entry_ab.is_empty() {
+            entity_skills_by_key.insert(
+                sk_name.to_string(),
+                (entry_ab.clone(), sk_type_raw.to_string()),
+            );
+        }
 
         if sk_cfg.get("FakeSkillConfig").is_some() {
             hold_turn_skills.insert(sk_name.to_string());
@@ -590,6 +637,7 @@ fn build_skill_set_and_props(
         skill_props,
         elation_skills,
         entity_skill_list,
+        entity_skills_by_key,
         hold_turn_skills,
         damaging_control_skills,
         entity_skill_tags,
@@ -1300,6 +1348,18 @@ fn scan_battle_event_ids(node: &Value, out: &mut Vec<i64>) {
     }
 }
 
+fn extract_dynamic_key_hash(dk: &Value) -> Option<i32> {
+    dk.get("Hash")
+        .and_then(Value::as_i64)
+        .map(|x| x as i32)
+        .or_else(|| {
+            dk.get("Value")
+                .or(Some(dk))
+                .and_then(Value::as_str)
+                .map(dotnet_hash)
+        })
+}
+
 fn scan_non_negative_hashes(node: &Value, out: &mut FxHashSet<i32>) {
     match node {
         Value::Object(obj) => {
@@ -1308,20 +1368,8 @@ fn scan_non_negative_hashes(node: &Value, out: &mut FxHashSet<i32>) {
                 if let Some(min_v) = obj.get("Min") {
                     let mv = unwrap_excel_f64(min_v.get("FixedValue").or(Some(min_v)), -1.0);
                     if mv == 0.0 {
-                        if let Some(dk) = obj.get("DynamicKey") {
-                            let h = dk
-                                .get("Hash")
-                                .and_then(Value::as_i64)
-                                .map(|x| x as i32)
-                                .or_else(|| {
-                                    dk.get("Value")
-                                        .or(Some(dk))
-                                        .and_then(Value::as_str)
-                                        .map(dotnet_hash)
-                                });
-                            if let Some(kh) = h {
-                                out.insert(kh);
-                            }
+                        if let Some(kh) = obj.get("DynamicKey").and_then(extract_dynamic_key_hash) {
+                            out.insert(kh);
                         }
                     }
                 }
@@ -1333,6 +1381,78 @@ fn scan_non_negative_hashes(node: &Value, out: &mut FxHashSet<i32>) {
         Value::Array(arr) => {
             for item in arr {
                 scan_non_negative_hashes(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_signed_dynamic_hashes(node: &Value, out: &mut FxHashSet<i32>) {
+    match node {
+        Value::Object(obj) => {
+            if let Some(t) = obj.get("$type").and_then(Value::as_str) {
+                match t {
+                    "RPG.GameCore.SetDynamicValueByChangeValue"
+                    | "RPG.GameCore.SetDynamicValueByBPChange" => {
+                        if let Some(kh) = obj
+                            .get("DynamicKey")
+                            .or_else(|| obj.get("Key"))
+                            .and_then(extract_dynamic_key_hash)
+                        {
+                            out.insert(kh);
+                        }
+                    }
+                    "RPG.GameCore.SetDynamicValue" => {
+                        if let Some(val) = obj.get("Value") {
+                            let is_dyn = val
+                                .get("IsDynamic")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if !is_dyn {
+                                let fv = unwrap_excel_f64(val.get("FixedValue").or(Some(val)), 0.0);
+                                if fv < 0.0 {
+                                    if let Some(kh) = obj
+                                        .get("DynamicKey")
+                                        .or_else(|| obj.get("Key"))
+                                        .and_then(extract_dynamic_key_hash)
+                                    {
+                                        out.insert(kh);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "RPG.GameCore.ByCompareDynamicValue" => {
+                        if let Some(val) = obj.get("CompareValue") {
+                            let is_dyn = val
+                                .get("IsDynamic")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if !is_dyn {
+                                let cv = unwrap_excel_f64(val.get("FixedValue").or(Some(val)), 0.0);
+                                let cmp = obj.get("CompareType").and_then(Value::as_str);
+                                if cv < 0.0 || (cmp == Some("Less") && cv <= 0.0) {
+                                    if let Some(kh) = obj
+                                        .get("DynamicKey")
+                                        .or_else(|| obj.get("Key"))
+                                        .and_then(extract_dynamic_key_hash)
+                                    {
+                                        out.insert(kh);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for v in obj.values() {
+                scan_signed_dynamic_hashes(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scan_signed_dynamic_hashes(item, out);
             }
         }
         _ => {}
@@ -1676,6 +1796,8 @@ fn dispatch_create_for_all(sim: &mut TurnSimulator) -> Result<(), String> {
         let mut ctx = ExecutionContext::new(ename, "");
         ctx.param_entity_id = Some(ename.clone());
         sim.world
+            .dispatch_param_flag_callback("CallBackBefore_OnListenCharacterCreate", &ctx)?;
+        sim.world
             .dispatch_event("OnListenCharacterCreate", None, &mut ctx)?;
         sim.world.attach_halos_to_new_entity(ename)?;
     }
@@ -1972,7 +2094,7 @@ where
 
         let char_spec = {
             let ab_idx = loader.ability_index.as_ref().unwrap();
-            load_character(
+            hsr_data::character::load_character_with_ex_ranks(
                 &mut loader.tables,
                 ab_idx,
                 member.avatar_id,
@@ -1984,6 +2106,7 @@ where
                 },
                 member.enhanced,
                 &all_disabled,
+                &member.ex_ranks,
             )
             .map_err(|e| e.to_string())?
         };
@@ -2004,6 +2127,7 @@ where
             skill_props,
             elation_skills,
             entity_skill_list,
+            entity_skills_by_key,
             hold_turn_skills,
             damaging_control_skills,
             entity_skill_tags,
@@ -2056,6 +2180,7 @@ where
 
         // Servant blueprint
         let mut servant_ability_stance_lists = FxHashMap::default();
+        let mut servant_ability_stance_damage_types = FxHashMap::default();
         let mut servant_preload_abilities: Vec<String> = Vec::new();
         let servant_bp = if let Some(sv_id) = char_spec.servant_id {
             let sv_spec = load_servant(
@@ -2072,7 +2197,7 @@ where
             .map_err(|e| e.to_string())?;
             let inh = get_servant_base_inheritance(&mut loader.tables, sv_id, member.eidolon)
                 .map_err(|e| e.to_string())?;
-            let (sv_ss, _sv_props, _sv_el, _sv_sl, _sv_ht, _sv_dc, _sv_tags) = {
+            let (sv_ss, _sv_props, _sv_el, _sv_sl, _sv_sk_by_key, _sv_ht, _sv_dc, _sv_tags) = {
                 let ab_idx = loader.ability_index.as_ref().unwrap();
                 build_skill_set_and_props(&mut loader.tables, ab_idx, &sv_spec, true)?
             };
@@ -2109,6 +2234,7 @@ where
                 }
             }
             servant_ability_stance_lists = sv_spec.ability_stance_lists.clone();
+            servant_ability_stance_damage_types = sv_spec.ability_stance_damage_types.clone();
             servant_preload_abilities = sv_spec.ability_names.clone();
             // Keep ServantBlueprint.ability_list strictly to sv_cfg["AbilityList"]
             // (matching rust_bridge.py L1726); all other skill/passive abilities are preloaded via seed_abilities.
@@ -2157,9 +2283,11 @@ where
             servant_bp,
             servant_preload_abilities,
             servant_ability_stance_lists,
+            servant_ability_stance_damage_types,
             skill_props,
             elation_skills,
             entity_skill_list,
+            entity_skills_by_key,
             hold_turn_skills,
             damaging_control_skills,
             entity_skill_tags,
@@ -2371,17 +2499,19 @@ where
     }
 
     // Collect transitive closure from AbilityIndex
-    let (all_abs, mut non_neg_hashes) = {
+    let (all_abs, mut non_neg_hashes, mut signed_dyn_hashes) = {
         let ab_idx = loader.ability_index.as_ref().unwrap();
         let (abs, _has_gmod, _dyn_refs) =
             ab_idx.collect_transitive_abilities(seed_abilities.iter().map(String::as_str));
         let mut nn = FxHashSet::default();
+        let mut sd = FxHashSet::default();
         for ab_n in &abs {
             if let Some(ab_v) = ab_idx.get_ability(ab_n) {
                 scan_non_negative_hashes(ab_v, &mut nn);
+                scan_signed_dynamic_hashes(ab_v, &mut sd);
             }
         }
-        (abs, nn)
+        (abs, nn, sd)
     };
 
     // Detect any AttachAvatarChange NewAvatarIDs and ability-referenced BattleEvents
@@ -2480,6 +2610,7 @@ where
         for ab_n in &abs {
             if let Some(ab_v) = ab_idx.get_ability(ab_n) {
                 scan_non_negative_hashes(ab_v, &mut non_neg_hashes);
+                scan_signed_dynamic_hashes(ab_v, &mut signed_dyn_hashes);
             }
         }
         (abs, hg)
@@ -2549,6 +2680,7 @@ where
         ent.max_energy = stats.max_energy;
         ent.uses_special_sp = m.char_spec.uses_special_sp;
         ent.damaging_control_skills = m.damaging_control_skills.clone();
+        ent.damaging_skill_keys = m.skill_set.damaging_skill_keys.clone();
         ent.skill_tags = m.entity_skill_tags.clone();
         ent.policy = m.setup.policy.clone();
         ent.default_ally_target = m.setup.default_ally_target.clone();
@@ -2618,9 +2750,11 @@ where
                     == Some("None")
                 {
                     if let Ok(kh) = h_str.parse::<i32>() {
-                        sim.world
-                            .non_negative_dynamics
-                            .insert((m.entity_name.clone(), kh));
+                        if !signed_dyn_hashes.contains(&kh) {
+                            sim.world
+                                .non_negative_dynamics
+                                .insert((m.entity_name.clone(), kh));
+                        }
                     }
                 }
             }
@@ -2745,6 +2879,11 @@ where
                 .entity_skill_lists
                 .insert(m.entity_name.clone(), m.entity_skill_list.clone());
         }
+        if !m.entity_skills_by_key.is_empty() {
+            sim.world
+                .entity_skills_by_key
+                .insert(m.entity_name.clone(), m.entity_skills_by_key.clone());
+        }
         if !m.hold_turn_skills.is_empty() {
             sim.world
                 .entity_hold_turn_skills
@@ -2766,6 +2905,11 @@ where
                     }
                 }
             }
+            for (ab_n, sdt) in &m.servant_ability_stance_damage_types {
+                sim.world
+                    .ability_stance_damage_types
+                    .insert(ab_n.clone(), sdt.clone());
+            }
         }
         for (ab_n, stance_vals) in &m.char_spec.ability_stance_lists {
             for (i, &val) in stance_vals.iter().enumerate() {
@@ -2778,6 +2922,11 @@ where
                     );
                 }
             }
+        }
+        for (ab_n, sdt) in &m.char_spec.ability_stance_damage_types {
+            sim.world
+                .ability_stance_damage_types
+                .insert(ab_n.clone(), sdt.clone());
         }
         team_names.push(m.entity_name.clone());
     }
@@ -3142,6 +3291,13 @@ where
     }
     sim.world.check_property_changes(None)?;
 
+    for m in &compiled_members {
+        let mut btype_ctx = ExecutionContext::new(&m.entity_name, "");
+        btype_ctx.param_entity_id = Some(m.entity_name.clone());
+        sim.world
+            .dispatch_event("OnListenAvatarBaseTypeChange", None, &mut btype_ctx)?;
+    }
+
     let mut enter_ctx = ExecutionContext::new("__LEVEL__", "");
     sim.world
         .dispatch_event("OnEnterBattle", None, &mut enter_ctx)?;
@@ -3398,5 +3554,115 @@ mod tests {
             .expect("spawn test thread")
             .join()
             .expect("test thread panicked");
+    }
+
+    #[test]
+    fn test_scan_signed_dynamic_hashes_distinguishes_signed_from_counters() {
+        let doc = serde_json::json!([
+            {
+                "$type": "RPG.GameCore.SetDynamicValueByChangeValue",
+                "DynamicKey": "Signed_HPDelta"
+            },
+            {
+                "$type": "RPG.GameCore.SetDynamicValueByBPChange",
+                "DynamicKey": { "Value": "Signed_BPDelta" }
+            },
+            {
+                "$type": "RPG.GameCore.SetDynamicValue",
+                "DynamicKey": { "Value": "Signed_Literal" },
+                "Value": { "IsDynamic": false, "FixedValue": { "Value": -1 } }
+            },
+            {
+                "$type": "RPG.GameCore.ByCompareDynamicValue",
+                "DynamicKey": { "Value": "Signed_LessZero" },
+                "CompareType": "Less",
+                "CompareValue": { "IsDynamic": false, "FixedValue": { "Value": 0 } }
+            },
+            {
+                "$type": "RPG.GameCore.ByCompareDynamicValue",
+                "DynamicKey": { "Value": "Signed_CmpNeg" },
+                "CompareType": "GreaterEqual",
+                "CompareValue": { "IsDynamic": false, "FixedValue": { "Value": -1 } }
+            },
+            {
+                "$type": "RPG.GameCore.ByCompareDynamicValue",
+                "DynamicKey": { "Value": "Counter_Eq" },
+                "CompareType": "Equal",
+                "CompareValue": { "IsDynamic": false, "FixedValue": { "Value": 0 } }
+            },
+            {
+                "$type": "RPG.GameCore.ByCompareDynamicValue",
+                "DynamicKey": { "Value": "Counter_Gt" },
+                "CompareType": "Greater",
+                "CompareValue": { "IsDynamic": false, "FixedValue": { "Value": 0 } }
+            },
+            {
+                "$type": "RPG.GameCore.ByCompareDynamicValue",
+                "DynamicKey": { "Value": "Counter_Le" },
+                "CompareType": "LessEqual",
+                "CompareValue": { "IsDynamic": false, "FixedValue": { "Value": 0 } }
+            },
+            {
+                "$type": "RPG.GameCore.SetDynamicValue",
+                "DynamicKey": { "Value": "Rank02_CD" },
+                "Value": {
+                    "IsDynamic": true,
+                    "PostfixExpr": {
+                        "OpCodes": "AQAAAAMR",
+                        "FixedValues": [{ "Value": 1 }],
+                        "DynamicHashes": [-1640725592]
+                    }
+                }
+            }
+        ]);
+
+        let mut signed = FxHashSet::default();
+        scan_signed_dynamic_hashes(&doc, &mut signed);
+
+        for name in [
+            "Signed_HPDelta",
+            "Signed_BPDelta",
+            "Signed_Literal",
+            "Signed_LessZero",
+            "Signed_CmpNeg",
+        ] {
+            assert!(
+                signed.contains(&dotnet_hash(name)),
+                "expected {name} to be flagged as signed"
+            );
+        }
+        for name in ["Counter_Eq", "Counter_Gt", "Counter_Le", "Rank02_CD"] {
+            assert!(
+                !signed.contains(&dotnet_hash(name)),
+                "expected {name} NOT to be flagged as signed"
+            );
+        }
+
+        // Verify SetDynamicValue clamps < 0 to 0.0 when in non_negative_dynamics,
+        // and preserves negative values when excluded.
+        use crate::vm::target_alias::TargetWorld;
+        let mut world = crate::vm::executor::BattleWorld::new();
+        world.add_entity(Entity::new(EntityId(1), "Hero", 120.0, 1000.0, false));
+        let h_counter = dotnet_hash("Rank02_CD");
+        let h_signed = dotnet_hash("Signed_HPDelta");
+        world
+            .non_negative_dynamics
+            .insert(("Hero".to_string(), h_counter));
+
+        let mut ctx = ExecutionContext::new("Hero", "Test_DynClamp");
+        for key in ["Rank02_CD", "Signed_HPDelta"] {
+            world
+                .execute_task(
+                    &serde_json::json!({
+                        "$type": "RPG.GameCore.SetDynamicValue",
+                        "DynamicKey": { "Value": key },
+                        "Value": { "IsDynamic": false, "FixedValue": { "Value": -1 } }
+                    }),
+                    &mut ctx,
+                )
+                .unwrap();
+        }
+        assert_eq!(world.entity_dynamic_value("Hero", h_counter), 0.0);
+        assert_eq!(world.entity_dynamic_value("Hero", h_signed), -1.0);
     }
 }

@@ -36,6 +36,10 @@ pub struct Entity {
     pub phase_saved_toughness_dmg_reduction: Option<f64>,
     pub avatar_base_type: String,
     pub damaging_control_skills: FxHashSet<String>,
+    /// Skill trigger keys / entry ability names whose official `SkillEffect`
+    /// is a damaging effect.
+    #[serde(default)]
+    pub damaging_skill_keys: FxHashSet<String>,
     pub eidolon: u8,
     pub level: i32,
     pub element: String,
@@ -193,6 +197,7 @@ impl Entity {
             phase_saved_toughness_dmg_reduction: None,
             avatar_base_type: String::new(),
             damaging_control_skills: FxHashSet::default(),
+            damaging_skill_keys: FxHashSet::default(),
             eidolon: 0,
             level: 80,
             element: String::new(),
@@ -332,12 +337,10 @@ impl Entity {
 
     #[inline]
     pub fn death_state(&self) -> DeathState {
-        if self.current_hp > 0.0 || self.is_infinite_hp {
-            if self.vm_limbo_pending || self.vm_phase_change_pending {
-                DeathState::PhaseLimbo
-            } else {
-                DeathState::Alive
-            }
+        if self.vm_limbo_pending || self.vm_phase_change_pending {
+            DeathState::PhaseLimbo
+        } else if self.current_hp > 0.0 || self.is_infinite_hp {
+            DeathState::Alive
         } else if self.in_deathrattle_limbo {
             DeathState::DeathrattleLimbo
         } else if !self.deferred_insert_death_killer.is_empty() {
@@ -448,5 +451,12 @@ mod tests {
         e.deferred_insert_death_killer.clear();
         assert_eq!(e.death_state(), DeathState::Dead);
         assert!(!e.is_alive_or_limbo());
+
+        // PhaseLimbo takes precedence over current_hp == 0.0 (and keeps is_living_selectable_enemy false)
+        e.current_hp = 0.0;
+        e.vm_limbo_pending = true;
+        assert_eq!(e.death_state(), DeathState::PhaseLimbo);
+        assert!(e.is_alive_or_limbo());
+        assert!(!e.is_living_selectable_enemy());
     }
 }

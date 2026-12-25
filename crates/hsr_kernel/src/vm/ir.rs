@@ -559,8 +559,13 @@ impl ModifierDef {
                                 .and_then(|ri| ri.get("Type"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("None");
-                            if (rtype.is_empty() || rtype == "None") && fh == -905709724 {
-                                def.default_dynamic_floats.push((fh, 0.5));
+                            if rtype.is_empty() || rtype == "None" {
+                                // TurnBasedGameData omits non-zero initial values for ReadInfo=None floats.
+                                match fh {
+                                    -905709724 => def.default_dynamic_floats.push((fh, 0.5)),
+                                    -2027692504 => def.default_dynamic_floats.push((fh, -1.0)),
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -1118,6 +1123,7 @@ pub enum CompiledPred {
     },
     CurrentSkillType {
         want_norm: Box<str>,
+        check_regard: bool,
         inverse: bool,
     },
     RankActivated {
@@ -1152,6 +1158,7 @@ pub enum CompiledPred {
     CompareChangeValue {
         rhs: f64,
         cmp: CompareOp,
+        index: u8,
         inverse: bool,
     },
     CompareAbilityProperty {
@@ -1447,12 +1454,17 @@ fn try_compile_predicate(map: &serde_json::Map<String, Value>) -> Option<Compile
                 .get("SkillType")
                 .and_then(Value::as_str)
                 .unwrap_or("Normal");
+            let check_regard = map
+                .get("CheckRegardAsSkillType")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let want_norm = match want {
                 "BPSkill" | "Skill" => "Skill",
                 other => other,
             };
             Some(CompiledPred::CurrentSkillType {
                 want_norm: want_norm.into(),
+                check_regard,
                 inverse,
             })
         }
@@ -1509,7 +1521,16 @@ fn try_compile_predicate(map: &serde_json::Map<String, Value>) -> Option<Compile
                     .and_then(Value::as_str)
                     .unwrap_or("Equal"),
             )?;
-            Some(CompiledPred::CompareChangeValue { rhs, cmp, inverse })
+            let index = map
+                .get("ChangeValueIndex")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u8;
+            Some(CompiledPred::CompareChangeValue {
+                rhs,
+                cmp,
+                index,
+                inverse,
+            })
         }
         (24, Some(b'B')) if sb == b"ByCompareAbilityProperty" => {
             let target = CompiledTargetAlias::from_spec(map.get("TargetType"))?;

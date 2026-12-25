@@ -6,12 +6,14 @@ use crate::vm::prunable::{is_known_noop_task, is_prunable_presentation_task};
 /// handled in `executor.rs::execute_task`, `ops/turn.rs::execute_batch3_task`, and
 /// `ops/turn.rs::execute_batch4_task`.
 pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
+    "ANNAJHLHKLD",
     "AbortInsertAbility",
     "AddBattleExtraPropertyAddition",
     "AddBehaviorFlagForModifier",
     "AddEntityToTeamFormation",
     "AddModifier",
     "AddRegardAsAttackType",
+    "AddRegardAsSkillType",
     "AddStageAbilityByName",
     "AddWeakByTeamAttackType",
     "AddWeakness",
@@ -23,13 +25,17 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "AutoUseUltraSkill",
     "BCOAEFIKBAO",
     "BDDPLIAEAIN",
+    "BIKKDNAMGMG",
+    "CMFFNNENPNL",
     "ChangeBattleEventOwner",
     "ChangeCharacterRowData",
     "ChangeMechanismBarValue",
     "CharacterLeaveStage",
+    "CharmUseSkill",
     "ClearHPSharedGroup",
     "ClearRecordEntityFormation",
     "ClearRegardAsAttackType",
+    "ClearRegardAsSkillType",
     "ClearWeakness",
     "ConditionLoopExecuteTaskList",
     "ConditionLoopExecuteTaskListWithInterval",
@@ -40,9 +46,11 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "DGAOCHGKJKJ",
     "DIHCJLDIMNA",
     "DKHNKLPFEJN",
+    "DNMCNKCMJBD",
     "DamageByAttackProperty",
     "DamagePerformFinish",
     "DamageStance",
+    "DefineDynamicString",
     "DefineDynamicValue",
     "DefineHPSharedGroup",
     "DestroyBattleCharacter",
@@ -72,6 +80,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "HealHP",
     "HitDamageSplit",
     "IDNEFFCGFFL",
+    "IEICGPPGDAO",
     "IJJGPIPMNAE",
     "IncludeGlobalTaskListTemplate",
     "IncludeTaskListTemplate",
@@ -98,6 +107,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "MHJOIIOMENF",
     "MOPOKJECALI",
     "ModifyActionDelay",
+    "ModifyAddModifierBindValue",
     "ModifyBP",
     "ModifyCurrentSkillDelayCost",
     "ModifyDamageData",
@@ -127,6 +137,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "RandomConfig",
     "RandomSelectInTargetList",
     "RecordEntityFormationIndex",
+    "RedirectActionDelayChange",
     "ReduceStanceRatio",
     "ReinitProperty",
     "ReleaseTargetUniqueName",
@@ -160,6 +171,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "SetDynamicValueByBattleTargetID",
     "SetDynamicValueByBattleTargetParam",
     "SetDynamicValueByBehaviorFlagCount",
+    "SetDynamicValueByBreakBaseDamage",
     "SetDynamicValueByChangeValue",
     "SetDynamicValueByCharacterCount",
     "SetDynamicValueByCopying",
@@ -168,6 +180,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "SetDynamicValueByDamageDataProperty",
     "SetDynamicValueByDelayCumulate",
     "SetDynamicValueByElationTimeSkillCount",
+    "SetDynamicValueByFormationIndex",
     "SetDynamicValueByHPRatio",
     "SetDynamicValueByHardLevelProperty",
     "SetDynamicValueByHealDataProperty",
@@ -176,11 +189,14 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "SetDynamicValueByModifierValue",
     "SetDynamicValueByProperty",
     "SetDynamicValueByRandom",
+    "SetDynamicValueBySkillMaxHitSplitCount",
     "SetDynamicValueBySkillProperty",
+    "SetDynamicValueBySkillStanceValue",
     "SetDynamicValueByStatusCount",
     "SetDynamicValueByTotalHPFromMonsterID",
     "SetDynamicValueByVariateType",
     "SetDynamicValueByVersusBar",
+    "SetDynamicValueByWaveStageCount",
     "SetDynamicValueByWeaknessCount",
     "SetDynamicValueByWorldLevel",
     "SetDynamicValueInRange",
@@ -197,6 +213,7 @@ pub const SUPPORTED_TASK_SHORTS: &[&str] = &[
     "SetVersusBar",
     "SetupActionDelayLink",
     "ShowBattleCardBuffSelection",
+    "SortTargets",
     "StackCrazyAIBehavior",
     "StackCustomUnselectable",
     "StackProperty",
@@ -265,6 +282,7 @@ pub const SUPPORTED_PREDICATE_SHORTS: &[&str] = &[
     "ByCompareCharacterNumber",
     "ByCompareControlSkillEffectIsDamaging",
     "ByCompareCurrentModifierStatusType",
+    "ByCompareCurrentSkillEffectIsDamaging",
     "ByCompareCustomString",
     "ByCompareDamageCustomName",
     "ByCompareDamageTag",
@@ -334,6 +352,7 @@ pub const SUPPORTED_PREDICATE_SHORTS: &[&str] = &[
     "ByIsBodyPartOwner",
     "ByIsCharacterChangeTarget",
     "ByIsContainModifier",
+    "ByIsControlSkillDisable",
     "ByIsConvertDamage",
     "ByIsCurrentModifierAlive",
     "ByIsCurrentSkillActive",
@@ -407,6 +426,7 @@ pub const SUPPORTED_TARGET_TYPES: &[&str] = &[
     "RPG.GameCore.TargetConcat",
     "RPG.GameCore.TargetFetchActualOwner",
     "RPG.GameCore.TargetFetchCaster",
+    "RPG.GameCore.TargetFetchCurrentDamageDefender",
     "RPG.GameCore.TargetFetchCurrentInsertTurnSource",
     "RPG.GameCore.TargetFetchElationTimeAllTargets",
     "RPG.GameCore.TargetFetchMonsterByID",
@@ -424,17 +444,20 @@ pub const SUPPORTED_TARGET_TYPES: &[&str] = &[
     "RPG.GameCore.TargetMapAllTeamMember",
     "RPG.GameCore.TargetMapAttackTargetList",
     "RPG.GameCore.TargetMapDynamicEntityParam",
+    "RPG.GameCore.TargetMapSkillPointEntity",
     "RPG.GameCore.TargetMapSkillSubTarget",
     "RPG.GameCore.TargetMapSkillTarget",
     "RPG.GameCore.TargetMapTeamFormation",
     "RPG.GameCore.TargetQuery",
     "RPG.GameCore.TargetReverse",
+    "RPG.GameCore.TargetSelector",
     "RPG.GameCore.TargetSequence",
     "RPG.GameCore.TargetShuffle",
     "RPG.GameCore.TargetSortByAITag",
     "RPG.GameCore.TargetSortByActionOrder",
     "RPG.GameCore.TargetSortByElationPriority",
     "RPG.GameCore.TargetSortByFormation",
+    "RPG.GameCore.TargetSortByModifierStatusCount",
     "RPG.GameCore.TargetSortByModifierValue",
     "RPG.GameCore.TargetSortByProperty",
     "RPG.GameCore.TargetSortByPropertyRatio",
@@ -491,7 +514,16 @@ mod tests {
         }
         assert!(is_supported_task_type("RPG.GameCore.DamageByAttackProperty"));
         assert!(is_supported_task_type("RPG.GameCore.AddModifier"));
+        assert!(is_supported_task_type("RPG.GameCore.BIKKDNAMGMG"));
+        assert!(is_supported_task_type("RPG.GameCore.ModifyAddModifierBindValue"));
+        assert!(is_supported_task_type("RPG.GameCore.SetDynamicValueByDelayCumulate"));
         assert!(is_supported_predicate_type("RPG.GameCore.ByIsContainModifier"));
+        assert!(is_supported_predicate_type(
+            "RPG.GameCore.ByCompareCurrentSkillEffectIsDamaging"
+        ));
         assert!(is_supported_target_type("RPG.GameCore.TargetAlias"));
+        assert!(is_supported_target_type(
+            "RPG.GameCore.TargetFetchCurrentDamageDefender"
+        ));
     }
 }

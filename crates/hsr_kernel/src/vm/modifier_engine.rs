@@ -820,9 +820,50 @@ pub struct ModifierEngine {
     pub team_block_count: usize,
     pub team_block_uids: Vec<u64>,
     owner_prop_uids: Vec<Vec<u64>>,
+    bind_value_deltas: Vec<ModifierBindValueDelta>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModifierBindValueDelta {
+    pub owner_id: String,
+    pub unique_key: String,
+    pub target_behavior_flags: Vec<String>,
+    pub life_time_delta: f64,
+    pub source_modifier_uid: Option<u64>,
 }
 
 impl ModifierEngine {
+    pub fn set_bind_value_delta(&mut self, delta: ModifierBindValueDelta) {
+        if !delta.unique_key.is_empty() {
+            if let Some(existing) = self
+                .bind_value_deltas
+                .iter_mut()
+                .find(|d| d.unique_key == delta.unique_key && d.owner_id == delta.owner_id)
+            {
+                *existing = delta;
+                return;
+            }
+        }
+        self.bind_value_deltas.push(delta);
+    }
+
+    pub fn bind_value_life_time_delta(
+        &self,
+        owner_id: &str,
+        behavior_flags: &FxHashSet<String>,
+    ) -> f64 {
+        let mut total = 0.0;
+        for d in &self.bind_value_deltas {
+            if (d.owner_id == owner_id || d.owner_id == "__LEVEL__")
+                && d.target_behavior_flags
+                    .iter()
+                    .any(|f| behavior_flags.contains(f))
+            {
+                total += d.life_time_delta;
+            }
+        }
+        total
+    }
     pub fn new() -> Self {
         Self {
             next_uid: 1,
@@ -1430,6 +1471,25 @@ impl ModifierEngine {
         mult
     }
 
+    pub fn get_level_final_damage_added_ratio(&self, entity_id: &str) -> f64 {
+        if entity_id.is_empty() || entity_id == "__LEVEL__" || entity_id == "__LIGHT_TEAM__" {
+            return 0.0;
+        }
+        let mut total = 0.0;
+        if let Some(slot) = self.get_owner_id(entity_id) {
+            for &uid in &self.owner_prop_uids[slot as usize] {
+                if let Some(m) = self.by_uid.get(&uid) {
+                    if !m.destroyed && !m.properties.is_empty() {
+                        if let Some(&v) = m.properties.get("Level_FinalDamageAddedRatio") {
+                            total += v;
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
     pub fn get_element_res_pen(&self, entity_id: &str, element: &str) -> f64 {
         if entity_id.is_empty() || entity_id == "__LEVEL__" || entity_id == "__LIGHT_TEAM__" {
             return 0.0;
@@ -1538,11 +1598,13 @@ impl ModifierEngine {
             }
         }
 
-        // Official Endurance / EnduranceLogicOnly CC immunity
+        // Official Endurance / EnduranceLogicOnly CC immunity (bypassed by STAT_ForceControl)
+        let is_force_ctrl = def.behavior_flags.contains("STAT_ForceControl");
         let is_ctrl = def.behavior_flags.contains("STAT_CTRL")
             || def.behavior_flags.contains("DisableAction")
             || eff_mod_name == "MCommon_Entangle";
         if is_ctrl
+            && !is_force_ctrl
             && (self.has_behavior_flag(params.owner_id, "EnduranceLogicOnly", None)
                 || self.has_behavior_flag(params.owner_id, "Endurance", None))
         {
@@ -1585,6 +1647,14 @@ impl ModifierEngine {
         });
         if eff_life.is_some_and(|lt| lt < 0.0) {
             eff_life = None;
+        }
+        if let Some(lt) = eff_life {
+            if !self.bind_value_deltas.is_empty() && !def.behavior_flags.is_empty() {
+                let delta = self.bind_value_life_time_delta(params.owner_id, &def.behavior_flags);
+                if delta != 0.0 {
+                    eff_life = Some((lt + delta).max(0.0));
+                }
+            }
         }
 
         // Resolve Stacking collisions without allocating temporary Vec<u64>
@@ -2505,6 +2575,10 @@ impl ModifierEngine {
         // Remove from indices
         let had_def = self.deferred_prev_props_by_uid.remove(&uid).is_some();
         self.skip_turn_end_uids.remove(&uid);
+        if !self.bind_value_deltas.is_empty() {
+            self.bind_value_deltas
+                .retain(|d| d.source_modifier_uid != Some(uid));
+        }
         self.by_uid.remove(&uid);
 
         if let Some(def) = bundle.lookup_instance_modifier(def_id, &mod_name, &ref_name, &ability_name) {

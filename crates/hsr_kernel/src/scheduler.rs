@@ -183,6 +183,14 @@ impl ActionScheduler {
     }
 
     #[inline]
+    pub fn has_pending_elation_skill(&self) -> bool {
+        self.staging_intents
+            .iter()
+            .chain(self.reserved_queue.iter())
+            .any(|it| it.category == ActionScheduleCategory::ElationSkill)
+    }
+
+    #[inline]
     pub fn has_pending_ahead_of_staging_ult(&self) -> bool {
         if !self.followup_queue.is_empty()
             || !self.reserved_queue.is_empty()
@@ -390,7 +398,9 @@ impl ActionScheduler {
         }
 
         if !reserved.is_empty() {
-            reserved.sort_by_key(|it| {
+            let mut merged: Vec<_> = self.reserved_queue.drain(..).collect();
+            merged.extend(reserved);
+            merged.sort_by_key(|it| {
                 let cat_rank = reserved_category_order(it.category).unwrap_or(99);
                 if matches!(
                     it.category,
@@ -398,10 +408,14 @@ impl ActionScheduler {
                 ) {
                     (cat_rank, it.enqueue_seq, 0usize)
                 } else {
-                    (cat_rank, Self::party_slot(world, &it.actor_id) as u64, it.enqueue_seq as usize)
+                    (
+                        cat_rank,
+                        Self::party_slot(world, &it.actor_id) as u64,
+                        it.enqueue_seq as usize,
+                    )
                 }
             });
-            self.reserved_queue.extend(reserved);
+            self.reserved_queue.extend(merged);
         }
 
         if !voyages.is_empty() {

@@ -718,6 +718,9 @@ pub trait PredicateWorld: TargetWorld {
     fn in_turn_phase1_end(&self) -> bool {
         false
     }
+    fn in_insert_action(&self) -> bool {
+        false
+    }
     fn has_active_battle_event_id(&self, _event_id: i32) -> bool {
         false
     }
@@ -732,6 +735,12 @@ pub trait PredicateWorld: TargetWorld {
     }
     fn current_skill_name(&self) -> &str {
         ""
+    }
+    fn current_skill_actor(&self) -> &str {
+        ""
+    }
+    fn skill_effect_is_damaging(&self, _entity_id: &str, _skill: &str) -> bool {
+        false
     }
     fn has_infinite_monster_wave_left(&self) -> bool {
         false
@@ -755,6 +764,9 @@ pub trait PredicateWorld: TargetWorld {
         None
     }
     fn regard_as_attack_types(&self, _attacker_id: &str, _orig_attack_type: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn regard_as_skill_types(&self, _actor_id: &str, _orig_skill_type: &str) -> Vec<String> {
         Vec::new()
     }
     fn is_top_action_delay_target(&self, _targets: &[String], _compare_pool: &[String]) -> bool {
@@ -792,6 +804,12 @@ pub trait PredicateWorld: TargetWorld {
         false
     }
     fn turn_owner_has_pending_one_more(&self) -> bool {
+        false
+    }
+    fn is_in_charm_action(&self) -> bool {
+        false
+    }
+    fn is_control_skill_disabled(&self, _entity_id: &str, _control_skill_type: &str) -> bool {
         false
     }
 }
@@ -1040,8 +1058,25 @@ fn eval_compiled_pred(
             };
             Some(if *inverse { !res } else { res })
         }
-        CP::CurrentSkillType { want_norm, inverse } => {
-            let res = norm_skill_type(&ctx.current_skill_type) == want_norm.as_ref();
+        CP::CurrentSkillType {
+            want_norm,
+            check_regard,
+            inverse,
+        } => {
+            let mut res = norm_skill_type(&ctx.current_skill_type) == want_norm.as_ref();
+            if !res && *check_regard {
+                let actor_id = if !ctx.caster_id.is_empty() {
+                    ctx.caster_id.as_str()
+                } else {
+                    ctx.modifier_owner_id.as_deref().unwrap_or("")
+                };
+                if !actor_id.is_empty() {
+                    res = world
+                        .regard_as_skill_types(actor_id, &ctx.current_skill_type)
+                        .iter()
+                        .any(|r| norm_skill_type(r) == want_norm.as_ref());
+                }
+            }
             Some(if *inverse { !res } else { res })
         }
         CP::RankActivated {
@@ -1096,8 +1131,18 @@ fn eval_compiled_pred(
             let res = matches!(ctx.current_attack_type.as_str(), "Insert" | "Pursued");
             Some(if *inverse { !res } else { res })
         }
-        CP::CompareChangeValue { rhs, cmp, inverse } => {
-            let res = cmp.eval(ctx.change_value, *rhs);
+        CP::CompareChangeValue {
+            rhs,
+            cmp,
+            index,
+            inverse,
+        } => {
+            let lhs = if *index == 1 {
+                ctx.change_value2
+            } else {
+                ctx.change_value
+            };
+            let res = cmp.eval(lhs, *rhs);
             Some(if *inverse { !res } else { res })
         }
         CP::CompareAbilityProperty {
@@ -1806,6 +1851,7 @@ fn eval_predicate_map_inner(
         (18, Some(b'B')) if sb == b"ByCurrentSkillType" => {
             let mut want = "Normal";
             let mut inverse = false;
+            let mut check_regard = true;
             for (k, v) in pred {
                 let kb = k.as_bytes();
                 match (kb.len(), kb.first().copied()) {
@@ -1813,10 +1859,28 @@ fn eval_predicate_map_inner(
                         want = v.as_str().unwrap_or("Normal")
                     }
                     (7, Some(b'I')) if kb == b"Inverse" => inverse = v.as_bool().unwrap_or(false),
+                    (22, Some(b'C')) if kb == b"CheckRegardAsSkillType" => {
+                        check_regard = v.as_bool().unwrap_or(true)
+                    }
                     _ => {}
                 }
             }
-            let res = norm_skill_type(&ctx.current_skill_type) == norm_skill_type(want);
+            let cur_norm = norm_skill_type(&ctx.current_skill_type);
+            let want_norm = norm_skill_type(want);
+            let mut res = cur_norm == want_norm;
+            if !res && check_regard {
+                let actor_id = if !ctx.caster_id.is_empty() {
+                    ctx.caster_id.as_str()
+                } else {
+                    ctx.modifier_owner_id.as_deref().unwrap_or("")
+                };
+                if !actor_id.is_empty() {
+                    res = world
+                        .regard_as_skill_types(actor_id, &ctx.current_skill_type)
+                        .iter()
+                        .any(|r| norm_skill_type(r) == want_norm);
+                }
+            }
             Ok(if inverse { !res } else { res })
         }
 
@@ -1982,6 +2046,7 @@ fn eval_predicate_map_inner(
         (20, Some(b'B')) if sb == b"ByCompareChangeValue" => {
             let mut cmp_val: Option<&Value> = None;
             let mut cmp_type = "Equal";
+            let mut cv_idx: u64 = 0;
             let mut inverse = false;
             for (k, v) in pred {
                 let kb = k.as_bytes();
@@ -1989,6 +2054,9 @@ fn eval_predicate_map_inner(
                     (12, Some(b'C')) if kb == b"CompareValue" => cmp_val = Some(v),
                     (11, Some(b'C')) if kb == b"CompareType" => {
                         cmp_type = v.as_str().unwrap_or("Equal")
+                    }
+                    (16, Some(b'C')) if kb == b"ChangeValueIndex" => {
+                        cv_idx = v.as_u64().unwrap_or(0)
                     }
                     (7, Some(b'I')) if kb == b"Inverse" => inverse = v.as_bool().unwrap_or(false),
                     _ => {}
@@ -2008,7 +2076,12 @@ fn eval_predicate_map_inner(
                     }
                 },
             };
-            apply_inverse(compare_values(ctx.change_value, rhs, cmp_type), inverse)
+            let lhs = if cv_idx == 1 {
+                ctx.change_value2
+            } else {
+                ctx.change_value
+            };
+            apply_inverse(compare_values(lhs, rhs, cmp_type), inverse)
         }
 
         (24, Some(b'B')) if sb == b"ByCompareAbilityProperty" => {
@@ -3208,6 +3281,26 @@ fn eval_predicate_rare(
             ))
         }
 
+        "ByHasInsertActionByTarget" => {
+            let targets = resolve_target_type(world, pred.get("TargetType"), ctx);
+            let res = !targets.is_empty()
+                && world.check_insert_action(Some(&targets), None, None, "Pending", ctx);
+            Ok(if pred.get("Inverse").and_then(Value::as_bool).unwrap_or(false) {
+                !res
+            } else {
+                res
+            })
+        }
+
+        "ByIsFirstInsertAbilityInQueue" => {
+            let res = !world.check_insert_action(None, None, None, "Pending", ctx);
+            Ok(if pred.get("Inverse").and_then(Value::as_bool).unwrap_or(false) {
+                !res
+            } else {
+                res
+            })
+        }
+
         "ByCurrentSkillEffect" => {
             let cur_eff = ctx.current_skill_type.as_str();
             let cur_atk = ctx.current_attack_type.as_str();
@@ -3224,6 +3317,24 @@ fn eval_predicate_rare(
                         ))
             });
             Ok(matched)
+        }
+
+        "ByCompareCurrentSkillEffectIsDamaging" => {
+            let active = world.current_skill_name();
+            let skill = if !active.is_empty() {
+                active
+            } else {
+                ctx.ability_name.as_str()
+            };
+            let active_actor = world.current_skill_actor();
+            let actor = if !active.is_empty() && !active_actor.is_empty() {
+                active_actor
+            } else if !ctx.caster_id.is_empty() {
+                ctx.caster_id.as_str()
+            } else {
+                ctx.modifier_owner_id.as_deref().unwrap_or("")
+            };
+            Ok(world.skill_effect_is_damaging(actor, skill))
         }
 
         "ByDamageSourceContainBehaviorFlag" => {
@@ -3367,8 +3478,25 @@ fn eval_predicate_rare(
             .iter()
             .any(|t| matches!(t.as_str(), "AdditionalDamage" | "DOT" | "Indirect"))),
 
-        "ByIsInCharmAction"
-        | "ByLocalWin"
+        "ByIsInCharmAction" => Ok(world.is_in_charm_action()),
+
+        "ByIsControlSkillDisable" => {
+            let targets = if let Some(tt) = pred.get("TargetType") {
+                resolve_target_type(world, Some(tt), ctx)
+            } else {
+                vec![ctx.caster_id.clone()]
+            };
+            let ctrl = pred
+                .get("ControlSkillType")
+                .and_then(Value::as_str)
+                .unwrap_or("ControlSkill01");
+            let res = targets
+                .iter()
+                .any(|t| world.is_control_skill_disabled(t, ctrl));
+            Ok(res)
+        }
+
+        "ByLocalWin"
         | "ByCompareSpecialAvatarType"
         | "ByCheckCharacterFly"
         | "ByCompareSkillBPChangePreview"
@@ -3935,14 +4063,30 @@ fn eval_predicate_rare(
         }
 
         "ByCurrentTurnState" => {
-            let has_ultra = pred
-                .get("TurnStates")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|v| v.as_str() == Some("InsertUltraSkillExecuting"))
-                });
-            Ok(has_ultra && ctx.current_skill_type == "Ultra")
+            let mut matched = false;
+            if let Some(arr) = pred.get("TurnStates").and_then(Value::as_array) {
+                for v in arr {
+                    match v.as_str() {
+                        Some("InsertUltraSkillExecuting") => {
+                            if ctx.current_skill_type == "Ultra" {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        Some("SelfActionExecuting1") => {
+                            if world.current_turn_entity() == Some(ctx.caster_id.as_str())
+                                && !world.in_insert_action()
+                                && ctx.current_skill_type != "Ultra"
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(matched)
         }
 
         "ByCasterAliveOrLimbo" => {
@@ -4048,6 +4192,28 @@ fn eval_predicate_rare(
                     let norm = other.to_string();
                     ctx.damage_tags.iter().any(|h| h == &norm)
                 }
+            });
+            Ok(matched)
+        }
+
+        "ByCompareSPChangeTag" => {
+            if ctx.sp_change_tags.is_empty() {
+                return Ok(false);
+            }
+            let Some(want_arr) = pred
+                .get("TagList")
+                .or_else(|| pred.get("Tags"))
+                .and_then(Value::as_array)
+            else {
+                return Ok(false);
+            };
+            let matched = want_arr.iter().any(|tag| match tag {
+                Value::Object(m) => {
+                    let ei = m.get("EnumIndex").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    let ev = m.get("Value").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    ctx.sp_change_tags.contains(&(ei, ev))
+                }
+                _ => false,
             });
             Ok(matched)
         }

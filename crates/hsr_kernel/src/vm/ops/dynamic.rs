@@ -1009,13 +1009,36 @@ impl BattleWorld {
         } else {
             ctx.caster_id.clone()
         };
-        let sk_key = str_val(
-            map.get("SkillTriggerKey")
-                .or_else(|| map.get("SkillName")),
-        );
+        let get_current = map
+            .get("GetCurrentSkill")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sk_key = if get_current {
+            self.current_skill_name.clone()
+        } else {
+            str_val(
+                map.get("SkillTriggerKey")
+                    .or_else(|| map.get("SkillName")),
+            )
+        };
         let prop_type = str_val(map.get("PropertyType"));
         let mut val = 0.0f64;
-        if let Some(row) = self
+        if prop_type == "SkillIndex" {
+            let mut found = false;
+            if let Some(sk_list) = self.entity_elation_skills.get(&read_tid) {
+                if let Some(pos) = sk_list.iter().position(|s| s.sk_name == sk_key) {
+                    val = pos as f64;
+                    found = true;
+                }
+            }
+            if !found {
+                if let Some(slist) = self.entity_skill_lists.get(&read_tid) {
+                    if let Some(pos) = slist.iter().position(|(ab, _)| ab == &sk_key) {
+                        val = pos as f64;
+                    }
+                }
+            }
+        } else if let Some(row) = self
             .entity_skill_props
             .get(&(read_tid.clone(), sk_key.clone()))
         {
@@ -1464,6 +1487,81 @@ impl BattleWorld {
             _ => cur + delta,
         };
         self.set_entity_dynamic_and_notify("__LEVEL__", kh, new_val)
+    }
+
+    pub(crate) fn exec_arm_set_dynamic_value_by_skill_stance_value(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let skill_tid = if map.contains_key("SkillTarget") || map.contains_key("ReadTargetType") {
+            resolve_target_type(
+                self,
+                map.get("SkillTarget").or_else(|| map.get("ReadTargetType")),
+                ctx,
+            )
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| ctx.caster_id.clone())
+        } else {
+            ctx.caster_id.clone()
+        };
+        let sk_key = {
+            let s = str_val(
+                map.get("SkillName")
+                    .or_else(|| map.get("SkillTriggerKey")),
+            );
+            if s.is_empty() {
+                self.current_skill_name.clone()
+            } else {
+                s
+            }
+        };
+        let (s_one, s_all, s_spread) = self
+            .entity_skill_props
+            .get(&(skill_tid, sk_key))
+            .map(|row| {
+                (
+                    row.get("Stance_One").copied().unwrap_or(0.0),
+                    row.get("Stance_All").copied().unwrap_or(0.0),
+                    row.get("Stance_Spread").copied().unwrap_or(0.0),
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0));
+        let write_targets = if map.contains_key("TargetType") || map.contains_key("ReadTargetType")
+        {
+            let ts = resolve_target_type(
+                self,
+                map.get("TargetType").or_else(|| map.get("ReadTargetType")),
+                ctx,
+            );
+            if ts.is_empty() {
+                vec![ctx.caster_id.clone()]
+            } else {
+                ts
+            }
+        } else {
+            vec![ctx.caster_id.clone()]
+        };
+        for (field, val) in [
+            ("KeyOfStanceOne", s_one),
+            ("KeyOfStanceAll", s_all),
+            ("KeyOfStanceSpread", s_spread),
+        ] {
+            let k = str_val(map.get(field));
+            if k.is_empty() {
+                continue;
+            }
+            let kh = dotnet_hash(&k);
+            ctx.local_dynamics.insert(kh, val);
+            for tid in &write_targets {
+                if !tid.is_empty() {
+                    self.set_entity_dynamic_and_notify(tid, kh, val)?;
+                }
+            }
+        }
+        Ok(())
     }
 
 }

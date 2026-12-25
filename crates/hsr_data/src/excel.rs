@@ -191,6 +191,7 @@ pub struct ExcelTables {
     pub avatar_trees: Option<FxHashMap<(i64, i64), FxHashMap<String, Vec<Value>>>>,
     pub avatar_tree_points: Option<FxHashMap<(i64, i64), FxHashMap<i64, Value>>>,
     pub ranks: Option<FxHashMap<i64, Value>>,
+    pub ex_ranks: Option<FxHashMap<i64, Vec<Value>>>,
     pub servants: Option<FxHashMap<i64, Value>>,
     pub servant_skills: Option<FxHashMap<(i64, i64), Value>>,
     pub servant_skill_max_lv: Option<FxHashMap<i64, i64>>,
@@ -246,6 +247,7 @@ impl ExcelTables {
             avatar_trees: None,
             avatar_tree_points: None,
             ranks: None,
+            ex_ranks: None,
             servants: None,
             servant_skills: None,
             servant_skill_max_lv: None,
@@ -650,6 +652,24 @@ impl ExcelTables {
             }
         }
         self.ranks = Some(map);
+        Ok(())
+    }
+
+    pub fn ensure_ex_ranks(&mut self) -> io::Result<()> {
+        if self.ex_ranks.is_some() {
+            return Ok(());
+        }
+        let mut map: FxHashMap<i64, Vec<Value>> = FxHashMap::default();
+        for r in self.try_read_excel_rows("AvatarExRankConfig.json").to_vec() {
+            let aid = unwrap_excel_i64(r.get("ACCJKGEKHKP"), 0);
+            if aid > 0 {
+                map.entry(aid).or_default().push(r);
+            }
+        }
+        for rows in map.values_mut() {
+            rows.sort_by_key(|r| unwrap_excel_i64(r.get("PHFMCACHFIJ"), 0));
+        }
+        self.ex_ranks = Some(map);
         Ok(())
     }
 

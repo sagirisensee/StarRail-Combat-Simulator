@@ -200,7 +200,7 @@ impl BattleWorld {
                         }
                         if e.is_enemy && e.monster_phase.max(1) < e.max_phase.max(1) && cur_hp - overflow <= 0.0 {
                             e.vm_limbo_pending = true;
-                            overflow = (cur_hp - 1.0).max(0.0);
+                            overflow = cur_hp.max(0.0);
                         }
                         e.current_hp = (cur_hp - overflow).max(0.0);
                     }
@@ -300,7 +300,14 @@ impl BattleWorld {
             .and_then(Value::as_str)
             .unwrap_or("");
         let prev_include_pending_dead = self.include_pending_dead_enemies;
-        if !self.pending_dying_entities.is_empty() && formula_type != "ByBreakDamage" {
+        if formula_type != "ByBreakDamage"
+            && (!self.pending_dying_entities.is_empty()
+                || self.entities.iter().any(|e| {
+                    e.is_enemy
+                        && (e.vm_limbo_pending
+                            || (e.in_deathrattle_limbo && e.pending_deathrattle_actions > 0))
+                }))
+        {
             self.include_pending_dead_enemies = true;
         }
         let targets = resolve_target_type(self, map.get("TargetType"), ctx);
@@ -340,9 +347,22 @@ impl BattleWorld {
                 .unwrap_or(false);
         let is_break_dmg = formula_type == "ByBreakDamage";
         let ignore_weakness = atk_prop
-            .and_then(|p| p.get("IgnoreWeakness"))
+            .and_then(|p| {
+                p.get("IgnoreWeakness")
+                    .or_else(|| p.get("ForceMatchStanceWeakness"))
+            })
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let explicit_stance_elem: Option<&str> = atk_prop
+            .and_then(|p| p.get("StanceDamageType"))
+            .and_then(|sdt| {
+                sdt.get("DamageType")
+                    .and_then(Value::as_str)
+                    .or_else(|| sdt.as_str())
+            })
+            .map(normalize_element)
+            .filter(|s| !s.is_empty());
+        let has_explicit_stance_type = explicit_stance_elem.is_some();
         let is_additional_dmg = atk_type == "Pursued" || atk_type == "ElementDamage";
         let is_dot_dmg = atk_type == "DOT";
         let is_indirect = atk_prop
@@ -361,6 +381,19 @@ impl BattleWorld {
         } else {
             ctx.caster_id.clone()
         };
+        if self.in_charm_action && !self.get_entity(&attacker_id).is_some_and(|e| e.is_enemy) {
+            let charm_tgt = self
+                .charm_active_target
+                .clone()
+                .or_else(|| targets.first().cloned());
+            if let Some(ctgt) = charm_tgt {
+                let mut charm_ctx = ExecutionContext::new(&attacker_id, &ctx.ability_name);
+                charm_ctx.param_entity_id = Some(ctgt);
+                charm_ctx.param_entity2_id = Some(attacker_id.clone());
+                self.dispatch_event("OnListenCharmMakeDamage", None, &mut charm_ctx)?;
+            }
+            return Ok(());
+        }
         let prop_src_id = if let Some(ov_prop_spec) = map.get("OverrideDamagePropertySource") {
             resolve_target_type(self, Some(ov_prop_spec), ctx)
                 .into_iter()
@@ -369,26 +402,44 @@ impl BattleWorld {
         } else {
             attacker_id.clone()
         };
-        let raw_elem = match atk_prop.and_then(|p| p.get("DamageType")) {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Object(dm)) => {
-                if matches!(
-                    dm.get("SourceType").and_then(Value::as_str),
-                    Some("ReadTargetType" | "ReadTargetTypeNew")
-                ) {
-                    resolve_target_type(self, dm.get("ReadTargetType"), ctx)
-                        .first()
-                        .and_then(|tid| self.get_entity(tid))
-                        .map(|e| e.element.clone())
-                        .unwrap_or_default()
-                } else {
-                    dm.get("DamageType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
+        let inherit_dmg_type = atk_prop
+            .and_then(|p| p.get("InheritDamageType"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let inherited_elem = if inherit_dmg_type {
+            atk_prop
+                .and_then(|p| p.get("InheritTargetType"))
+                .and_then(|spec| resolve_target_type(self, Some(spec), ctx).into_iter().next())
+                .and_then(|tid| self.get_entity(&tid))
+                .map(|e| e.element.clone())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let raw_elem = if let Some(ie) = inherited_elem {
+            ie
+        } else {
+            match atk_prop.and_then(|p| p.get("DamageType")) {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Object(dm)) => {
+                    if matches!(
+                        dm.get("SourceType").and_then(Value::as_str),
+                        Some("ReadTargetType" | "ReadTargetTypeNew")
+                    ) {
+                        resolve_target_type(self, dm.get("ReadTargetType"), ctx)
+                            .first()
+                            .and_then(|tid| self.get_entity(tid))
+                            .map(|e| e.element.clone())
+                            .unwrap_or_default()
+                    } else {
+                        dm.get("DamageType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    }
                 }
+                _ => String::new(),
             }
-            _ => String::new(),
         };
         let elem = if !raw_elem.is_empty() {
             normalize_element(&raw_elem).to_string()
@@ -416,6 +467,7 @@ impl BattleWorld {
         let saved_atk_type = std::mem::replace(&mut ctx.current_attack_type, atk_type.clone());
         let saved_ddata = ctx.damage_data.take();
         let saved_dmeta = ctx.damage_meta.take();
+        let saved_current_defender = ctx.current_damage_defender.take();
         let saved_dtags = std::mem::take(&mut ctx.damage_tags);
         let saved_p1 = ctx.param_entity_id.clone();
         let saved_p2 = ctx.param_entity2_id.clone();
@@ -607,6 +659,9 @@ impl BattleWorld {
         );
 
         let attacker_is_enemy = self.get_entity(&attacker_id).is_some_and(|e| e.is_enemy);
+        let attacker_is_battle_event = self
+            .get_entity(&attacker_id)
+            .is_some_and(|e| e.is_battle_event);
         let is_enemy_to_player_base_dmg = final_formula == "ByBaseDamage"
             && raw_pct == 0.0
             && attacker_is_enemy
@@ -622,8 +677,13 @@ impl BattleWorld {
             && targets
                 .iter()
                 .all(|t| self.get_entity(t).is_some_and(|e| e.is_enemy));
-        let by_base_fastpath =
-            is_enemy_to_player_base_dmg || is_level_base_dmg || is_enemy_self_base_dmg;
+        let is_battle_event_def_hp_base_dmg = final_formula == "ByBaseDamage"
+            && attacker_is_battle_event
+            && formula_type == "ByDefenderMaxHP";
+        let by_base_fastpath = is_enemy_to_player_base_dmg
+            || is_level_base_dmg
+            || is_enemy_self_base_dmg
+            || is_battle_event_def_hp_base_dmg;
         if by_base_fastpath {
             let src_max_hp = if is_enemy_self_base_dmg
                 && formula_type == "ByMaxHP"
@@ -647,7 +707,12 @@ impl BattleWorld {
                 if !target_was_alive {
                     continue;
                 }
-                let raw_dmg = if (is_level_base_dmg || is_enemy_self_base_dmg)
+                ctx.current_damage_defender = Some(tid.clone());
+                let raw_dmg = if formula_type == "ByDefenderMaxHP" {
+                    let base_hp =
+                        self.calculate_entity_stat(tid, StatType::MaxHpPercent, false, None);
+                    (base_hp * (raw_pct * hit_split) + raw_val * hit_split).max(0.0)
+                } else if (is_level_base_dmg || is_enemy_self_base_dmg)
                     && formula_type == "ByMaxHP"
                 {
                     let base_hp = src_max_hp.unwrap_or_else(|| {
@@ -687,7 +752,11 @@ impl BattleWorld {
                     .filter(|mid| mid.as_str() != tid.as_str())
                     .is_some_and(|mid| self.get_entity(mid).is_some_and(|m| m.current_hp > 0.0));
                 let mut should_fire_mortal = false;
-                let mut phase_floor: f64 = 0.0;
+                let mut phase_floor: f64 = if self.hp_shared_no_sub_die.contains(tid) {
+                    0.001
+                } else {
+                    0.0
+                };
                 let mut limbo_triggered = false;
                 let mut can_apply_dmg = false;
                 if shared_main_alive && !is_inf && rem > 0.0 {
@@ -695,6 +764,7 @@ impl BattleWorld {
                         tid,
                         rem,
                         &attacker_id,
+                        &atk_type,
                         is_nonlethal,
                     )?;
                 } else {
@@ -715,9 +785,8 @@ impl BattleWorld {
                                 lock_hp_reached = true;
                                 rem = (before_hp - hp_floor).max(0.0);
                             }
-                            if !is_nonlethal && te.is_enemy && rem > 0.0 && before_hp > 0.0 && before_hp - rem <= 0.0 {
+                            if !is_nonlethal && phase_floor <= 0.0 && te.is_enemy && rem > 0.0 && before_hp > 0.0 && before_hp - rem <= 0.0 {
                                 if te.monster_phase.max(1) < te.max_phase.max(1) {
-                                    phase_floor = 1.0;
                                     te.vm_limbo_pending = true;
                                     limbo_triggered = true;
                                 } else {
@@ -756,7 +825,7 @@ impl BattleWorld {
                             } else {
                                 te.current_hp = (te.current_hp - rem).max(hp_floor);
                                 actual_hp_loss = (before_hp - te.current_hp).max(0.0);
-                                if before_hp > 0.0 && te.current_hp <= 0.0 {
+                                if before_hp > 0.0 && te.current_hp <= 0.0 && !te.vm_limbo_pending {
                                     became_dead = true;
                                 }
                             }
@@ -830,8 +899,12 @@ impl BattleWorld {
                             .is_some_and(|e| !e.uses_special_sp);
                         if can_gain {
                             let tgt_err = self.calculate_entity_stat(&energy_tid, StatType::Err, false, None);
+                            let raw_sp_gain = sp_hit * tgt_err;
                             if let Some(te) = self.get_entity_mut(&energy_tid) {
-                                te.energy = (te.energy + sp_hit * tgt_err).clamp(0.0, te.max_energy);
+                                te.energy = (te.energy + raw_sp_gain).clamp(0.0, te.max_energy);
+                            }
+                            if raw_sp_gain > 0.0 {
+                                self.notify_clamped_property_change(&energy_tid, "CurrentSP", raw_sp_gain)?;
                             }
                         }
                     }
@@ -842,8 +915,22 @@ impl BattleWorld {
                     (raw_dmg - shd_absorbed).max(0.0)
                 };
                 total_captured += cap_dmg;
-                if is_enemy_to_player_base_dmg {
+                let is_converted_base_dmg = is_enemy_self_base_dmg
+                    && raw_dmg > 0.0
+                    && atk_type == "Pursued"
+                    && ctx
+                        .modifier_owner_id
+                        .as_deref()
+                        .is_some_and(|oid| self.get_entity(oid).is_some_and(|e| !e.is_enemy));
+                if is_enemy_to_player_base_dmg || is_converted_base_dmg {
                     if raw_dmg > 0.0 {
+                        let rec_atk = if is_converted_base_dmg {
+                            ctx.modifier_owner_id
+                                .as_deref()
+                                .unwrap_or(attacker_id.as_str())
+                        } else {
+                            attacker_id.as_str()
+                        };
                         let bd = DamageBreakdown {
                             base_dmg: raw_dmg,
                             crit_mult: 1.0,
@@ -863,7 +950,7 @@ impl BattleWorld {
                             punchline_mult: 1.0,
                         };
                         self.record_damage_event(
-                            &attacker_id,
+                            rec_atk,
                             tid,
                             &ctx.ability_name,
                             &elem,
@@ -874,6 +961,8 @@ impl BattleWorld {
                             bd,
                         );
                     }
+                }
+                if is_enemy_to_player_base_dmg {
                     let mut dmap = base_ddata.clone();
                     dmap.insert("FinalDamage".to_string(), raw_dmg);
                     dmap.insert("Result_FinalDamageBase".to_string(), raw_dmg);
@@ -993,6 +1082,7 @@ impl BattleWorld {
             if is_break_dmg && (!target_was_alive || tgt_vm_limbo_pending) {
                 continue;
             }
+            ctx.current_damage_defender = Some(tid.clone());
             if target_was_alive {
                 any_alive_target_hit = true;
             }
@@ -1019,6 +1109,7 @@ impl BattleWorld {
             let prev_hit_cutoff = self.modifier_engine.active_hit_order_cutoff;
             self.hit_damage_split_stack.push((1.0, Vec::new()));
             let mut apc_deferred_this_hit = false;
+            let mut hit_cutoff_active = false;
             let pre_hit_res = (|| -> Result<(), String> {
                 let caster_is_non_enemy = self
                     .get_entity(&ctx.caster_id)
@@ -1061,6 +1152,7 @@ impl BattleWorld {
                 apc_deferred_this_hit = true;
                 self.modifier_engine.active_hit_order_cutoff =
                     Some(self.modifier_engine.next_order_snapshot());
+                hit_cutoff_active = true;
                 if !is_true_dmg && !is_nested_sub {
                     self.dispatch_event("OnBeforeHit", Some(&attacker_id), ctx)?;
                     self.dispatch_event_with_p12(
@@ -1093,8 +1185,10 @@ impl BattleWorld {
                 .pop()
                 .unwrap_or((1.0, Vec::new()));
             if let Err(err) = pre_hit_res {
-                if apc_deferred_this_hit {
+                if hit_cutoff_active {
                     self.modifier_engine.active_hit_order_cutoff = prev_hit_cutoff;
+                }
+                if apc_deferred_this_hit {
                     self.apc_defer_depth = self.apc_defer_depth.saturating_sub(1);
                 }
                 return Err(err);
@@ -1107,8 +1201,10 @@ impl BattleWorld {
                 && self.get_entity(&attacker_id).is_some_and(|e| e.removed_from_battle);
             let target_removed = self.get_entity(tid).is_some_and(|e| e.removed_from_battle);
             if attacker_removed || target_removed {
-                if apc_deferred_this_hit {
+                if hit_cutoff_active {
                     self.modifier_engine.active_hit_order_cutoff = prev_hit_cutoff;
+                }
+                if apc_deferred_this_hit {
                     self.apc_defer_depth = self.apc_defer_depth.saturating_sub(1);
                     if self.apc_defer_depth == 0 {
                         self.flush_dirty_apc()?;
@@ -1152,6 +1248,8 @@ impl BattleWorld {
             };
             let base_stat = if is_elation {
                 crate::damage::elation_basic_level_damage(attacker_level)
+            } else if formula_type == "ByDefenderMaxHP" {
+                self.calculate_entity_stat(tid, StatType::MaxHpPercent, false, None)
             } else if let Some(snap) = caster_snap.as_ref() {
                 if formula_type == "ByMaxHP" || dmg_prop_name == "MaxHP" || formula_type == "BySummonerMaxHP" {
                     snap.max_hp
@@ -1172,7 +1270,7 @@ impl BattleWorld {
                 self.calculate_entity_stat(&prop_src_id, StatType::Def, false, None)
             } else {
                 let atk = self.calculate_entity_stat(&prop_src_id, StatType::AtkBase, false, None);
-                if prop_src_id == attacker_id && first_hit_atk_offset.abs() > 1e-12 {
+                if t_idx == 0 && prop_src_id == attacker_id && first_hit_atk_offset.abs() > 1e-12 {
                     atk + first_hit_atk_offset
                 } else {
                     atk
@@ -1299,6 +1397,12 @@ impl BattleWorld {
                             false,
                             None,
                         ),
+                        "ByDefenderMaxHP" => self.calculate_entity_stat(
+                            tid,
+                            StatType::MaxHpPercent,
+                            false,
+                            None,
+                        ),
                         "ByAttack" => {
                             self.calculate_entity_stat(&prop_src_id, StatType::AtkBase, false, None)
                         }
@@ -1401,12 +1505,10 @@ impl BattleWorld {
 
             let base_elation_pt = if let Some(&ov) = dd.get("AttackData_ElationPointNum") {
                 ov
-            } else if self.in_elation_time && !is_indirect {
-                if self.elation_time_override_points > 0.0 {
-                    self.elation_time_override_points
-                } else {
-                    self.elation_points
-                }
+            } else if !is_indirect && self.elation_time_override_points > 0.0 {
+                self.elation_time_override_points
+            } else if (self.in_elation_time || ctx.current_skill_type == "Elation") && !is_indirect {
+                self.elation_points
             } else {
                 let mut echo_pt = self.entity_property(&attacker_id, "ElationEchoPoint");
                 if echo_pt <= 0.0 && prop_src_id != attacker_id {
@@ -1415,7 +1517,7 @@ impl BattleWorld {
                 if echo_pt <= 0.0 && ctx.caster_id != attacker_id {
                     echo_pt = self.entity_property(&ctx.caster_id, "ElationEchoPoint");
                 }
-                if echo_pt > 0.0 {
+                if echo_pt > 0.0 || is_indirect {
                     echo_pt
                 } else {
                     self.elation_points
@@ -1528,6 +1630,9 @@ impl BattleWorld {
                 target_damage_reduction: combined_dmg_red,
                 fatigue: self.calculate_entity_stat(&attacker_id, StatType::Fatigue, false, None),
                 min_fatigue_ratio: 0.2,
+                level_final_damage_added_ratio: self
+                    .modifier_engine
+                    .get_level_final_damage_added_ratio(&attacker_id),
             };
 
             let mut bd = calculate_damage(&dmg_input);
@@ -1564,7 +1669,24 @@ impl BattleWorld {
                     self.calculate_entity_stat(&attacker_id, StatType::BreakEfficiency, false, None)
                         + extra_stance_ratio;
                 let mut eff_amt = stance_val * (1.0 + break_eff);
-                let elem_match = ignore_weakness || tgt_is_broken || has_weak;
+                let skill_stance_entry = self.ability_stance_damage_types.get(&ctx.ability_name);
+                let untyped_skill_stance =
+                    !has_explicit_stance_type && matches!(skill_stance_entry, Some(None));
+                let stance_elem = if let Some(es) = explicit_stance_elem {
+                    es
+                } else if let Some(Some(ss)) = skill_stance_entry {
+                    normalize_element(ss)
+                } else {
+                    elem.as_str()
+                };
+                let has_stance_weak = !stance_elem.is_empty()
+                    && self.get_entity(tid).is_some_and(|e| {
+                        e.weaknesses
+                            .iter()
+                            .any(|w| normalize_element(w) == stance_elem)
+                    });
+                let elem_match =
+                    ignore_weakness || untyped_skill_stance || tgt_is_broken || has_stance_weak;
                 let mut can_red = elem_match && eff_amt > 0.0;
                 if !elem_match
                     && eff_amt > 0.0
@@ -1584,6 +1706,13 @@ impl BattleWorld {
             } else {
                 (0.0, false)
             };
+            if apc_deferred_this_hit {
+                apc_deferred_this_hit = false;
+                self.apc_defer_depth = self.apc_defer_depth.saturating_sub(1);
+                if self.apc_defer_depth == 0 {
+                    self.flush_dirty_apc()?;
+                }
+            }
             let mut actual_hp_loss = 0.0;
             let mut neg_hp_event_dmg = 0.0;
             let mut became_dead = false;
@@ -1625,7 +1754,11 @@ impl BattleWorld {
                 .filter(|mid| mid.as_str() != tid.as_str())
                 .is_some_and(|mid| self.get_entity(mid).is_some_and(|m| m.current_hp > 0.0));
             let mut should_fire_mortal = false;
-            let mut phase_floor: f64 = 0.0;
+            let mut phase_floor: f64 = if self.hp_shared_no_sub_die.contains(tid) {
+                0.001
+            } else {
+                0.0
+            };
             let mut limbo_triggered = false;
             let mut can_apply_dmg = false;
             if shared_main_alive && !is_inf && rem > 0.0 {
@@ -1633,6 +1766,7 @@ impl BattleWorld {
                     tid,
                     rem,
                     &attacker_id,
+                    &atk_type,
                     is_nonlethal,
                 )?;
             } else {
@@ -1653,14 +1787,15 @@ impl BattleWorld {
                             lock_hp_reached = true;
                             rem = (before_hp - hp_floor).max(0.0);
                         }
-                        if !is_nonlethal && te.is_enemy && rem > 0.0 && before_hp > 0.0 && before_hp - rem <= 0.0 {
-                            if te.monster_phase.max(1) < te.max_phase.max(1) {
-                                phase_floor = 1.0;
-                                te.vm_limbo_pending = true;
-                                limbo_triggered = true;
-                            } else {
-                                should_fire_mortal = true;
-                            }
+                        if !is_nonlethal
+                            && hp_floor <= 0.0
+                            && phase_floor <= 0.0
+                            && te.is_enemy
+                            && rem > 0.0
+                            && before_hp > 0.0
+                            && before_hp - rem <= 0.0
+                        {
+                            should_fire_mortal = true;
                         }
                     }
                 }
@@ -1673,8 +1808,27 @@ impl BattleWorld {
                 }
                 if can_apply_dmg {
                     if let Some(te) = self.get_entity_mut(tid) {
-                        let hp_floor = te.min_locked_hp_floor().max(phase_floor);
+                        let locked_floor = te.min_locked_hp_floor();
+                        let hp_floor = locked_floor.max(phase_floor);
                         let before_hp = te.current_hp;
+                        if locked_floor > 0.0
+                            && before_hp >= locked_floor - 1e-6
+                            && before_hp - rem < locked_floor - 1e-6
+                        {
+                            lock_hp_reached = true;
+                            rem = (before_hp - locked_floor).max(0.0);
+                        } else if !is_nonlethal
+                            && hp_floor <= 0.0
+                            && te.is_enemy
+                            && !te.is_infinite_hp
+                            && rem > 0.0
+                            && before_hp > 0.0
+                            && before_hp - rem <= 0.0
+                            && te.monster_phase.max(1) < te.max_phase.max(1)
+                        {
+                            te.vm_limbo_pending = true;
+                            limbo_triggered = true;
+                        }
                         if !te.is_enemy
                             && te.negative_hp_enabled
                             && rem > 0.0
@@ -1694,7 +1848,7 @@ impl BattleWorld {
                         } else {
                             te.current_hp = (te.current_hp - rem).max(hp_floor);
                             actual_hp_loss = (before_hp - te.current_hp).max(0.0);
-                            if before_hp > 0.0 && te.current_hp <= 0.0 {
+                            if before_hp > 0.0 && te.current_hp <= 0.0 && !te.vm_limbo_pending {
                                 became_dead = true;
                             }
                         }
@@ -1755,8 +1909,12 @@ impl BattleWorld {
                         .is_some_and(|e| !e.uses_special_sp);
                     if can_gain {
                         let tgt_err = self.calculate_entity_stat(&energy_tid, StatType::Err, false, None);
+                        let raw_sp_gain = sp_hit * tgt_err;
                         if let Some(te) = self.get_entity_mut(&energy_tid) {
-                            te.energy = (te.energy + sp_hit * tgt_err).clamp(0.0, te.max_energy);
+                            te.energy = (te.energy + raw_sp_gain).clamp(0.0, te.max_energy);
+                        }
+                        if raw_sp_gain > 0.0 {
+                            self.notify_clamped_property_change(&energy_tid, "CurrentSP", raw_sp_gain)?;
                         }
                     }
                 }
@@ -1804,8 +1962,10 @@ impl BattleWorld {
                 }
             }
 
-            if apc_deferred_this_hit {
+            if hit_cutoff_active {
                 self.modifier_engine.active_hit_order_cutoff = prev_hit_cutoff;
+            }
+            if apc_deferred_this_hit {
                 self.apc_defer_depth = self.apc_defer_depth.saturating_sub(1);
                 if self.apc_defer_depth == 0 {
                     self.flush_dirty_apc()?;
@@ -2037,7 +2197,11 @@ impl BattleWorld {
                     sp_actual_loss = self.propagate_hp_shared_group(&st_id, sp_rem, &attacker_id)?;
                 } else {
                     let mut sp_should_fire_mortal = false;
-                    let mut sp_phase_floor: f64 = 0.0;
+                    let sp_phase_floor: f64 = if self.hp_shared_no_sub_die.contains(&st_id) {
+                        0.001
+                    } else {
+                        0.0
+                    };
                     let mut sp_can_apply = false;
                     let mut rem = sp_rem;
                     if let Some(te) = self.get_entity_mut(&st_id) {
@@ -2052,9 +2216,8 @@ impl BattleWorld {
                                 sp_lock_hp_reached = true;
                                 rem = (before_hp - locked_floor).max(0.0);
                             }
-                            if te.is_enemy && rem > 0.0 && before_hp > 0.0 && before_hp - rem <= 0.0 {
+                            if sp_phase_floor <= 0.0 && te.is_enemy && rem > 0.0 && before_hp > 0.0 && before_hp - rem <= 0.0 {
                                 if te.monster_phase.max(1) < te.max_phase.max(1) {
-                                    sp_phase_floor = 1.0;
                                     te.vm_limbo_pending = true;
                                     sp_limbo_triggered = true;
                                 } else {
@@ -2083,7 +2246,7 @@ impl BattleWorld {
                             }
                             te.current_hp = (te.current_hp - rem).max(hp_floor);
                             sp_actual_loss = (before_hp - te.current_hp).max(0.0);
-                            if before_hp > 0.0 && te.current_hp <= 0.0 {
+                            if before_hp > 0.0 && te.current_hp <= 0.0 && !te.vm_limbo_pending {
                                 sp_became_dead = true;
                             }
                         }
@@ -2163,10 +2326,27 @@ impl BattleWorld {
                 if let Some(act_sp_base) = self.active_skill_sp_base {
                     if act_sp_base > 0.0 {
                         let gain = act_sp_base * sp_hit_ratio * hit_split * err;
+                        let mut actual_gain = 0.0;
                         if let Some(ae) = self.get_entity_mut(&ep_tid) {
+                            let prev = ae.energy;
                             ae.energy = (ae.energy + gain).clamp(0.0, ae.max_energy);
+                            actual_gain = ae.energy - prev;
                         }
                         self.skill_sp_ratio_granted = true;
+                        self.notify_clamped_property_change(&ep_tid, "CurrentSP", gain)?;
+                        if self
+                            .modifier_engine
+                            .has_event_listeners("OnSPChange", Some(&ep_tid))
+                        {
+                            let mut sp_ctx =
+                                ExecutionContext::new(ctx.caster_id.clone(), ctx.ability_name.clone());
+                            sp_ctx.param_entity_id = Some(ep_tid.clone());
+                            sp_ctx.change_value = actual_gain;
+                            sp_ctx.change_value2 = gain;
+                            sp_ctx.change_raw_delta = gain;
+                            sp_ctx.change_clamped_add = (gain - actual_gain).max(0.0);
+                            self.dispatch_event("OnSPChange", Some(&ep_tid), &mut sp_ctx)?;
+                        }
                     }
                 }
             }
@@ -2227,10 +2407,14 @@ impl BattleWorld {
         ctx.current_attack_type = saved_atk_type;
         ctx.damage_data = saved_ddata;
         ctx.damage_meta = saved_dmeta;
+        ctx.current_damage_defender = saved_current_defender;
         ctx.damage_tags = saved_dtags;
         ctx.param_entity_id = saved_p1;
         ctx.param_entity2_id = saved_p2;
         ctx.param_entity_stack.truncate(saved_pstack_len);
+        if !self.in_after_attack {
+            self.restore_pending_exit_break_tdr();
+        }
         body_res
     }
 
@@ -2358,16 +2542,7 @@ impl BattleWorld {
                 bbb_ctx.param_entity_id = Some(attacker_id.to_string());
                 self.dispatch_event("OnBeforeBeingBreak", Some(tid), &mut bbb_ctx)?;
             }
-            // Global break listeners (e.g. attacker/ally break-effect buffs) resolve
-            // before the break damage snapshot, whereas victim `OnBeingBreak` handlers
-            // (e.g. removing stance-protected damage reduction) resolve after.
-            if !is_sub_stance {
-                let mut lb_ctx = ExecutionContext::new(tid, ability_name);
-                lb_ctx.param_entity_id = Some(tid.to_string());
-                lb_ctx.param_entity2_id = Some(attacker_id.to_string());
-                self.dispatch_event("OnListenBreak", None, &mut lb_ctx)?;
-                self.flush_dirty_apc()?;
-            }
+            self.flush_dirty_apc()?;
 
             // Compute Weakness Break damage (matching simulator/effects.py:512-668)
             let (atk_lvl, atk_is_memo, atk_master) = self
@@ -2630,7 +2805,11 @@ impl BattleWorld {
                             self.propagate_hp_shared_group(tid, break_rem, attacker_id)?;
                     } else {
                         let mut break_should_fire_mortal = false;
-                        let mut phase_floor = 0.0;
+                        let phase_floor = if self.hp_shared_no_sub_die.contains(tid) {
+                            0.001
+                        } else {
+                            0.0
+                        };
                         let mut rem = break_rem;
                         if let Some(te) = self.get_entity_mut(tid) {
                             let locked_floor = te.min_locked_hp_floor();
@@ -2642,9 +2821,8 @@ impl BattleWorld {
                                 break_lock_hp_reached = true;
                                 rem = (old_hp - locked_floor).max(0.0);
                             }
-                            if te.is_enemy && rem > 0.0 && old_hp > 0.0 && old_hp - rem <= 0.0 {
+                            if phase_floor <= 0.0 && te.is_enemy && rem > 0.0 && old_hp > 0.0 && old_hp - rem <= 0.0 {
                                 if te.monster_phase.max(1) < te.max_phase.max(1) {
-                                    phase_floor = 1.0;
                                     te.vm_limbo_pending = true;
                                     break_limbo_triggered = true;
                                 } else {
@@ -2672,7 +2850,7 @@ impl BattleWorld {
                             }
                             te.current_hp = (old_hp - rem).max(hp_floor);
                             real_break_loss = (old_hp - te.current_hp).max(0.0);
-                            if was_strictly_alive && te.current_hp <= 0.0 {
+                            if was_strictly_alive && te.current_hp <= 0.0 && !te.vm_limbo_pending {
                                 break_killed = true;
                             }
                         }
@@ -2705,7 +2883,6 @@ impl BattleWorld {
             }
 
             // Dispatch OnBeingBreak / OnRedStanceBeingBreak + elemental debuff (skipped on sub-stance bar depletion).
-            // OnListenBreak was already dispatched above before the break damage snapshot.
             if !is_sub_stance {
             let mut brk_ev_ctx = ExecutionContext::new(tid, ability_name);
             brk_ev_ctx.param_entity_id = Some(attacker_id.to_string());
@@ -2811,6 +2988,16 @@ impl BattleWorld {
             let mut tb_ctx = ExecutionContext::new(attacker_id, ability_name);
             tb_ctx.param_entity_id = Some(tid.to_string());
             self.dispatch_event("OnTriggerBreak", Some(attacker_id), &mut tb_ctx)?;
+
+            // Global break listeners fire after break damage + OnTriggerBreak
+            // (verified in live HSR 4.8.0: Silver Wolf A2 OnListenBreak Bug2 applies after Ruan Mei break dmg).
+            if !is_sub_stance {
+                let mut lb_ctx = ExecutionContext::new(tid, ability_name);
+                lb_ctx.param_entity_id = Some(tid.to_string());
+                lb_ctx.param_entity2_id = Some(attacker_id.to_string());
+                self.dispatch_event("OnListenBreak", None, &mut lb_ctx)?;
+                self.flush_dirty_apc()?;
+            }
 
             if break_killed {
                 break;
@@ -3033,12 +3220,30 @@ impl BattleWorld {
         attack_type: &str,
         by_damage: bool,
     ) -> Result<(), String> {
+        self.emit_hp_change_ex(target_id, delta, attacker_id, attack_type, by_damage, None)
+    }
+
+    pub fn emit_hp_change_ex(
+        &mut self,
+        target_id: &str,
+        delta: f64,
+        attacker_id: Option<&str>,
+        attack_type: &str,
+        by_damage: bool,
+        source_modifier_uid: Option<u64>,
+    ) -> Result<(), String> {
         if delta == 0.0 {
             return Ok(());
         }
         let mut hp_ctx = ExecutionContext::new(target_id.to_string(), "");
         hp_ctx.change_value = delta;
+        hp_ctx.callback_modifier_uid = source_modifier_uid;
         if by_damage {
+            if let Some(aid) = attacker_id.filter(|s| !s.is_empty()) {
+                let mut dmeta = FxHashMap::default();
+                dmeta.insert("AttackerID".to_string(), aid.to_string());
+                hp_ctx.damage_meta = Some(dmeta);
+            }
             hp_ctx.param_entity_id = attacker_id.map(str::to_string);
             hp_ctx.current_attack_type = attack_type.to_string();
             hp_ctx.param_flags.push("IsHPChangeByDamage".to_string());
@@ -3411,14 +3616,39 @@ impl BattleWorld {
                 total_gain += sp_base * self.eval_dynamic_value(Some(v), ctx, 0.0);
             }
             if total_gain != 0.0 {
+                let mut actual_gain = 0.0;
                 if let Some(e) = self.get_entity_mut(&ep_tid) {
+                    let prev = e.energy;
                     e.energy = if max_ep > 0.0 {
                         (e.energy + total_gain).clamp(0.0, max_ep)
                     } else {
                         (e.energy + total_gain).max(0.0)
                     };
+                    actual_gain = e.energy - prev;
                 }
-                self.check_property_changes(Some(&ep_tid))?;
+                self.notify_clamped_property_change(
+                    &ep_tid,
+                    if is_special { "CurrentSpecialSP" } else { "CurrentSP" },
+                    total_gain,
+                )?;
+                if self
+                    .modifier_engine
+                    .has_event_listeners("OnSPChange", Some(&ep_tid))
+                {
+                    let mut sp_ctx =
+                        ExecutionContext::new(ctx.caster_id.clone(), ctx.ability_name.clone());
+                    sp_ctx.param_entity_id = Some(ep_tid.clone());
+                    sp_ctx.change_value = actual_gain;
+                    sp_ctx.change_value2 = total_gain;
+                    sp_ctx.change_raw_delta = total_gain;
+                    sp_ctx.change_clamped_add = (total_gain - actual_gain).max(0.0);
+                    if let Some(tag_obj) = map.get("Tag").and_then(Value::as_object) {
+                        let ei = tag_obj.get("EnumIndex").and_then(Value::as_i64).unwrap_or(0) as i32;
+                        let ev = tag_obj.get("Value").and_then(Value::as_i64).unwrap_or(0) as i32;
+                        sp_ctx.sp_change_tags.push((ei, ev));
+                    }
+                    self.dispatch_event("OnSPChange", Some(&ep_tid), &mut sp_ctx)?;
+                }
             }
         }
         Ok(())
@@ -3580,7 +3810,7 @@ impl BattleWorld {
                 } else {
                     max_hp
                 };
-                base * ratio_or_val
+                base * ratio_or_val.min(1.0)
             };
             if raw_loss <= 0.0 {
                 continue;
@@ -3605,7 +3835,11 @@ impl BattleWorld {
             let mut actual_loss = 0.0;
             let mut lock_hp_reached = false;
             let mut should_fire_mortal = false;
-            let mut phase_floor = eff_floor;
+            let phase_floor = if self.hp_shared_no_sub_die.contains(&tid) {
+                eff_floor.max(0.001)
+            } else {
+                eff_floor
+            };
             let mut limbo_triggered = false;
             if consume_shield && rem > 0.0 {
                 if is_enemy {
@@ -3619,14 +3853,16 @@ impl BattleWorld {
                 }
             }
             if let Some(e) = self.get_entity_mut(&tid) {
-                if e.is_enemy && !e.is_infinite_hp && rem > 0.0 && e.current_hp > 0.0 && e.current_hp - rem <= 0.0 {
-                    if e.monster_phase.max(1) < e.max_phase.max(1) {
-                        phase_floor = phase_floor.max(1.0);
-                        e.vm_limbo_pending = true;
-                        limbo_triggered = true;
-                    } else if phase_floor <= 0.0 {
-                        should_fire_mortal = true;
-                    }
+                let locked_floor = e.min_locked_hp_floor();
+                let hp_floor = phase_floor.max(locked_floor);
+                if hp_floor <= 0.0
+                    && e.is_enemy
+                    && !e.is_infinite_hp
+                    && rem > 0.0
+                    && e.current_hp > 0.0
+                    && e.current_hp - rem <= 0.0
+                {
+                    should_fire_mortal = true;
                 }
             }
             if should_fire_mortal {
@@ -3645,6 +3881,17 @@ impl BattleWorld {
                     lock_hp_reached = true;
                 }
                 let hp_floor = phase_floor.max(locked_floor);
+                if hp_floor <= 0.0
+                    && e.is_enemy
+                    && !e.is_infinite_hp
+                    && rem > 0.0
+                    && before_hp > 0.0
+                    && before_hp - rem <= 0.0
+                    && e.monster_phase.max(1) < e.max_phase.max(1)
+                {
+                    e.vm_limbo_pending = true;
+                    limbo_triggered = true;
+                }
                 actual_loss = (e.current_hp - hp_floor).min(rem).max(0.0);
                 if actual_loss > 0.0 {
                     e.current_hp -= actual_loss;
@@ -3674,12 +3921,12 @@ impl BattleWorld {
                     );
                 }
                 self.sync_hp_shared_subtargets(&tid);
-                self.emit_hp_change(&tid, -actual_loss, None, "", false)?;
+                self.emit_hp_change_ex(&tid, -actual_loss, None, "", false, ctx.modifier_uid)?;
                 let became_dead = is_enemy
                     && !is_inf
                     && self
                         .get_entity(&tid)
-                        .is_some_and(|e| e.current_hp <= 0.0);
+                        .is_some_and(|e| e.current_hp <= 0.0 && !e.vm_limbo_pending);
                 if became_dead {
                     if self.modifier_engine.has_behavior_flag(&tid, "Deathrattle", None) {
                         if let Some(te) = self.get_entity_mut(&tid) {
@@ -3756,6 +4003,13 @@ impl BattleWorld {
                     }
                 }
                 self.sync_views_fast();
+            } else if prop == "BaseSpeed" && val > 0.0 {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.base_speed = val;
+                    e.base_white_speed = val;
+                    e.initial_override_base_speed = val;
+                }
+                self.sync_views_fast();
             } else if prop == "ElationEchoPoint" && has_max {
                 let mv = max_v.unwrap_or(0.0).max(0.0);
                 if let Some(e) = self.get_entity_mut(&tid) {
@@ -3816,6 +4070,22 @@ impl BattleWorld {
             {
                 if let Some(e) = self.get_entity_mut(&tid) {
                     e.die_immediately_after_deathrattle = true;
+                }
+                continue;
+            }
+            if is_enemy
+                && !in_limbo_now
+                && prev_hp > 0.0
+                && !mute_death
+                && self.modifier_engine.has_behavior_flag(&tid, "Deathrattle", None)
+            {
+                if let Some(e) = self.get_entity_mut(&tid) {
+                    e.current_hp = 0.0;
+                    e.in_deathrattle_limbo = true;
+                }
+                if !self.pending_dying_entities.iter().any(|(d, _)| d == &tid) {
+                    self.pending_dying_entities
+                        .push((tid.clone(), ctx.caster_id.clone()));
                 }
                 continue;
             }

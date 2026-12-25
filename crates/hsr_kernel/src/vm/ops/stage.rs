@@ -277,7 +277,16 @@ impl BattleWorld {
             return Ok(());
         };
         let delay_ratio_override = map.get("DelayRatio");
+        let inherit_summoner_weakness = map
+            .get("InheritSummonerWeakness")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let caster_id = ctx.caster_id.clone();
+        let summoner_weaknesses = if inherit_summoner_weakness {
+            self.get_entity(&caster_id).map(|e| e.weaknesses.clone())
+        } else {
+            None
+        };
         let mut spawned_entries: Vec<(String, SummonMonsterBlueprint)> = Vec::new();
 
         if self.is_infinite_wave
@@ -317,7 +326,9 @@ impl BattleWorld {
                 ent.current_stance_count = bp.stance_count.max(1);
                 ent.distance_remaining = init_dist;
                 ent.is_boss = bp.is_boss;
-                ent.weaknesses = bp.weaknesses.clone();
+                ent.weaknesses = summoner_weaknesses
+                    .clone()
+                    .unwrap_or_else(|| bp.weaknesses.clone());
                 ent.damage_res = bp.damage_res.clone();
                 ent.monster_id = bp.monster_id;
                 ent.monster_template_id = bp.monster_template_id;
@@ -613,7 +624,9 @@ impl BattleWorld {
             ent.current_stance_count = bp.stance_count.max(1);
             ent.distance_remaining = init_dist;
             ent.is_boss = bp.is_boss;
-            ent.weaknesses = bp.weaknesses.clone();
+            ent.weaknesses = summoner_weaknesses
+                .clone()
+                .unwrap_or_else(|| bp.weaknesses.clone());
             ent.damage_res = bp.damage_res.clone();
             ent.monster_id = bp.monster_id;
             ent.monster_template_id = bp.monster_template_id;
@@ -724,6 +737,7 @@ impl BattleWorld {
         let pre_max_hp = self.calculate_entity_stat(sname, StatType::MaxHpPercent, false, None);
         let mut create_ctx = ExecutionContext::new(sname, "");
         create_ctx.param_entity_id = Some(sname.to_string());
+        self.dispatch_param_flag_callback("CallBackBefore_OnListenCharacterCreate", &create_ctx)?;
         self.dispatch_event("OnListenCharacterCreate", None, &mut create_ctx)?;
         self.attach_halos_to_new_entity(sname)?;
 
@@ -888,6 +902,15 @@ impl BattleWorld {
         } else {
             bp.level
         };
+        let specified_caster = if map.contains_key("SpecifyCaster") {
+            self.sync_views_fast();
+            resolve_target_type(self, map.get("SpecifyCaster"), ctx)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| ctx.caster_id.clone())
+        } else {
+            ctx.caster_id.clone()
+        };
         let is_dummy = bp.event_sub_type == "DummyCharacter";
         let init_dist = if bp.have_action_delay { 10000.0 } else { 1e12 };
 
@@ -903,12 +926,13 @@ impl BattleWorld {
             ent.element = bp.element.clone();
             ent.have_action_delay = bp.have_action_delay;
             ent.distance_remaining = init_dist;
-            ent.master_name = Some(ctx.caster_id.clone());
+            ent.master_name = Some(specified_caster.clone());
             ent.is_battle_event = true;
             ent.is_countdown = true;
             ent.battle_event_sub_type = bp.event_sub_type.clone();
             ent.is_dummy = is_dummy;
             ent.removed_from_battle = false;
+            self.views_meta_epoch = self.views_meta_epoch.wrapping_add(1);
         } else {
             let eid = EntityId(self.next_summon_eid);
             self.next_summon_eid += 1;
@@ -923,7 +947,7 @@ impl BattleWorld {
             ent.element = bp.element.clone();
             ent.have_action_delay = bp.have_action_delay;
             ent.distance_remaining = init_dist;
-            ent.master_name = Some(ctx.caster_id.clone());
+            ent.master_name = Some(specified_caster.clone());
             ent.is_battle_event = true;
             ent.is_countdown = true;
             ent.battle_event_sub_type = bp.event_sub_type.clone();
@@ -931,6 +955,7 @@ impl BattleWorld {
             self.next_spawn_seq += 1;
             ent.spawn_seq = self.next_spawn_seq;
             self.entities.push(ent);
+            self.views_meta_epoch = self.views_meta_epoch.wrapping_add(1);
         }
 
         for (&dk, &dv) in &bp.initial_dynamics {
@@ -1029,6 +1054,7 @@ impl BattleWorld {
         for be_id in be_targets {
             if let Some(ent) = self.get_entity_mut(&be_id) {
                 ent.master_name = Some(new_owner.clone());
+                self.views_meta_epoch = self.views_meta_epoch.wrapping_add(1);
             } else {
                 continue;
             }
@@ -1235,6 +1261,7 @@ impl BattleWorld {
 
         let mut listen_ctx = ExecutionContext::new(&bp.name, "");
         listen_ctx.param_entity_id = Some(bp.name.clone());
+        self.dispatch_param_flag_callback("CallBackBefore_OnListenCharacterCreate", &listen_ctx)?;
         self.dispatch_event("OnListenCharacterCreate", None, &mut listen_ctx)?;
         self.attach_halos_to_new_entity(&bp.name)?;
 
@@ -1399,6 +1426,10 @@ impl BattleWorld {
         self.sync_views();
         let mut create_listen_ctx = ExecutionContext::new(&new_name, "");
         create_listen_ctx.param_entity_id = Some(new_name.clone());
+        self.dispatch_param_flag_callback(
+            "CallBackBefore_OnListenCharacterCreate",
+            &create_listen_ctx,
+        )?;
         self.dispatch_event("OnListenCharacterCreate", None, &mut create_listen_ctx)?;
         self.attach_halos_to_new_entity(&new_name)?;
         let mut btype_ctx = ExecutionContext::new(&new_name, "");

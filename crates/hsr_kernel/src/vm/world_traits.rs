@@ -41,6 +41,10 @@ impl TargetWorld for BattleWorld {
         self.override_turn_action_entity_id.as_deref()
     }
 
+    fn current_turn_skill_targets(&self) -> &[String] {
+        &self.current_turn_skill_targets
+    }
+
     fn named_targets(&self, name: &str) -> Option<&[String]> {
         self.named_targets_map.get(name).map(Vec::as_slice)
     }
@@ -88,6 +92,11 @@ impl TargetWorld for BattleWorld {
         self.pending_dying_entities
             .iter()
             .any(|(id, _)| id == entity_id)
+    }
+
+    fn has_pending_deathrattle_action(&self, entity_id: &str) -> bool {
+        self.get_entity(entity_id)
+            .is_some_and(|e| e.pending_deathrattle_actions > 0)
     }
 
     fn resolve_global_target_alias(&self, name: &str) -> Option<&Value> {
@@ -140,6 +149,21 @@ impl TargetWorld for BattleWorld {
             }
         }
         total
+    }
+
+    fn modifier_status_count(&self, entity_id: &str, status_type: &str) -> usize {
+        let mut count = 0usize;
+        let uids = self
+            .modifier_engine
+            .owner_modifier_uids_slice(entity_id, None);
+        for &uid in uids {
+            if let Some(m) = self.modifier_engine.get_modifier(uid) {
+                if m.status_type.eq_ignore_ascii_case(status_type) {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     fn entity_dynamic_value(&self, entity_id: &str, key_hash: i32) -> f64 {
@@ -414,6 +438,49 @@ impl PredicateWorld for BattleWorld {
         if chance <= 1e-9 {
             return Some(false);
         }
+        if chance >= 1.0 - 1e-9 {
+            if self.oracle.random_chance_oracle_enabled {
+                let caster_uid = self
+                    .get_entity(&ctx.caster_id)
+                    .map(|e| e.avatar_id as i32)
+                    .unwrap_or(0);
+                if caster_uid != 0 {
+                    let cur_av = self.current_av;
+                    let mut oracle = self.oracle.random_chance_oracle.borrow_mut();
+                    for entry in oracle.iter_mut() {
+                        let (c_av, c_uid, ref mut used) = *entry;
+                        if !*used && c_uid == caster_uid && (cur_av - c_av).abs() <= 0.25 {
+                            *used = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return Some(true);
+        }
+        if !self.pending_chance_hint_mods.is_empty()
+            && !self.oracle.random_chance_mod_oracle.borrow().is_empty()
+        {
+            let caster_uid = self
+                .get_entity(&ctx.caster_id)
+                .map(|e| e.avatar_id as i32)
+                .unwrap_or(0);
+            if caster_uid != 0 {
+                let cur_av = self.current_av;
+                let mut oracle = self.oracle.random_chance_mod_oracle.borrow_mut();
+                for entry in oracle.iter_mut() {
+                    let (c_av, c_uid, ref mod_name, outcome, ref mut used) = *entry;
+                    if !*used
+                        && c_uid == caster_uid
+                        && (cur_av - c_av).abs() <= 0.25
+                        && self.pending_chance_hint_mods.iter().any(|m| m == mod_name)
+                    {
+                        *used = true;
+                        return Some(outcome);
+                    }
+                }
+            }
+        }
         let mut rc_res: Option<bool> = None;
         if self.oracle.random_chance_oracle_enabled {
             let caster_uid = self
@@ -434,9 +501,6 @@ impl PredicateWorld for BattleWorld {
                 }
                 rc_res = Some(matched);
             }
-        }
-        if chance >= 1.0 - 1e-9 {
-            return Some(true);
         }
         if rc_res == Some(true) {
             return Some(true);
@@ -481,6 +545,19 @@ impl PredicateWorld for BattleWorld {
         &self.current_skill_name
     }
 
+    fn current_skill_actor(&self) -> &str {
+        &self.current_skill_actor
+    }
+
+    fn skill_effect_is_damaging(&self, entity_id: &str, skill: &str) -> bool {
+        !skill.is_empty()
+            && self
+                .entities
+                .iter()
+                .find(|e| e.name == entity_id)
+                .is_some_and(|e| e.damaging_skill_keys.contains(skill))
+    }
+
     fn is_action_delay_locked_for(&self, target_id: &str, sources: &[String]) -> bool {
         let Some(e) = self.get_entity(target_id) else {
             return false;
@@ -519,6 +596,19 @@ impl PredicateWorld for BattleWorld {
             .iter()
             .filter_map(|((r_tid, r_orig, _), r_mapped)| {
                 if r_tid == attacker_id && r_orig == orig_attack_type {
+                    Some(r_mapped.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn regard_as_skill_types(&self, actor_id: &str, orig_skill_type: &str) -> Vec<String> {
+        self.regard_as_skill_types
+            .iter()
+            .filter_map(|((r_tid, r_orig, _), r_mapped)| {
+                if r_tid == actor_id && r_orig == orig_skill_type {
                     Some(r_mapped.clone())
                 } else {
                     None
@@ -725,6 +815,49 @@ impl PredicateWorld for BattleWorld {
         })
     }
 
+    fn is_in_charm_action(&self) -> bool {
+        self.in_charm_action
+    }
+
+    fn in_insert_action(&self) -> bool {
+        self.in_insert_action
+    }
+
+    fn is_control_skill_disabled(&self, entity_id: &str, control_skill_type: &str) -> bool {
+        let keys: &[&str] = match control_skill_type {
+            "ControlSkill02" => &["ControlSkill02", "BPSkill", "Skill"],
+            "ControlSkill03" => &["ControlSkill03", "Ultra"],
+            "ControlSkill01" | "" => &["ControlSkill01", "Normal", "Basic"],
+            other => return self.direct_skill_type_disables
+                .get(entity_id)
+                .is_some_and(|s| s.contains(other))
+                || self
+                    .modifier_engine
+                    .owner_modifier_uids_slice(entity_id, None)
+                    .iter()
+                    .any(|&u| {
+                        self.modifier_engine
+                            .get_modifier(u)
+                            .is_some_and(|m| !m.destroyed && m.disabled_skill_types.contains(other))
+                    }),
+        };
+        if self
+            .direct_skill_type_disables
+            .get(entity_id)
+            .is_some_and(|s| keys.iter().any(|k| s.contains(*k)))
+        {
+            return true;
+        }
+        self.modifier_engine
+            .owner_modifier_uids_slice(entity_id, None)
+            .iter()
+            .any(|&u| {
+                self.modifier_engine.get_modifier(u).is_some_and(|m| {
+                    !m.destroyed && keys.iter().any(|k| m.disabled_skill_types.contains(*k))
+                })
+            })
+    }
+
     fn has_infinite_monster_wave_left(&self) -> bool {
         if !self.is_infinite_wave {
             return false;
@@ -850,4 +983,3 @@ impl PredicateWorld for BattleWorld {
             .unwrap_or(0.0)
     }
 }
-

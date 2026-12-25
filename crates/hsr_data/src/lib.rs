@@ -359,4 +359,40 @@ mod tests {
         assert!(restored.get_ability("Test_Ability_A").is_some());
         assert!(restored.get_global_modifier("Test_Global_Mod").is_some());
     }
+
+    #[test]
+    fn test_load_character_with_ex_ranks_1308() {
+        let root = repo_tbgd_root();
+        if !root.join("ExcelOutput").is_dir() {
+            return;
+        }
+        let mut loader = GameDataLoader::new(&root);
+        loader.ensure_ability_index().expect("ability index");
+        let idx = loader.ability_index.as_deref().unwrap();
+        let spec = character::load_character_with_ex_ranks(
+            &mut loader.tables,
+            idx,
+            1308,
+            0,
+            None,
+            false,
+            &[],
+            &[130801],
+        )
+        .expect("load avatar 1308 with ex rank 130801");
+        assert!(
+            spec.extra_passive_abilities
+                .iter()
+                .any(|a| a == "Avatar_Acheron_00_ExRank01")
+                || spec
+                    .ability_names
+                    .iter()
+                    .any(|a| a == "Avatar_Acheron_00_ExRank01"),
+            "expected Avatar_Acheron_00_ExRank01 to be mounted"
+        );
+        assert!((spec.dynamic_floats[&-1686595397] - 3.0).abs() < 1e-6);
+        assert!((spec.dynamic_floats[&21888035] - 1.0).abs() < 1e-6);
+        assert!((spec.dynamic_floats[&-1736890338] - 1.0).abs() < 1e-6);
+        assert!((spec.dynamic_floats[&1968870696] - 0.8).abs() < 1e-6);
+    }
 }

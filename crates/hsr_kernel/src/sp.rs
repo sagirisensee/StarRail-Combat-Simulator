@@ -28,6 +28,12 @@ pub struct SPSummary {
 pub struct SkillPointManager {
     pub max_sp: i32,
     pub current_sp: i32,
+    /// Overflow above `max_sp` produced by the most recent positive BP gain.
+    /// This is the engine-side `CurrentBP(Dirty)` value: spending BP does not
+    /// clear it, while the next positive gain replaces it with that gain's
+    /// own overflow (zero when the gain fits below the cap).
+    #[serde(default)]
+    pub dirty_sp: i32,
     pub total_generated: i32,
     pub total_consumed: i32,
     pub total_wasted: i32,
@@ -46,6 +52,7 @@ impl SkillPointManager {
         Self {
             max_sp,
             current_sp: initial_sp.min(max_sp),
+            dirty_sp: 0,
             total_generated: 0,
             total_consumed: 0,
             total_wasted: 0,
@@ -92,6 +99,7 @@ impl SkillPointManager {
         let actual_gain = amount.min(self.max_sp - self.current_sp);
         let wasted = amount - actual_gain;
         self.current_sp += actual_gain;
+        self.dirty_sp = wasted.max(0);
         self.total_generated += amount;
         self.total_wasted += wasted;
 
@@ -142,5 +150,30 @@ mod tests {
         assert!(!sp.consume(6, "A", "超额", 15.0));
         let summary = sp.get_summary();
         assert_eq!(summary.net_balance, 3);
+    }
+
+    #[test]
+    fn test_dirty_bp_tracks_latest_gain_overflow_until_recovery() {
+        let mut sp = SkillPointManager::new(7, 11, false);
+        assert_eq!(sp.dirty_sp, 0);
+
+        // Ultimate gain 6 with 4 slots free banks 2 overflow points.
+        assert_eq!(sp.generate(6, "Sparkle", "Ultimate", 1.0), 4);
+        assert_eq!((sp.current_sp, sp.max_sp, sp.dirty_sp), (11, 11, 2));
+
+        // Spending opens slots but does not erase the pending overflow marker.
+        assert!(sp.consume(5, "Archer", "Skill", 2.0));
+        assert_eq!((sp.current_sp, sp.dirty_sp), (6, 2));
+
+        // The recovery grant fits under the cap and replaces Dirty with zero.
+        assert_eq!(sp.generate(1, "Sparkle", "ExtraBPRecovery", 3.0), 1);
+        assert_eq!((sp.current_sp, sp.dirty_sp), (7, 0));
+
+        // A new overflowing grant records the overflow of that grant only.
+        assert_eq!(sp.generate(6, "Sparkle", "UltimateAgain", 4.0), 4);
+        assert_eq!((sp.current_sp, sp.dirty_sp), (11, 2));
+        // A subsequent gain with zero free space records that whole gain.
+        assert_eq!(sp.generate(1, "Sparkle", "ExtraBPAtCap", 5.0), 0);
+        assert_eq!((sp.current_sp, sp.dirty_sp), (11, 1));
     }
 }

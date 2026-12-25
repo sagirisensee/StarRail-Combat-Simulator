@@ -12,8 +12,8 @@ use crate::vm::executor::{
     resolve_custom_str, AvatarChangeBlueprint, BattleEventBlueprint, BattleEventSkillMeta,
     BattleWorld, CommonSkillDef, DamageEventRecord, ElationSkillSpec, PendingAfterAttack,
     PendingElationEchoAdd, PendingElationStart, PendingElationUnit, PendingInsertAbility,
-    PendingInsertAction, ScheduledPayload, ServantBlueprint, SkillPropertyOverride,
-    SummonMonsterBlueprint,
+    PendingInsertAction, PendingInsertElationUnit, ScheduledPayload, ServantBlueprint,
+    SkillPropertyOverride, SummonMonsterBlueprint,
 };
 use crate::vm::ir::{
     parse_hash_from_value, parse_postfix_expr, CompiledAbilityBundle, DynamicFloatSpec,
@@ -385,11 +385,7 @@ impl BattleWorld {
             self.action_template_tags.push(tpl_name.to_string());
         }
         let saved_td = ctx.template_dynamics.clone();
-        let saved_ld = if ctx.local_dynamics.is_empty() {
-            None
-        } else {
-            Some(ctx.local_dynamics.clone())
-        };
+        let mut shadowed_ld: Vec<(i32, Option<f64>)> = Vec::new();
         let saved_cs = if ctx.custom_strings.is_empty() {
             None
         } else {
@@ -444,7 +440,10 @@ impl BattleWorld {
                 td.entry(-949434255).or_insert(-1.0);
             }
             for (h, v) in eval_dyns {
-                ctx.local_dynamics.insert(h, v);
+                let prev = ctx.local_dynamics.insert(h, v);
+                if !shadowed_ld.iter().any(|(k, _)| *k == h) {
+                    shadowed_ld.push((h, prev));
+                }
                 td.insert(h, v);
             }
         }
@@ -481,10 +480,12 @@ impl BattleWorld {
         };
 
         ctx.template_dynamics = saved_td;
-        if let Some(p) = saved_ld {
-            ctx.local_dynamics = p;
-        } else if !ctx.local_dynamics.is_empty() {
-            ctx.local_dynamics.clear();
+        for (h, prev) in shadowed_ld.into_iter().rev() {
+            if let Some(pv) = prev {
+                ctx.local_dynamics.insert(h, pv);
+            } else {
+                ctx.local_dynamics.remove(&h);
+            }
         }
         if let Some(p) = saved_cs {
             ctx.custom_strings = p;
@@ -518,11 +519,7 @@ impl BattleWorld {
             return Ok(());
         };
         let saved_td = ctx.template_dynamics.clone();
-        let saved_ld = if ctx.local_dynamics.is_empty() {
-            None
-        } else {
-            Some(ctx.local_dynamics.clone())
-        };
+        let mut shadowed_ld: Vec<(i32, Option<f64>)> = Vec::new();
         let saved_cs = if ctx.custom_strings.is_empty() {
             None
         } else {
@@ -553,7 +550,10 @@ impl BattleWorld {
                     td.entry(-949434255).or_insert(-1.0);
                 }
                 for &(h, v) in &stack_buf[..n_dyns] {
-                    ctx.local_dynamics.insert(h, v);
+                    let prev = ctx.local_dynamics.insert(h, v);
+                    if !shadowed_ld.iter().any(|(k, _)| *k == h) {
+                        shadowed_ld.push((h, prev));
+                    }
                     td.insert(h, v);
                 }
             } else {
@@ -586,10 +586,12 @@ impl BattleWorld {
         };
 
         ctx.template_dynamics = saved_td;
-        if let Some(p) = saved_ld {
-            ctx.local_dynamics = p;
-        } else if !ctx.local_dynamics.is_empty() {
-            ctx.local_dynamics.clear();
+        for (h, prev) in shadowed_ld.into_iter().rev() {
+            if let Some(pv) = prev {
+                ctx.local_dynamics.insert(h, pv);
+            } else {
+                ctx.local_dynamics.remove(&h);
+            }
         }
         if let Some(p) = saved_cs {
             ctx.custom_strings = p;
@@ -2319,8 +2321,15 @@ impl BattleWorld {
                         .filter(|sid| !sid.is_empty() && sid != &main_id)
                         .collect();
                     if rel == "HPShare" {
+                        let can_make_sub_die = map
+                            .get("CanMakeSubDie")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
                         for sid in &valid_subs {
                             self.hp_shared_groups.insert(sid.clone(), main_id.clone());
+                            if !can_make_sub_die {
+                                self.hp_shared_no_sub_die.insert(sid.clone());
+                            }
                         }
                     } else {
                         let grp = self.relation_groups.entry(rel.clone()).or_default();
@@ -2369,6 +2378,7 @@ impl BattleWorld {
                     if rel == "HPShare" {
                         self.hp_shared_groups.retain(|sid, mid| {
                             if targets.contains(sid) || targets.contains(mid) {
+                                self.hp_shared_no_sub_die.remove(sid);
                                 removed.push((sid.clone(), mid.clone()));
                                 false
                             } else {
@@ -2859,7 +2869,26 @@ impl BattleWorld {
             }
 
             "NKLOMENKLHK" => {
-                // Parity with Python UNRESOLVED_OBFUSCATED_TASK_TYPES (explicit no-op).
+                self.sync_views_fast();
+                let targets = if map.contains_key("HILNFHCPEAD") {
+                    resolve_target_type(self, map.get("HILNFHCPEAD"), ctx)
+                } else {
+                    vec![ctx.caster_id.clone()]
+                };
+                let kname = str_val(map.get("FHLJGDGMMHK"));
+                if !kname.is_empty() {
+                    let is_cur = kname.contains("CurrentCount");
+                    let cur_h = dotnet_hash(&kname);
+                    let max_h = dotnet_hash(&kname.replace("CurrentCount", "MaxCount"));
+                    for tid in targets {
+                        if tid.is_empty() {
+                            continue;
+                        }
+                        if is_cur || !self.entity_assist_counter_keys.contains_key(&tid) {
+                            self.entity_assist_counter_keys.insert(tid, (cur_h, max_h));
+                        }
+                    }
+                }
             }
 
             "DFDELJOIGBJ" => {
@@ -3059,6 +3088,19 @@ impl BattleWorld {
         self.sync_views_fast();
         let targets: Vec<String> = resolve_target_type(self, map.get("TargetType"), ctx)
             .into_iter()
+            .map(|mut tid| {
+                for _ in 0..8 {
+                    if let Some(next) = self.action_delay_redirects.get(&tid) {
+                        if next == &tid || next.is_empty() {
+                            break;
+                        }
+                        tid = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                tid
+            })
             .filter(|tid| {
                 !self.get_entity(tid).is_some_and(|e| {
                     !e.action_state_false_keys.is_empty()
@@ -3761,6 +3803,32 @@ impl BattleWorld {
             let sk_idx = self.eval_dynamic_value(map.get("SkillIndex"), ctx, 0.0).round() as isize;
             if sk_idx >= 0 {
                 let idx = sk_idx as usize;
+                let custom_tags: Vec<String> = map
+                    .get("CustomTags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| str_val(Some(v)))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let raw_prio = map
+                    .get("InsertActionPriority")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let ins_cat = if map.get("AutoCast").and_then(Value::as_bool).unwrap_or(false) {
+                    ActionScheduleCategory::AutoSkill
+                } else if raw_prio == "Character_ChainSkill" {
+                    ActionScheduleCategory::ImmediateExtraTurn
+                } else {
+                    ActionScheduleCategory::ReservedExtraTurn
+                };
+                let can_insert_ultra_skill = map
+                    .get("CanInsertUltraSkill")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let on_abort = map.get("OnInsertAbort").cloned();
                 for actor_id in actors {
                     if actor_id == "__LEVEL__" {
                         continue;
@@ -3772,8 +3840,21 @@ impl BattleWorld {
                         .cloned();
                     if let Some((entry_ab, sk_type)) = entry {
                         if !entry_ab.is_empty() {
+                            let is_insert_action = map
+                                .get("$type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.ends_with("TurnInsertAction"));
+                            let ins_name = custom_tags
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| entry_ab.clone());
                             if let Some(limit) = pre_check_limit {
-                                let cur = self.count_pending_actions(&actor_id, &entry_ab);
+                                let check_key = if is_insert_action {
+                                    ins_name.as_str()
+                                } else {
+                                    entry_ab.as_str()
+                                };
+                                let cur = self.count_pending_actions(&actor_id, check_key);
                                 if cur >= limit {
                                     continue;
                                 }
@@ -3783,22 +3864,64 @@ impl BattleWorld {
                             } else {
                                 sk_type
                             };
-                            let mut pctx = ctx.clone();
-                            pctx.param_entity_id = Some(actor_id.clone());
-                            self.enqueue_insert_ability(PendingInsertAbility {
-                                actor_id,
-                                ability_name: entry_ab,
-                                target_ids: targets.clone(),
-                                priority_key: prio.clone(),
-                                skill_type: st.clone(),
-                                attack_type: st,
-                                dynamic_values: dvals.clone(),
-                                custom_strings: dstrs.clone(),
-                                abort_behavior_flags: abort_behavior_flags.clone(),
-                                active_predicate: active_predicate.clone(),
-                                pred_ctx: Some(pctx),
-                                allow_limbo,
-                            });
+                            if is_insert_action {
+                                let is_dummy = self
+                                    .get_entity(&actor_id)
+                                    .is_some_and(|e| e.is_dummy);
+                                let actor_cat = if is_dummy {
+                                    ActionScheduleCategory::ImmediateExtraTurn
+                                } else {
+                                    ins_cat
+                                };
+                                let mut pctx = ctx.clone();
+                                pctx.param_entity_id = Some(actor_id.clone());
+                                if self.diag.trace_enabled {
+                                    self.diag.delay_diag.push((
+                                        self.current_av,
+                                        actor_id.clone(),
+                                        0.0,
+                                        0.0,
+                                        format!("insert_act({ins_name})"),
+                                        self.current_turn_entity.clone().unwrap_or_default(),
+                                        targets.clone(),
+                                    ));
+                                }
+                                self.enqueue_insert_action(PendingInsertAction {
+                                    actor_id,
+                                    name: ins_name,
+                                    action_kind: ActionKind::Skill,
+                                    category: actor_cat,
+                                    target_ids: targets.clone(),
+                                    custom_tags: custom_tags.clone(),
+                                    active_predicate: active_predicate.clone(),
+                                    on_insert_abort: on_abort.clone(),
+                                    pred_ctx: pctx,
+                                    abort_on_wave_clear: false,
+                                    emit_insert_events: true,
+                                    can_insert_ultra_skill,
+                                    override_ability: Some((entry_ab, st)),
+                                    abort_behavior_flags: abort_behavior_flags.clone(),
+                                    dynamic_values: dvals.clone(),
+                                    custom_strings: dstrs.clone(),
+                                });
+                            } else {
+                                let mut pctx = ctx.clone();
+                                pctx.param_entity_id = Some(actor_id.clone());
+                                self.enqueue_insert_ability(PendingInsertAbility {
+                                    actor_id,
+                                    ability_name: entry_ab,
+                                    target_ids: targets.clone(),
+                                    priority_key: prio.clone(),
+                                    skill_type: st.clone(),
+                                    attack_type: st,
+                                    dynamic_values: dvals.clone(),
+                                    custom_strings: dstrs.clone(),
+                                    abort_behavior_flags: abort_behavior_flags.clone(),
+                                    active_predicate: active_predicate.clone(),
+                                    pred_ctx: Some(pctx),
+                                    allow_limbo,
+                                });
+                            }
                         }
                     }
                 }
@@ -3872,7 +3995,149 @@ impl BattleWorld {
                         abort_on_wave_clear: false,
                         emit_insert_events: true,
                         can_insert_ultra_skill,
+                        override_ability: None,
+                        abort_behavior_flags: abort_behavior_flags.clone(),
+                        dynamic_values: dvals.clone(),
+                        custom_strings: dstrs.clone(),
                     });
+                }
+            }
+        } else if let Some(st_obj) = map.get("SkillTag").and_then(Value::as_object) {
+            let ei = st_obj
+                .get("EnumIndex")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+                .unwrap_or(0) as i32;
+            let tv = st_obj
+                .get("Value")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+                .unwrap_or(0) as i32;
+            let custom_tags: Vec<String> = map
+                .get("CustomTags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| str_val(Some(v)))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let raw_prio = map
+                .get("InsertActionPriority")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ins_cat = if map.get("AutoCast").and_then(Value::as_bool).unwrap_or(false) {
+                ActionScheduleCategory::AutoSkill
+            } else if raw_prio == "Character_ChainSkill" {
+                ActionScheduleCategory::ImmediateExtraTurn
+            } else {
+                ActionScheduleCategory::ReservedExtraTurn
+            };
+            let can_insert_ultra_skill = map
+                .get("CanInsertUltraSkill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let on_abort = map.get("OnInsertAbort").cloned();
+            let is_insert_action = map
+                .get("$type")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.ends_with("TurnInsertAction"));
+            for actor_id in actors {
+                if actor_id.is_empty() || actor_id == "__LEVEL__" {
+                    continue;
+                }
+                let matched_sk_key = self.get_entity(&actor_id).and_then(|e| {
+                    e.skill_tags
+                        .iter()
+                        .find(|(_, tags)| tags.contains(&(ei, tv)))
+                        .map(|(k, _)| k.clone())
+                });
+                let entry = matched_sk_key.as_ref().and_then(|sk_key| {
+                    self.entity_skills_by_key
+                        .get(&actor_id)
+                        .and_then(|m| m.get(sk_key))
+                        .cloned()
+                });
+                if let Some((entry_ab, sk_type)) = entry {
+                    if !entry_ab.is_empty() {
+                        let ins_name = custom_tags
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| entry_ab.clone());
+                        if let Some(limit) = pre_check_limit {
+                            let check_key = if is_insert_action {
+                                ins_name.as_str()
+                            } else {
+                                entry_ab.as_str()
+                            };
+                            let cur = self.count_pending_actions(&actor_id, check_key);
+                            if cur >= limit {
+                                continue;
+                            }
+                        }
+                        let st = if sk_type.is_empty() {
+                            "Assist".to_string()
+                        } else {
+                            sk_type
+                        };
+                        if is_insert_action {
+                            let is_dummy = self
+                                .get_entity(&actor_id)
+                                .is_some_and(|e| e.is_dummy);
+                            let actor_cat = if is_dummy {
+                                ActionScheduleCategory::ImmediateExtraTurn
+                            } else {
+                                ins_cat
+                            };
+                            let mut pctx = ctx.clone();
+                            pctx.param_entity_id = Some(actor_id.clone());
+                            if self.diag.trace_enabled {
+                                self.diag.delay_diag.push((
+                                    self.current_av,
+                                    actor_id.clone(),
+                                    0.0,
+                                    0.0,
+                                    format!("insert_act({ins_name})"),
+                                    self.current_turn_entity.clone().unwrap_or_default(),
+                                    targets.clone(),
+                                ));
+                            }
+                            self.enqueue_insert_action(PendingInsertAction {
+                                actor_id,
+                                name: ins_name,
+                                action_kind: ActionKind::Skill,
+                                category: actor_cat,
+                                target_ids: targets.clone(),
+                                custom_tags: custom_tags.clone(),
+                                active_predicate: active_predicate.clone(),
+                                on_insert_abort: on_abort.clone(),
+                                pred_ctx: pctx,
+                                abort_on_wave_clear: false,
+                                emit_insert_events: true,
+                                can_insert_ultra_skill,
+                                override_ability: Some((entry_ab, st)),
+                                abort_behavior_flags: abort_behavior_flags.clone(),
+                                dynamic_values: dvals.clone(),
+                                custom_strings: dstrs.clone(),
+                            });
+                        } else {
+                            let mut pctx = ctx.clone();
+                            pctx.param_entity_id = Some(actor_id.clone());
+                            self.enqueue_insert_ability(PendingInsertAbility {
+                                actor_id,
+                                ability_name: entry_ab,
+                                target_ids: targets.clone(),
+                                priority_key: prio.clone(),
+                                skill_type: st.clone(),
+                                attack_type: st,
+                                dynamic_values: dvals.clone(),
+                                custom_strings: dstrs.clone(),
+                                abort_behavior_flags: abort_behavior_flags.clone(),
+                                active_predicate: active_predicate.clone(),
+                                pred_ctx: Some(pctx),
+                                allow_limbo,
+                            });
+                        }
+                    }
                 }
             }
         } else {
@@ -3935,6 +4200,10 @@ impl BattleWorld {
                     abort_on_wave_clear: true,
                     emit_insert_events: true,
                     can_insert_ultra_skill,
+                    override_ability: None,
+                    abort_behavior_flags: abort_behavior_flags.clone(),
+                    dynamic_values: dvals.clone(),
+                    custom_strings: dstrs.clone(),
                 });
             }
         }
@@ -4183,6 +4452,204 @@ impl BattleWorld {
                 self.ready_queue.retain(|n| n != &tid);
                 self.natural_due_names.remove(&tid);
             }
+        }
+        Ok(())
+    }
+
+    /// Obfuscated standalone elation skill insert (`BIKKDNAMGMG`).
+    pub(crate) fn exec_arm_bikkdnamgmg(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        ctx: &mut ExecutionContext,
+    ) -> Result<(), String> {
+        self.sync_views_fast();
+        let raw_targets = if let Some(spec) = map.get("HILNFHCPEAD") {
+            resolve_target_type(self, Some(spec), ctx)
+        } else if let Some(spec) = map.get("MAGHKLPOJJJ") {
+            resolve_target_type(self, Some(spec), ctx)
+        } else {
+            vec![ctx.caster_id.clone()]
+        };
+        let desired_tag: Option<(i32, i32)> = map.get("AGOHEFBOPNO").and_then(|v| {
+            let obj = v.as_object()?;
+            let ei = obj.get("EnumIndex").and_then(Value::as_i64)? as i32;
+            let ev = obj.get("Value").and_then(Value::as_i64)? as i32;
+            Some((ei, ev))
+        });
+        let abort_behavior_flags: Vec<String> = map
+            .get("HMOBDKGBECE")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let on_abort = map.get("OMFLDIGGPHC").cloned();
+        let param_strings: Vec<String> = map
+            .get("PJGLPMGOLPK")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        let s = match v {
+                            Value::String(s) => s.as_str(),
+                            Value::Object(o) => o.get("Value").and_then(Value::as_str)?,
+                            _ => return None,
+                        };
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(s.to_string())
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let override_points = self.eval_dynamic_value(map.get("CKLLHFKPACB"), ctx, -1.0);
+        let mut dynamic_values = FxHashMap::default();
+        if let Some(Value::Object(dmap)) = map.get("FMCJJBALBEN") {
+            for (dk, dv) in dmap {
+                dynamic_values.insert(dotnet_hash(dk), self.eval_dynamic_value(Some(dv), ctx, 0.0));
+            }
+        }
+        let run_abort = |world: &mut BattleWorld,
+                         on_abort_opt: &Option<Value>,
+                         base_ctx: &ExecutionContext,
+                         tid: &str|
+         -> Result<(), String> {
+            if let Some(Value::Array(arr)) = on_abort_opt {
+                let mut actx = base_ctx.clone();
+                actx.caster_id = tid.to_string();
+                world.execute_tasks(arr, &mut actx)?;
+            }
+            Ok(())
+        };
+
+        for (idx, tid) in raw_targets.into_iter().enumerate() {
+            if tid.is_empty() || tid == "__LEVEL__" {
+                continue;
+            }
+            let ent_ok = self.get_entity(&tid).is_some_and(|e| {
+                (e.current_hp > 0.0 || e.is_infinite_hp)
+                    && !(e.avatar_change_target_id.is_some() && !e.is_enemy)
+            });
+            let blocked = !abort_behavior_flags.is_empty()
+                && abort_behavior_flags
+                    .iter()
+                    .any(|f| self.modifier_engine.has_behavior_flag(&tid, f, None));
+            if !ent_ok || blocked {
+                run_abort(self, &on_abort, ctx, &tid)?;
+                continue;
+            }
+            let chosen_unit: Option<PendingElationUnit> = {
+                let ent = self.get_entity(&tid);
+                let sk_list = self.entity_elation_skills.get(&tid);
+                if let (Some(ent), Some(sk_list)) = (ent, sk_list) {
+                    let mut tag_match: Option<&ElationSkillSpec> = None;
+                    let mut default_match: Option<&ElationSkillSpec> = None;
+                    let mut first_sk: Option<&ElationSkillSpec> = None;
+                    for sk in sk_list {
+                        let is_removed = ent
+                            .removed_skill_tags
+                            .get(&sk.sk_name)
+                            .is_some_and(|tags| {
+                                if let Some(dt) = desired_tag {
+                                    tags.contains(&dt)
+                                } else {
+                                    tags.contains(&(8, 1))
+                                }
+                            });
+                        if is_removed {
+                            continue;
+                        }
+                        if first_sk.is_none() {
+                            first_sk = Some(sk);
+                        }
+                        if let Some(dt) = desired_tag {
+                            let has_tag = ent
+                                .skill_tags
+                                .get(&sk.sk_name)
+                                .is_some_and(|tags| tags.contains(&dt))
+                                || (dt == (8, 1) && sk.has_static_8_1);
+                            if has_tag {
+                                tag_match = Some(sk);
+                                break;
+                            }
+                        }
+                        let has_8_1 = ent
+                            .skill_tags
+                            .get(&sk.sk_name)
+                            .is_some_and(|tags| tags.contains(&(8, 1)))
+                            || sk.has_static_8_1;
+                        if default_match.is_none() && has_8_1 {
+                            default_match = Some(sk);
+                        }
+                    }
+                    tag_match
+                        .or(default_match)
+                        .or(first_sk)
+                        .filter(|sk| !sk.entry_ability.is_empty())
+                        .map(|sk| PendingElationUnit {
+                            tid: tid.clone(),
+                            sk_name: sk.sk_name.clone(),
+                            entry_ab: sk.entry_ability.clone(),
+                            skill_id: sk.skill_id,
+                            sp_base: sk.sp_base,
+                            attack_type: sk.attack_type.clone(),
+                            prio: sk.priority,
+                            orig_idx: idx,
+                            target_type: sk.target_type.clone(),
+                        })
+                } else {
+                    None
+                }
+            };
+            let Some(unit) = chosen_unit else {
+                run_abort(self, &on_abort, ctx, &tid)?;
+                continue;
+            };
+            let pid = self.next_payload_id;
+            self.next_payload_id += 1;
+            let entry_ab = unit.entry_ab.clone();
+            let skill_id = unit.skill_id;
+            self.scheduled_payloads.insert(
+                pid,
+                ScheduledPayload::InsertElationUnit {
+                    item: PendingInsertElationUnit {
+                        unit,
+                        param_strings: param_strings.clone(),
+                        override_points,
+                        abort_behavior_flags: abort_behavior_flags.clone(),
+                        on_abort: on_abort.clone(),
+                        dynamic_values: dynamic_values.clone(),
+                        pred_ctx: ctx.clone(),
+                    },
+                },
+            );
+            let sw = self.build_enqueue_scheduler_world();
+            self.scheduler.enqueue(
+                &sw,
+                ScheduledActionIntent {
+                    payload_id: pid,
+                    actor_id: tid,
+                    name: entry_ab,
+                    category: ActionScheduleCategory::ElationSkill,
+                    phase: FollowUpPhase::Normal,
+                    action_kind: ActionKind::Talent,
+                    skill_id: skill_id.max(0) as u32,
+                    enqueue_seq: 0,
+                    publish_execute_event: false,
+                    preempt_follow_up: false,
+                    immediate_priority: 10,
+                    priority_key: Some("UseElationSkill".to_string()),
+                    allow_limbo: false,
+                    abort_on_wave_clear: false,
+                    has_dead_abort: true,
+                },
+            );
         }
         Ok(())
     }

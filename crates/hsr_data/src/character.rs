@@ -35,6 +35,7 @@ pub struct CompiledCharacterSpec {
     pub uses_special_sp: bool,
     pub enhanced: bool,
     pub ability_stance_lists: FxHashMap<String, Vec<f64>>,
+    pub ability_stance_damage_types: FxHashMap<String, Option<String>>,
     pub disabled_traces: FxHashSet<String>,
 }
 
@@ -68,6 +69,8 @@ pub fn ability_none_default(hash: i32) -> Option<f64> {
 pub fn avatar_none_default(hash: i32) -> Option<f64> {
     match hash {
         -892802453 => Some(1.0),
+        1179583071 => Some(100.0), // Mydeimos Vendetta Charge threshold (ReadInfo: None, never written)
+        -1111177341 => Some(100.0), // Mydeimos Trace 3 per-100-HP step divisor (ReadInfo: None, never written)
         _ => None,
     }
 }
@@ -385,16 +388,59 @@ pub fn resolve_avatar_dynamic_floats(
     enhanced: bool,
     disabled_traces: &FxHashSet<String>,
 ) -> io::Result<FxHashMap<i32, f64>> {
+    resolve_avatar_dynamic_floats_with_ex_ranks(
+        tables,
+        avatar_id,
+        config_dict,
+        eidolon,
+        skill_levels,
+        enhanced,
+        disabled_traces,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_avatar_dynamic_floats_with_ex_ranks(
+    tables: &mut ExcelTables,
+    avatar_id: i64,
+    config_dict: &Value,
+    eidolon: i64,
+    skill_levels: &FxHashMap<i64, i64>,
+    enhanced: bool,
+    disabled_traces: &FxHashSet<String>,
+    ex_ranks: &[i64],
+) -> io::Result<FxHashMap<i32, f64>> {
     tables.ensure_avatars()?;
     tables.ensure_avatar_skills()?;
     tables.ensure_avatar_trees()?;
     tables.ensure_ranks()?;
+    tables.ensure_ex_ranks()?;
 
     let av = tables
         .get_avatar_config(avatar_id, enhanced)?
         .unwrap_or(Value::Null);
     let av_skills = tables.avatar_skills.as_ref().unwrap();
     let ranks = tables.ranks.as_ref().unwrap();
+    let ex_rank_rows = tables.ex_ranks.as_ref().unwrap();
+
+    let mut ex_rank_params: FxHashMap<String, Vec<f64>> = FxHashMap::default();
+    if !ex_ranks.is_empty() {
+        if let Some(rows) = ex_rank_rows.get(&avatar_id) {
+            for r in rows {
+                let ex_id = unwrap_excel_i64(r.get("PHFMCACHFIJ"), 0);
+                if ex_ranks.contains(&ex_id) {
+                    let ex_num = ex_id % 100;
+                    let params = r
+                        .get("NNACKOBKFGE")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().map(|v| unwrap_excel_f64(Some(v), 0.0)).collect())
+                        .unwrap_or_default();
+                    ex_rank_params.insert(format!("ExRank{ex_num:02}"), params);
+                }
+            }
+        }
+    }
 
     let mut trigger_to_skill: FxHashMap<String, &Value> = FxHashMap::default();
     if let Some(slist) = av.get("SkillList").and_then(Value::as_array) {
@@ -459,14 +505,20 @@ pub fn resolve_avatar_dynamic_floats(
                 .and_then(|plist| plist.get(idx))
                 .map(|p| unwrap_excel_f64(Some(p), 0.0))
                 .unwrap_or(0.0),
-            "SkillRank" => rank_map
-                .get(tkey)
-                .filter(|r| unwrap_excel_i64(r.get("Rank"), 99) <= eidolon)
-                .and_then(|r| r.get("Param"))
-                .and_then(Value::as_array)
-                .and_then(|plist| plist.get(idx))
-                .map(|p| unwrap_excel_f64(Some(p), 0.0))
-                .unwrap_or(0.0),
+            "SkillRank" => {
+                if let Some(plist) = ex_rank_params.get(tkey) {
+                    plist.get(idx).copied().unwrap_or(0.0)
+                } else {
+                    rank_map
+                        .get(tkey)
+                        .filter(|r| unwrap_excel_i64(r.get("Rank"), 99) <= eidolon)
+                        .and_then(|r| r.get("Param"))
+                        .and_then(Value::as_array)
+                        .and_then(|plist| plist.get(idx))
+                        .map(|p| unwrap_excel_f64(Some(p), 0.0))
+                        .unwrap_or(0.0)
+                }
+            }
             "SkillTreeParam" => {
                 if disabled_traces.contains(tkey) {
                     0.0
@@ -744,6 +796,55 @@ fn build_ability_stance_lists(
     out
 }
 
+fn build_ability_stance_damage_types(
+    skill_ids: &[i64],
+    eff_levels: &FxHashMap<i64, i64>,
+    skill_rows: &FxHashMap<(i64, i64), Value>,
+    skill_ability_list: &[Value],
+    top_ability_list: &[String],
+) -> FxHashMap<String, Option<String>> {
+    let mut trigger_to_sdt: FxHashMap<String, Option<String>> = FxHashMap::default();
+    for &sid in skill_ids {
+        let lv = eff_levels.get(&sid).copied().unwrap_or(1);
+        let Some(row) = skill_rows.get(&(sid, lv)).or_else(|| skill_rows.get(&(sid, 1))) else {
+            continue;
+        };
+        let tkey = row
+            .get("SkillTriggerKey")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if tkey.is_empty() {
+            continue;
+        }
+        let sdt = row
+            .get("StanceDamageType")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        trigger_to_sdt.insert(tkey.to_string(), sdt);
+    }
+    let mut out = FxHashMap::default();
+    for ab_name in top_ability_list {
+        if !ab_name.is_empty() {
+            out.insert(ab_name.clone(), None);
+        }
+    }
+    for item in skill_ability_list {
+        let sk_key = item.get("Skill").and_then(Value::as_str).unwrap_or("");
+        let sdt = trigger_to_sdt.get(sk_key).cloned().flatten();
+        if let Some(ab_arr) = item.get("AbilityList").and_then(Value::as_array) {
+            for ab_v in ab_arr {
+                if let Some(ab_name) = ab_v.as_str() {
+                    if !ab_name.is_empty() {
+                        out.insert(ab_name.to_string(), sdt.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn node_uses_special_sp(node: &Value) -> bool {
     match node {
         Value::Object(obj) => {
@@ -776,10 +877,34 @@ pub fn load_character(
     enhanced: bool,
     disabled_traces: &[String],
 ) -> io::Result<CompiledCharacterSpec> {
+    load_character_with_ex_ranks(
+        tables,
+        ability_index,
+        avatar_id,
+        eidolon,
+        trained_levels,
+        enhanced,
+        disabled_traces,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_character_with_ex_ranks(
+    tables: &mut ExcelTables,
+    ability_index: &AbilityIndex,
+    avatar_id: i64,
+    eidolon: i64,
+    trained_levels: Option<&FxHashMap<String, i64>>,
+    enhanced: bool,
+    disabled_traces: &[String],
+    ex_ranks: &[i64],
+) -> io::Result<CompiledCharacterSpec> {
     tables.ensure_avatars()?;
     tables.ensure_servants()?;
     tables.ensure_avatar_trees()?;
     tables.ensure_ranks()?;
+    tables.ensure_ex_ranks()?;
     tables.ensure_avatar_skills()?;
 
     let av = tables
@@ -810,7 +935,7 @@ pub fn load_character(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let dyn_floats = resolve_avatar_dynamic_floats(
+    let dyn_floats = resolve_avatar_dynamic_floats_with_ex_ranks(
         tables,
         avatar_id,
         &cfg,
@@ -818,6 +943,7 @@ pub fn load_character(
         &eff_levels,
         enhanced,
         &disabled_set,
+        ex_ranks,
     )?;
 
     let mut ability_names: Vec<String> = cfg
@@ -935,6 +1061,32 @@ pub fn load_character(
         }
     }
 
+    if !ex_ranks.is_empty() {
+        let ex_rank_rows = tables.ex_ranks.as_ref().unwrap();
+        if let Some(rows) = ex_rank_rows.get(&avatar_id) {
+            for r in rows {
+                let ex_id = unwrap_excel_i64(r.get("PHFMCACHFIJ"), 0);
+                if !ex_ranks.contains(&ex_id) {
+                    continue;
+                }
+                if let Some(Value::Array(arr)) = r.get("NNFEGHLLEPH") {
+                    for ab_v in arr {
+                        let ab_s = ab_v.as_str().unwrap_or("").trim();
+                        if !ab_s.is_empty()
+                            && !base_ability_set.contains(ab_s)
+                            && extra_seen.insert(ab_s.to_string())
+                        {
+                            extra_passives.push(ab_s.to_string());
+                            if !ability_names.contains(&ab_s.to_string()) {
+                                ability_names.push(ab_s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut uses_special_sp = false;
     for ab_name in &ability_names {
         if let Some(ab) = ability_index.get_ability(ab_name) {
@@ -961,6 +1113,23 @@ pub fn load_character(
         tables.avatar_skills.as_ref().unwrap(),
         sa_slice,
     );
+    let top_ability_list: Vec<String> = cfg
+        .get("AbilityList")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let ability_stance_damage_types = build_ability_stance_damage_types(
+        &skill_ids,
+        &eff_levels,
+        tables.avatar_skills.as_ref().unwrap(),
+        sa_slice,
+        &top_ability_list,
+    );
 
     let servant_id = 10000 + avatar_id;
     let has_servant = tables.servants.as_ref().unwrap().contains_key(&servant_id);
@@ -979,6 +1148,7 @@ pub fn load_character(
         uses_special_sp,
         enhanced,
         ability_stance_lists,
+        ability_stance_damage_types,
         disabled_traces: disabled_set,
     })
 }
@@ -1037,6 +1207,7 @@ pub fn load_servant(
                 .collect()
         })
         .unwrap_or_default();
+    let top_ability_list = ability_names.clone();
     if let Some(sa_list) = cfg.get("SkillAbilityList").and_then(Value::as_array) {
         for item in sa_list {
             if let Some(ab_arr) = item.get("AbilityList").and_then(Value::as_array) {
@@ -1068,6 +1239,13 @@ pub fn load_servant(
         tables.servant_skills.as_ref().unwrap(),
         sa_slice,
     );
+    let ability_stance_damage_types = build_ability_stance_damage_types(
+        &skill_ids,
+        &eff_levels,
+        tables.servant_skills.as_ref().unwrap(),
+        sa_slice,
+        &top_ability_list,
+    );
 
     Ok(CompiledCharacterSpec {
         unit_id: servant_id,
@@ -1083,6 +1261,7 @@ pub fn load_servant(
         uses_special_sp: false,
         enhanced: false,
         ability_stance_lists,
+        ability_stance_damage_types,
         disabled_traces: FxHashSet::default(),
     })
 }

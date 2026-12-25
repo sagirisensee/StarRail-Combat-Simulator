@@ -31,6 +31,9 @@ pub struct ExecutionContext {
     pub template_dynamics: Option<Arc<FxHashMap<i32, f64>>>,
     pub damage_data: Option<FxHashMap<String, f64>>,
     pub damage_meta: Option<FxHashMap<String, String>>,
+    /// Defender whose damage resolution is currently active. Post-hit-all
+    /// callbacks observe the final defender processed by the enclosing damage.
+    pub current_damage_defender: Option<String>,
     pub damage_tags: Vec<String>,
     pub heal_data: Option<FxHashMap<String, f64>>,
     pub callback_modifier_name: String,
@@ -46,6 +49,7 @@ pub struct ExecutionContext {
     pub current_attack_type: String,
     pub custom_strings: FxHashMap<String, String>,
     pub param_strings: Vec<String>,
+    pub sp_change_tags: Vec<(i32, i32)>,
     pub change_reason: String,
     pub custom_event_type: (i32, i32),
     pub change_raw_delta: f64,
@@ -53,6 +57,8 @@ pub struct ExecutionContext {
     pub attack_attacker_id: Option<String>,
     pub param_entity_stack: Vec<Option<String>>,
     pub template_param_sequences: Option<Arc<FxHashMap<String, Arc<[Value]>>>>,
+    pub suppress_damage_retarget_oracle: bool,
+    pub stack_property_force_refresh: bool,
 }
 
 impl ExecutionContext {
@@ -179,6 +185,9 @@ pub trait TargetWorld {
     fn override_turn_action_entity(&self) -> Option<&str> {
         None
     }
+    fn current_turn_skill_targets(&self) -> &[String] {
+        &[]
+    }
     fn named_targets(&self, name: &str) -> Option<&[String]> {
         let _ = name;
         None
@@ -274,6 +283,10 @@ pub trait TargetWorld {
         let _ = entity_id;
         false
     }
+    fn has_pending_deathrattle_action(&self, entity_id: &str) -> bool {
+        let _ = entity_id;
+        false
+    }
     fn resolve_global_target_alias(&self, name: &str) -> Option<&Value> {
         let _ = name;
         None
@@ -289,6 +302,9 @@ pub trait TargetWorld {
         _value_type: &str,
     ) -> f64 {
         0.0
+    }
+    fn modifier_status_count(&self, _entity_id: &str, _status_type: &str) -> usize {
+        0
     }
     fn entity_dynamic_value(&self, _entity_id: &str, _key_hash: i32) -> f64 {
         0.0
@@ -361,6 +377,9 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
     fn is_pending_dead_enemy(&self, entity_id: &str) -> bool {
         self.0.is_pending_dead_enemy(entity_id)
     }
+    fn has_pending_deathrattle_action(&self, entity_id: &str) -> bool {
+        self.0.has_pending_deathrattle_action(entity_id)
+    }
     fn resolve_global_target_alias(&self, name: &str) -> Option<&Value> {
         self.0.resolve_global_target_alias(name)
     }
@@ -374,6 +393,9 @@ impl<'a> TargetWorld for LimboOverrideWorld<'a> {
         value_type: &str,
     ) -> f64 {
         self.0.modifier_value_for_entity(entity_id, mod_name, value_type)
+    }
+    fn modifier_status_count(&self, entity_id: &str, status_type: &str) -> usize {
+        self.0.modifier_status_count(entity_id, status_type)
     }
     fn entity_dynamic_value(&self, entity_id: &str, key_hash: i32) -> f64 {
         self.0.entity_dynamic_value(entity_id, key_hash)
@@ -521,7 +543,9 @@ fn alive_enemies_full(
             }
             if !e.is_alive() {
                 let pending_dead_ok = include_pending_dead
-                    && world.is_pending_dead_enemy(&e.name)
+                    && (world.is_pending_dead_enemy(&e.name)
+                        || e.vm_limbo_pending
+                        || (e.in_deathrattle_limbo && world.has_pending_deathrattle_action(&e.name)))
                     && !e.not_in_formation;
                 let limbo_ok = pending_dead_ok
                     || ((has_living_wave_enemy
@@ -566,6 +590,20 @@ fn dummies_of(world: &dyn TargetWorld, eid: &str) -> Vec<String> {
         .iter()
         .filter(|e| {
             e.is_dummy
+                && e.is_alive()
+                && (e.summoner_name.as_deref() == Some(eid)
+                    || e.master_name.as_deref() == Some(eid))
+        })
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+fn battle_events_of(world: &dyn TargetWorld, eid: &str) -> Vec<String> {
+    world
+        .entities()
+        .iter()
+        .filter(|e| {
+            e.is_battle_event
                 && e.is_alive()
                 && (e.summoner_name.as_deref() == Some(eid)
                     || e.master_name.as_deref() == Some(eid))
@@ -903,6 +941,28 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                 .into_iter()
                 .collect()
         }
+        "TurnActionEntitySkillTarget" => {
+            let tgts = world.current_turn_skill_targets();
+            if !tgts.is_empty() {
+                tgts.to_vec()
+            } else if !ctx.skill_target_ids.is_empty() {
+                ctx.skill_target_ids.clone()
+            } else if !ctx.attack_target_ids.is_empty() {
+                ctx.attack_target_ids.clone()
+            } else {
+                ctx.ability_target_ids.clone()
+            }
+        }
+        "SkillPointEntity" => {
+            let tgts = world.current_turn_skill_targets();
+            tgts.first()
+                .or_else(|| ctx.skill_target_ids.first())
+                .or_else(|| ctx.attack_target_ids.first())
+                .or_else(|| ctx.ability_target_ids.first())
+                .cloned()
+                .into_iter()
+                .collect()
+        }
         "CurrentAimAtTarget" => ctx.ability_target_ids.first().cloned().into_iter().collect(),
         "AllLightTeam" | "AllLightMember" => alive_allies(world, ctx, false, false),
         "AllLightTeamIgnoreServant" => alive_avatars(world, ctx, false),
@@ -1224,6 +1284,13 @@ fn resolve_single_token(world: &dyn TargetWorld, token: &str, ctx: &ExecutionCon
                 let mut nxt = Vec::new();
                 for eid in &cur {
                     nxt.extend(summoner_of(world, eid));
+                }
+                cur = dedup_preserve(nxt);
+            }
+            "GetBattleEvent" => {
+                let mut nxt = Vec::new();
+                for eid in &cur {
+                    nxt.extend(battle_events_of(world, eid));
                 }
                 cur = dedup_preserve(nxt);
             }
@@ -1582,6 +1649,9 @@ pub fn resolve_target_type(
                 }
                 return Vec::new();
             }
+            if t == "RPG.GameCore.TargetFetchCurrentDamageDefender" {
+                return ctx.current_damage_defender.clone().into_iter().collect();
+            }
             if t == "RPG.GameCore.TargetFetchElationTimeAllTargets" {
                 return world.elation_time_units().to_vec();
             }
@@ -1768,6 +1838,21 @@ pub fn resolve_target_type(
                 }
                 return Vec::new();
             }
+            if t == "RPG.GameCore.TargetSelector" {
+                let matched = map
+                    .get("Predicate")
+                    .map(|pred| world.eval_filter_predicate(pred, ctx))
+                    .unwrap_or(false);
+                let branch = if matched {
+                    map.get("SuccTarget")
+                } else {
+                    map.get("FailTarget")
+                };
+                return match branch {
+                    Some(b) => resolve_target_type(world, Some(b), ctx),
+                    None => Vec::new(),
+                };
+            }
             if t == "RPG.GameCore.TargetSequence" {
                 if let Some(Value::Array(steps)) = map.get("Sequence") {
                     if steps.is_empty() {
@@ -1836,7 +1921,7 @@ pub fn resolve_target_type(
                                 } else {
                                     (
                                         sm.get("PropertyType").and_then(Value::as_str).unwrap_or("CurrentHP"),
-                                        sm.get("HighestFirst").and_then(Value::as_bool).unwrap_or(true),
+                                        sm.get("HighestFirst").and_then(Value::as_bool).unwrap_or(false),
                                     )
                                 };
                                 if sm.get("AliveOnly").and_then(Value::as_bool).unwrap_or(true) {
@@ -1943,36 +2028,45 @@ pub fn resolve_target_type(
                                 );
                             }
                             "RPG.GameCore.TargetShuffle" => {
-                                let dark_cands: Vec<String> = cur
-                                    .iter()
-                                    .filter(|cid| {
-                                        world.get_entity(cid).is_some_and(|e| e.is_enemy)
-                                    })
-                                    .cloned()
-                                    .collect();
-                                if !dark_cands.is_empty() {
-                                    if let Some(picked) = world.pick_enemy_retarget(&ctx.caster_id, &dark_cands) {
-                                        if let Some(pos) = cur.iter().position(|c| c == &picked) {
-                                            if pos > 0 {
-                                                let v = cur.remove(pos);
-                                                cur.insert(0, v);
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    let light_cands: Vec<String> = cur
+                                if !ctx.suppress_damage_retarget_oracle {
+                                    let dark_cands: Vec<String> = cur
                                         .iter()
                                         .filter(|cid| {
-                                            world.get_entity(cid).is_some_and(|e| !e.is_enemy)
+                                            world.get_entity(cid).is_some_and(|e| e.is_enemy)
                                         })
                                         .cloned()
                                         .collect();
-                                    if !light_cands.is_empty() {
-                                        if let Some(picked) = world.pick_ally_retarget(&ctx.caster_id, &light_cands) {
-                                            if let Some(pos) = cur.iter().position(|c| c == &picked) {
+                                    if dark_cands.len() >= 2 {
+                                        if let Some(picked) =
+                                            world.pick_enemy_retarget(&ctx.caster_id, &dark_cands)
+                                        {
+                                            if let Some(pos) = cur.iter().position(|c| c == &picked)
+                                            {
                                                 if pos > 0 {
                                                     let v = cur.remove(pos);
                                                     cur.insert(0, v);
+                                                }
+                                            }
+                                        }
+                                    } else if dark_cands.is_empty() {
+                                        let light_cands: Vec<String> = cur
+                                            .iter()
+                                            .filter(|cid| {
+                                                world.get_entity(cid).is_some_and(|e| !e.is_enemy)
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if light_cands.len() >= 2 {
+                                            if let Some(picked) = world
+                                                .pick_ally_retarget(&ctx.caster_id, &light_cands)
+                                            {
+                                                if let Some(pos) =
+                                                    cur.iter().position(|c| c == &picked)
+                                                {
+                                                    if pos > 0 {
+                                                        let v = cur.remove(pos);
+                                                        cur.insert(0, v);
+                                                    }
                                                 }
                                             }
                                         }
@@ -2065,6 +2159,35 @@ pub fn resolve_target_type(
                                         .unwrap_or(std::cmp::Ordering::Equal);
                                     if highest_first { ord.reverse() } else { ord }
                                 });
+                            }
+                            "RPG.GameCore.TargetSortByModifierStatusCount" => {
+                                let status_type = sm
+                                    .get("BuffStatus")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Debuff");
+                                let highest_first = sm
+                                    .get("HighestFirst")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                cur.sort_by(|a, b| {
+                                    let ca = world.modifier_status_count(a, status_type);
+                                    let cb = world.modifier_status_count(b, status_type);
+                                    let ord = ca.cmp(&cb);
+                                    if highest_first { ord.reverse() } else { ord }
+                                });
+                            }
+                            "RPG.GameCore.TargetMapSkillPointEntity" => {
+                                if !cur.is_empty() {
+                                    cur = world
+                                        .current_turn_skill_targets()
+                                        .first()
+                                        .or_else(|| ctx.skill_target_ids.first())
+                                        .or_else(|| ctx.attack_target_ids.first())
+                                        .or_else(|| ctx.ability_target_ids.first())
+                                        .cloned()
+                                        .into_iter()
+                                        .collect();
+                                }
                             }
                             "RPG.GameCore.TargetMapActionBarAdjoinEntityList" => {
                                 let contains_src = step
@@ -2344,13 +2467,14 @@ pub fn resolve_target_type(
                                                 }
                                                 "RPG.GameCore.TargetSortByProperty" => {
                                                     let prop = ssm
-                                                        .get("Property")
+                                                        .get("PropertyType")
+                                                        .or_else(|| ssm.get("Property"))
                                                         .and_then(Value::as_str)
                                                         .unwrap_or("CurrentHP");
                                                     let hi = ssm
                                                         .get("HighestFirst")
                                                         .and_then(Value::as_bool)
-                                                        .unwrap_or(true);
+                                                        .unwrap_or(false);
                                                     let va = world.entity_property(a, prop);
                                                     let vb = world.entity_property(b, prop);
                                                     let o = va
